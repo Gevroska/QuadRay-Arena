@@ -1,0 +1,124 @@
+"""Fail closed on unexpected staged or historical content in the preparation tree."""
+import argparse
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+ALLOW = frozenset("""
+.gitattributes .gitignore LICENSE README.md AGENTS.md
+docs/feasibility.md docs/plan.md docs/rights.md docs/launch.md docs/setup.md
+hooks/pre-commit hooks/pre-push
+tools/pins.json tools/prep.py tools/guard.py
+tests/probe.c tests/probe.gd tests/test_prep.py
+""".split())
+MAX_SIZE = 128 * 1024
+OWNER = re.compile(rb"Gevroska <(?:[0-9]+\+)?Gevroska@users\.noreply\.github\.com> [0-9]+ [+-][0-9]{4}")
+SUSPICIOUS = re.compile(
+    r"(?i)(?:\b[a-z]:[\\/]|\\\\[\w.-]+\\|/(?:home|users|mnt)/[^/\s]+/|"
+    r"-----BEGIN [\w ]*PRIVATE KEY|github_pat_[\w]+|gh[pousr]_[\w]{20,}|"
+    r"https?://[^/\s]+:[^/\s]+@|[?&](?:token|signature|x-amz-signature|sig)=|"
+    r"(?m:^\s*(?:authorization|cookie|set-cookie|rconpassword|password|cl_cdkey|"
+    r"api[_-]?key|access[_-]?token|secret|seta\s+\w+)\s*[:= \t]\s*\S+)|"
+    r"version https?://git-lfs\.github\.com/spec/|[A-Za-z0-9+/]{120,}={0,2})"
+)
+
+
+def check(name, data, mode="100644"):
+    if name not in ALLOW or mode != ("100755" if name.startswith("hooks/") else "100644"):
+        raise ValueError("Unapproved path or Git object type.")
+    if len(data) > MAX_SIZE or data.startswith((b"MZ", b"PK\x03\x04", b"7z\xbc\xaf", b"IBSP", b"IDP3")):
+        raise ValueError("Unexpected size or file signature.")
+    try:
+        body = data.decode("utf-8")
+    except UnicodeError:
+        raise ValueError("Expected UTF-8 text.") from None
+    if any(ord(c) < 32 and c not in "\r\n\t" for c in body) or SUSPICIOUS.search(body):
+        raise ValueError("Possible private content or binary data.")
+
+
+def git(root, *args, data=None):
+    return sp.run(["git", "--no-replace-objects", *args], cwd=root, input=data,
+                  stdout=sp.PIPE, stderr=sp.PIPE, check=True).stdout
+
+
+def identity(value):
+    if not OWNER.fullmatch(value):
+        raise ValueError("Unexpected preparation identity. Check the author and committer privately.")
+
+
+def audit(root, push=None):
+    if git(root, "rev-parse", "--is-shallow-repository").strip() != b"false":
+        raise ValueError("Use full history.")
+    if push and git(root, "rev-parse", "--verify", "HEAD").decode().strip() != push:
+        raise ValueError("Unexpected push object.")
+    blobs = set()
+
+    def inspect(entries, staged=False):
+        paths = set()
+        for row in entries.split(b"\0"):
+            if not row:
+                continue
+            info, raw = row.split(b"\t", 1)
+            mode, kind, oid = info.decode("ascii").split()
+            if staged:
+                kind, oid = oid, kind
+            name = raw.decode("utf-8")
+            if kind != ("0" if staged else "blob") or name in paths:
+                raise ValueError("Conflicting stages or non-file entry.")
+            check(name, b"", mode)
+            paths.add(name)
+            blobs.add((name, oid, mode))
+        return paths
+
+    index = inspect(git(root, "ls-files", "-s", "-z"), staged=True)
+    commits = git(root, "rev-list", "--all", *([push] if push else [])).splitlines()
+    for commit in commits:
+        oid = commit.decode("ascii")
+        tree = inspect(git(root, "ls-tree", "-r", "-z", oid))
+        headers, message = git(root, "cat-file", "commit", oid).split(b"\n\n", 1)
+        for field in (b"author ", b"committer "):
+            entries = [line[len(field):] for line in headers.splitlines() if line.startswith(field)]
+            if len(entries) != 1:
+                raise ValueError("Missing or repeated commit identity.")
+            identity(entries[0])
+        check("README.md", message)
+        if push == oid and tree != ALLOW:
+            raise ValueError("Incomplete preparation tree.")
+    if push and (index != ALLOW or git(root, "status", "--porcelain", "--untracked-files=normal")):
+        raise ValueError("Use a clean reviewed checkout.")
+    items = sorted(blobs)
+    if items:
+        request = "".join(oid + "\n" for _, oid, _ in items).encode()
+        stats = git(root, "cat-file", "--batch-check", data=request).splitlines()
+        if len(stats) != len(items) or any(row.split()[1] != b"blob" or
+                                          int(row.split()[2]) > MAX_SIZE for row in stats):
+            raise ValueError("Unexpected blob type or size.")
+        payload = git(root, "cat-file", "--batch", data=request)
+        offset = 0
+        for (name, oid, mode), header in zip(items, stats):
+            if not payload.startswith(header + b"\n", offset):
+                raise ValueError("Inconsistent object data.")
+            start = offset + len(header) + 1
+            offset = start + int(header.split()[2]) + 1
+            try:
+                check(name, payload[start:offset - 1], mode)
+            except ValueError as exc:
+                raise ValueError(f"{name} {oid[:10]} rejected. {exc}") from None
+    return len(index), len(commits)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--push")
+    parser.add_argument("--commit", action="store_true")
+    args = parser.parse_args()
+    try:
+        if args.commit:
+            for key in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+                identity(git(ROOT, "var", key).strip())
+        files, revisions = audit(ROOT, args.push)
+        print(f"Guard passed for {files} indexed paths and {revisions} reachable commits.")
+    except (ValueError, OSError, sp.CalledProcessError) as error:
+        sys.exit(str(error) if type(error) is ValueError else "Git audit failed.")

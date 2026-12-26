@@ -1,0 +1,26 @@
+{
+  "ioq3": [
+    "ioquake/ioq3",
+    "d145e39361b1463814d27476c319438b9e65877e"
+  ],
+  "id": [
+    "id-Software/Quake-III-Arena",
+    "dbe4ddb10315479fc00086f08e25d968b4b43c49"
+  ],
+  "quadot": [
+    "TriggerCoder/Quadot-Arena",
+    "f3a9da09e9cc9e400a9d82e448ede5cda7afd0cc"
+  ],
+  "godot": [
+    "godotengine/godot",
+    "6b1d9928daae3867beddb1110a99468b4b09cf34"
+  ],
+  "cpp": [
+    "godotengine/godot-cpp",
+    "7d69bf214ce5f4bd2a75ce9047f606bdd536e679"
+  ],
+  "nv": [
+    "NVIDIA-RTX/godot",
+    "49a825dc52c0f1892ff5ce5cdbbe7572c638d41a"
+  ]
+}

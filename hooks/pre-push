@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+while read -r local_ref oid remote_ref old_oid; do
+    if [ "$local_ref" != refs/heads/main ] || [ "$remote_ref" != refs/heads/main ]; then
+        echo 'Only the reviewed main branch can be pushed during preparation.' >&2
+        exit 1
+    fi
+    python -B tools/guard.py --push "$oid"
+done

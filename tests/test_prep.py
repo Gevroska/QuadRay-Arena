@@ -1,0 +1,104 @@
+"""Synthetic checks only. Test fixtures never depend on an installation."""
+from pathlib import Path
+import subprocess as sp
+import sys
+import tempfile
+import unittest
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import guard
+import prep
+
+
+class BoundaryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def test_external(self):
+        self.assertEqual(prep.external("QR_TEST", {"QR_TEST": str(self.root)}), self.root)
+        child = self.root / "sub"
+        child.mkdir()
+        for marker in (".git", ".stfolder"):
+            with self.subTest(marker=marker):
+                (self.root / marker).touch()
+                self.assertRaises(ValueError, prep.external, "QR_TEST", {"QR_TEST": str(child)})
+                (self.root / marker).unlink()
+
+    def test_workspace_is_never_data(self):
+        for path in (prep.ROOT, prep.ROOT / "tests", prep.ROOT.parent):
+            self.assertRaises(ValueError, prep.external, "QR_TEST", {"QR_TEST": str(path)})
+
+    def test_packages(self):
+        base = self.root / "baseq3"
+        base.mkdir()
+        self.assertEqual(prep.data_status(self.root), (9, 0))
+        for index in range(9):
+            with zipfile.ZipFile(base / f"pak{index}.pk3", "w") as archive:
+                archive.writestr("synthetic.txt", "fixture")
+        self.assertEqual(prep.data_status(self.root), (0, 0))
+        target = base / "pak0.pk3"
+        target.write_bytes(target.read_bytes().replace(b"fixture", b"failure"))
+        (base / "pak1.pk3").write_bytes(b"malformed")
+        (base / "pak2.pk3").unlink()
+        self.assertEqual(prep.data_status(self.root), (1, 2))
+
+    def test_duplicate_member_does_not_hide_corruption(self):
+        base = self.root / "baseq3"
+        base.mkdir()
+        target = base / "pak0.pk3"
+        with zipfile.ZipFile(target, "w") as archive:
+            archive.writestr("same", "payload")
+            with self.assertWarns(UserWarning):
+                archive.writestr("same", "second")
+        target.write_bytes(target.read_bytes().replace(b"payload", b"invalid"))
+        self.assertEqual(prep.data_status(self.root), (8, 1))
+
+    def test_manifest(self):
+        for name in ("notes.md", "docs/item.png", "tests/model.pk3", "README.md.exe",
+                     "docs/../README.md", "TOOLS/PREP.PY", "keys.cfg"):
+            self.assertRaises(ValueError, guard.check, name, b"example")
+        for mode in ("120000", "160000", "100755"):
+            self.assertRaises(ValueError, guard.check, "README.md", b"fixture", mode)
+        guard.check("hooks/pre-push", b"fixture", "100755")
+        self.assertRaises(ValueError, guard.check, "hooks/pre-push", b"fixture", "100644")
+
+    def test_owner_identity(self):
+        alias = b"Gevroska <Gevroska@users.noreply.github.com> 100 +0000"
+        guard.identity(alias)
+        self.assertRaises(ValueError, guard.identity, alias.replace(b"Gevroska", b"Person", 1))
+        self.assertRaises(ValueError, guard.identity, alias.replace(b"users.noreply.github.com", b"example.org"))
+
+    def test_disguised_content(self):
+        guard.check("README.md", b"Asset-free instructions")
+        for payload in (b"MZtext", b"PK\x03\x04", b"\x00", b"\xff", b"IDP3",
+                        b"Z" + b":/private", b"version https://" + b"git-lfs.github.com/spec/v1",
+                        b"-----BEGIN " + b"PRIVATE KEY-----", b"ghp_" + b"A" * 36,
+                        b"cookie" + b": value", b"A" * 160, b" " * (guard.MAX_SIZE + 1)):
+            self.assertRaises(ValueError, guard.check, "README.md", payload)
+
+    def test_index_and_deleted_history(self):
+        def git(*args):
+            sp.run(["git", "-c", "user.name=Gevroska", "-c", "user.email=Gevroska@users.noreply.github.com",
+                    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=disabled-hooks",
+                    *args], cwd=self.root, check=True, stdout=sp.PIPE, stderr=sp.PIPE)
+        git("init", "-q")
+        file = self.root / "README.md"
+        file.write_text("clean\n")
+        git("add", "README.md")
+        self.assertEqual(guard.audit(self.root), (1, 0))
+        file.write_bytes(b"IBSPfake")
+        git("add", "README.md")
+        file.write_text("clean again\n")
+        self.assertRaises(ValueError, guard.audit, self.root)
+        git("commit", "-m", "Synthetic negative test")
+        git("add", "README.md")
+        git("commit", "-m", "Replacement")
+        with self.assertRaisesRegex(ValueError, "signature"):
+            guard.audit(self.root)
+
+
+if __name__ == "__main__":
+    unittest.main()
