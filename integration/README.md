@@ -2,6 +2,8 @@
 
 This is the playable Windows x64 prototype. Its [source license](NOTICE.md) is GPL-2.0-or-later. Build tools, game installations and generated files stay outside this checkout. Use the standalone player for desktop checks or the Python harness for development. Opening this directory directly in the Godot editor cannot start a match and may generate unwanted project files.
 
+See [native scene experiments](../docs/scene.md) for the separate path tracing and reconstruction tests, current limits and optional GPU probe.
+
 ## Build from a clean checkout
 
 Use PowerShell 7, Python 3.12 or newer with Tk, Git, CMake, Ninja, MSYS2 UCRT64 GCC and G++ with zlib, and the stock Godot 4.8 stable console executable. Follow [the setup guide](../docs/setup.md) for the editor hash and toolchain. Use a short, local ASCII path for each directory. Keep all roots separate and outside repositories and synchronized folders. The runtime examples below assume the repository root as the working directory. Supply existing directories when prompted.

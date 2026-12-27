@@ -76,6 +76,15 @@
 !/integration/native_render.gd
 !/integration/native_trace.gd
 !/integration/native_trace.glsl
+!/integration/dlss.hpp
+!/integration/latency.hpp
+!/integration/motion.glsl
+!/integration/motion_pass.gd
+!/integration/path_check.gd
+!/integration/path_scene.gd
+!/integration/path_trace.glsl
+!/integration/reconstruction.hpp
+!/integration/view_packet.hpp
 !/integration/play.cpp
 !/integration/play.gd
 !/integration/play.gdextension

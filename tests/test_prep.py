@@ -12,6 +12,24 @@ import prep
 
 
 class BoundaryTests(unittest.TestCase):
+    def test_graphics_manifest(self):
+        for name in ("integration/dlss.hpp",
+                     "integration/latency.hpp",
+                     "integration/motion.glsl",
+                     "integration/motion_pass.gd",
+                     "integration/path_check.gd",
+                     "integration/path_scene.gd",
+                     "integration/path_trace.glsl",
+                     "integration/reconstruction.hpp",
+                     "integration/view_packet.hpp"):
+            guard.check(name, b"source")
+            self.assertRaises(ValueError, guard.check, name, b"text", "120000")
+            self.assertRaises(ValueError, guard.check, name, b"MZ")
+        for path in ("integration/SDK/latency.hpp", "integration/dlss.dll",
+                     "integration/motion.spv", "integration/path_scene.gd.uid",
+                     "integration/quadray.nv-gpudmp", "tests/path_check.png"):
+            self.assertRaises(ValueError, guard.check, path, b"text")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

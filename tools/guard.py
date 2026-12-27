@@ -32,6 +32,12 @@ integration/menu.py integration/native.cpp integration/native.edits
 integration/native.gd integration/native.gdextension integration/native_bus.h
 integration/native_pipeline.gd integration/native_render.gd integration/native_trace.gd
 integration/native_trace.glsl integration/play.cpp integration/play.gd
+docs/dlss.md docs/latency.md docs/scene.md
+integration/dlss.hpp integration/latency.hpp integration/motion.glsl
+integration/motion_pass.gd integration/path_check.gd integration/path_scene.gd
+integration/path_trace.glsl integration/reconstruction.hpp integration/view_packet.hpp
+tests/test_dlss.py tests/test_latency.py tests/test_path_trace.py
+tests/test_reconstruction.py tests/test_view_packet.py
 integration/play.gdextension integration/play.py integration/play_bus.h
 integration/project.godot integration/qr_bus.h integration/scene.frag
 integration/scene.vert tests/test_integration.py

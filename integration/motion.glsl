@@ -1,0 +1,81 @@
+#version 450
+// SPDX-License-Identifier: GPL-2.0-or-later
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0, binding=0, rgba32ui) uniform readonly uimage2D primary;
+layout(set=0, binding=1, std430) readonly buffer StaticMesh { uint world[]; };
+layout(set=0, binding=2, std430) readonly buffer DynamicMesh { uint moving[]; };
+layout(set=0, binding=3, std430) readonly buffer HistoryMesh { vec4 pose[]; };
+layout(set=0, binding=4, std430, column_major) readonly buffer Motion {
+    mat4 current_clip;
+    mat4 previous_clip;
+    uint world_count;
+    uint moving_count;
+    vec2 jitter_px;
+    uint reset;
+};
+layout(set=0, binding=5, rg16f) uniform writeonly image2D motion;
+layout(set=0, binding=6, r8) uniform writeonly image2D validity;
+layout(set=0, binding=7, r32f) uniform writeonly image2D device_depth;
+
+bool finite4(vec4 x) { return !any(isnan(x)) && !any(isinf(x)); }
+
+vec3 vertex(bool animated, uint i) {
+    uvec3 words;
+    if (animated) words = uvec3(moving[i], moving[i+1], moving[i+2]);
+    else words = uvec3(world[i], world[i+1], world[i+2]);
+    return uintBitsToFloat(words);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 extent = imageSize(primary);
+    if (any(greaterThanEqual(px, extent))) return;
+
+    imageStore(motion, px, vec4(0));
+    imageStore(validity, px, vec4(0));
+    imageStore(device_depth, px, vec4(1));
+
+    uvec3 hit = imageLoad(primary, px).rgb;
+    vec2 now;
+    vec4 old;
+    if (hit.x == 0xffffffffu) {
+        // A sky direction rotates with the camera but has no translation parallax.
+        if (reset != 0u) return;
+        now = (vec2(px) + 0.5 - jitter_px) * 2.0 / vec2(extent) - 1.0;
+        mat4 unproject = inverse(current_clip);
+        vec4 a = unproject * vec4(now, 0, 1);
+        vec4 b = unproject * vec4(now, 0.5, 1);
+        old = previous_clip * vec4(b.xyz * a.w - a.xyz * b.w, 0);
+    } else {
+        bool animated = hit.x >= world_count;
+        uint index = animated ? hit.x - world_count : hit.x;
+        uint available = animated ? uint(moving.length()) : uint(world.length());
+        if (index >= available / 30u || (animated && index >= moving_count)) return;
+        vec2 uv = uintBitsToFloat(hit.yz);
+        vec3 w = vec3(1.0 - uv.x - uv.y, uv);
+        if (any(lessThan(w, vec3(-0.0001)))) return;
+        uint start = index * 30u;
+        vec3 pos = vertex(animated, start) * w.x + vertex(animated, start + 10u) * w.y
+                 + vertex(animated, start + 20u) * w.z;
+        vec4 clip = current_clip * vec4(pos, 1);
+        if (!finite4(clip) || clip.w <= 0.0) return;
+        float z = clip.z / clip.w;
+        imageStore(device_depth, px, vec4(clamp(z, 0.0, 1.0)));
+        if (reset != 0u || z < 0.0 || z > 1.0) return;
+        now = clip.xy / clip.w;
+        if (animated) {
+            uint j = index * 3u;
+            if (index >= uint(pose.length()) / 3u || pose[j].w != 1.0) return;
+            pos = pose[j].xyz * w.x + pose[j+1].xyz * w.y + pose[j+2].xyz * w.z;
+        }
+        old = previous_clip * vec4(pos, 1);
+        if (old.z < 0 || old.z > old.w) return;
+    }
+    if (!finite4(old) || old.w <= 0.0) return;
+    vec2 previous = old.xy / old.w;
+    vec2 delta = (previous - now) * vec2(extent) * 0.5;
+    if (!finite4(vec4(now, delta)) || any(greaterThan(abs(delta), vec2(65504)))) return;
+    imageStore(motion, px, vec4(delta, 0, 0));
+    if (all(lessThanEqual(abs(previous), vec2(1))))
+        imageStore(validity, px, vec4(1));
+}

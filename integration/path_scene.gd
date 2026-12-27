@@ -1,0 +1,410 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+extends RefCounted
+
+# Full scene v1. Use on the main RenderingDevice render thread, outside any
+# active lists. The caller retains the immutable atlas through close(). The
+# scene owns every returned RID. Consume only after a successful cast_frame,
+# before the next cast_frame or close. Close before changing map or extent.
+# A false return leaves the caller responsible for switching to raster.
+# No readback, waits, history, simulation ticks or HUD rendering occur here.
+const VERTEX_BYTES := 40
+const TRIANGLE_BYTES := 3 * VERTEX_BYTES
+const MATERIAL_BYTES := 48
+const LIGHT_BYTES := 32
+const MAX_LIGHTS := 4096
+const MAX_TRIANGLES := 1048576
+const MAX_MATERIALS := 65536
+const BUILD_INPUT := (RenderingDevice.BUFFER_CREATION_DEVICE_ADDRESS_BIT
+    | RenderingDevice.BUFFER_CREATION_AS_STORAGE_BIT
+    | RenderingDevice.BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT)
+const OUTPUT_USAGE := (RenderingDevice.TEXTURE_USAGE_STORAGE_BIT
+    | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT)
+const HDR := RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
+const SCALAR := RenderingDevice.DATA_FORMAT_R32_SFLOAT
+const IDS := RenderingDevice.DATA_FORMAT_R32G32B32A32_UINT
+
+# Linear HDR before HUD, positive forward distance in Quake units (sky 0),
+# signed world normal and linear GGX roughness, linear albedos, mirror-ray
+# distance in Quake units (miss 0), and temporal geometry correspondence.
+# primary = triangle ID (world followed by moving, sky UINT32_MAX), two
+# float32 barycentric weights for corners 1 and 2 as raw bits, reserved 0.
+var radiance: RID
+var depth: RID
+var normals: RID
+var diffuse: RID
+var specular: RID
+var hit_distance: RID
+var primary: RID
+var world_vertices: RID
+var moving_vertices: RID
+var world_count := 0
+var moving_count := 0
+var last_error := ""
+
+var _rd: RenderingDevice
+var _resources: Array[RID] = []
+var _extent := Vector2i.ZERO
+var _generation := 0
+var _last_frame := 0
+var _capacity := 0
+var _material_count := 0
+var _world_blas: RID
+var _moving_blas: RID
+var _tlas: RID
+var _sbt: RID
+var _hit_range := 0
+var _lights: RID
+var _pipeline: RID
+var _bindings: RID
+
+# A failed or closed pass exposes no consumable frame. Keep the sequence
+# watermark private so a retry cannot reissue an older accepted frame.
+func generation() -> int:
+    return _generation
+
+func frame_id() -> int:
+    return _last_frame if last_error.is_empty() else 0
+
+func capacity() -> int:
+    return _capacity
+
+func extent() -> Vector2i:
+    return _extent
+
+func _fail(reason: String) -> bool:
+    last_error = reason
+    return false
+
+func _own(handle: RID) -> RID:
+    if handle.is_valid():
+        _resources.append(handle)
+    return handle
+
+func close() -> void:
+    _resources.reverse()
+    for handle in _resources:
+        # Retire TLAS before its hit record, and bindings before all inputs.
+        if handle == _sbt and _hit_range > 0:
+            if _rd.hit_sbt_range_free(_sbt, _hit_range) != OK:
+                last_error = "release_hit_range"
+        _rd.free_rid(handle)
+    _resources.clear()
+    _rd = null
+    _extent = Vector2i.ZERO
+    _generation = 0
+    _last_frame = 0
+    _capacity = 0
+    _material_count = 0
+    _hit_range = 0
+    world_count = 0
+    moving_count = 0
+    world_vertices = RID()
+    moving_vertices = RID()
+    radiance = RID()
+    depth = RID()
+    normals = RID()
+    diffuse = RID()
+    specular = RID()
+    hit_distance = RID()
+    primary = RID()
+    _sbt = RID()
+    _bindings = RID()
+    _pipeline = RID()
+    _world_blas = RID()
+    _moving_blas = RID()
+    _tlas = RID()
+    _lights = RID()
+
+static func supported(device: RenderingDevice) -> bool:
+    return (device != null and OS.get_environment("QR_DENY") != "1"
+        and device.has_feature(RenderingDevice.SUPPORTS_RAY_QUERY)
+        and device.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE)
+        and device.has_feature(RenderingDevice.SUPPORTS_BUFFER_DEVICE_ADDRESS)
+        and device.limit_get(RenderingDevice.LIMIT_MAX_STORAGE_IMAGES_PER_SHADER_STAGE) >= 7
+        and device.limit_get(RenderingDevice.LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 4
+        and device.texture_is_format_supported_for_usage(HDR, OUTPUT_USAGE)
+        and device.texture_is_format_supported_for_usage(SCALAR, OUTPUT_USAGE)
+        and device.texture_is_format_supported_for_usage(IDS, OUTPUT_USAGE))
+
+static func _vector(data: PackedByteArray, offset: int) -> Vector3:
+    return Vector3(data.decode_float(offset), data.decode_float(offset+4), data.decode_float(offset+8))
+
+static func _in_range(value: float, limit: float) -> bool:
+    return value >= 0.0 and value <= limit
+
+static func _bounded(v: Vector3, limit: float) -> bool:
+    return v.is_finite() and absf(v.x) <= limit and absf(v.y) <= limit and absf(v.z) <= limit
+
+static func _rgb(v: Vector3, limit: float) -> bool:
+    return _in_range(v.x,limit) and _in_range(v.y,limit) and _in_range(v.z,limit)
+
+# Nonindexed triangles, little endian. Each vertex contains position xyz,
+# repeated UV, uint material index, linear RGBA8 tint, world normal xyz.
+# A zero normal requests flat shading. All three vertices share a material.
+static func _valid_mesh(data: PackedByteArray, material_count: int) -> bool:
+    if data.size() % TRIANGLE_BYTES != 0:
+        return false
+    var material := 0
+    for p in range(0,data.size(),VERTEX_BYTES):
+        if p % TRIANGLE_BYTES == 0:
+            material = data.decode_u32(p+20)
+        if (material >= material_count or data.decode_u32(p+20) != material
+                or not _bounded(_vector(data,p),131072.0)
+                or not _in_range(absf(data.decode_float(p+12)),1048576.0)
+                or not _in_range(absf(data.decode_float(p+16)),1048576.0)
+                or not _bounded(_vector(data,p+28),1.01)):
+            return false
+    return true
+
+# Each material contains float4s (linear tint RGB, alpha cutoff) and
+# (linear emissive multiplier RGB, roughness), then uint4 atlas xywh in pixels.
+# The atlas is RGBA8 UNORM with sRGB-encoded RGB and linear alpha, mip 0.
+static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> bool:
+    if (fmt == null or fmt.texture_type != RenderingDevice.TEXTURE_TYPE_2D
+            or fmt.samples != RenderingDevice.TEXTURE_SAMPLES_1
+            or (fmt.usage_bits & RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT) == 0
+            or fmt.format != RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM):
+        return false
+    for p in range(0,data.size(),MATERIAL_BYTES):
+        var width := data.decode_u32(p+40)
+        var height := data.decode_u32(p+44)
+        if (width == 0 or height == 0 or data.decode_u32(p+32)+width > fmt.width
+                or data.decode_u32(p+36)+height > fmt.height
+                or not _rgb(_vector(data,p),1.0) or not _in_range(data.decode_float(p+12),1.0)
+                or not _rgb(_vector(data,p+16),65504.0) or not _in_range(data.decode_float(p+28),1.0)):
+            return false
+    return true
+
+# Point or spherical lights. Center xyz and radius in Quake units, linear RGB
+# radiant intensity at unit distance and a zero reserved word, all float32.
+static func _valid_lights(data: PackedByteArray) -> bool:
+    if data.size() % LIGHT_BYTES != 0 or data.size() > MAX_LIGHTS * LIGHT_BYTES:
+        return false
+    for p in range(0,data.size(),LIGHT_BYTES):
+        if (not _bounded(_vector(data,p),131072.0) or not _in_range(data.decode_float(p+12),131072.0)
+                or not _rgb(_vector(data,p+16),1.0e12) or data.decode_u32(p+28) != 0):
+            return false
+    return true
+
+func start(generation: int, extent: Vector2i, world: PackedByteArray, dynamic_capacity: int,
+        materials: PackedByteArray, atlas: RID) -> bool:
+    if _rd != null:
+        return _fail("already_started")
+    last_error = ""
+    if (generation <= 0 or extent.x <= 0 or extent.y <= 0 or extent.x > 3840 or extent.y > 2160
+            or world.is_empty() or world.size() > MAX_TRIANGLES * TRIANGLE_BYTES
+            or dynamic_capacity < 0 or dynamic_capacity > MAX_TRIANGLES
+            or materials.is_empty() or materials.size() % MATERIAL_BYTES != 0
+            or materials.size() > MAX_MATERIALS * MATERIAL_BYTES):
+        return _fail("scene_limits")
+    var device := RenderingServer.get_rendering_device()
+    if not supported(device):
+        return _fail("unsupported")
+    if not device.texture_is_valid(atlas) or not _valid_materials(materials,device.texture_get_format(atlas)):
+        return _fail("materials")
+    if not _valid_mesh(world,materials.size()/MATERIAL_BYTES):
+        return _fail("world")
+    _rd = device
+    _extent = extent
+    _generation = generation
+    _material_count = materials.size()/MATERIAL_BYTES
+    world_count = world.size()/TRIANGLE_BYTES
+    _capacity = dynamic_capacity
+    if not _setup(world,materials,atlas):
+        close()
+        return false
+    return true
+
+# Godot requires a valid hit range on every non-null TLAS instance. The
+# compute kernel performs inline ray queries and never dispatches this table.
+func _setup_hit_range() -> bool:
+    var source := RDShaderSource.new()
+    var stage_code := "#version 460\n#extension GL_EXT_ray_tracing : require\nvoid main() {}\n"
+    source.source_raygen = stage_code
+    source.source_miss = stage_code
+    source.source_closest_hit = stage_code
+    var code := _rd.shader_compile_spirv_from_source(source,false)
+    if (code == null or not code.compile_error_raygen.is_empty() or not code.compile_error_miss.is_empty()
+            or not code.compile_error_closest_hit.is_empty()):
+        return _fail("table_compile")
+    var shader := _own(_rd.shader_create_from_spirv(code))
+    if not shader.is_valid():
+        return _fail("table_shader")
+    var stage := RDPipelineShader.new()
+    stage.shader = shader
+    var group := RDHitGroup.new()
+    group.closest_hit_shader = stage
+    var stages: Array[RDPipelineShader] = [stage]
+    var groups: Array[RDHitGroup] = [group]
+    var pipeline := _own(_rd.raytracing_pipeline_create(stages,stages,groups,1))
+    if not pipeline.is_valid():
+        return _fail("table_pipeline")
+    _sbt = _own(_rd.hit_sbt_create(pipeline,1))
+    if not _sbt.is_valid():
+        return _fail("table")
+    _hit_range = _rd.hit_sbt_range_alloc(_sbt,1)
+    if _hit_range <= 0 or _rd.hit_sbt_range_update(_sbt,_hit_range,0,PackedInt32Array([0])) != OK:
+        return _fail("hit_range")
+    return true
+
+func _blas(buffer: RID, triangles: int) -> RID:
+    var geometry := RDAccelerationStructureGeometry.new()
+    # Candidate intersections must pass material cutout tests, including shadows.
+    geometry.flags = 0
+    geometry.vertex_buffer = buffer
+    geometry.vertex_format = RenderingDevice.DATA_FORMAT_R32G32B32_SFLOAT
+    geometry.vertex_stride = VERTEX_BYTES
+    geometry.vertex_count = triangles * 3
+    var geometries: Array[RDAccelerationStructureGeometry] = [geometry]
+    return _own(_rd.blas_create(geometries,0))
+
+func _output(format_id: RenderingDevice.DataFormat) -> RID:
+    var fmt := RDTextureFormat.new()
+    fmt.width = _extent.x
+    fmt.height = _extent.y
+    fmt.format = format_id
+    fmt.usage_bits = OUTPUT_USAGE
+    return _own(_rd.texture_create(fmt,RDTextureView.new()))
+
+static func _uniform(slot: int, kind: RenderingDevice.UniformType, handle: RID) -> RDUniform:
+    var u := RDUniform.new()
+    u.uniform_type = kind
+    u.binding = slot
+    u.add_id(handle)
+    return u
+
+func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID) -> bool:
+    var source := RDShaderSource.new()
+    source.source_compute = FileAccess.get_file_as_string("res://path_trace.glsl")
+    if source.source_compute.is_empty():
+        return _fail("source")
+    var code := _rd.shader_compile_spirv_from_source(source,false)
+    if code == null or not code.compile_error_compute.is_empty():
+        return _fail("compute_compile")
+    var shader := _own(_rd.shader_create_from_spirv(code))
+    if not shader.is_valid():
+        return _fail("compute_shader")
+    _pipeline = _own(_rd.compute_pipeline_create(shader))
+    if not _pipeline.is_valid():
+        return _fail("compute_pipeline")
+    if not _setup_hit_range():
+        return false
+    world_vertices = _own(_rd.vertex_buffer_create(world.size(),world,BUILD_INPUT))
+    var size := maxi(1,_capacity) * TRIANGLE_BYTES
+    moving_vertices = _own(_rd.vertex_buffer_create(size,PackedByteArray(),BUILD_INPUT))
+    var surfaces := _own(_rd.storage_buffer_create(materials.size(),materials))
+    _lights = _own(_rd.storage_buffer_create(MAX_LIGHTS * LIGHT_BYTES))
+    var sampler := _own(_rd.sampler_create(RDSamplerState.new()))
+    for rid: RID in [world_vertices,moving_vertices,surfaces,_lights,sampler]:
+        if not rid.is_valid():
+            return _fail("buffers")
+    _world_blas = _blas(world_vertices,world_count)
+    if not _world_blas.is_valid() or _rd.blas_build(_world_blas) != OK:
+        return _fail("world_blas")
+    if _capacity > 0:
+        _moving_blas = _blas(moving_vertices,_capacity)
+        if not _moving_blas.is_valid():
+            return _fail("moving_blas")
+    _tlas = _own(_rd.tlas_create(2,0))
+    if not _tlas.is_valid():
+        return _fail("tlas")
+    radiance = _output(HDR)
+    depth = _output(SCALAR)
+    normals = _output(HDR)
+    diffuse = _output(HDR)
+    specular = _output(HDR)
+    hit_distance = _output(SCALAR)
+    primary = _output(IDS)
+    var uniforms: Array[RDUniform] = [_uniform(0,RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE,_tlas)]
+    for buffer: RID in [world_vertices,moving_vertices,surfaces,_lights]:
+        uniforms.append(_uniform(uniforms.size(),RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER,buffer))
+    var texture := _uniform(5,RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE,sampler)
+    texture.add_id(atlas)
+    uniforms.append(texture)
+    for image: RID in [radiance,depth,normals,diffuse,specular,hit_distance,primary]:
+        if not image.is_valid():
+            return _fail("outputs")
+        uniforms.append(_uniform(uniforms.size(),RenderingDevice.UNIFORM_TYPE_IMAGE,image))
+    _bindings = _own(_rd.uniform_set_create(uniforms,shader,0))
+    if not _bindings.is_valid():
+        return _fail("bindings")
+    return true
+
+func _instance(blas: RID, offset: int) -> RDAccelerationStructureInstance:
+    var instance := RDAccelerationStructureInstance.new()
+    instance.blas = blas
+    instance.hit_sbt_range = _hit_range
+    instance.transform = Transform3D.IDENTITY
+    instance.mask = 255
+    instance.id = offset
+    return instance
+
+# Unjittered QRScene prefix (56 bytes), then independent positive raster
+# offsets in input pixels, right and down. Negate camera left/up for view XY.
+static func _view(camera: PackedByteArray, sky: Vector3, jitter: Vector2) -> PackedByteArray:
+    var empty := PackedByteArray()
+    if (camera.size() < 56 or not _rgb(sky,65504.0) or not jitter.is_finite()
+            or absf(jitter.x) > 1.0 or absf(jitter.y) > 1.0):
+        return empty
+    var eye := _vector(camera,0)
+    var forward := _vector(camera,12)
+    var left := _vector(camera,24)
+    var up := _vector(camera,36)
+    var tx := camera.decode_float(48)
+    var ty := camera.decode_float(52)
+    if (not _bounded(eye,131072.0) or not _in_range(tx,1024.0) or not _in_range(ty,1024.0)
+            or tx <= 0.0 or ty <= 0.0 or not forward.is_normalized() or not left.is_normalized()
+            or not up.is_normalized() or not forward.cross(left).is_equal_approx(up)):
+        return empty
+    return PackedFloat32Array([
+        eye.x,eye.y,eye.z,tx, forward.x,forward.y,forward.z,ty,
+        left.x,left.y,left.z,jitter.x, up.x,up.y,up.z,jitter.y,
+        sky.x,sky.y,sky.z,0.0, 0.0,0.0,0.0,0.0]).to_byte_array()
+
+# Positive signed 64-bit generation and real frame sequence. Frame gaps are
+# allowed. Inputs are borrowed for this call. Include all shadow casters and
+# reflected objects, even outside the camera frustum. Never truncate a scene.
+func cast_frame(generation: int, frame_id: int, camera: PackedByteArray, moving: PackedByteArray,
+        lights: PackedByteArray, sky: Vector3, jitter: Vector2, planes: Vector2) -> bool:
+    if _rd == null or generation != _generation or frame_id <= _last_frame:
+        return _fail("stale_frame")
+    if moving.size() > _capacity * TRIANGLE_BYTES or not _valid_mesh(moving,_material_count):
+        return _fail("moving")
+    if not _valid_lights(lights):
+        return _fail("lights")
+    var pc := _view(camera,sky,jitter)
+    if pc.is_empty() or not planes.is_finite() or planes.x <= 0.0 or planes.y <= planes.x or planes.y > 524288.0:
+        return _fail("camera")
+    pc.encode_u32(80,world_count)
+    pc.encode_u32(84,lights.size()/LIGHT_BYTES)
+    pc.encode_u64(88,frame_id)
+    pc.append_array(PackedFloat32Array([planes.x, planes.y, 0, 0]).to_byte_array())
+    var instances: Array[RDAccelerationStructureInstance] = [_instance(_world_blas,0)]
+    if not moving.is_empty():
+        # Pad unused capacity with degenerate triangles so a shrinking pool
+        # can never leave old objects in a query. An empty pool omits its BLAS.
+        var tail := _capacity * TRIANGLE_BYTES - moving.size()
+        if tail > 0 and _rd.buffer_clear(moving_vertices,moving.size(),tail) != OK:
+            return _fail("moving_clear")
+        if _rd.buffer_update(moving_vertices,0,moving.size(),moving) != OK:
+            return _fail("moving_upload")
+        if _rd.blas_build(_moving_blas) != OK:
+            return _fail("moving_build")
+        instances.append(_instance(_moving_blas,world_count))
+    if not lights.is_empty() and _rd.buffer_update(_lights,0,lights.size(),lights) != OK:
+        return _fail("light_upload")
+    if _rd.tlas_build(_tlas,instances) != OK:
+        return _fail("scene_build")
+    var commands := _rd.compute_list_begin()
+    if commands == RenderingDevice.INVALID_ID:
+        return _fail("compute_list")
+    _rd.compute_list_bind_compute_pipeline(commands,_pipeline)
+    _rd.compute_list_bind_uniform_set(commands,_bindings,0)
+    _rd.compute_list_set_push_constant(commands,pc,pc.size())
+    _rd.compute_list_dispatch(commands,(_extent.x+7)/8,(_extent.y+7)/8,1)
+    _rd.compute_list_end()
+    moving_count = moving.size()/TRIANGLE_BYTES
+    _last_frame = frame_id
+    last_error = ""
+    return true

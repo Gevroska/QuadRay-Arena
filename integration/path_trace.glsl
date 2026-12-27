@@ -1,0 +1,308 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later
+#extension GL_EXT_ray_query : require
+
+// Full scene v1. All geometry is in Quake world units. The atlas stores sRGB
+// color and linear alpha. All lighting, tint and guide outputs are linear.
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0, binding=0) uniform accelerationStructureEXT scene;
+layout(set=0, binding=1, std430) readonly buffer World { uint world[]; };
+layout(set=0, binding=2, std430) readonly buffer Moving { uint moving[]; };
+struct Material {
+    vec4 tint_cutoff;
+    vec4 emission_roughness;
+    uvec4 rect;
+};
+struct Light {
+    vec4 center_radius;
+    vec4 intensity;
+};
+layout(set=0, binding=3, std430) readonly buffer Materials { Material materials[]; };
+layout(set=0, binding=4, std430) readonly buffer Lights { Light lights[]; };
+layout(set=0, binding=5) uniform sampler2D atlas;
+layout(set=0, binding=6, rgba16f) uniform writeonly image2D radiance;
+layout(set=0, binding=7, r32f) uniform writeonly image2D depth;
+layout(set=0, binding=8, rgba16f) uniform writeonly image2D normals;
+layout(set=0, binding=9, rgba16f) uniform writeonly image2D diffuse;
+layout(set=0, binding=10, rgba16f) uniform writeonly image2D specular;
+layout(set=0, binding=11, r32f) uniform writeonly image2D hit_distance;
+layout(set=0, binding=12, rgba32ui) uniform writeonly uimage2D primary;
+layout(push_constant, std430) uniform View {
+    vec4 eye_tan_x;
+    vec4 forward_tan_y;
+    vec4 left_jitter_x;
+    vec4 up_jitter_y;
+    vec4 sky;
+    uvec4 counts; // world triangles, light count, low and high frame words
+    vec4 planes; // positive forward near/far distances, then padding
+} view;
+
+const float PI = 3.14159265359;
+const float BIAS = 0.015625;
+const float MAX_DISTANCE = 524288.0;
+const int MAX_BOUNCES = 4;
+const uint SKY = 0xffffffffu;
+const vec3 F0 = vec3(0.04);
+const float SPECULAR_CHANCE = 0.32;
+uint seed;
+
+uint scramble(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+
+float random01() {
+    seed += 0x9e3779b9u;
+    return float(scramble(seed) >> 8) * (1.0 / 16777216.0);
+}
+
+vec3 around(vec3 axis, float cosine) {
+    vec3 other = abs(axis.z) < 0.99 ? vec3(0,0,1) : vec3(1,0,0);
+    vec3 tangent = normalize(cross(other, axis));
+    float angle = 2.0 * PI * random01();
+    float sine = sqrt(max(0.0, 1.0 - cosine * cosine));
+    return axis * cosine + sine *
+        (tangent * cos(angle) + cross(axis, tangent) * sin(angle));
+}
+
+struct Vertex {
+    vec3 position;
+    vec2 uv;
+    uint material;
+    vec4 tint;
+    vec3 normal;
+};
+
+Vertex vertex(uint id, uint corner) {
+    bool dynamic_mesh = id >= view.counts.x;
+    uint face = dynamic_mesh ? id - view.counts.x : id;
+    uint base = (face * 3u + corner) * 10u;
+    uint v[10];
+    for (uint i = 0u; i < 10u; ++i) {
+        v[i] = dynamic_mesh ? moving[base+i] : world[base+i];
+    }
+    return Vertex(uintBitsToFloat(uvec3(v[0], v[1], v[2])),
+                  uintBitsToFloat(uvec2(v[3], v[4])), v[5], unpackUnorm4x8(v[6]),
+                  uintBitsToFloat(uvec3(v[7], v[8], v[9])));
+}
+
+vec3 linear_rgb(vec3 c) {
+    return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
+}
+
+vec4 texel(ivec2 position, ivec4 rect) {
+    // Wrap each tap within its own rectangle. No bleed from adjacent tiles.
+    ivec2 uv = (position + rect.zw) % rect.zw;
+    vec4 s = texelFetch(atlas, rect.xy + uv, 0);
+    return vec4(linear_rgb(s.rgb), s.a);
+}
+
+vec4 surface_color(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
+    vec2 uv = fract(w.x*a.uv + w.y*b.uv + w.z*c.uv) * vec2(m.rect.zw) - 0.5;
+    ivec2 p = ivec2(floor(uv));
+    ivec4 r = ivec4(m.rect);
+    vec2 f = fract(uv);
+    vec4 color = mix(mix(texel(p,r), texel(p+ivec2(1,0),r), f.x),
+                     mix(texel(p+ivec2(0,1),r), texel(p+ivec2(1,1),r), f.x), f.y);
+    return color * (a.tint*w.x + b.tint*w.y + c.tint*w.z) * vec4(m.tint_cutoff.rgb,1.0);
+}
+
+struct Hit {
+    uint id;
+    vec3 weights;
+    float distance;
+};
+
+Hit trace_scene(vec3 origin, vec3 direction, float minimum, float limit, bool shadow) {
+    rayQueryEXT query;
+    uint flags = shadow ? gl_RayFlagsTerminateOnFirstHitEXT : gl_RayFlagsNoneEXT;
+    rayQueryInitializeEXT(query, scene, flags, 255u, origin, minimum, direction, limit);
+    while (rayQueryProceedEXT(query)) {
+        if (rayQueryGetIntersectionTypeEXT(query, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        uint id = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, false))
+                + uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false));
+        Vertex a = vertex(id, 0u);
+        Material m = materials[a.material];
+        if (m.tint_cutoff.a > 0.0) {
+            vec2 uv = rayQueryGetIntersectionBarycentricsEXT(query, false);
+            vec3 w = vec3(1.0-uv.x-uv.y, uv);
+            vec4 color = surface_color(a, vertex(id, 1u), vertex(id, 2u), w, m);
+            if (color.a < m.tint_cutoff.a) continue;
+        }
+        rayQueryConfirmIntersectionEXT(query);
+    }
+    if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        return Hit(SKY, vec3(0.0), 0.0);
+    vec2 uv = rayQueryGetIntersectionBarycentricsEXT(query, true);
+    uint id = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true))
+            + uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true));
+    return Hit(id, vec3(1.0-uv.x-uv.y,uv), rayQueryGetIntersectionTEXT(query, true));
+}
+
+struct Surface {
+    vec3 geometric;
+    vec3 normal;
+    vec3 color;
+    vec3 emission;
+    float roughness;
+};
+
+Surface evaluate(Hit hit, vec3 outgoing) {
+    Vertex a = vertex(hit.id, 0u);
+    Vertex b = vertex(hit.id, 1u);
+    Vertex c = vertex(hit.id, 2u);
+    Material m = materials[a.material];
+    vec3 w = hit.weights;
+    vec3 g = normalize(cross(b.position-a.position, c.position-a.position));
+    if (dot(g, outgoing) < 0.0) g = -g;
+    vec3 n = a.normal*w.x + b.normal*w.y + c.normal*w.z;
+    if (dot(n,n) < 1e-8) n = g;
+    n = normalize(n);
+    if (dot(n,g) < 0.0) n = -n;
+    if (dot(n,outgoing) <= 0.0) n = g;
+    vec3 color = surface_color(a,b,c,w,m).rgb;
+    return Surface(g, n, color, color*m.emission_roughness.rgb, m.emission_roughness.a);
+}
+
+// Dielectric GGX and Lambert diffuse share a mixture PDF for path sampling.
+// The same BSDF evaluates next-event estimates and indirect transport.
+float smith(float cosine, float a2) {
+    return 2.0*cosine / (cosine + sqrt(a2 + (1.0-a2)*cosine*cosine));
+}
+
+float linear_roughness(float perceptual) {
+    return max(0.01, perceptual*perceptual);
+}
+
+float alpha_squared(float roughness) {
+    float a = linear_roughness(roughness);
+    return a*a;
+}
+
+vec3 scatter(Surface s, vec3 wo, vec3 wi, out float pdf) {
+    pdf = 0.0;
+    float nv = max(dot(s.normal, wo), 0.00001);
+    float nl = dot(s.normal, wi);
+    if (nl <= 0.0 || dot(s.geometric, wi) <= 0.0) return vec3(0.0);
+    vec3 h = normalize(wo + wi);
+    float nh = clamp(dot(s.normal,h), 0.0, 1.0);
+    float vh = clamp(dot(wo,h), 0.00001, 1.0);
+    float a2 = alpha_squared(s.roughness);
+    float den = (a2-1.0)*nh*nh + 1.0;
+    float d = a2 / (PI*den*den);
+    float g = smith(nv,a2) * smith(nl,a2);
+    vec3 f = F0 + (1.0-F0)*pow(1.0-vh,5.0);
+    pdf = mix(nl/PI, d*nh/(4.0*vh), SPECULAR_CHANCE);
+    return (1.0-f)*s.color*(nl/PI) + f*d*g/(4.0*nv);
+}
+
+vec3 sample_direction(Surface s, vec3 wo) {
+    float u = random01();
+    if (random01() >= SPECULAR_CHANCE) return around(s.normal, sqrt(u));
+    float cosine = sqrt((1.0-u) / (1.0+(alpha_squared(s.roughness)-1.0)*u));
+    return reflect(-wo, around(s.normal, cosine));
+}
+
+// Sample a point or a uniformly radiant sphere in solid angle. Intensity is
+// specified at one unit. Radius softens shadows without changing far-field power.
+// Do not duplicate these analytical lights as emissive triangles.
+vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
+    uint count = view.counts.y;
+    if (count == 0u) return vec3(0.0);
+    uint index = min(uint(random01() * float(count)), count - 1u);
+    Light source = lights[index];
+    vec3 offset = source.center_radius.xyz - origin;
+    float d2 = dot(offset,offset);
+    float d = sqrt(d2);
+    float r = source.center_radius.w;
+    if (d <= 2.0*BIAS) return vec3(0.0);
+    vec3 wi = offset / d;
+    float distance_to_light = d;
+    float falloff = 1.0 / d2;
+    if (r > 0.0) {
+        if (d > r) {
+            float cos_max = sqrt(max(0.0, 1.0-r*r/d2));
+            float cosine = mix(cos_max,1.0,random01());
+            wi = around(wi, cosine);
+            distance_to_light = d*cosine - sqrt(max(0.0, r*r-d2*(1.0-cosine*cosine)));
+            falloff *= 2.0 / (1.0+cos_max);
+        } else {
+            // Game effects can place surfaces inside a two-sided spherical light.
+            float cosine = 2.0*random01()-1.0;
+            wi = around(wi, cosine);
+            distance_to_light = d*cosine + sqrt(max(0.0, r*r-d2*(1.0-cosine*cosine)));
+            falloff = 4.0 / (r*r);
+        }
+    }
+    float pdf;
+    vec3 bsdf = scatter(s,wo,wi,pdf);
+    if (pdf <= 0.0) return vec3(0.0);
+    if (distance_to_light > 2.0*BIAS &&
+        trace_scene(origin, wi, 0.001, distance_to_light-BIAS, true).id != SKY) return vec3(0.0);
+    return bsdf * source.intensity.rgb * (float(count)*falloff);
+}
+
+void write_guides(ivec2 p, Hit hit, vec3 ray, vec3 origin, Surface s) {
+    // The specular guide uses the unperturbed reflection, independent of the
+    // random lobe selected for the continuation ray. Misses have zero length.
+    vec3 reflection = reflect(ray,s.normal);
+    float length_spec = 0.0;
+    if (dot(reflection,s.geometric) > 0.0)
+        length_spec = trace_scene(origin, reflection, 0.001, MAX_DISTANCE, false).distance;
+    imageStore(depth, p, vec4(hit.distance * dot(ray,view.forward_tan_y.xyz)));
+    imageStore(normals, p, vec4(s.normal,linear_roughness(s.roughness)));
+    imageStore(diffuse, p, vec4(s.color*(1.0-F0),1.0));
+    imageStore(specular, p, vec4(F0,1.0));
+    imageStore(hit_distance, p, vec4(length_spec));
+    imageStore(primary, p, uvec4(hit.id,floatBitsToUint(hit.weights.yz),0u));
+}
+
+void sky_guides(ivec2 p) {
+    imageStore(depth, p, vec4(0.0));
+    imageStore(normals, p, vec4(0.0));
+    imageStore(diffuse, p, vec4(0.0));
+    imageStore(specular, p, vec4(0.0));
+    imageStore(hit_distance, p, vec4(0.0));
+    imageStore(primary, p, uvec4(SKY,0u,0u,0u));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(radiance);
+    if (any(greaterThanEqual(p,size))) return;
+    seed = scramble(uint(p.y * size.x + p.x) ^ scramble(view.counts.z) ^ scramble(view.counts.w + 17u));
+    vec2 jitter = vec2(view.left_jitter_x.w,view.up_jitter_y.w);
+    vec2 ndc = (vec2(p)+0.5-jitter)/vec2(size)*2.0-1.0;
+    vec3 ray = normalize(view.forward_tan_y.xyz
+        - ndc.x*view.eye_tan_x.w*view.left_jitter_x.xyz
+        - ndc.y*view.forward_tan_y.w*view.up_jitter_y.xyz);
+    vec3 origin = view.eye_tan_x.xyz;
+    vec3 result = vec3(0.0);
+    vec3 throughput = vec3(1.0);
+    for (int bounce = 0; bounce < MAX_BOUNCES; ++bounce) {
+        // Clip the camera only. Secondary rays still see off-camera geometry.
+        vec2 bounds = bounce == 0 ? view.planes.xy / dot(ray,view.forward_tan_y.xyz)
+                                  : vec2(0.001,MAX_DISTANCE);
+        Hit hit = trace_scene(origin,ray,bounds.x,bounds.y,false);
+        if (hit.id == SKY) {
+            if (bounce == 0) sky_guides(p);
+            result += throughput * view.sky.rgb;
+            break;
+        }
+        vec3 wo = -ray;
+        Surface s = evaluate(hit,wo);
+        origin += ray*hit.distance + s.geometric*BIAS;
+        if (bounce == 0) write_guides(p,hit,ray,origin,s);
+        result += throughput * (s.emission + direct_light(s,origin,wo));
+        if (bounce + 1 == MAX_BOUNCES) break;
+        ray = sample_direction(s,wo);
+        float pdf;
+        vec3 weighted = scatter(s,wo,ray,pdf);
+        if (pdf <= 0.0) break;
+        throughput *= weighted / pdf;
+    }
+    imageStore(radiance,p,vec4(clamp(result,vec3(0.0),vec3(65504.0)),1.0));
+}

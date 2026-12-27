@@ -1,0 +1,47 @@
+# DLSS Super Resolution and Ray Reconstruction
+
+## Scope and evidence
+
+[dlss.hpp](../integration/dlss.hpp) implements the render-thread routing and validation contract. [The synthetic test](../tests/test_dlss.py) drives a CPU mock provider with no vendor files or GPU. Run `python -B -m unittest discover -s tests -p test_dlss.py -v` with g++ and an external lab as described in [setup](setup.md). A skipped test provides no evidence.
+
+The mock exercises option selection, image metadata, reset sequencing, rejection, cleanup and retry. A successful mock evaluation says nothing about driver support, real images, latency, license clearance or a working runtime. No SDK, vendor provider, runtime loader or download is included here. Keep the existing renderer available with no provider.
+
+## Contract v1
+
+One render thread constructs, calls and destroys a noncopyable `qr::dlss::Session` per device and viewport. It borrows a provider that must outlive it. Pass a null pointer when unavailable. Recreate the session on device or viewport replacement. The provider owns any native frame token, command buffer association, feature state, resource resolution and GPU fences. All callbacks are synchronous and nonthrowing. No simulation clock, input, server or prediction state crosses this interface.
+
+Call `configure` at a settings change or explicit retry, before selecting scene inputs. The request names the output extent and the desired SR and RR flags. RR requires SR. The router asks for support on the bound device and queries the recommended input independently for each requested feature. Only these fixed pairs qualify.
+
+| Input | Output | Quality |
+|---|---|---|
+| 1280 × 720 | 2560 × 1440 | Performance |
+| 1280 × 720 | 3840 × 2160 | Ultra Performance |
+
+Reject a different recommendation even if a dynamic range includes 720p. Select SR alone if the RR probe fails and SR qualifies. Supply a clean, separately denoised or raster scene in that case. Use the fallback renderer if no such input exists. An RR plan consumes noisy path-traced radiance. RR performs the upscale in the same pass. Never run SR after RR.
+
+`Plan` describes preflight. Only a successful `Result` authorizes using the output. Report `evaluated` for the actual pass, `upscaled()` for resolution reconstruction and `reconstructed()` for ray denoising. On a failed setup or evaluation, retire even partial resources, discard the output, restore normal rendering and wait for explicit reconfiguration. Never retry a failed evaluation on the same frame. Invalid packets bypass the provider. A rejected sequence cannot overwrite newer history.
+
+### Frame handoff
+
+The temporal and view adapters supply unjittered column-major float matrices, including current and previous world-to-clip, both view transforms and both projection transforms. Use the same camera as the raster or path pass. Convert conventions and validate projections and inverses at the provider boundary. The router checks finite, nonempty matrices only. Pixel jitter uses the top-left origin with right and down positive. Exposure is a positive linear multiplier matching the exposure image.
+
+Use unsigned 64-bit counters in 1 through 2⁶³ − 1. Increase the real presentation frame ID throughout a session. Never reuse it for a generated frame. Map generation cannot decrease. History epoch cannot decrease within a map. Force a reset on first use, reconfiguration, gaps, changed map or epoch, explicit cuts and recovery from invalid inputs. Use current transforms as previous on reset. Stamp the image set with the same frame and map generation.
+
+| Image | Required representation |
+|---|---|
+| Color and output | Linear HDR RGBA16F before UI and tone mapping. Input at 720p and distinct writable output at target size |
+| Depth | Forward device depth in D32F or R32F. RR also accepts R32F linear view depth consistent with motion |
+| Motion and validity | Dense RG16F current-to-previous pixels without jitter, including camera and object motion. Scale by reciprocal input dimensions. R8 validity is for the adapter to resolve invalid motion before tagging |
+| Exposure | 1 × 1 R32F |
+| RR guides | Linear diffuse and specular albedo in separate RGBA16F images, normalized world-space shading normals with linear roughness in alpha in RGBA16F, primary-surface specular hit distance in R32F world units |
+
+Use 720p for all inputs except exposure. IDs refer to distinct full images. The provider must verify actual ownership, usage flags, extents, formats, depth and sky conventions, synchronization and tags, including any aliasing hidden by distinct IDs. Borrow CPU references only for the call. Hold images until GPU completion, including failure paths. Defer feature destruction until previous GPU work retires.
+
+## Vendor steps still blocked or unverified
+
+These are candidate references for a future reviewed provider. The project fork has a different Streamline revision. Check the actual package and engine ABI again before integration.
+
+1. Resolve the [rights review](rights.md) first. Under NVIDIA's [DLSS 310.9.16 license and supplement](https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt), use constitutes acceptance. Review sections 1–4 on object distribution, notices, downstream terms and restrictions on subjecting SDK material to open-source obligations. Review the supplement for hardware, cloud, notification, updates and branding. No agreement was accepted here. No GPL exception or permission to combine or distribute is assumed. The [Streamline 2.14.16 license](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/license.txt) separately identifies Nsight Perf files. Exclude them and review [third-party notices](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/3rd-party-licenses.md) and plugins individually.
+2. Follow the [Streamline initialization and Vulkan guide](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/docs/ProgrammingGuide.md). Establish approved application identity, signed modules, offline behavior and private logging controls. Disable downloaded plugins and OTA flags. Verify actual network behavior separately. Initialize before Vulkan calls, check required extensions, features and queues before device creation, register the Vulkan device as required and recheck support on the selected adapter after initialization. This requires an engine integration point before normal rendering starts.
+3. Map each probe to `slIsFeatureSupported` and the feature-specific optimal-settings query. Use the [SR guide](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/docs/ProgrammingGuideDLSS.md) for `slDLSSGetOptimalSettings` and the [RR guide](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/docs/ProgrammingGuideDLSS_RR.md) for `slDLSSDGetOptimalSettings`. Apply compatible options, including packed normals for RR. Submit constants and tags on the same frame token and viewport as the single `slEvaluateFeature` call. Restore command state on every exit. Handle asynchronous errors, device loss, feature release and shutdown before destroying the device.
+4. Qualify both resolutions separately with real runtime evidence. Verify disocclusions, moving models, camera cuts, map switches, restarts, HUD isolation, driver denial and clean fallback. Compare gameplay state and real frame timing against the native baseline. Keep raw captures and logs external.

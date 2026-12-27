@@ -1,0 +1,282 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Synthetic CPU-only checks. No Vulkan loader, driver, GPU or game data."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from tools import prep
+
+
+HARNESS = r"""// SPDX-License-Identifier: GPL-2.0-or-later
+#include "latency.hpp"
+#include <cassert>
+#include <cstddef>
+using namespace qr::latency;
+
+static void clocks() {
+#ifdef _WIN32
+    const auto a = qpc_us();
+    assert(a && a <= qpc_us());
+#endif
+    Trace t{1, 4, {11, 12, 14, 17, 18, 19, 21}};
+    auto result = correlate(t);
+    assert(result && !result->queue_age_us && !result->arrival_to_return_us);
+    t.input_id = 9;
+    assert(!correlate(t));
+    t.input_arrival_us = 8;
+    t.input_consumed_us = 13;
+    result = correlate(t);
+    assert(result && result->frame_id == 1 && result->map_generation == 4 && result->input_id == 9);
+    assert(result->queue_age_us == 5 && result->arrival_to_return_us == 13);
+    assert(result->simulation_us == 3 && result->handoff_us == 3 && result->submission_us == 1);
+    assert(result->present_call_us == 2 && result->sample_to_return_us == 9);
+    t.input_arrival_us = 14;
+    assert(!correlate(t));
+    t.input_arrival_us = 8;
+    t.input_consumed_us = 15;
+    assert(!correlate(t));
+    t.input_consumed_us = 13;
+    for (unsigned i = 0; i < t.stamps_us.size(); ++i) {
+        auto wrong = t;
+        wrong.stamps_us[i] = 0;
+        assert(!correlate(wrong));
+    }
+    t.frame_id = UINT64_MAX;
+    assert(!correlate(t));
+    t.frame_id = 1;
+    t.map_generation = 0;
+    assert(!correlate(t));
+}
+
+static void temporal(unsigned ratio) {
+    History h;
+    View v{1, 1, 1, 1280, 720, 1280 * ratio, 720 * ratio};
+    v.world_to_clip = {1,0,0,0, 0,1,0,0, 0,0,1,1, 0,0,-1,0};
+    std::vector<Triangle> mesh{{1}, {2}, {0}};
+    mesh[0].vertices[0][0] = 0.1f;
+    mesh[1].vertices[0][0] = 0.25f;
+    auto first = h.prepare(v, mesh);
+    assert(first && first->reset && first->previous_world_to_clip == v.world_to_clip);
+    assert(!h.previous_poses()[0].vertices[0][3]);
+    assert(h.commit(1));
+    std::swap(mesh[0], mesh[1]);
+    mesh[0].vertices[0][0] = 0.5f;
+    v.frame_id = 2;
+    v.world_to_clip[12] = -0.125f;
+    auto p = h.prepare(v, mesh);
+    assert(p && !p->reset && p->previous_world_to_clip == first->world_to_clip);
+    auto &poses = h.previous_poses();
+    assert(poses.size() == 3 && !poses[2].vertices[0][3]);
+    assert(poses[0].vertices[0][0] == 0.25f && poses[0].vertices[0][3] == 1);
+    assert(poses[1].vertices[0][0] == 0.1f);
+    auto params = motion_params(*p, 17, 3);
+    static_assert(offsetof(MotionParams, world_count) == 128);
+    static_assert(offsetof(MotionParams, jitter_x_px) == 136);
+    static_assert(offsetof(MotionParams, reset) == 144);
+    static_assert(offsetof(MotionParams, frame_id) == 152);
+    assert(params.frame_id == 2 && !params.reserved);
+    assert(!params.reset && params.moving_count == 3 && params.world_count == 17);
+    // At clip w=1, -0.125 camera shift and +0.25 object shift combine to -80 px.
+    float now = mesh[0].vertices[0][0] + params.current[12];
+    float old = poses[0].vertices[0][0] + params.previous[12];
+    assert((old - now) * v.input_width / 2 == -80);
+    assert((params.previous[12] - params.current[12]) * v.input_width / 2 == 80);
+    assert(h.commit(2));
+    mesh.push_back(mesh[0]);
+    ++v.frame_id;
+    assert(h.prepare(v, mesh));
+    assert(!poses[0].vertices[0][3] && !poses[3].vertices[0][3]);
+    assert(h.commit(3));
+    mesh.pop_back();
+    const unsigned period = 8 * ratio * ratio;
+    for (unsigned i = 4; i <= period + 1; ++i) {
+        v.frame_id = i;
+        p = h.prepare(v, mesh);
+        assert(p && !p->reset && std::abs(p->jitter_x_px) <= .5f && std::abs(p->jitter_y_px) <= .5f);
+        if (i == 4) assert(!poses[0].vertices[0][3]);
+        assert(h.commit(i));
+    }
+    assert(p->jitter_x_px == first->jitter_x_px && p->jitter_y_px == first->jitter_y_px);
+    auto expect_reset = [&](bool cut = false) {
+        ++v.frame_id;
+        auto next = h.prepare(v, mesh, cut);
+        assert(next && next->reset && next->jitter_y_px == first->jitter_y_px);
+        assert(!poses[0].vertices[0][3] && h.commit(v.frame_id));
+    };
+    expect_reset(true);
+    ++v.frame_id;
+    expect_reset();
+    ++v.history_epoch;
+    expect_reset();
+    ++v.map_generation;
+    v.history_epoch = 1;
+    expect_reset();
+    v.input_width /= 2;
+    expect_reset();
+    v.output_height /= 2;
+    expect_reset();
+    h.invalidate();
+    expect_reset();
+    assert(!h.prepare(v, mesh));
+    expect_reset();
+    ++v.frame_id;
+    assert(h.prepare(v, mesh) && !h.commit(v.frame_id - 1));
+    expect_reset();
+    ++v.frame_id;
+    assert(h.prepare(v, mesh) && !h.prepare(v, mesh));
+    expect_reset();
+    ++v.frame_id;
+    auto bad = v;
+    --bad.map_generation;
+    assert(!h.prepare(bad, mesh));
+    bad = v;
+    bad.exposure = NAN;
+    assert(!h.prepare(bad, mesh));
+    bad = v;
+    bad.world_to_clip[4] = INFINITY;
+    assert(!h.prepare(bad, mesh));
+    bad = v;
+    bad.frame_id = UINT64_MAX;
+    assert(!h.prepare(bad, mesh));
+    bad = v;
+    bad.input_width = 0;
+    assert(!h.prepare(bad, mesh));
+}
+
+#ifdef QR_LATENCY_VULKAN
+static std::vector<int> events;
+static bool timeout, reject, fail_sleep;
+static uint64_t signal_value;
+static VKAPI_ATTR VkResult VKAPI_CALL configure(VkDevice, VkSwapchainKHR,
+                                                const VkLatencySleepModeInfoNV *m) {
+    if (!m) { events.push_back(13); return VK_SUCCESS; }
+    assert(!m->minimumIntervalUs && (!m->lowLatencyBoost || m->lowLatencyMode));
+    events.push_back(10 + m->lowLatencyMode + m->lowLatencyBoost);
+    return reject ? VK_ERROR_INITIALIZATION_FAILED : VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL pace(VkDevice, VkSwapchainKHR, const VkLatencySleepInfoNV *s) {
+    assert(s->signalSemaphore && s->value == ++signal_value);
+    events.push_back(20);
+    return fail_sleep ? VK_ERROR_UNKNOWN : VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL poll(VkDevice, const VkSemaphoreWaitInfo *w, uint64_t ns) {
+    assert(w->semaphoreCount == 1 && *w->pValues == signal_value && ns <= 1000000);
+    events.push_back(21);
+    return timeout ? VK_TIMEOUT : VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL mark(VkDevice, VkSwapchainKHR, const VkSetLatencyMarkerInfoNV *m) {
+    assert(m->presentID == 100 || m->presentID == 101);
+    events.push_back(m->marker);
+}
+static VKAPI_ATTR void VKAPI_CALL timings(VkDevice, VkSwapchainKHR, VkGetLatencyMarkerInfoNV *info) {
+    assert(info->timingCount && info->pTimings);
+    info->timingCount = 1;
+    auto &r = *info->pTimings;
+    assert(r.sType == VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV);
+    r.presentID = 100;
+    r.gpuRenderStartTimeUs = 100000;
+    r.gpuRenderEndTimeUs = 100300;
+    r.driverStartTimeUs = 5;
+    r.driverEndTimeUs = 4;
+}
+
+static void vulkan() {
+    Device d{reinterpret_cast<VkDevice>(1), reinterpret_cast<VkSwapchainKHR>(2),
+             reinterpret_cast<VkSemaphore>(3), configure, pace, poll, mark, timings,
+             2, true, true, true, true, true, true};
+    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
+    VkLatencySurfaceCapabilitiesNV caps{VK_STRUCTURE_TYPE_LATENCY_SURFACE_CAPABILITIES_NV,
+                                        nullptr, 1, &mode};
+    assert(allows_latency(caps, mode) && !allows_latency(caps, VK_PRESENT_MODE_MAILBOX_KHR));
+    Reflex r;
+    for (auto flag : {&Device::latency_swapchain, &Device::present_id_enabled,
+                      &Device::timeline_enabled, &Device::single_device,
+                      &Device::single_real_present, &Device::live_simulation_hooks}) {
+        auto bad = d;
+        bad.*flag = false;
+        assert(!r.open(bad, Mode::on));
+    }
+    auto bad = d;
+    bad.enabled_revision = 1;
+    assert(!r.open(bad, Mode::on));
+    bad = d;
+    bad.timings = nullptr;
+    assert(!r.open(bad, Mode::on) && events.empty());
+    assert(r.open(d, Mode::off) && r.available() && !r.open(d, Mode::on));
+    assert(r.begin(100, 1000000) && !r.click(100));
+    for (unsigned i = 0; i < unsigned(Stage::count); ++i) {
+        assert(r.mark(100, Stage(i)));
+        if (Stage(i) == Stage::input_sample) assert(r.click(100));
+    }
+    assert((events == std::vector<int>{10,20,21,0,6,7,1,2,3,4,5}));
+    assert(r.set_mode(Mode::on) && events.back() == 11);
+    assert(r.set_mode(Mode::boost) && events.back() == 12);
+    assert(r.begin(101, 1000000));
+    auto report = r.query(100);
+    assert(report && report->gpu_render_us == 300 && !report->driver_us && !report->os_queue_us);
+    assert(!r.query(99) && !r.query(101));
+    assert(!r.mark(101, Stage::present_start) && !r.available() && events.back() == 13);
+    assert(!r.set_mode(Mode::on) && r.close() && r.close());
+    reject = true;
+    assert(!r.open(d, Mode::on) && r.close());
+    reject = false;
+    signal_value = 0;
+    timeout = true;
+    assert(r.open(d, Mode::on) && !r.begin(100, 1) && !r.available());
+    assert(!r.close());
+    timeout = false;
+    assert(r.close());
+    fail_sleep = true;
+    signal_value = 0;
+    assert(r.open(d, Mode::on) && !r.begin(100, 1) && !r.available() && r.close());
+    fail_sleep = false;
+    signal_value = 0;
+    assert(r.open(d, Mode::on) && r.begin(100, 1) && !r.mark(101, Stage::simulation_start));
+    assert(!r.available() && r.close());
+    for (unsigned i = 0; i < unsigned(Stage::count); ++i) {
+        signal_value = 0;
+        assert(r.open(d, Mode::on) && r.begin(100, 1));
+        for (unsigned j = 0; j < i; ++j) assert(r.mark(100, Stage(j)));
+        assert(!r.mark(100, Stage(i + 1)) && !r.available() && r.close());
+    }
+    signal_value = 0;
+    assert(r.open(d, Mode::off) && r.begin(100, 1));
+    for (unsigned i = 0; i < unsigned(Stage::count); ++i) assert(r.mark(100, Stage(i)));
+    assert(!r.begin(100, 1) && !r.available() && r.close());
+}
+#endif
+
+int main() {
+    static_assert(version == 1);
+    clocks();
+    temporal(2);
+    temporal(3);
+#ifdef QR_LATENCY_VULKAN
+    vulkan();
+#endif
+}
+"""
+
+
+@unittest.skipUnless(os.environ.get("QUADRAY_LAB") and shutil.which("g++"), "External C++ lab required")
+class LatencyTests(unittest.TestCase):
+    def build_and_run(self, *flags):
+        include = Path(__file__).resolve().parents[1] / "integration"
+        with tempfile.TemporaryDirectory(dir=prep.external("QUADRAY_LAB"), prefix="latency-") as temp:
+            work = Path(temp)
+            env = dict(os.environ, TEMP=temp, TMP=temp, TMPDIR=temp)
+            (work / "fixture.cpp").write_text(HARNESS, encoding="ascii", newline="\n")
+            runner = work / "test.exe"
+            subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", include,
+                            *flags, "fixture.cpp", "-o", runner], cwd=work, env=env, check=True, timeout=90)
+            subprocess.run([runner], cwd=work, env=env, check=True, timeout=15)
+
+    def test_cpu_and_temporal(self):
+        self.build_and_run()
+
+    @unittest.skipUnless(os.environ.get("QUADRAY_VULKAN_INCLUDE"), "External Vulkan headers required")
+    def test_reflex_with_synthetic_dispatch(self):
+        self.build_and_run("-DQR_LATENCY_VULKAN", "-I", os.environ["QUADRAY_VULKAN_INCLUDE"])
