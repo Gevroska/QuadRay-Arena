@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+extends RefCounted
+
+var rd: RenderingDevice
+var target: RID
+var zbuffer: RID
+var distance_tex: RID
+var mask: RID
+var rt: RefCounted
+var fb: RID
+var shader: RID
+var mesh: RID
+var mesh_set: RID
+var pipelines = preload("res://native_pipeline.gd").new()
+var images := {}
+var samplers := {}
+var cumulative := PackedInt64Array([0,0,0,0,0,0,0,0])
+var rendered := 0
+var triangles := 0
+var failed := false
+var total_work := 0
+var callback: Callable
+
+func fail(reason: String) -> void:
+    failed = true
+    print("QR_NATIVE_FAIL ",reason)
+    callback.call_deferred(RID(),-1)
+
+func init(cb: Callable) -> void:
+    callback = cb
+    rd = RenderingServer.get_rendering_device()
+    var source := RDShaderSource.new()
+    source.source_vertex = FileAccess.get_file_as_string("res://scene.vert")
+    source.source_fragment = FileAccess.get_file_as_string("res://scene.frag")
+    var code := rd.shader_compile_spirv_from_source(source)
+    if code.compile_error_vertex != "" or code.compile_error_fragment != "":
+        fail(code.compile_error_vertex+code.compile_error_fragment)
+        return
+    shader = rd.shader_create_from_spirv(code)
+    var fmt := RDTextureFormat.new()
+    fmt.width = 960
+    fmt.height = 540
+    fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+    target = rd.texture_create(fmt,RDTextureView.new())
+    fmt.format = RenderingDevice.DATA_FORMAT_R32_SFLOAT
+    distance_tex = rd.texture_create(fmt,RDTextureView.new())
+    fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+    mask = rd.texture_create(fmt,RDTextureView.new())
+    fmt.format = RenderingDevice.DATA_FORMAT_D32_SFLOAT
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+    zbuffer = rd.texture_create(fmt,RDTextureView.new())
+    fb = rd.framebuffer_create([target,distance_tex,zbuffer])
+    mesh = rd.storage_buffer_create(16777216)
+    var attr := RDUniform.new()
+    attr.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+    attr.binding = 0
+    attr.add_id(mesh)
+    mesh_set = rd.uniform_set_create([attr],shader,2)
+    if not fb.is_valid() or not mesh_set.is_valid():
+        fail("framebuffer")
+        return
+    pipelines.init(rd,shader,rd.framebuffer_get_format(fb))
+    callback.call_deferred(target,0)
+
+func register_image(id: int, b: PackedByteArray) -> bool:
+    if b.size() < 20: return false
+    var w := b.decode_u32(0)
+    var h := b.decode_u32(4)
+    if w < 1 or h < 1 or w > 8192 or h > 8192 or b.size() != w*h*4+16: return false
+    var edge := b.decode_u32(8)
+    var mip := b.decode_u32(12)
+    var key := edge + 2*mip
+    if not samplers.has(key):
+        var state := RDSamplerState.new()
+        state.mag_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
+        state.min_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
+        state.mip_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
+        state.repeat_u = RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE if edge else RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT
+        state.repeat_v = state.repeat_u
+        state.max_lod = 16.0 if mip else 0.0
+        samplers[key] = rd.sampler_create(state)
+    var img := Image.create_from_data(w,h,false,Image.FORMAT_RGBA8,b.slice(16))
+    if mip and img.generate_mipmaps() != OK: return false
+    var fmt := RDTextureFormat.new()
+    fmt.width = w
+    fmt.height = h
+    fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+    fmt.mipmaps = img.get_mipmap_count()+1
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    var tex := rd.texture_create(fmt,RDTextureView.new(),[img.get_data()])
+    if not tex.is_valid(): return false
+    var u := RDUniform.new()
+    u.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+    u.binding = 0
+    u.add_id(samplers[key])
+    u.add_id(tex)
+    var a := rd.uniform_set_create([u],shader,0)
+    var bset := rd.uniform_set_create([u],shader,1)
+    images[id] = [tex,a,bset]
+    return a.is_valid() and bset.is_valid()
+
+func draw(data: PackedByteArray, new_images: Dictionary, mode: String) -> void:
+    if failed: return
+    var start := Time.get_ticks_usec()
+    if mode == "rt" and rt == null:
+        rt = preload("res://native_trace.gd").new()
+        if not rt.start(distance_tex,mask):
+            rt.close()
+            rt = null
+            fail("ray initialization")
+            return
+    for id in new_images:
+        if not register_image(id,new_images[id]):
+            fail("texture")
+            return
+    var count := data.decode_u32(4)
+    var length := data.decode_u32(8)
+    if rd.buffer_update(mesh,0,length,data.slice(64,64+length)) != OK:
+        fail("vertex buffer")
+        return
+    var p := length+64
+    var states: Array[RID] = []
+    for i in count:
+        var rid: RID = pipelines.pipeline(data.decode_u32(p+80),data.decode_u32(p+104),data.decode_u32(p+108)!=0)
+        if not rid.is_valid():
+            fail("pipeline %d %d %d" % [data.decode_u32(p+80),data.decode_u32(p+104),data.size()])
+            return
+        states.append(rid)
+        p += 144
+    var dl := rd.draw_list_begin(fb,RenderingDevice.DRAW_CLEAR_ALL,PackedColorArray([Color(0.015,0.024,0.033,1),Color(0,0,0,0)]),1.0,0)
+    var last := RID()
+    p = length+64
+    for i in count:
+        var first := data.decode_u32(p+96)
+        var second := data.decode_u32(p+100)
+        if not second: second = first
+        if states[i] != last:
+            rd.draw_list_bind_render_pipeline(dl,states[i])
+            last = states[i]
+        rd.draw_list_bind_uniform_set(dl,images[first][1],0)
+        rd.draw_list_bind_uniform_set(dl,images[second][2],1)
+        rd.draw_list_bind_uniform_set(dl,mesh_set,2)
+        var pc := data.slice(p,p+112)
+        pc.encode_u32(88,int(mode!="faithful"))
+        for k in 4:
+            pc.encode_float(96+k*4,float(data.decode_s32(p+116+k*4)))
+        rd.draw_list_set_push_constant(dl,pc,112)
+        rd.draw_list_draw(dl,false,1,data.decode_u32(p+112))
+        p += 144
+    rd.draw_list_end()
+    if mode=="rt" and data.decode_u32(48)>=64:
+        var n := data.decode_s32(p+56)
+        if n>0 and n<=36864 and n%3==0 and data.decode_s32(p+60)==0:
+            if not rt.cast_frame(data.slice(p),n):
+                fail("dispatch")
+                return
+    rendered += 1
+    triangles += length/96
+    total_work += Time.get_ticks_usec()-start
+    for k in 8: cumulative[k] += data.decode_u32(12+k*4)
+    if rendered == 1 or rendered % 500 == 0: report()
+    callback.call_deferred(target,rendered)
+
+func report() -> void:
+    if rt: print("QR_CAST ",rt.dispatches," positive=",rt.illuminated," peak=",rt.max_hits)
+    print("QR_NATIVE frames=",rendered," triangles=",triangles," textures=",images.size()," pipelines=",pipelines.cache.size()," counts=",cumulative," mean_us=",total_work/maxi(1,rendered))
+
+func close() -> void:
+    report()
+    if not rd: return
+    if rt: rt.close()
+    pipelines.close()
+    for id in images:
+        for i in [1,2,0]: rd.free_rid(images[id][i])
+    for key in samplers: rd.free_rid(samplers[key])
+    for rid: RID in [mesh_set,mesh,fb,mask,distance_tex,zbuffer,target,shader]:
+        if rid.is_valid(): rd.free_rid(rid)
+    callback = Callable()

@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// QuadRay Arena changes to ioquake3, 2026-12-27. See NOTICE.md and COPYING.
+@@ client/cl_input.c 636 7
+@@ client/cl_input.c 658 1
+@@ renderergl1/tr_backend.c 910 36
+@@ renderergl1/tr_backend.c 959 1
+@@ renderergl1/tr_backend.c 961 1
+@@ renderergl1/tr_backend.c 978 1
+@@ renderergl1/tr_surface.c 728 18
+@@ renderergl1/tr_surface.c 769 1
+@@ sdl/sdl_glimp.c 1199 9
+@@ sdl/sdl_input.c 1263 2
++        DWORD age=timeGetTime()-ev.stamp;
++        if (age>60000) {InterlockedIncrement(&bus->wrong);Key_ClearStates();continue;}
+@@ sdl/sdl_input.c 1281 1
++            InterlockedIncrement(&bus->wrong);
+@@ server/sv_main.c 1058 1

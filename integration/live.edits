@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// QuadRay Arena changes to ioquake3, 2026-12-27. See NOTICE.md and COPYING.
+@@ client/cl_cgame.c 1 0
++// Local 47 presentation adapters 2026-12-26.
+@@ client/cl_cgame.c 441 0
++        // The 1.32 client tests icon existence with a literal TGA suffix.
++        // On length-only reads permit the corresponding local PNG. The renderer
++        // does its own extension selection when it actually opens the image.
++        if (args[3]==FS_READ && !args[2] && args[1]) {
++            const char *lookup=VMA(1);
++            if (!Q_stricmp(lookup,"models/players/sarge/icon_default.tga"))
++                return FS_FOpenFileByMode("models/players/sarge/icon_default.png",NULL,FS_READ);
++            if (!Q_stricmp(lookup,"models/players/visor/icon_default.tga"))
++                return FS_FOpenFileByMode("models/players/visor/icon_default.png",NULL,FS_READ);
++        }
+@@ qcommon/files.c 1 0
++// Local 47 presentation adapters 2026-12-26.
++// Local 47 reader 2026-12-26.
+@@ qcommon/files.c 1982 0
++// GPL-2.0-or-later. Local offline compatibility experiment 2026-12-26.
++// Called only for a pair of read-only archives supplied for this launch.
++// Reject unknown paths and executable, settings and service files.
++static int QR_Material(const char *n) {
++    if (!n || !*n || n[0]=='/' || strstr(n,"..") || strchr(n,':') || strchr(n,'\\') || strstr(n,"//") ||
++        strstr(n,"music") || strlen(n)>=MAX_QPATH) return 0;
++    if (!strcmp(n,"maps/campgrounds.bsp") || !strcmp(n,"maps/campgrounds.aas")) return 1;
++    const char *ext=strrchr(n,'.');
++    if (!ext) return 0;
++    if (!strncmp(n,"scripts/",8)) return !strcmp(ext,".shader");
++    if (!strncmp(n,"sound/",6)) return !strcmp(ext,".wav") || !strcmp(ext,".ogg");
++    if (!strncmp(n,"models/",7)) {
++        if (!strcmp(ext,".md3") || !strcmp(ext,".skin")) return 1;
++        if (!strncmp(n,"models/players/",15) && !strcmp(strrchr(n,'/'),"/animation.cfg")) return 1;
++    } else if (strncmp(n,"textures/",9) && strncmp(n,"gfx/",4) && strncmp(n,"icons/",6) &&
++               strncmp(n,"env/",4) && strncmp(n,"sprites/",8) && strncmp(n,"levelshots/",11)) return 0;
++    return !strcmp(ext,".jpg") || !strcmp(ext,".tga") || !strcmp(ext,".png");
++}
++static int qr_material_only;
++
+@@ qcommon/files.c 2046 1
++	pack->numfiles = 0;
+@@ qcommon/files.c 2059 3
++		if(qr_material_only && !QR_Material(filename_inzip)) {
++            unzGoToNextFile(uf); continue;
++        }
++        int kept=pack->numfiles++;
++        hash = FS_HashFileName(filename_inzip, pack->hashSize);
++		buildBuffer[kept].name = namePtr;
++		strcpy( buildBuffer[kept].name, filename_inzip );
+@@ qcommon/files.c 2064 4
++		buildBuffer[kept].pos = unzGetOffset(uf);
++		buildBuffer[kept].len = file_info.uncompressed_size;
++		buildBuffer[kept].next = pack->hashTable[hash];
++		pack->hashTable[hash] = &buildBuffer[kept];
+@@ qcommon/files.c 3422 1
++	if (Q_stricmp(gameName,"local47") || *fs_basegame->string || *fs_gamedirvar->string)
++        Com_Error(ERR_FATAL,"Unsupported content selection");
++    for(int m=0;m<2;m++){
++        const char *physical=getenv(m?"QR_MEDIA_1":"QR_MEDIA_0");
++        if(!physical || !*physical || strlen(physical)>=MAX_OSPATH) Com_Error(ERR_FATAL,"Missing content source");
++        qr_material_only=1;
++        pack_t *media=FS_LoadZipFile(physical,m?"scene_b.pk3":"scene_a.pk3");
++        qr_material_only=0;
++        if(!media) Com_Error(ERR_FATAL,"Content open failed");
++        Q_strncpyz(media->pakGamename,gameName,sizeof(media->pakGamename));
++        searchpath_t *layer=Z_Malloc(sizeof(searchpath_t));
++        layer->pack=media;
++        layer->next=fs_searchpaths;
++        fs_searchpaths=layer;
++    }
++    Com_Printf("QR_MEDIA_FILTERED\n");
++
++    FS_AddGameDirectories(gameName);
+@@ qcommon/q_shared.h 1 0
++// Local 47 reader 2026-12-26.
++// Local standalone identity adjustment 2026-12-26.
+@@ qcommon/q_shared.h 30 4
++  #define PRODUCT_NAME				"QuadRayLocal47"
++  #define BASEGAME					"local47"
++  #define CLIENT_WINDOW_TITLE		"QuadRay Live"
++  #define CLIENT_WINDOW_MIN_TITLE	"Local47"
+@@ qcommon/q_shared.h 36 1
++  #define GAMENAME_FOR_MASTER		"local47"	// must NOT contain whitespace
+@@ qcommon/q_shared.h 40 2
++//  #define PROTOCOL_HANDLER		"local47"
++  #define CONFIG_PREFIX			"local47config"
+@@ qcommon/qfiles.h 1 0
++// Local 47 reader 2026-12-26.
+@@ qcommon/qfiles.h 309 1
++#define BSP_VERSION 47
+@@ qcommon/qfiles.h 377 1
++#define HEADER_LUMPS 18
+@@ renderergl1/tr_bsp.c 1 0
++// Local unused UV handling for vertex lighting, 2026-12-26.
+@@ renderergl1/tr_bsp.c 347 1
++			cv->points[i][5+j] = (LittleLong(ds->lightmapNum)==LIGHTMAP_BY_VERTEX ? 0.0f : LittleFloat( verts[i].lightmap[j] ));
+@@ renderergl1/tr_bsp.c 414 1
++			points[i].lightmap[j] = (LittleLong(ds->lightmapNum)==LIGHTMAP_BY_VERTEX ? 0.0f : LittleFloat( verts[i].lightmap[j] ));
+@@ renderergl1/tr_bsp.c 479 1
++			tri->verts[i].lightmap[j] = (LittleLong(ds->lightmapNum)==LIGHTMAP_BY_VERTEX ? 0.0f : LittleFloat( verts[i].lightmap[j] ));
+@@ sdl/sdl_input.c 1 0
++// Local 47 reader 2026-12-26.
+@@ sdl/sdl_input.c 1279 1
++            Cbuf_AddText("map campgrounds\n");
+@@ server/sv_main.c 1077 1
++        if (svs.clients[1].state<CS_CONNECTED) Cbuf_AddText("addbot Beacon 2\n");

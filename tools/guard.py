@@ -20,6 +20,21 @@ tools/world.py tests/test_world.py
 tests/ray.gd tests/shadow.glsl tests/lighting.gdshader tests/lighting.gd
 tools/arena.py tests/test_arena.py tools/avatars.py tests/test_avatars.py
 tools/glyphs.py tests/test_glyphs.py
+integration/COPYING integration/NOTICE.md integration/README.md
+integration/arena47.gd integration/baseline.edits integration/beacon.py
+integration/build.py integration/common.edits integration/compare_replay.py
+integration/compare_pair.ps1 integration/dynamic.gd integration/dynamic.glsl
+integration/free.edits integration/free.gd integration/freepack.py
+integration/fx.cpp integration/fx.gd integration/fx.gdextension
+integration/fx.h integration/fx_bus.h integration/inputs.py
+integration/integrity.py integration/live.edits integration/livepack.py
+integration/menu.py integration/native.cpp integration/native.edits
+integration/native.gd integration/native.gdextension integration/native_bus.h
+integration/native_pipeline.gd integration/native_render.gd integration/native_trace.gd
+integration/native_trace.glsl integration/play.cpp integration/play.gd
+integration/play.gdextension integration/play.py integration/play_bus.h
+integration/project.godot integration/qr_bus.h integration/scene.frag
+integration/scene.vert tests/test_integration.py
 """.split())
 MAX_SIZE = 128 * 1024
 OWNER = re.compile(rb"Gevroska <(?:[0-9]+\+)?Gevroska@users\.noreply\.github\.com> [0-9]+ [+-][0-9]{4}")

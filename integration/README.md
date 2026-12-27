@@ -1,0 +1,104 @@
+# QuadRay Arena offline integration
+
+This is the playable Windows x64 prototype. Its [source license](NOTICE.md) is GPL-2.0-or-later. Build tools, game installations and generated files stay outside this checkout. Launch through Python. Opening this directory directly in the Godot editor cannot start a match and may generate unwanted project files.
+
+## Build from a clean checkout
+
+Use PowerShell 7, Python 3.12 or newer with Tk, Git, CMake, Ninja, MSYS2 UCRT64 GCC and G++ with zlib, and the stock Godot 4.8 stable console executable. Follow [the setup guide](../docs/setup.md) for the editor hash and toolchain. Use a short, local ASCII path for each directory. Keep all roots separate and outside repositories and synchronized folders. The runtime examples below assume the repository root as the working directory. Supply existing directories when prompted.
+
+```powershell
+$env:QUADRAY_LAB = Read-Host 'External build lab'
+$env:QUADRAY_GODOT = Read-Host 'Godot console executable under the lab'
+$env:QUADRAY_RUNS = Read-Host 'Private writable sessions directory'
+$env:QUADRAY_DATA = $null
+$env:QR_LIVE_ROOT = $null
+python -B tools/prep.py reference
+if ($LASTEXITCODE) { throw 'Reference build failed' }
+python -B integration/build.py --mode free --renderer native
+if ($LASTEXITCODE) { throw 'Native build failed' }
+python -B integration/play.py free
+```
+
+The reference step fetches the pinned ioquake3 repository and builds the local QVMs. The Free build fetches the pinned id source for BSPC. Both revisions are in [pins.json](../tools/pins.json). The build uses Git archives of those revisions. It compiles the modified engine, generates the GDExtension header from the local editor and builds the receiver. Free creates its own training court, navigation mesh, player, effects, HUD and bot. It needs no game installation, account, commercial package or prior Classic session.
+
+For **all three profiles and both renderers**, leave game variables unset and run the following after building the reference.
+
+```powershell
+python -B integration/build.py
+if ($LASTEXITCODE) { throw 'Integration build failed' }
+python -B integration/menu.py
+```
+
+To build a subset, use `--mode free`, `--mode classic` or `--mode live` and optionally `--renderer native` or `--renderer comparison`. The default job count is four. Each build uses a new directory in the lab. Only completed builds update the relevant selectors. Keep the external build, source files, navigation output and reference QVMs in place. The hash checks detect changed local inputs. They cannot establish trust in an untrusted build. Python, the built files and Godot are required at play time. Git and compilers are only needed during setup and builds.
+
+## Play
+
+Choose a mode, renderer and preset, then press **Start match**. The first Vulkan startup may be slow. The launcher retries a stalled startup once before starting the game. Keep the terminal open. Run one match at a time. Click to capture the mouse. Escape releases it while play continues.
+
+| Control | Action |
+| --- | --- |
+| Physical WASD or ZQSD on AZERTY | Move |
+| Space, Ctrl, Shift | Jump, crouch, walk |
+| Left and right mouse buttons | Fire or respawn, zoom |
+| Wheel or 1–9, Tab | Change weapon, show scores |
+| F5, F10 | Restart map, exit game |
+| F6, F7, F8 | Faithful, Enhanced, hardware RT |
+
+**Native** uses the Godot Vulkan RenderingDevice for geometry, model and effect passes, materials, lighting and HUD. The simulation process prepares animated vertices and uses a hidden GL context for legacy state queries. No legacy scene framebuffer or depth image enters the native transport. **Comparison** displays the earlier framebuffer output. Its Classic Faithful option uses the dedicated baseline without graphics hotkeys.
+
+Faithful is the default recovery path. Enhanced adds screen-space effects. RT uses hardware rays for dynamic shadows from eligible visible meshes. A denied capability selects Faithful. If device or pipeline creation fails, restart in Faithful. Vulkan is still required. This is a fixed 960 × 540 prototype. It does not include full path tracing, vendor upscalers, generated frames or online play. Special shader stages, material fidelity and some Live sounds remain incomplete.
+
+## Optional read-only profiles
+
+Use only trusted, lawfully obtained inputs authorized for this use. The project does not supply or download commercial content. Do not select an untrusted archive, a preservation folder, a mod installation, a repository or a sync folder. No keys are needed. Never commit the input records or run directory.
+
+**Classic** uses a clean external copy containing only a baseq3 directory with the nine original numbered 1.32 packages. **Live** supports the two-archive Steam layout and the Campgrounds test arena. It filters media and navigation data at mount time. Local ioquake3 QVMs supply the rules for Live and Free. No Live game executable, QVM, account or service is used.
+
+Run the appropriate input step once per profile. It verifies ZIP readability and records local hashes in the private sessions directory. A changed input fails closed. Review the change before moving the old record aside and pinning replacements. These records detect changes after initial setup. They do not authenticate the original inputs or grant rights.
+
+```powershell
+$env:QR_LIVE_ROOT = $null
+$env:QUADRAY_DATA = Read-Host 'Clean Classic root'
+python -B integration/inputs.py classic
+if ($LASTEXITCODE) { throw 'Classic check failed' }
+python -B integration/play.py classic --preset faithful
+
+$env:QUADRAY_DATA = $null
+$env:QR_LIVE_ROOT = Read-Host 'Local Live root'
+python -B integration/inputs.py live
+if ($LASTEXITCODE) { throw 'Live check failed' }
+python -B integration/play.py live --preset enhanced
+```
+
+For later launches set the corresponding variable again and omit the input step. The menu accepts both selectors and passes only the chosen one to its child. With the direct command, clear unrelated selectors. Each launch uses a new home and window project. Each mode and renderer has a separate presentation cache. Keep logs, traces, generated support packages, settings and captures private. Diagnostic captures may contain commercial imagery.
+
+## Checks and reproducibility
+
+```powershell
+$env:QUADRAY_DATA = $null
+$env:QR_LIVE_ROOT = $null
+python -B -m unittest discover -s tests -q
+python -B integration/menu.py --check
+python -B integration/menu.py --ui-test
+python -B integration/play.py free --exercise --preset rt
+& ./integration/compare_pair.ps1 -Mode free -Preset rt
+python -B integration/play.py free --exercise --preset rt --deny-rt
+python -B integration/play.py free --warm --preset enhanced
+python -B integration/play.py free --renderer comparison --quick
+```
+
+Use one test at a time and inspect the exit status. The RT exercise requires hardware support. The denial check is separate. A quick check is a short activity test. A full exercise requires an intermission. Native `--series` runs three matches in Classic and two in the other modes. Native `--warm` performs five restarts and checks texture pool growth before accepting a match. Exercises use scripted input and silent audio. The comparison helper checks changed pixels and exclusion masks in the most recent completed native pair. None of these tests establishes physical input latency or retail parity.
+
+To compare completed native runs of the same length, set only the Classic input selector and use the following. Choose a new private sessions directory with its own local input record to begin a different comparison series.
+
+```powershell
+python -B integration/play.py classic --replay 240 --rate 85
+python -B integration/play.py classic --replay 240 --rate 60 --preset enhanced
+python -B integration/compare_replay.py 240
+```
+
+The deterministic command probe runs without an opponent. Counts from 100 through 10000 and rates 60, 85, 125 or 0 for uncapped are supported. The comparison stops at the first differing stream and record. Commands, authoritative state, trace queries and views are separate evidence. It does not read retail internal state.
+
+## Source layout
+
+The [scene protocol](../docs/boundary.md) defines ownership and stage data. The `.edits` files contain source changes for the pinned upstream tree. Each header gives a path relative to the engine code directory, a one-based line number before that layer, and a count of original lines to replace. Following lines beginning with `+` supply the replacement. The builder applies the common layer, the selected profile, then the native or dedicated baseline changes. The engine sources and their notices remain in the external lab. Godot presentation code, shared-memory layouts and receivers live beside these edits. A private run directory contains the generated project and a separate simulation process. Rendering never steps gameplay.

@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// QuadRay Arena changes to ioquake3, 2026-12-27. See NOTICE.md and COPYING.
+@@ renderergl1/tr_backend.c 914 2
++extern void QR_Start(void);
+@@ renderergl1/tr_backend.c 933 9
+@@ renderergl1/tr_backend.c 978 1
++	QR_Start();
+@@ renderergl1/tr_image.c 553 0
++extern void QR_ImageStart(int,int);
++extern void QR_Image(int,int,const void *);
+@@ renderergl1/tr_image.c 747 0
++            QR_Image(scaled_width,scaled_height,data);
+@@ renderergl1/tr_image.c 779 0
++            QR_Image(scaled_width,scaled_height,scaledBuffer );
+@@ renderergl1/tr_image.c 886 0
++	QR_ImageStart(image->texnum,image->flags);
+@@ renderergl1/tr_shade.c 163 0
++// GPL-2.0-or-later local integration. Native scene producer, 2026-12-27.
++#include "play_bus.h"
++typedef struct {
++    float mvp[16],depth[4];
++    uint32_t state,combine,enhanced,kind;
++    uint32_t primary,secondary,cull,bias,count;
++    int32_t viewport[4];
++    uint32_t spare[3];
++} QRDraw;
++typedef struct {float pos[3],a[2],b[2]; unsigned char color[4];} QRVertex;
++typedef struct {
++    uint32_t magic,draws,geometry,missing,overflow,world,models,hud,effects,dual,lights,ms,scene_bytes,seq,unused[2];
++} QRHead;
++static QRBus *shared;
++static unsigned ids[65536],offset,nextid;
++static QRDraw calls[4096];
++static QRHead h;
++static unsigned char geometry[QR_BLOCK];
++static int qr_image,qr_flags;
++static QRBus *connect_native(void) {
++    if(!shared) shared=qr_connect();
++    return shared;
++}
++void QR_ImageStart(int id,int flags) {qr_image=id;qr_flags=flags;}
++void QR_Image(int w,int height,const void *data) {
++    if(!connect_native() || qr_image<=0 || qr_image>=65536 || !data || w<=0 || height<=0 || w>8192 || height>8192) return;
++    unsigned size=(unsigned)w*height*4;
++    unsigned meta[4]={w,height,!!(qr_flags&IMGFLAG_CLAMPTOEDGE),!!(qr_flags&IMGFLAG_MIPMAP)};
++    // Keep resources immutable for outstanding frames. Only fully identical
++    // texels and sampler settings may reuse a handle in this process.
++    for(unsigned i=1;i<=nextid;i++) {
++        if((unsigned)shared->textures[i].size!=size+16)continue;
++        const unsigned char *old=shared->pool+shared->textures[i].start;
++        if(!memcmp(old,meta,sizeof(meta)) && !memcmp(old+16,data,size)) {
++            ids[qr_image]=i;
++            return;
++        }
++    }
++    if(nextid>=QR_TEXTURES-1 || size+16>QR_POOL-offset) {
++        ids[qr_image]=0; return;
++    }
++    unsigned id=++nextid;
++    memcpy(shared->pool+offset,meta,16);
++    memcpy(shared->pool+offset+16,data,size);
++    shared->textures[id].start=offset;
++    InterlockedExchange(&shared->textures[id].size,size+16);
++    offset+=size+16;
++    ids[qr_image]=id;
++}
++void QR_Start(void) {
++    memset(&h,0,sizeof(h));
++    h.magic=QR_MAGIC;
++    qr_ready=0;
++}
++static void *QR_Proc(const char *name) {
++    void *p=(void *)GetProcAddress(GetModuleHandleA("opengl32.dll"),name);
++    if(!p) ri.Error(ERR_FATAL,"Native draw state unavailable");
++    return p;
++}
++void QR_Draw(int n,const glIndex_t *indices) {
++    static void (APIENTRY *ptr)(GLenum,GLvoid**);
++    static void (APIENTRY *ints)(GLenum,GLint*);
++    static void (APIENTRY *floats)(GLenum,GLfloat*);
++    static GLboolean (APIENTRY *enabled)(GLenum);
++    if(!ptr) {
++        ptr=QR_Proc("glGetPointerv");ints=QR_Proc("glGetIntegerv");
++        floats=QR_Proc("glGetFloatv");enabled=QR_Proc("glIsEnabled");
++    }
++    if(n<=0) return;
++    if(n%3 || h.draws>=4096 || n>SHADER_MAX_INDEXES ||
++        h.geometry+n*sizeof(QRVertex)+sizeof(QRHead)+sizeof(calls)+sizeof(QRScene)>QR_BLOCK) {h.overflow++;return;}
++    QRDraw *d=&calls[h.draws];
++    memset(d,0,sizeof(*d));
++    const unsigned char *xyz=NULL,*color=NULL,*uv=NULL,*uv2=NULL;
++    int stride=0,cs=0,us=0,us2=0;
++    int initial_tmu=glState.currenttmu;
++    if(initial_tmu)GL_SelectTexture(0);
++    int tex=glState.currenttextures[0];
++    d->primary=(unsigned)tex<65536?ids[tex]:0;
++    ptr(GL_VERTEX_ARRAY_POINTER,(void **)&xyz);ints(GL_VERTEX_ARRAY_STRIDE,&stride);
++    if(!stride)stride=12;
++    if(enabled(GL_COLOR_ARRAY)) {
++        ptr(GL_COLOR_ARRAY_POINTER,(void **)&color);ints(GL_COLOR_ARRAY_STRIDE,&cs);
++        if(!cs)cs=4;
++    }
++    if(enabled(GL_TEXTURE_COORD_ARRAY)) {
++        ptr(GL_TEXTURE_COORD_ARRAY_POINTER,(void **)&uv);ints(GL_TEXTURE_COORD_ARRAY_STRIDE,&us);
++        if(!us)us=8;
++    }
++    if(qglActiveTextureARB) {
++        GL_SelectTexture(1);
++        if(enabled(GL_TEXTURE_2D) && enabled(GL_TEXTURE_COORD_ARRAY)) {
++            int id=glState.currenttextures[1];
++            d->secondary=(unsigned)id<65536?ids[id]:0;
++            ptr(GL_TEXTURE_COORD_ARRAY_POINTER,(void **)&uv2);ints(GL_TEXTURE_COORD_ARRAY_STRIDE,&us2);
++            if(!us2)us2=8;
++            d->combine=glState.texEnv[1]==GL_ADD?2:glState.texEnv[1]==GL_REPLACE?3:1;
++            h.dual++;
++        }
++        GL_SelectTexture(initial_tmu);
++    }
++    if(!xyz || !uv || !d->primary || (d->combine && (!d->secondary || !uv2))) {
++        h.missing++;return;
++    }
++    float p[16],m[16];
++    floats(GL_MODELVIEW_MATRIX,m);floats(GL_PROJECTION_MATRIX,p);
++    floats(GL_DEPTH_RANGE,d->depth);ints(GL_VIEWPORT,d->viewport);
++    for(int col=0;col<4;col++)for(int row=0;row<4;row++)for(int k=0;k<4;k++)
++        d->mvp[col*4+row]+=p[k*4+row]*m[col*4+k];
++    d->state=glState.glStateBits;
++    if(enabled(GL_CULL_FACE)) {int face;ints(GL_CULL_FACE_MODE,&face);d->cull=face==GL_FRONT?1:2;}
++    d->bias=enabled(GL_POLYGON_OFFSET_FILL);
++    if(backEnd.projection2D) {d->kind=2;h.hud++;}
++    else if((d->state&0xff)==0x22 || (d->state&0xff)==0x25 || (tr.dlightImage && tex==tr.dlightImage->texnum)) {d->kind=3; h.effects++;}
++    else if(backEnd.currentEntity!=&tr.worldEntity) {d->kind=1;h.models++;}
++    else {d->kind=0;h.world++;}
++    if(tr.dlightImage && tex==tr.dlightImage->texnum) h.lights++;
++    d->depth[2]=(float)(h.geometry/32);
++    d->count=n;
++    QRVertex *v=(QRVertex *)(geometry+h.geometry);
++    for(int i=0;i<n;i++,v++) {
++        unsigned j=indices[i];
++        if(j>=SHADER_MAX_VERTEXES){h.overflow++;return;}
++        memcpy(v->pos,xyz+j*stride,12);
++        memcpy(v->a,uv+j*us,8);
++        if(uv2)memcpy(v->b,uv2+j*us2,8);else memset(v->b,0,8);
++        if(color)memcpy(v->color,color+j*cs,4);else memset(v->color,255,4);
++    }
++    h.geometry+=n*32;h.draws++;
++}
++void QR_Geometry(void) {
++    if(!connect_native())return;
++    shared->width=glConfig.vidWidth;shared->height=glConfig.vidHeight;
++    if(!h.draws || !h.geometry)return;
++    h.ms=backEnd.refdef.time;
++    h.scene_bytes=qr_ready?64+qr_scene.count*12:0;
++    for(int i=0;i<2;i++) {
++        QRSlot *slot=&shared->slots[i];
++        if(InterlockedCompareExchange(&slot->state,1,0)!=0)continue;
++        h.seq=InterlockedIncrement(&shared->produced);
++        unsigned char *out=slot->data;
++        unsigned length=sizeof(h)+h.geometry+h.draws*sizeof(QRDraw)+h.scene_bytes;
++        memcpy(out,&h,sizeof(h));out+=sizeof(h);
++        memcpy(out,geometry,h.geometry);out+=h.geometry;
++        memcpy(out,calls,h.draws*sizeof(QRDraw));out+=h.draws*sizeof(QRDraw);
++        if(h.scene_bytes)memcpy(out,&qr_scene,h.scene_bytes);
++        slot->length=length;
++        slot->number=h.seq;
++        InterlockedExchange(&slot->state,2);
++        return;
++    }
++    InterlockedIncrement(&shared->skipped);
++}
++
+@@ renderergl1/tr_shade.c 164 0
++    QR_Draw(numIndexes,indexes);return;
++
+@@ sdl/sdl_glimp.c 1188 26
++extern void QR_Geometry(void);
++static void QR_Submit(void) { QR_Geometry(); }

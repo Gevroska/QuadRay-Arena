@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// QuadRay Arena changes to ioquake3, 2026-12-27. See NOTICE.md and COPYING.
+@@ qcommon/q_shared.h 1 0
++// Local standalone identity adjustment 2026-12-26.
+@@ qcommon/q_shared.h 30 4
++  #define PRODUCT_NAME				"QuadRayFree"
++  #define BASEGAME					"relay"
++  #define CLIENT_WINDOW_TITLE		"QuadRay Free"
++  #define CLIENT_WINDOW_MIN_TITLE	"Relay"
+@@ qcommon/q_shared.h 36 1
++  #define GAMENAME_FOR_MASTER		"relay"	// must NOT contain whitespace
+@@ qcommon/q_shared.h 40 2
++//  #define PROTOCOL_HANDLER		"relay"
++  #define CONFIG_PREFIX			"relayconfig"
+@@ sdl/sdl_input.c 1279 1
++            Cbuf_AddText("map relay\n");
+@@ server/sv_main.c 1077 1
++        if (svs.clients[1].state<CS_CONNECTED) Cbuf_AddText("addbot Beacon 2\n");

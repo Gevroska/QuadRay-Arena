@@ -93,6 +93,20 @@ class BoundaryTests(unittest.TestCase):
                      "tools/glyphs.tga", "tests/glyphs.png"):
             self.assertRaises(ValueError, guard.check, name, b"text")
 
+    def test_public_integration_policy(self):
+        for name in ("integration/native.gd", "integration/common.edits",
+                     "integration/COPYING", "integration/build.py", "integration/play.py"):
+            guard.check(name, b"source")
+            for mode in ("100755", "120000", "160000"):
+                self.assertRaises(ValueError, guard.check, name, b"text", mode)
+            for raw in (b"MZ", b"PK\x03\x04", b"IBSP", b"IDP3", b"X" + b":/account"):
+                self.assertRaises(ValueError, guard.check, name, raw)
+        for key in ("native.dll", "project.godot.uid", "engine/code/qcommon/q_shared.h",
+                    "COPYING.txt", "play.py.bak", "../README.md", "data.pk3", "input.json",
+                    "shader.spv", "engine.txt", "source.raw", "arena.zip", "timing.bin",
+                    "gdextension_interface.h", "session.cfg", "session.png", "local.env"):
+            self.assertRaises(ValueError, guard.check, "integration/" + key, b"text")
+
     def test_disguised_content(self):
         guard.check("README.md", b"Asset-free instructions")
         for payload in (b"MZtext", b"PK\x03\x04", b"\x00", b"\xff", b"IDP3",

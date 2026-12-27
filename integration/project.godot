@@ -1,0 +1,8 @@
+config_version=5
+[application]
+config/name="QuadRayTest"
+[display]
+window/size/viewport_width=960
+window/size/viewport_height=540
+[debug]
+file_logging/enable_file_logging=false

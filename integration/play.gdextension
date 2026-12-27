@@ -1,0 +1,5 @@
+[configuration]
+entry_symbol="arena_entry"
+compatibility_minimum="4.8"
+[libraries]
+windows.x86_64="res://play.dll"

@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// QuadRay Arena changes to ioquake3, 2026-12-27. See NOTICE.md and COPYING.
+@@ client/cl_cgame.c 489 0
++// Local replay experiment, GPL-2.0-or-later. Changed 2026-12-26.
+@@ client/cl_cgame.c 490 0
++        if (getenv("QR_TIMELINE")) {
++            extern void QR_Trace(int,const trace_t *);
++            QR_Trace(3,VMA(1));
++        }
+@@ client/cl_cgame.c 492 0
++// Local replay experiment, GPL-2.0-or-later. Changed 2026-12-26.
+@@ client/cl_cgame.c 493 0
++        if (getenv("QR_TIMELINE")) {
++            extern void QR_Trace(int,const trace_t *);
++            QR_Trace(3,VMA(1));
++        }
+@@ client/cl_cgame.c 495 0
++// Local replay experiment, GPL-2.0-or-later. Changed 2026-12-26.
+@@ client/cl_cgame.c 496 0
++        if (getenv("QR_TIMELINE")) {
++            extern void QR_Trace(int,const trace_t *);
++            QR_Trace(3,VMA(1));
++        }
+@@ client/cl_cgame.c 498 0
++// Local replay experiment, GPL-2.0-or-later. Changed 2026-12-26.
+@@ client/cl_cgame.c 499 0
++        if (getenv("QR_TIMELINE")) {
++            extern void QR_Trace(int,const trace_t *);
++            QR_Trace(3,VMA(1));
++        }
+@@ client/cl_cgame.c 566 1
++		if (getenv("QR_TIMELINE")) {
++            extern void QR_View(const refdef_t *);
++            QR_View(VMA(1));
++        }
++        re.RenderScene( VMA(1) );
+@@ client/cl_input.c 631 0
++// Local replay experiment, GPL-2.0-or-later. Changed 2026-12-26.
++int qr_tick;
++static void QR_MakeCommand(usercmd_t *out) {
++    if (!getenv("QR_TIMELINE") || clc.state!=CA_ACTIVE || !cl.snap.valid) return;
++    int tick=++qr_tick;
++    if (getenv("QR_EXACT")) {
++        static int stamp;
++        const int steps[] = {1,8,16,66,67,12,12,12,12,12,12,12,12,12,12,12,220};
++        if (tick==1) stamp=out->serverTime;
++        else stamp+=steps[(tick-2)%17];
++        out->serverTime=stamp;
++    }
++    int phase=(tick-1)%200;
++    out->forwardmove = phase<90 ? 127 : phase<140 ? -90 : 0;
++    out->rightmove = phase<30 ? 0 : phase<85 ? 100 : phase<175 ? -90 : 0;
++    out->upmove = phase%30==5 ? 127 : (phase>155 && phase<170 ? -127 : 0);
++    out->angles[0]=(phase%40)*48;
++    out->angles[1]=(tick*317)&65535;
++    out->angles[2]=0;
++    out->buttons=(phase%20<8) ? BUTTON_ATTACK : 0;
++    out->weapon=phase<130 ? 2 : 1;
++    const unsigned words[]={tick,cl.cmdNumber,out->serverTime,out->angles[0],out->angles[1],
++        out->angles[2],out->buttons,out->weapon,out->forwardmove,out->rightmove,out->upmove};
++    extern void QR_Log(int,const unsigned *,size_t);
++    QR_Log(0, words, sizeof(words));
++}
+@@ client/cl_input.c 632 0
++    if (getenv("QR_EXACT") && getenv("QR_TIMELINE") && qr_tick>=atoi(getenv("QR_TIMELINE"))) return;
+@@ client/cl_input.c 659 0
++	QR_MakeCommand(&cl.cmds[cmdNum]);
+@@ client/cl_main.c 2968 0
++// Local experiment, GPL-2.0-or-later. Changed 2026-12-26.
++#include "play_bus.h"
++// Local replay experiment, GPL-2.0-or-later. Changed 2026-12-26.
++extern int qr_tick;
++void QR_Log(int kind, const unsigned *words, size_t count) {
++    const char *names[]={"cmd.bin","state.bin","trace.bin","predict.bin","scene.bin"};
++    static FILE *files[5];
++    if (!getenv("QR_TIMELINE") || qr_tick==0) return;
++    if (!files[kind]) files[kind]=fopen(names[kind],"wb");
++    if (!files[kind] || fwrite(words,count,1,files[kind])!=1)
++        Com_Error(ERR_FATAL,"Replay recording failed");
++}
++static unsigned QR_Float(float value) {
++    unsigned word; memcpy(&word,&value,4); return word;
++}
++void QR_Trace(int kind, const trace_t *tr) {
++    if (!getenv("QR_TIMELINE") || !qr_tick) return;
++    int hit=tr->fraction<1.0f && !tr->allsolid;
++    const unsigned w[]={qr_tick,tr->allsolid,tr->startsolid,QR_Float(tr->fraction),
++        QR_Float(tr->endpos[0]),QR_Float(tr->endpos[1]),QR_Float(tr->endpos[2]),
++        hit ? QR_Float(tr->plane.normal[0]):0,hit ? QR_Float(tr->plane.normal[1]):0,
++        hit ? QR_Float(tr->plane.normal[2]):0, hit ? tr->surfaceFlags:0, tr->entityNum};
++    QR_Log(kind,w,sizeof(w));
++}
++void QR_Observe(const playerState_t *ps, const usercmd_t *cmd) {
++    if (!getenv("QR_TIMELINE") || !qr_tick) return;
++    const unsigned w[]={qr_tick,cmd->serverTime,ps->commandTime,ps->pm_type,ps->pm_flags,ps->pm_time,
++        QR_Float(ps->origin[0]),QR_Float(ps->origin[1]),QR_Float(ps->origin[2]),
++        QR_Float(ps->velocity[0]),QR_Float(ps->velocity[1]),QR_Float(ps->velocity[2]),
++        ps->groundEntityNum,ps->weapon,ps->weaponstate,ps->weaponTime,ps->stats[0],ps->stats[3],
++        ps->persistant[0],ps->persistant[1],ps->damageCount,ps->damageEvent,ps->eventSequence,
++        ps->events[0],ps->events[1],ps->ammo[1],ps->ammo[2],ps->legsTimer,ps->torsoTimer};
++    QR_Log(1,w,sizeof(w));
++}
++void QR_View(const refdef_t *v) {
++    if (!getenv("QR_TIMELINE") || !qr_tick || (v->rdflags & RDF_NOWORLDMODEL)) return;
++    const unsigned w[]={qr_tick,v->time,QR_Float(v->vieworg[0]),QR_Float(v->vieworg[1]),
++        QR_Float(v->vieworg[2]),QR_Float(v->fov_x),QR_Float(v->fov_y)};
++    QR_Log(4,w,sizeof(w));
++}
++static void QR_Monitor(void) {
++    static QRBus *bus;
++    static int queried;
++    if (!bus) bus = qr_connect();
++    if (!bus) { Cbuf_AddText("quit\n"); return; }
++    if (getenv("QR_TIMELINE") && qr_tick>=atoi(getenv("QR_TIMELINE"))) {
++        Cbuf_AddText("quit\n"); return;
++    }
++    if (bus->shutdown) { Cbuf_AddText("quit\n"); return; }
++    if (clc.state == CA_ACTIVE && cl.snap.valid) {
++        LONG active = InterlockedIncrement(&bus->active);
++        if (getenv("QR_RELOAD_TEST") && active % 160 == 0 && active <= 960) {
++            Com_Printf("QR_SAMPLE epoch=%ld remaining=%d\n", active / 160, Hunk_MemoryRemaining());
++            if (active < 960) Cbuf_AddText("map q3dm1\n");
++        }
++        if (!queried) {
++            queried=1;
++            Cbuf_AddText("path\nwhich vm/qagame.qvm\nwhich vm/cgame.qvm\nwhich vm/ui.qvm\nwhich maps/q3dm1.bsp\nvminfo\n");
++            Com_Printf("QR_ACTIVE speed=%d gravity=%d fixed=%d msec=%d sv=%d fps=%d packets=%d game=%d cgame=%d ui=%d net=%d\n",
++              Cvar_VariableIntegerValue("g_speed"),Cvar_VariableIntegerValue("g_gravity"),
++              Cvar_VariableIntegerValue("pmove_fixed"),Cvar_VariableIntegerValue("pmove_msec"),
++              Cvar_VariableIntegerValue("sv_fps"),Cvar_VariableIntegerValue("com_maxfps"),
++              Cvar_VariableIntegerValue("cl_maxpackets"),Cvar_VariableIntegerValue("vm_game"),
++              Cvar_VariableIntegerValue("vm_cgame"),Cvar_VariableIntegerValue("vm_ui"),
++              Cvar_VariableIntegerValue("net_enabled"));
++        }
++    }
++}
+@@ client/cl_main.c 2969 0
++    QR_Monitor();
+@@ qcommon/common.c 3183 1
++	// Local replay experiment, GPL-2.0-or-later. Changed 2026-12-26.
++msec = Com_ModifyMsec(msec);
++    if (getenv("QR_TIMELINE")) {
++        extern int qr_tick;
++        const int steps[] = {1,8,16,66,67,12,12,12,12,12,12,12,12,12,12,12,220};
++        msec = qr_tick == 0 ? 12 : steps[(qr_tick-1)%17];
++    }
+@@ qcommon/files.c 1 0
++// Local QuadRay experiment, changed 2026-12-26. See COPYING.txt.
+@@ qcommon/files.c 3386 3
++	fs_steampath = Cvar_Get ("fs_steampath", "", CVAR_INIT|CVAR_PROTECTED );
++	fs_gogpath = Cvar_Get ("fs_gogpath", "", CVAR_INIT|CVAR_PROTECTED );
++	fs_microsoftstorepath = Cvar_Get ("fs_microsoftstorepath", "", CVAR_INIT|CVAR_PROTECTED );
+@@ qcommon/net_ip.c 1 0
++// Local QuadRay experiment, changed 2026-12-26. See COPYING.txt.
+@@ qcommon/net_ip.c 367 0
++	return qfalse;
+@@ qcommon/net_ip.c 1500 0
++	return;
+@@ qcommon/net_ip.c 1581 0
++	return; /* Local loopback only. */
+@@ renderergl1/tr_backend.c 910 0
++// GPL-2.0-or-later local experiment. Changed 2026-12-26.
++#include "fx.h"
++QRScene qr_scene;
++int qr_in_scene,qr_ready;
++unsigned char qr_pre[960*540*4];
++float qr_depth[960*540];
++static void QR_BeginView(void) {
++    const viewParms_t *v=&backEnd.viewParms;
++    qr_in_scene=!(backEnd.refdef.rdflags & RDF_NOWORLDMODEL) && !v->isPortal && !v->isMirror &&
++        v->viewportWidth==960 && v->viewportHeight==540 && !v->viewportX && !v->viewportY;
++    if(!qr_in_scene) return;
++    qr_ready=0;
++    qr_scene.count=0;
++    qr_scene.overflow=0;
++    VectorCopy(v->or.origin,qr_scene.eye);
++    VectorCopy(v->or.axis[0],qr_scene.forward);
++    VectorCopy(v->or.axis[1],qr_scene.left);
++    VectorCopy(v->or.axis[2],qr_scene.up);
++    qr_scene.tanX=1.0f/v->projectionMatrix[0];
++    qr_scene.tanY=1.0f/v->projectionMatrix[5];
++}
++static void QR_EndView(void) {
++    if(!qr_in_scene) return;
++    const float *p=backEnd.viewParms.projectionMatrix;
++    qglReadPixels(0,0,960,540,GL_RGBA,GL_UNSIGNED_BYTE,qr_pre);
++    qglReadPixels(0,0,960,540,GL_DEPTH_COMPONENT,GL_FLOAT,qr_depth);
++    for(int i=0;i<960*540;i++){
++        float z=qr_depth[i];
++        // Weapon samples use a compressed depth range. Exclude very near fragments.
++        float d=z<0.999999f ? p[14]/(2*z-1+p[10]):0;
++        qr_depth[i]=d>7 && d<20000 ? d:0;
++    }
++    qr_in_scene=0;
++    qr_ready=1;
++}
++
+@@ renderergl1/tr_backend.c 923 0
++	QR_BeginView();
+@@ renderergl1/tr_backend.c 924 0
++	QR_EndView();
+@@ renderergl1/tr_backend.c 940 0
++	qr_ready=0;
+@@ renderergl1/tr_scene.c 307 1
++	// Local experiment, GPL-2.0-or-later. Changed 2026-12-26.
++    if (getenv("QR_RELOAD_TEST") && tr.world && !(fd->rdflags & RDF_NOWORLDMODEL)) {
++        static int frames;
++        if (++frames % 40 == 0)
++            ri.Printf(PRINT_ALL, "QR_WORLD images=%d shaders=%d models=%d maps=%d surfaces=%d clusters=%d pvs=%d fov=%.2f/%.2f\n",
++               tr.numImages, tr.numShaders, tr.numModels, tr.numLightmaps, tr.world->numsurfaces,
++               tr.world->numClusters, tr.world->vis != NULL, fd->fov_x, fd->fov_y);
++    }
++    Com_Memcpy( tr.refdef.text, fd->text, sizeof( tr.refdef.text ) );
+@@ renderergl1/tr_surface.c 728 0
++// GPL-2.0-or-later local experiment. Changed 2026-12-26.
++#include "fx.h"
++static void QR_Mesh(int *indices,int count,int offset,int verts) {
++    const refEntity_t *ent=&backEnd.currentEntity->e;
++    if(!qr_in_scene || (ent->renderfx & (RF_DEPTHHACK|RF_FIRST_PERSON)) ||
++       !tess.shader || tess.shader->sort!=SS_OPAQUE) return;
++    if(count<=0 || count%3 || count>QR_TRI*3-qr_scene.count) {
++        qr_scene.overflow=1;return;
++    }
++    for(int j=0;j<count;j++) {
++        if(indices[j]<0 || indices[j]>=verts) {qr_scene.overflow=1;return;}
++        const float *p=tess.xyz[offset+indices[j]];
++        float *q=qr_scene.xyz[qr_scene.count+j];
++        for(int k=0;k<3;k++) q[k]=ent->origin[k]+p[0]*ent->axis[0][k]+p[1]*ent->axis[1][k]+p[2]*ent->axis[2][k];
++    }
++    qr_scene.count+=count;
++}
++
+@@ renderergl1/tr_surface.c 751 0
++	QR_Mesh(triangles,indexes,Doug,surface->numVerts);
+@@ sdl/sdl_glimp.c 1 0
++// Local QuadRay experiment, changed 2026-12-26. See COPYING.txt.
+@@ sdl/sdl_glimp.c 715 1
++					glConfig.vidWidth, glConfig.vidHeight, (flags & ~SDL_WINDOW_SHOWN) | SDL_WINDOW_HIDDEN ) ) == NULL )
+@@ sdl/sdl_glimp.c 827 1
++	SDL_HideWindow( SDL_window );
+@@ sdl/sdl_glimp.c 1185 0
++// Local experiment, GPL-2.0-or-later. Changed 2026-12-26.
++#include "play_bus.h"
++static void QR_Submit(void) {
++    static QRBus *bus;
++    if (!bus) bus = qr_connect();
++    if (!bus) return;
++    bus->width = glConfig.vidWidth;
++    bus->height = glConfig.vidHeight;
++    if (bus->width != QR_W || bus->height != QR_H) return;
++    for (int i=0; i<2; ++i) {
++        QRSlot *slot = &bus->slots[i];
++        if (InterlockedCompareExchange(&slot->state,1,0) != 0) continue;
++        qglReadPixels(0,0,QR_W,QR_H,GL_RGBA,GL_UNSIGNED_BYTE,slot->rgba);
++        if(qr_ready) {
++            for(int j=0;j<QR_W*QR_H;j++) {
++                slot->distance[j]=memcmp(slot->rgba+j*4,qr_pre+j*4,3)==0?qr_depth[j]:0.0f;
++            }
++            memcpy(&slot->scene,&qr_scene,64+qr_scene.count*12);
++        } else {
++            memset(&slot->scene,0,64);
++            memset(slot->distance,0,QR_BYTES);
++        }
++        slot->number = (uint32_t)InterlockedIncrement(&bus->produced);
++        InterlockedExchange(&slot->state,2);
++        return;
++    }
++    InterlockedIncrement(&bus->skipped);
++}
++
+@@ sdl/sdl_glimp.c 1187 0
++	QR_Submit();
+@@ sdl/sdl_input.c 1 0
++// Local QuadRay experiment, changed 2026-12-26. See COPYING.txt.
+@@ sdl/sdl_input.c 1239 0
++// GPL-2.0-or-later local experiment. Changed 2026-12-26.
++#include "play_bus.h"
++#include <timeapi.h>
++static void QR_Input(void) {
++    static QRBus *bus;
++    static LONG lost;
++    static int held[32];
++    static const int qr_keys[]={0,'w','a','s','d',K_SPACE,K_CTRL,K_SHIFT,K_MOUSE1,K_MOUSE2,
++       K_MWHEELUP,K_MWHEELDOWN,'1','2','3','4','5','6','7','8','9',K_TAB,K_ENTER,'e'};
++    if (!bus) bus=qr_connect();
++    if (!bus) return;
++    if (bus->overflow!=lost) {
++        lost=bus->overflow;
++        InterlockedExchange(&bus->read,bus->write);
++        Com_Memset(held,0,sizeof(held));
++        Key_ClearStates();
++        return;
++    }
++    for (int k=0;k<128;k++) {
++        LONG index=bus->read;
++        if (index==InterlockedCompareExchange(&bus->write,0,0)) return;
++        struct QRInput ev=bus->events[index];
++        InterlockedExchange(&bus->read,(index+1)%512);
++        DWORD age=qr_stamp()-ev.stamp;
++        if (age>60000) {Com_Printf("QR_REJECT time\n");InterlockedIncrement(&bus->wrong);Key_ClearStates();continue;}
++        if (age>(DWORD)bus->oldest_ms) bus->oldest_ms=age;
++        int now=Sys_Milliseconds();
++        int at=(int)age<now?now-(int)age:1;
++        if (ev.kind==1 && ev.a>0 && ev.a<(int)(sizeof(qr_keys)/sizeof(qr_keys[0])) && (ev.b==0||ev.b==1)) {
++            held[ev.a]=ev.b;
++            Com_QueueEvent(at,SE_KEY,qr_keys[ev.a],ev.b,0,NULL);
++        } else if (ev.kind==2) {
++            Com_QueueEvent(at,SE_MOUSE,ev.a,ev.b,0,NULL);
++        } else if (ev.kind==3) {
++            for(int j=1;j<(int)(sizeof(qr_keys)/sizeof(qr_keys[0]));j++) if(held[j]) {
++                Com_QueueEvent(at,SE_KEY,qr_keys[j],0,0,NULL);
++                held[j]=0;
++            }
++        } else if (ev.kind==4) {
++            Cbuf_AddText("map q3dm1\n");
++        } else {
++            Com_Printf("QR_REJECT kind\n");InterlockedIncrement(&bus->wrong);
++            continue;
++        }
++        InterlockedIncrement(&bus->delivered);
++    }
++}
++
+@@ sdl/sdl_input.c 1241 0
++	QR_Input();
++	SDL_PumpEvents();
++	SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
++	return;
+@@ sdl/sdl_input.c 1289 0
++	SDL_window = (SDL_Window *)windowData;
++	return;
+@@ sdl/sdl_input.c 1334 0
++	SDL_window = NULL;
++	return;
+@@ server/sv_client.c 1672 1
++	// Local replay experiment, GPL-2.0-or-later. Changed 2026-12-26.
++VM_Call( gvm, GAME_CLIENT_THINK, cl - svs.clients );
++    if (cl==svs.clients && cl->state==CS_ACTIVE && getenv("QR_TIMELINE")) {
++        extern void QR_Observe(const playerState_t *,const usercmd_t *);
++        QR_Observe(SV_GameClientNum(0),cmd);
++    }
+@@ server/sv_game.c 363 0
++// Local replay experiment, GPL-2.0-or-later. Changed 2026-12-26.
+@@ server/sv_game.c 364 0
++        if (getenv("QR_TIMELINE")) {
++            extern void QR_Trace(int,const trace_t *);
++            QR_Trace(2,VMA(1));
++        }
+@@ server/sv_game.c 366 0
++// Local replay experiment, GPL-2.0-or-later. Changed 2026-12-26.
+@@ server/sv_game.c 367 0
++        if (getenv("QR_TIMELINE")) {
++            extern void QR_Trace(int,const trace_t *);
++            QR_Trace(2,VMA(1));
++        }
+@@ server/sv_game.c 891 1
++	// Local replay experiment, GPL-2.0-or-later. Changed 2026-12-26.
++VM_Call (gvm, GAME_INIT, sv.time, getenv("QR_TIMELINE") ? 35791 : Com_Milliseconds(), restart);
+@@ server/sv_main.c 1055 0
++// GPL-2.0-or-later local experiment. Changed 2026-12-26.
++#include "play_bus.h"
++static void QR_Match(void) {
++    if (getenv("QR_TIMELINE")) return;
++    static QRBus *bus;
++    static int lastServer,intermission,queued;
++    static vec3_t start[2];
++    static int ready[2];
++    static int wasDead[2];
++    if (!bus) bus=qr_connect();
++    if (!bus || !svs.clients || !sv.gameClients || sv_maxclients->integer<2) return;
++    if (sv.serverId!=lastServer) {
++        lastServer=sv.serverId;
++        intermission=queued=0;
++        Com_Memset(ready,0,sizeof(ready));
++        Com_Memset(wasDead,0,sizeof(wasDead));
++        bus->connected=0;
++        InterlockedIncrement(&bus->epoch);
++    }
++    if (svs.clients[0].state!=CS_ACTIVE) return;
++    if (!queued) {
++        queued=1;
++        if (svs.clients[1].state<CS_CONNECTED) Cbuf_AddText("addbot sarge 2\n");
++    }
++    if (svs.clients[1].state!=CS_ACTIVE || svs.clients[1].netchan.remoteAddress.type!=NA_BOT) return;
++    playerState_t *a=SV_GameClientNum(0),*b=SV_GameClientNum(1);
++    bus->clock_ms=sv.time;
++    bus->human_score=a->persistant[0];bus->bot_score=b->persistant[0];
++    bus->human_health=a->stats[0];bus->bot_health=b->stats[0];
++    if (a->pm_type==5) {
++        if (!intermission) {
++            intermission=1;
++            Com_Printf("QR_END player=%d bot=%d time=%d\n",a->persistant[0],b->persistant[0],sv.time);
++            InterlockedIncrement(&bus->end_count);
++        }
++        return;
++    }
++    if (a->persistant[1]>0) bus->damage_to_bot=1;
++    if (b->persistant[1]>0) bus->damage_to_player=1;
++    if (a->weaponstate==3) bus->shots=1;
++    if (b->weaponstate==3) bus->bot_fired=1;
++    if (a->weapon>=1 && a->weapon<16) bus->weapon_bits|=1<<a->weapon;
++    if ((a->pm_flags&2) && a->velocity[2]>0) bus->jump_seen=1;
++    for(int i=0;i<2;++i) {
++        playerState_t *p=i?b:a;
++        if (p->pm_type==3 || p->stats[0]<=0) {wasDead[i]=1;continue;}
++        if (p->pm_type!=0) continue;
++        if (wasDead[i]) {
++            if(i)bus->respawn_bot=1;else bus->respawn_player=1;
++            wasDead[i]=0;ready[i]=0;
++        }
++        if(!ready[i]) {VectorCopy(p->origin,start[i]);ready[i]=1;}
++        if (DistanceSquared(p->origin,start[i])>128*128) {
++            if(i)bus->bot_moved=1;else bus->human_moved=1;
++        }
++    }
++    if (!bus->connected) {
++        bus->connected=1;
++        Com_Printf("QR_BOT_READY\n");
++    }
++}
++
+@@ server/sv_main.c 1150 0
++		QR_Match();
+@@ sys/sys_main.c 441 0
++// Local experiment, GPL-2.0-or-later. Changed 2026-12-26.
+@@ sys/sys_main.c 443 0
++    static FILE *qr_log;
++    const char *qr_path = getenv("QR_LOG");
++    if (!qr_log && qr_path && *qr_path) qr_log=fopen(qr_path, "ab");
++    if (qr_log) { fputs(msg,qr_log); fflush(qr_log); }
