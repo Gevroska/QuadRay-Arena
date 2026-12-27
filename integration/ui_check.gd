@@ -138,7 +138,12 @@ func _run() -> void:
             _check(false, "viewport readback")
         else:
             _check(image.get_pixel(716, 220).g > 0.6, "seal center")
-            _check(image.get_pixel(112, 404).r > 0.7, "primary action")
+            # Sample inside the highlighted plate, clear of the dark PLAY lettering.
+            var play := menu._bounds["play"]
+            var fill := image.get_pixelv(Vector2i(play.position) + Vector2i(12, 13))
+            var lower := image.get_pixelv(Vector2i(play.end) - Vector2i(14, 11))
+            _check(fill.r > 0.7 and fill.r > fill.g and fill.g > fill.b
+                    and lower.r > 0.7 and lower.g < fill.g, "primary action")
             _check(image.get_pixel(20, 20).r < 0.3, "steel background")
     _key(KEY_ENTER)
     _expect("classic/faithful")
