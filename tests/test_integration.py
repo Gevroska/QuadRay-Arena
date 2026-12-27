@@ -54,6 +54,47 @@ class IntegrationTests(unittest.TestCase):
                 self.assertRaises(ValueError, self.apply_recipe, recipe)
                 self.assertEqual(source.read_bytes(), b"a\nb\nc\n")
 
+    def test_native_layers_replace_the_comparison_transfer(self):
+        # Apply the real layers to blank translation units. This isolates
+        # integration changes from upstream stencil diagnostics. No engine
+        # sources, game data, drivers or graphics hardware are required.
+        def blanks(src, dest, revision, entries):
+            code = dest / "code"
+            for layer in ("common", "free", "live", "campaign", "native", "baseline"):
+                recipe = build.HERE / (layer + ".edits")
+                for line in recipe.read_text(encoding="utf-8").splitlines():
+                    if not line.startswith("@@ "):
+                        continue
+                    _, name, start, count = line.split()
+                    self.assertRegex(name, r"^[a-z0-9_]+/[a-z0-9_]+\.[ch]$")
+                    path = code / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    length = int(start) + int(count)
+                    self.assertTrue(0 < length < 100000)
+                    if not path.exists() or path.stat().st_size < length:
+                        path.write_bytes(b"\n" * length)
+
+        with patch.object(build, "export", blanks):
+            for mode in build.MODES:
+                for renderer in build.RENDERERS:
+                    for target in build.targets(mode, renderer):
+                        with self.subTest(mode=mode, target=target):
+                            tree = self.root / (mode + "-" + target)
+                            build.prepare(None, tree, mode, target)
+                            code = tree / "code"
+                            changes = "\n".join(p.read_text(encoding="utf-8") for p in code.rglob("*.c"))
+                            changes = "".join(changes.split())
+                            if target == "native":
+                                self.assertIn("QR_Draw(numIndexes,indexes);return;", changes)
+                                self.assertIn("staticvoidQR_Submit(void){QR_Geometry();}", changes)
+                                self.assertIn("memcpy(out,geometry,h.geometry)", changes)
+                                for token in ("glReadPixels", "slot->rgba", "slot->distance", "qr_pre", "qr_depth"):
+                                    self.assertNotIn(token, changes)
+                            else:
+                                self.assertIn("qglReadPixels", changes)
+                                self.assertIn("slot->rgba", changes)
+                                self.assertNotIn("QR_Geometry", changes)
+
     def test_renderer_routes(self):
         for mode, script in (("classic", "fx.gd"), ("free", "free.gd"), ("live", "arena47.gd")):
             for preset in ("faithful", "enhanced", "rt"):
