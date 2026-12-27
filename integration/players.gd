@@ -4,6 +4,7 @@ extends Control
 # Main thread only. The host owns visibility and persistence. Slot IDs are
 # zero-based. A new snapshot replaces all drafts, including any failed edit.
 signal back()
+signal appearance_requested(slot: int)
 signal choose(slot: int, player_name: String)
 
 const DESIGN := Vector2(960, 540)
@@ -11,6 +12,8 @@ const COUNT := 8
 const EDIT := 8
 const APPLY := 9
 const BACK := 10
+const APPEARANCE := 11
+const APPEARANCE_BOX := Rect2(506, 264, 402, 44)
 const FIELD := Rect2(506, 155, 402, 48)
 const CONFIRM := Rect2(506, 414, 242, 48)
 const BACK_BOX := Rect2(760, 414, 148, 48)
@@ -70,8 +73,8 @@ func _origin() -> Vector2:
 func _layout() -> void:
     _editor.position = _origin() + (FIELD.position + Vector2(10, 4)) * _zoom()
     _editor.size = FIELD.size - Vector2(20, 8)
-    _error.position = _origin() + Vector2(506, 301) * _zoom()
-    _error.size = Vector2(402, 105)
+    _error.position = _origin() + Vector2(506, 311) * _zoom()
+    _error.size = Vector2(402, 99)
     _editor.scale = Vector2.ONE * _zoom()
     _error.scale = _editor.scale
     _release()
@@ -116,6 +119,11 @@ func show_error(message: String) -> void:
     _error.text = message
     _release()
 
+func appearance_saved(slot: int) -> void:
+    if _mode == "CLASSIC" and _available(slot):
+        _entries[slot].used = true
+        queue_redraw()
+
 func _validation() -> String:
     var value := _editor.text.strip_edges()
     if value.is_empty() or value.length() > 31:
@@ -142,6 +150,10 @@ func _activate(action: int) -> void:
     _release()
     if action == BACK:
         back.emit()
+    elif action == APPEARANCE and _mode == "CLASSIC" and _available(_slot):
+        _editor.release_focus()
+        _focus = APPEARANCE
+        appearance_requested.emit(_slot)
     elif action == EDIT:
         _editor.grab_focus()
         _editor.select_all()
@@ -164,6 +176,7 @@ func _navigate(step: int) -> void:
             targets.append(i)
     if _available(_slot):
         targets.append(EDIT)
+        if _mode == "CLASSIC": targets.append(APPEARANCE)
         if _can_apply():
             targets.append(APPLY)
     targets.append(BACK)
@@ -207,6 +220,8 @@ func _hit(point: Vector2) -> int:
     for i in COUNT:
         if _available(i) and _row(i).has_point(point):
             return i
+    if _mode == "CLASSIC" and _available(_slot) and APPEARANCE_BOX.has_point(point):
+        return APPEARANCE
     if FIELD.has_point(point) and _available(_slot):
         return EDIT
     if CONFIRM.has_point(point) and _can_apply():
@@ -221,7 +236,7 @@ func _gui_input(event: InputEvent) -> void:
     queue_redraw()
     if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
         if event.pressed:
-            _held = _hover
+            _held = -1 if event.double_click else _hover
         elif _held >= 0 and _held == _hover:
             _activate(_held)
         else:
@@ -275,6 +290,9 @@ func _draw() -> void:
         _plate(FIELD, EDIT, not _pending)
         _text(Vector2(506, 231), "Use 1–31 characters. Outer spaces are trimmed.", 15, STEEL, 402)
         _text(Vector2(506, 254), "A–Z, a–z, 0–9, spaces, hyphens, periods and _", 15, STEEL, 402)
+        if _mode == "CLASSIC":
+            _plate(APPEARANCE_BOX, APPEARANCE, not _pending)
+            _text(Vector2(506, 292), "Model and skin", 17, BONE, 402, true, true)
     var enabled := _can_apply() and not _pending
     _plate(CONFIRM, APPLY, enabled)
     _plate(BACK_BOX, BACK, not _pending)

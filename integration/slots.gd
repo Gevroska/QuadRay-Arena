@@ -18,7 +18,7 @@ static func is_fresh(folder: String, supported: Array) -> bool:
         if not mode is String or mode not in MODES or supported.count(mode) != 1:
             return false
     var bank := RegEx.new()
-    if bank.compile(r"^(?:display|audio|(profile|setup|bindings)-([a-z]+)-([0-9])(-[0-9a-f]{64})?)" +
+    if bank.compile(r"^(?:display|audio|(profile|setup|bindings|appearance)-([a-z]+)-([0-9])(-[0-9a-f]{64})?)" +
             r"\.[ab]\.json(?:\.(?:tmp|damaged)-[0-9]+)?$") != OK:
         return false
     var directory := DirAccess.open(folder)
@@ -34,6 +34,7 @@ static func is_fresh(folder: String, supported: Array) -> bool:
             # Display and audio have no player or mode. Only campaigns carry a version key.
             var kind := found.get_string(1)
             if kind.is_empty() or (found.get_string(2) in supported and found.get_string(3).to_int() < COUNT
+                    and (kind != "appearance" or found.get_string(2) == "classic")
                     and (kind == "profile" or found.get_string(4).is_empty())):
                 directory.list_dir_end()
                 return false
@@ -52,6 +53,8 @@ static func entries(folder: String, mode: String) -> Array:
             used = options.open_setup(folder, mode, slot) == OK and options._current != ""
             if not used:
                 used = options.open_bindings(folder, mode, slot) == OK and options._current != ""
+            if not used and mode == "classic":
+                used = options.open_appearance(folder, slot) == OK and options._current != ""
         result.append({"name": profile.settings.name if available else "",
                 "available": available, "recovered": profile.recovered, "used": used})
     return result

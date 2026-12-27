@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <zlib.h>
+#include "appearance.hpp"
 #include "catalog.hpp"
 #include <algorithm>
 #include <atomic>
@@ -281,6 +282,7 @@ struct Member {
     DWORD method, packed, raw, crc;
     Kind kind;
     int descriptor, preview;
+    std::string *portrait;
 };
 
 using Scripts = std::vector<std::pair<std::string, std::string>>;
@@ -414,8 +416,10 @@ inline void verify_member(Window &input, const Member &m, UCHAR *output, std::st
 // Standard single-disk ZIP. Establish disjoint member ranges and expansion
 // bounds before reading stored bytes or inflating raw DEFLATE streams.
 inline void validate(const Reader &reader, Selection &selection, Scripts *scripts = nullptr,
-                     bool with_bots = false, Previews *previews = nullptr) {
+                     bool with_bots = false, Previews *previews = nullptr,
+                     AppearanceCatalog *looks = nullptr) {
     if (previews) previews->begin_package();
+    if (looks) looks->begin_package();
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(reader.value, &size)) throw Fault("FILE_READ");
     require(size.QuadPart >= 22 && size.QuadPart <= 0xffffffffLL);
@@ -476,7 +480,8 @@ inline void validate(const Reader &reader, Selection &selection, Scripts *script
         require(stop <= directory);
         members.push_back({offset, data, stop, method, packed, raw, crc, selection.include(name, packed, raw),
                            script(scripts, name, raw, with_bots),
-                           previews ? previews->include(name, raw) : -1});
+                           previews ? previews->include(name, raw) : -1,
+                           looks ? looks->include(name, raw) : nullptr});
     }
     require(content && pos == directory_end);
     require(selection.expanded <= 16 * 1024 * 1024 || selection.expanded <= selection.compressed * 512);
@@ -492,7 +497,9 @@ inline void validate(const Reader &reader, Selection &selection, Scripts *script
     Window input{reader, directory, block_bytes};
     std::vector<UCHAR> output(block_bytes);
     for (const auto &member : members) {
-        if (member.preview >= 0)
+        if (member.portrait)
+            verify_member(input, member, output.data(), member.portrait);
+        else if (member.preview >= 0)
             verify_member(input, member, output.data(), &previews->entries.at(member.preview).second);
         else if (!scripts) verify_member(input, member, output.data());
         else if (member.descriptor >= 0)

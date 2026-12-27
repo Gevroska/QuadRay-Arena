@@ -104,6 +104,9 @@
 !/integration/skirmish.hpp
 !/integration/skirmish.gd
 !/integration/skirmish_check.gd
+!/integration/appearance.hpp
+!/integration/appearance.gd
+!/integration/appearance_check.gd
 !/integration/players.gd
 !/integration/players_check.gd
 !/integration/slots.gd

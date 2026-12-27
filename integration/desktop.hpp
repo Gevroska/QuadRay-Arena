@@ -117,7 +117,7 @@ inline constexpr std::string_view maps[] = {"", "q3dm1", "relay", "campgrounds"}
 }
 
 inline void settings(const fs::path &file, int mode, const qr::Skirmish &rules,
-                     const std::string &player, const std::string &setup) {
+                     const std::string &player, const std::string &setup, const std::string &look) {
     if (!valid_player(player)) throw Fault("PLAYER_INVALID");
     std::string options;
     try { options = qr::preference_config(setup); }
@@ -132,6 +132,10 @@ inline void settings(const fs::path &file, int mode, const qr::Skirmish &rules,
            "bind MOUSE2 +zoom\nbind MWHEELUP weapnext\nbind MWHEELDOWN weapprev\nbind TAB +scores\n"
            "bind e +button2\n";
     for (int i = 1; i <= 9; i++) out << "bind " << i << " \"weapon " << i << "\"\n";
+    if (!look.empty()) {
+        if (mode != 1 || !qr::AppearanceCatalog::valid(look)) throw Fault("APPEARANCE_INVALID");
+        out << "set model " << look << "\nset headmodel " << look << "\n";
+    }
     if (mode == 2) out << "set model relay/default\nset headmodel relay/default\nset bot_nochat 1\n";
     if (mode == 3) out << "set com_blood 0\nset model sarge/default\nset headmodel sarge/default\nset bot_nochat 1\n";
     out << options;
@@ -210,6 +214,32 @@ inline ContentChoice check_content(fs::path root, ContentChoice source) {
     qr::check_cancel();
     return source;
 }
+
+// The same highest-priority-first walk drives the menu and match validation.
+// No virtual name becomes a path. Portraits live only in the menu snapshot.
+inline qr::AppearanceCatalog scan_looks(const std::vector<fs::path> &files) {
+    qr::AppearanceCatalog result;
+    qr::input_detail::pk3::Selection limits{false};
+    for (auto it = files.rbegin(); it != files.rend(); ++it) {
+        qr::check_cancel();
+        qr::input_detail::Reader reader(*it);
+        qr::input_detail::pk3::validate(reader, limits, nullptr, false, nullptr, &result);
+    }
+    result.finish();
+    return result;
+}
+
+inline qr::AppearanceCatalog load_looks(fs::path root, ContentChoice source) {
+    CancellationScope cancel;
+    std::string pending, verified;
+    auto files = qr::inputs(root, 1, source.folder, &pending, &verified);
+    if (!source.verified.empty() && source.verified != verified) throw Fault("INPUT_CHANGED");
+    return scan_looks(files);
+}
+
+inline std::future<qr::AppearanceCatalog> looking;
+inline qr::AppearanceCatalog looks;
+inline std::string selected_look;
 
 inline Campaign load_catalog(fs::path state, ContentChoice source, bool with_bots) {
     CancellationScope cancel;
@@ -418,7 +448,7 @@ inline std::string standings(bool finish) {
 
 struct StageRequest {
     int index = -1, skill = 0;
-    std::string map, verified, player, setup;
+    std::string map, verified, player, setup, look;
     std::string output;
     qr::Skirmish rules{};
     std::vector<std::string> names, characters;
@@ -439,6 +469,12 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     std::string verified;
     if (mode != 2) media = qr::inputs(root, mode, selection, &session->pin, &verified);
     if (!stage.verified.empty() && stage.verified != verified) throw Fault("INPUT_CHANGED");
+    if (!stage.look.empty()) {
+        if (mode != 1 || !qr::AppearanceCatalog::valid(stage.look)) throw Fault("APPEARANCE_INVALID");
+        const auto catalog = scan_looks(media);
+        if (std::find(catalog.choices.begin(), catalog.choices.end(), stage.look) == catalog.choices.end())
+            throw Fault("APPEARANCE_MISSING");
+    }
     if (single || custom) {
         session->rules = stage.rules;
         if (mode != 1 || stage.verified.empty()) throw Fault("INPUT_CHANGED");
@@ -455,7 +491,7 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     session->work = work;
     auto home = work / "home" / games[mode];
     fs::create_directories(home);
-    settings(home / "local.cfg", mode, stage.rules, stage.player, stage.setup);
+    settings(home / "local.cfg", mode, stage.rules, stage.player, stage.setup, stage.look);
     const wchar_t *files[] = {L"ioquake3.exe", L"renderer_opengl1.dll", L"SDL2.dll"};
     for (int i = 0; i < 3; i++) checked_copy(source/files[i], work/files[i], hashes[i]);
     std::wstring base = L"inputs";

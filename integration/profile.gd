@@ -24,7 +24,7 @@ var recovered: bool:
 
 const Bindings := preload("res://bindings.gd")
 const Display := preload("res://display.gd")
-enum Bank { PROFILE, SETUP, BINDINGS, DISPLAY, AUDIO }
+enum Bank { PROFILE, SETUP, BINDINGS, DISPLAY, AUDIO, APPEARANCE }
 var _bank := Bank.PROFILE
 var _career_slot := -1
 var career_slot: int:
@@ -73,6 +73,23 @@ static func _valid_optional_hash(value: Variant) -> bool:
 static func _valid_audio(values: Dictionary) -> bool:
     return (values.size() == AUDIO_DEFAULTS.size() and _valid_optional_hash(values.get("device"))
             and values.get("master") is int and values.master >= 0 and values.master <= 100)
+
+static func _valid_appearance(values: Dictionary) -> bool:
+    if values.size() != 1 or not values.get("choice") is String:
+        return false
+    var choice: String = values.choice
+    if choice.is_empty():
+        return true
+    if choice.length() > 48:
+        return false
+    var parts := choice.split("/")
+    if parts.size() != 2 or parts[0].is_empty() or parts[1].is_empty():
+        return false
+    for part in parts:
+        for ch in part:
+            if ch not in "abcdefghijklmnopqrstuvwxyz0123456789_-":
+                return false
+    return true
 
 static func _integer(value: Variant, low: int, high: int) -> bool:
     # Godot parses JSON numbers as doubles. Convert only after bounding them.
@@ -184,6 +201,8 @@ func _valid_setup(data: Dictionary) -> bool:
         return false
     data.generation = int(data.generation)
     var values: Dictionary = data.settings
+    if _bank == Bank.APPEARANCE:
+        return _valid_appearance(values)
     if _bank == Bank.BINDINGS:
         if values.size() != 1 or not values.get("keys") is Array or values["keys"].size() != 46:
             return false
@@ -258,6 +277,11 @@ func open_profile(folder: String, mode: String, slot: int, version_key: String =
 func open_setup(folder: String, mode: String, slot: int) -> Error:
     return _open(folder, mode, slot, "", Bank.SETUP)
 
+# Empty selects the mode default. The host checks a saved identifier against
+# the current Classic catalog before every match.
+func open_appearance(folder: String, slot: int) -> Error:
+    return _open(folder, "classic", slot, "", Bank.APPEARANCE)
+
 func open_bindings(folder: String, mode: String, slot: int) -> Error:
     return _open(folder, mode, slot, "", Bank.BINDINGS)
 
@@ -280,11 +304,14 @@ func _open(folder: String, mode: String, slot: int, version_key: String, bank: B
         Bank.BINDINGS: settings = {"keys": Bindings.defaults()}
         Bank.DISPLAY: settings = Display.DEFAULTS.duplicate()
         Bank.AUDIO: settings = AUDIO_DEFAULTS.duplicate()
+        Bank.APPEARANCE: settings = {"choice": ""}
     _current = ""
     _damaged = ""
     if not _valid_root(folder):
         return ERR_INVALID_PARAMETER
     if bank not in [Bank.DISPLAY, Bank.AUDIO] and (mode not in ["classic", "free", "live"] or slot < 0 or slot > 7):
+        return ERR_INVALID_PARAMETER
+    if bank == Bank.APPEARANCE and (mode != "classic" or version_key != ""):
         return ERR_INVALID_PARAMETER
     if not _valid_optional_hash(version_key):
         return ERR_INVALID_PARAMETER
@@ -295,6 +322,8 @@ func _open(folder: String, mode: String, slot: int, version_key: String, bank: B
         _prefix = "display"
     elif bank == Bank.AUDIO:
         _prefix = "audio"
+    elif bank == Bank.APPEARANCE:
+        _prefix = "appearance-classic-%d" % slot
     else:
         _prefix = "%s-%s-%d" % [["profile", "setup", "bindings"][bank], mode, slot]
         if version_key != "":
@@ -389,6 +418,7 @@ func _commit(next: Dictionary) -> Error:
         Bank.SETUP: valid = Preferences.valid(settings)
         Bank.DISPLAY: valid = Display.valid(settings)
         Bank.AUDIO: valid = _valid_audio(settings)
+        Bank.APPEARANCE: valid = _valid_appearance(settings)
         Bank.BINDINGS:
             valid = settings.size() == 1 and settings.get("keys") is Array and Bindings.valid(settings["keys"])
     if not valid or next.generation >= LIMIT:

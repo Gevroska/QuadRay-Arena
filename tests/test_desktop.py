@@ -32,8 +32,8 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 32)
-        self.assertTrue({"players.gd", "slots.gd", "setup.gd", "preferences.gd", "bindings.gd", "controls.gd", "display.gd", "video_session.gd", "video_platform.gd", "sound.gd", "content.gd", "video.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
+        self.assertEqual(len(files), 33)
+        self.assertTrue({"players.gd", "appearance.gd", "slots.gd", "setup.gd", "preferences.gd", "bindings.gd", "controls.gd", "display.gd", "video_session.gd", "video_platform.gd", "sound.gd", "content.gd", "video.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
         self.assertFalse(any(name.endswith("_check.gd") for name in files))
         self.assertIn("player.tscn", files)
         self.assertIn("match.gd", files)
@@ -133,7 +133,7 @@ int main() {
             env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
                        TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp,
                        QR_SLOT_TEST=str(work / "saves"))
-            for check in ("players", "slots", "campaign", "ui", "skirmish", "setup", "bindings", "controls", "calibration", "preview", "display", "video", "sound", "content"):
+            for check in ("players", "appearance", "slots", "campaign", "ui", "skirmish", "setup", "bindings", "controls", "calibration", "preview", "display", "video", "sound", "content"):
                 script = check + "_check.gd"
                 shutil.copyfile(desktop.HERE / script, work / script)
                 result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
@@ -177,6 +177,7 @@ class Host:
     extends "res://desktop.gd"
     var cleared := 0
     var last_setup := ""
+    var look_request := ""
     var output_key := ""
     var available := true
     var stop_count := 0
@@ -208,6 +209,7 @@ class Host:
         controls.back.connect(return_to_setup)
         add_child(players)
         players.hide()
+        attach_appearance()
         add_child(skirmish)
         skirmish.hide()
         add_child(campaign)
@@ -225,6 +227,12 @@ class Host:
             checked_mode = int(request.substr(8, 1))
             return "CHECKING"
         if request == "SERVER_INFO": return reply
+        if request == "APPEARANCES": return "CHECKING"
+        if request == "APPEARANCE_STATUS": return reply
+        if request == "CLEAR_APPEARANCES": return "READY"
+        if request == "LOOK ranger/green" and selected == "classic":
+            look_request = request
+            return "READY"
         if request == "CONTENT_STATUS":
             return reply if reply != "" else "VERIFIED %d" % checked_mode
         if request == "CONTENT_DISCARD": return "READY"
@@ -576,6 +584,54 @@ func run() -> void:
         return
     probe.save_folder = folder
     probe.show_players("classic", "enhanced")
+    probe.players._select(4)
+    probe.players._activate(probe.players.APPEARANCE)
+    if not probe.loading_looks or probe.players.visible or not probe.menu.visible:
+        quit(84)
+        return
+    probe.reply = "APPEARANCES bad/../name"
+    probe.poll_appearance()
+    if probe.loading_looks or probe.appearance.visible or not probe.players.visible:
+        quit(85)
+        return
+    probe.request_appearance(4)
+    probe.reply = "APPEARANCES pilot/red ranger/green"
+    probe.poll_appearance()
+    if not probe.appearance.visible or probe.look_slot != 4 or probe.choices.size() != 2:
+        quit(86)
+        return
+    probe.apply_appearance(2)
+    if not probe.appearance.visible:
+        quit(87)
+        return
+    probe.apply_appearance(1)
+    if (probe.appearance.visible or not probe.players.visible or not probe.choices.is_empty()
+            or not probe.players._entries[4].used or probe.Slots.is_fresh(folder, ["classic"])
+            or not probe.Slots.entries(folder, "classic")[4].used):
+        quit(88)
+        return
+    probe.request_appearance(4)
+    probe.poll_appearance()
+    if probe.look_bank.settings.choice != "ranger/green":
+        quit(89)
+        return
+    probe.appearance.back.emit()
+    probe.request_appearance(4)
+    probe.reply = "APPEARANCES"
+    probe.poll_appearance()
+    if not probe.appearance.visible or not probe.choices.is_empty() or probe.appearance._selected != probe.appearance.NONE:
+        quit(90)
+        return
+    probe.appearance._activate(probe.appearance.DEFAULT)
+    probe.appearance._activate(probe.appearance.APPLY)
+    probe.request_appearance(4)
+    probe.reply = "APPEARANCES pilot/red ranger/green"
+    probe.poll_appearance()
+    if not probe.appearance.visible or probe.look_bank.settings.choice != "":
+        quit(91)
+        return
+    probe.apply_appearance(1)
+    probe.reply = ""
     probe.choose_player(4, "Test Pilot")
     probe.show_players("live", "faithful")
     probe.choose_player(5, "Pilot Two")
@@ -588,7 +644,7 @@ func run() -> void:
         quit(8)
         return
     probe.selected = "classic"
-    if not probe.prepare_player():
+    if not probe.look_request.is_empty() or not probe.prepare_player() or probe.look_request != "LOOK ranger/green":
         quit(10)
         return
     probe.show_setup("classic", "faithful")

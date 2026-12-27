@@ -135,7 +135,7 @@ void preview(void *, GDExtensionClassInstancePtr, const GDExtensionConstVariantP
     auto type = api<GDExtensionInterfaceVariantGetType>("variant_get_type");
     error->error = GDEXTENSION_CALL_OK;
     if (std::this_thread::get_id() != owner || n != 3 || game || preparing.valid() ||
-        scanning.valid() || stopping.valid() || type(args[0]) != GDEXTENSION_VARIANT_TYPE_PACKED_BYTE_ARRAY ||
+        looking.valid() || checking.valid() || scanning.valid() || stopping.valid() || type(args[0]) != GDEXTENSION_VARIANT_TYPE_PACKED_BYTE_ARRAY ||
         type(args[1]) != GDEXTENSION_VARIANT_TYPE_INT || type(args[2]) != GDEXTENSION_VARIANT_TYPE_INT) {
         nil(result);
         return;
@@ -145,6 +145,15 @@ void preview(void *, GDExtensionClassInstancePtr, const GDExtensionConstVariantP
     GDExtensionInt menu = 0, index = 0;
     decode(&menu, const_cast<void *>(args[1]));
     decode(&index, const_cast<void *>(args[2]));
+    if (menu == 2) {
+        const auto *icon = index >= 0 && size_t(index) < looks.choices.size()
+                         ? looks.portrait(size_t(index)) : nullptr;
+        if (icon && !icon->empty())
+            copy_bytes(args[0], result, reinterpret_cast<const unsigned char *>(icon->data()),
+                       static_cast<unsigned>(icon->size()));
+        else nil(result);
+        return;
+    }
     if (menu != int(scanning_roster) || index < 0 ||
         size_t(index) >= (scanning_roster ? campaign.roster.arenas.size() : campaign.stages.size())) {
         nil(result);
@@ -191,6 +200,11 @@ std::string session_control(const std::string &request) {
         sound.close();
         cancelled = true;
         candidate = {};
+        looks = {};
+        if (looking.valid()) {
+            if (looking.wait_for(0s) != std::future_status::ready) return "STOPPING";
+            try { looking.get(); } catch (...) {}
+        }
         if (checking.valid()) {
             if (checking.wait_for(0s) != std::future_status::ready) return "STOPPING";
             try { checking.get(); } catch (...) {}
@@ -215,6 +229,16 @@ std::string session_control(const std::string &request) {
         return "IDLE";
     }
     if (stopping.valid()) return "STOPPING";
+    if (looking.valid()) {
+        if (request != "APPEARANCE_STATUS") return "BUSY";
+        if (looking.wait_for(0s) != std::future_status::ready) return "CHECKING";
+        auto ready = looking.get();
+        if (cancelled) return "CANCELLED";
+        std::string reply = "APPEARANCES";
+        for (const auto &choice : ready.choices) reply += " " + choice;
+        looks = std::move(ready);
+        return reply;
+    }
     if (checking.valid()) {
         if (request != "CONTENT_STATUS") return "BUSY";
         if (checking.wait_for(0s) != std::future_status::ready) return "CHECKING";
@@ -295,6 +319,8 @@ std::string session_control(const std::string &request) {
             campaign = {};
             candidate = {};
             selected_content = {};
+            looks = {};
+            selected_look.clear();
             player_name = "Player";
             setup_request.clear();
             sound.close();
@@ -319,6 +345,7 @@ std::string session_control(const std::string &request) {
         if (!candidate.mode || request.substr(12) != std::to_string(candidate.mode))
             return "INPUT_MODE";
         const int mode = candidate.mode;
+        looks = {};
         selected_content.at(mode) = std::move(candidate);
         candidate = {};
         campaign = {};
@@ -329,7 +356,25 @@ std::string session_control(const std::string &request) {
         campaign = {};
         return "READY";
     }
+    if (request == "APPEARANCES") {
+        looks = {};
+        cancelled = false;
+        looking = std::async(std::launch::async, load_looks, state, source_for(1, {}));
+        return "CHECKING";
+    }
+    if (request == "CLEAR_APPEARANCES") {
+        looks = {};
+        return "READY";
+    }
+    if (request.compare(0, 5, "LOOK ") == 0) {
+        selected_look.clear();
+        const auto choice = request.substr(5);
+        if (!qr::AppearanceCatalog::valid(choice)) return "APPEARANCE_INVALID";
+        selected_look = choice;
+        return "READY";
+    }
     if (request.compare(0, 7, "PLAYER ") == 0) {
+        selected_look.clear();
         auto label = request.substr(7);
         if (!valid_player(label)) return "PLAYER_INVALID";
         player_name = label;
@@ -361,6 +406,7 @@ std::string session_control(const std::string &request) {
         stage.player = player_name;
         stage.setup = setup_request;
         stage.output = sound.selected;
+        stage.look = selected_look;
         const auto &list = campaign.roster;
         try { stage.rules = qr::skirmish(list, request.substr(6)); }
         catch (const std::invalid_argument &) { return "SKIRMISH_INVALID"; }
@@ -380,6 +426,7 @@ std::string session_control(const std::string &request) {
         stage.player = player_name;
         stage.setup = setup_request;
         stage.output = sound.selected;
+        stage.look = selected_look;
         std::string more;
         if (!(input >> stage.index >> stage.skill) || input >> more || stage.skill < 1 || stage.skill > 5 ||
             stage.index < 0 || static_cast<size_t>(stage.index) >= campaign.stages.size()) return "STAGE_INVALID";
@@ -403,6 +450,7 @@ std::string session_control(const std::string &request) {
         stage.setup = setup_request;
         stage.output = sound.selected;
         const auto choice = source_for(request[6] - '0', fs::u8path(request.substr(8)));
+        if (choice.mode == 1) stage.look = selected_look;
         stage.verified = choice.verified;
         preparing = std::async(std::launch::async, desktop::prepare, choice.mode, state, choice.folder, stage);
         return "CHECKING";

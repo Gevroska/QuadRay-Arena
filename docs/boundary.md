@@ -103,6 +103,16 @@ All numbers are unsigned decimal text. The epoch must match the positive server 
 
 For `campaign` and `skirmish`, the server rules must match the selected catalog entry and request. The map is a validated identifier of at most 48 ASCII characters. Rules 0 through 4 denote free for all, duel, campaign, team deathmatch and capture the flag. Zero disables a limit. Slots include the local player. Campaign reports scheduled opponents and skill 1 through 5, even while bots spawn. Skirmish reports the verified bot count and uses a zero skill field because each bot has its own skill. Friendly fire uses 0 or 1. For `quick`, show only the launch settings. The zero bot count in that reply means unknown. No user names, addresses, paths, server strings or commands cross this interface.
 
+## Classic appearance v1
+
+The owner thread requests `APPEARANCES` while idle. A cancellable worker rechecks the selected Classic installation without writing a pin, walks packages in descending priority and returns a snapshot through `APPEARANCE_STATUS`. Poll until the reply changes from `CHECKING`. A successful reply starts with `APPEARANCES` and contains up to 256 space-separated identifiers in lexical order. An empty set still allows a reset to the mode default.
+
+Each identifier contains two nonempty segments separated by one slash. Only lowercase ASCII letters, digits, underscores and hyphens are allowed within a segment. The total limit is 48 bytes. Keep at most 4,096 model or skin records. Require nonempty lower, upper and head models, animation metadata and three corresponding skin files. Reject ambiguous members within one package and respect higher-priority shadows. Presence alone cannot verify the meshes, animations or team substitutions.
+
+The existing preview call uses selector 2 and a zero-based index. It returns a copy of the local icon or no data. Limit icons to 512 KiB each and 8 MiB total, validate their CRC and decode them with the bounded image reader. The menu releases the current texture when the selection changes. `CLEAR_APPEARANCES` releases the native snapshot. Stop and root changes also invalidate it.
+
+Save the choice separately for each Classic slot in two alternating banks. An empty string requests the mode default. Each `PLAYER` resets the match selection. A subsequent `LOOK` carries a validated identifier. The launch worker rechecks membership against the actual installation before writing the model and head model to the disposable configuration. Missing entries require an explicit replacement or reset. Free and Live use their own defaults.
+
 ## Local player selection v1
 
 The owner thread selects a slot from zero through seven per content mode. Unversioned profile banks store the display label and graphics preset. A separate pair of banks stores each versioned career for that slot. Changing the label preserves stage progress and awards. The default slot remains zero. An unavailable profile is never replaced with an empty one. The menu uses the last valid bank's modification time and breaks ties by generation. Ordinary menu saves advance the generation across slots. To prevent a nearly exhausted slot from exhausting other counters, generations at or above 2^30 no longer participate in that sequence. Use fixed mode and slot ordering for remaining ties.

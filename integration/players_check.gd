@@ -29,11 +29,12 @@ func _key(code: Key, echo := false, unicode := 0) -> void:
         event.echo = echo
         viewport.push_input(event, true)
 
-func _mouse(x: int, y: int, down: bool) -> void:
+func _mouse(x: int, y: int, down: bool, double := false) -> void:
     var event := InputEventMouseButton.new()
     event.position = Vector2(x, y)
     event.global_position = event.position
     event.button_index = MOUSE_BUTTON_LEFT
+    event.double_click = double
     event.button_mask = MOUSE_BUTTON_MASK_LEFT if down else 0
     event.pressed = down
     viewport.push_input(event, true)
@@ -53,6 +54,7 @@ func _run() -> void:
     viewport.add_child(menu)
     menu.choose.connect(func(slot: int, label: String) -> void: events.append("%d/%s" % [slot, label]))
     menu.back.connect(func() -> void: events.append("back"))
+    menu.appearance_requested.connect(func(slot: int) -> void: events.append("look/%d" % slot))
     var entries: Array = []
     for i in 8:
         var entry := {"name": "Pilot %d" % (i + 1), "available": i != 1,
@@ -82,6 +84,16 @@ func _run() -> void:
     _key(KEY_B, false, 66)
     await process_frame
     _check(menu._editor.text == "A B", "type a name with an internal space")
+    _key(KEY_TAB)
+    _key(KEY_ENTER)
+    _expect("look/2")
+    _click(650, 283)
+    _expect("look/2")
+    _mouse(550, 429, true, true)
+    _mouse(550, 429, false)
+    _check(events.is_empty() and not menu._pending, "ignore second click after appearance")
+    _check(menu._editor.text == "A B", "appearance preserves the name draft")
+    _key(KEY_F2)
     for invalid in ["", "  ", "A".repeat(32), "a;b", "a/b", "é", "A^2"]:
         _edit(invalid)
         _key(KEY_ENTER)
@@ -100,6 +112,8 @@ func _run() -> void:
     _expect("2/a-Z_3. 4")
 
     menu.show_players("free", 1, entries)
+    _click(650, 283)
+    _check(events.is_empty(), "no Classic picker on other modes")
     _click(620, 438)
     _check(menu._slot == -1 and events.is_empty(), "unreadable selection cannot be applied")
     _click(100, 443)

@@ -27,6 +27,11 @@ var controls := preload("res://controls.gd").new()
 var bindings := preload("res://profile.gd").new()
 var match_keys := Bindings.defaults()
 var players := preload("res://players.gd").new()
+var appearance := preload("res://appearance.gd").new()
+var look_bank := preload("res://profile.gd").new()
+var look_slot := -1
+var loading_looks := false
+var choices: Array[String] = []
 var player_slots := {"classic": 0, "live": 0, "free": 0}
 var player_name := "Player"
 var profile := preload("res://profile.gd").new()
@@ -424,6 +429,7 @@ func _ready() -> void:
     players.hide()
     players.back.connect(home)
     players.choose.connect(choose_player)
+    attach_appearance()
     menu.players_requested.connect(show_players)
     campaign.preview_source = arena_texture.bind(false)
     skirmish.preview_source = arena_texture.bind(true)
@@ -444,7 +450,7 @@ func _ready() -> void:
     menu.skirmish_requested.connect(func(graphics: String): request_catalog(graphics, "", true))
     menu.single_player.connect(request_catalog)
     menu.launch.connect(start)
-    menu.cancel_loading.connect(leave)
+    menu.cancel_loading.connect(cancel_loading)
     menu.exit_game.connect(func(): request_action("quit", true))
     menu.resume.connect(resume_match)
     menu.restart.connect(func(): request_action("restart", true))
@@ -679,6 +685,102 @@ func restore_selection() -> bool:
         preset = latest.preset
     menu.show_home(selected, preset)
     return not latest.is_empty()
+
+# Appearance v1. Keep the player name draft while a read-only worker
+# validates the Classic installation. Only this thread can save a selection.
+func attach_appearance() -> void:
+    add_child(appearance)
+    appearance.hide()
+    appearance.back.connect(close_appearance)
+    appearance.apply.connect(apply_appearance)
+    appearance.portrait_source = portrait_texture
+    players.appearance_requested.connect(request_appearance)
+
+func portrait_texture(index: int) -> Texture2D:
+    if not loaded or selected != "classic" or active or loading_looks or index < 0 or index >= choices.size():
+        return null
+    var data: Variant = ClassDB.class_call_static("ArenaTransport", "preview", PackedByteArray(), 2, index)
+    if not data is PackedByteArray: return null
+    var image := Preview.decode(data)
+    return ImageTexture.create_from_image(image) if image != null else null
+
+func request_appearance(slot: int) -> void:
+    if (not players.visible or selected != "classic" or slot not in range(8) or testing
+            or active or retiring or connecting or reading_catalog or loading_looks or now_closing): return
+    if (save_folder != state or initialize_storage() != "READY"
+            or look_bank.open_appearance(save_folder, slot) != OK):
+        players.show_error("Cannot read this slot’s appearance. Restore the save or use another slot.")
+        return
+    if control("APPEARANCES") != "CHECKING":
+        players.show_error("Could not start the model check. Return to Content and check Classic.")
+        return
+    look_slot = slot
+    loading_looks = true
+    deadline = Time.get_ticks_msec() + 180000
+    players.hide()
+    menu.show_loading("Reading Classic models and skins…")
+    menu.show()
+
+func cancel_loading() -> void:
+    if not loading_looks:
+        leave()
+        return
+    stop_appearance("")
+
+func stop_appearance(message: String) -> void:
+    if retiring: return
+    loading_looks = false
+    menu.show_loading("Closing the model list…", false)
+    await release_match()
+    if not now_closing: close_appearance(message)
+
+func poll_appearance() -> void:
+    if Time.get_ticks_msec() > deadline:
+        stop_appearance("Checking models took too long. Check your storage and try again.")
+        return
+    var reply := control("APPEARANCE_STATUS")
+    if reply == "CHECKING": return
+    loading_looks = false
+    if reply != "APPEARANCES" and (not reply.begins_with("APPEARANCES ") or reply.length() > 12555):
+        close_appearance("No verified models. Open Content and check your Classic installation.")
+        return
+    var list := PackedStringArray() if reply == "APPEARANCES" else reply.substr(12).split(" ")
+    if list.size() > 256:
+        close_appearance("Could not verify the Classic model list.")
+        return
+    for item in list:
+        if item.is_empty() or not look_bank._valid_appearance({"choice": item}) or item in choices:
+            close_appearance("Could not verify the Classic model list.")
+            return
+        choices.append(item)
+    menu.hide()
+    appearance.show()
+    appearance.show_choices(look_slot, choices, look_bank.settings.choice)
+    if look_bank.recovered:
+        appearance.show_error("Recovered an earlier appearance. Apply to save a new copy.")
+
+func apply_appearance(index: int) -> void:
+    if (not appearance.visible or selected != "classic" or look_slot < 0 or now_closing
+            or index < -1 or index >= choices.size() or loading_looks or retiring): return
+    if save_folder != state or initialize_storage() != "READY":
+        appearance.show_error("This save folder is no longer available. Reopen the game.")
+        return
+    look_bank.settings.choice = "" if index == -1 else choices[index]
+    if look_bank.save() != OK:
+        appearance.show_error("Could not save this appearance. Check the folder and reopen the model list.")
+        return
+    players.appearance_saved(look_slot)
+    close_appearance("Appearance saved for this slot. Changes take effect next match.")
+
+func close_appearance(message := "") -> void:
+    appearance.hide()
+    appearance.clear_choices()
+    choices.clear()
+    look_slot = -1
+    control("CLEAR_APPEARANCES")
+    menu.hide()
+    players.show()
+    players.show_error(message)
 
 func show_players(mode: String, graphics: String) -> void:
     if active or retiring or connecting or reading_catalog or saving or mode not in supported: return
@@ -1011,6 +1113,11 @@ func prepare_player() -> bool:
     if control("PLAYER " + player_name) != "READY":
         fault("PLAYER_INVALID")
         return false
+    if selected == "classic" and not testing and look_bank.open_appearance(save_folder, player_slots.classic) == OK:
+        var choice: String = look_bank.settings.choice
+        if not choice.is_empty() and control("LOOK " + choice) != "READY":
+            fault("APPEARANCE_INVALID")
+            return false
     match_keys = Bindings.defaults()
     if (not testing or test_skirmish) and bindings.open_bindings(save_folder, selected, player_slots[selected]) == OK:
         match_keys = bindings.settings["keys"].duplicate()
@@ -1110,6 +1217,9 @@ func _process(_delta: float) -> void:
     update_video()
     update_sound()
     if retiring: return
+    if loading_looks:
+        poll_appearance()
+        return
     if checking_content:
         poll_content()
         return
@@ -1404,6 +1514,8 @@ func fault(code: String) -> void:
         message = "Select your trusted local installation. Check the original files before accepting a new selection."
     elif code in ["STATE_WRITE", "PROFILE_READ", "ROOT_UNSAFE"]:
         message = "Check your save directory, free space and write permissions. Preserve any damaged profiles for recovery."
+    elif code in ["APPEARANCE_INVALID", "APPEARANCE_MISSING"]:
+        message = "This model or skin is unavailable. Open Players, choose Model and skin and select the mode default."
     elif code == "SOUND_DEVICE":
         message = "Reconnect your audio output or choose System default in Setup / Audio before playing."
     elif code == "TIMEOUT" and (reading_catalog or not active):

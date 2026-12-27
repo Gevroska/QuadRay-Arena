@@ -31,6 +31,7 @@ func _initialize() -> void:
     _free_only()
     _setup_banks()
     _legacy_setup()
+    _appearance_banks()
     _binding_banks()
     _display_banks()
     _display_discovery()
@@ -278,6 +279,79 @@ func _legacy_setup() -> void:
     _check(profile._write_new("setup-free-7.a.json", tampered) == OK
             and profile.open_setup(root, "free", 7) == ERR_FILE_CORRUPT and profile.save() == ERR_UNCONFIGURED,
             "reject tampered legacy setup before migration")
+
+func _appearance_banks() -> void:
+    var root := folder.path_join("appearance")
+    var profile := Profile.new()
+    var key := "c".repeat(64)
+    _check(directory.make_dir("appearance") == OK and Slots.choose(root, "classic", 0, "Pilot", "rt") == OK
+            and profile.open_setup(root, "classic", 0) == OK and profile.save() == OK
+            and profile.open_bindings(root, "classic", 0) == OK and profile.save() == OK
+            and profile.open_display(root) == OK and profile.save() == OK
+            and profile.open_audio(root) == OK and profile.save() == OK
+            and profile.open_profile(root, "classic", 0, key) == OK and profile.record(0, 3, 1, Profile.EMPTY) == OK,
+            "appearance neighbors")
+    var neighbors := _bank_bytes(root)
+    var latest := Slots.latest(root, ALL)
+    for mode in ["free", "live"]:
+        _check(profile._open(root, mode, 0, "", Profile.Bank.APPEARANCE) == ERR_INVALID_PARAMETER
+                and profile.save() == ERR_UNCONFIGURED, "Classic appearance only")
+    _check(profile._open(root, "classic", 0, key, Profile.Bank.APPEARANCE) == ERR_INVALID_PARAMETER,
+            "appearance has no campaign version")
+    for slot in [-1, 8]:
+        _check(profile.open_appearance(root, slot) == ERR_INVALID_PARAMETER
+                and profile.save() == ERR_UNCONFIGURED, "reject appearance slot")
+    _check(profile.open_appearance(root, 0) == OK and profile.settings == {"choice": ""}
+            and not profile.is_unlocked(0) and profile.reset_career() == ERR_INVALID_PARAMETER,
+            "independent appearance default")
+    var choice := "a".repeat(42) + "/b9_-z"
+    for invalid in [null, 1, true, [], "model", "/", "a/", "/b", "a//b", "a/b/c", "A/b", "a/B",
+            "a\\b", "../b", "a/b.c", "a/b;", "a/ b", "a/b\n", "a/\u00e9", choice + "a"]:
+        profile.settings.choice = invalid
+        _check(profile.save() == ERR_INVALID_DATA, "reject invalid appearance")
+    for malformed in [{}, {"skin": "a/b"}, {"choice": "", "extra": 0}]:
+        profile.settings = malformed
+        _check(profile.save() == ERR_INVALID_DATA, "strict appearance schema")
+    _check(_bank_bytes(root) == neighbors, "rejected appearances leave all banks untouched")
+
+    var first := "appearance-classic-0.a.json"
+    var second := "appearance-classic-0.b.json"
+    profile.settings = {"choice": choice}
+    _check(profile.save() == OK and profile._current == first and _bank_bytes(root, first) == neighbors,
+            "save 48-character appearance separately")
+    var stale := Profile.new()
+    _check(stale.open_appearance(root, 0) == OK and stale.settings == {"choice": choice}, "restore appearance")
+    profile.settings.choice = ""
+    _check(profile.save() == OK and profile._current == second and stale.save() == ERR_BUSY,
+            "appearance rejects stale writer")
+    _check(profile.open_appearance(root, 0) == OK and profile.settings == {"choice": ""} and not profile.recovered,
+            "restore mode default")
+    var interrupted := InterruptedProfile.new()
+    _check(interrupted.open_appearance(root, 0) == OK and interrupted.save() == ERR_FILE_CANT_WRITE
+            and profile.open_appearance(root, 0) == OK and not profile.recovered and profile.settings.choice == "",
+            "interrupted appearance write keeps both banks")
+
+    var bad := profile._encode({"generation": 2, "settings": {"choice": "a/B"}})
+    _check(profile._dir.rename(second, second + ".original") == OK and profile._write_new(second, bad) == OK
+            and profile.save() == ERR_FILE_CORRUPT, "unexpected appearance damage blocks save")
+    _check(profile.open_appearance(root, 0) == OK and profile.recovered and profile.settings.choice == choice
+            and profile.save() == OK and not profile.recovered, "repair malformed choice despite valid digest")
+    var preserved := false
+    for name in DirAccess.get_files_at(root):
+        if name.begins_with(second + ".damaged-"):
+            preserved = FileAccess.get_file_as_string(root.path_join(name)) == bad
+    _check(preserved, "preserve damaged appearance bytes")
+    _check(profile.open_appearance(root, 7) == OK and profile.settings.choice == "", "independent appearance slot")
+    profile.settings.choice = "x/y"
+    _check(profile.save() == OK and profile.open_appearance(root, 0) == OK and profile.settings.choice == choice
+            and profile.open_appearance(root, 7) == OK and profile.settings.choice == "x/y", "separate choices")
+    var corrupt := "appearance-classic-1.a.json"
+    _check(profile._write_new(corrupt, "{") == OK and profile.open_appearance(root, 1) == ERR_FILE_CORRUPT
+            and profile.save() == ERR_UNCONFIGURED and FileAccess.get_file_as_string(root.path_join(corrupt)) == "{",
+            "sole corrupt appearance blocks replacement")
+    _check(Slots.latest(root, ALL) == latest, "appearance leaves player selection intact")
+    for name in neighbors:
+        _check(FileAccess.get_file_as_bytes(root.path_join(name)) == neighbors[name], "unchanged neighboring bank")
 
 func _binding_banks() -> void:
     var profile := Profile.new()
