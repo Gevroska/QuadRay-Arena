@@ -69,13 +69,20 @@ static int qr_collect_actors(QRWorld *out, const trRefdef_t *view) {
         } else if (model->type == MOD_BRUSH && tr.world && model->bmodel != tr.world->bmodels) {
             qr_scene_issue = QR_SCENE_BRUSH;
             const bmodel_t *brush = model->bmodel;
-            if (!brush || !tr.world->surfaces || brush->numSurfaces < 1 ||
+            if (!brush || !tr.world->surfaces || brush->numSurfaces < 0 ||
                 brush->numSurfaces > tr.world->numsurfaces) return 0;
             uintptr_t delta = (uintptr_t)brush->firstSurface - (uintptr_t)tr.world->surfaces;
             size_t stride = sizeof(msurface_t);
             unsigned start = out->triangles * 3;
-            if (delta % stride || delta / stride > (unsigned)(tr.world->numsurfaces - brush->numSurfaces)
-                || !qr_world_brush(out, &lookup, brush, ids)) return 0;
+            if (delta % stride || delta / stride > (unsigned)(tr.world->numsurfaces - brush->numSurfaces))
+                return 0;
+            // Collision-only movers have a valid empty range, sometimes
+            // starting one past the last surface. There is nothing to trace.
+            if (!brush->numSurfaces) {
+                ++qr_frame.skipped;
+                continue;
+            }
+            if (!qr_world_brush(out, &lookup, brush, ids)) return 0;
             for (unsigned j = start; j < out->triangles * 3; ++j)
                 if (!qr_actor_transform(&out->vertices[j], entity)) return 0;
         } else {

@@ -362,6 +362,27 @@ static void actor_visibility(void) {
         vector(qr_actors->vertices[3].xyz, 8, 21, 30);
     }
 
+    // Empty draw ranges need no triangles. Keep tracing the two real
+    // models and still reject negative counts and invalid ranges.
+    mover.numSurfaces = 0;
+    for (int i = 0; i < 2; ++i) {
+        mover.firstSurface = &surface + i;
+        QR_CaptureActors(4, 2048);
+        assert(!qr_frame.failed && qr_frame.skipped == 1 && qr_actors->triangles == 2);
+        assert(qr_actors->surfaces == 2 && qr_actors->materials == 2);
+    }
+    mover.firstSurface = NULL;
+    QR_CaptureActors(4, 2048);
+    assert(qr_frame.failed && qr_scene_issue == QR_SCENE_BRUSH);
+    mover.firstSurface = &surface;
+    mover.numSurfaces = -1;
+    QR_CaptureActors(4, 2048);
+    assert(qr_frame.failed && qr_scene_issue == QR_SCENE_BRUSH);
+    mover.numSurfaces = 2;
+    QR_CaptureActors(4, 2048);
+    assert(qr_frame.failed && qr_scene_issue == QR_SCENE_BRUSH);
+    mover.numSurfaces = 1;
+
     // Both flags coexist with a shader's emission, approximation and alpha test.
     submitted[1].e.renderfx = both;
     shaders[1].qr_surface_light = 17;
