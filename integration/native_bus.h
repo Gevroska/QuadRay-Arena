@@ -58,9 +58,9 @@ typedef struct {
     volatile LONG rejected;
     LONG captures, warmup, friendly, slots, player_team, bot_count;
 } QRCampaignBus;
-// Desktop v3 controls follow the existing campaign region in every desktop
+// Desktop v4 controls follow the existing campaign region in every desktop
 // mapping. Developer sessions retain the unextended scene mapping.
-#define QR_DESKTOP_CONTROLS 0x51524403
+#define QR_DESKTOP_CONTROLS 0x51524404
 typedef struct {
     QRCampaignBus campaign;
     uint32_t version;
@@ -69,12 +69,22 @@ typedef struct {
     char output[1025]; // NUL-terminated UTF-8. Empty selects the system default.
     // Atomically pair each side with its map epoch. Zero means unavailable.
     volatile LONG64 side_request, side_observed;
+    // The local server publishes a side with an active teammate and the
+    // last dispatched order. Orders and side changes share one request.
+    volatile LONG64 order_team, order_dispatched;
 } QRDesktopBus;
 static inline LONG64 qr_side_code(LONG epoch, int rule, int side) {
     const int teams = rule == 3 || rule == 4;
     if (epoch <= 0 || (!teams && rule != 0 && rule != 1)) return 0;
     if (side != 3 && (teams ? side != 1 && side != 2 : side != 0)) return 0;
     return ((LONG64)epoch << 32) | (side + 1);
+}
+// Team orders v1. The low word includes rule and side to reject even
+// a valid order if the player changes teams before the server consumes it.
+static inline LONG64 qr_order_code(LONG epoch, int rule, int side, int order) {
+    if (epoch <= 0 || (rule != 3 && rule != 4) || (side != 1 && side != 2) ||
+        order < 0 || order > 7 || (order == 5 && rule != 3) || (order >= 6 && rule != 4)) return 0;
+    return ((LONG64)epoch << 32) | 0x10000 | (rule << 12) | (side << 8) | (order + 1);
 }
 static inline QRBus *qr_connect(void) {
     const char *name = getenv("QR_SESSION");

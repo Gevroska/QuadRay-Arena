@@ -209,6 +209,20 @@ static std::string side_control(QRDesktopBus &controls, int rule, const std::str
         if (observed != qr_side_code(epoch, rule, current)) continue;
         if (request == "SIDE_STATUS " + id)
             return "SIDE " + id + " " + std::to_string(rule) + " " + std::to_string(current);
+        if (request.compare(0, 5, "ORDER") == 0) {
+            if (!qr_order_code(epoch, rule, current, 0) ||
+                InterlockedCompareExchange64(&controls.order_team, 0, 0) != observed) return "BUSY";
+            const auto context = id + " " + std::to_string(rule) + " " + std::to_string(current);
+            if (request == "ORDER_STATUS " + id) return "ORDERS " + context;
+            for (int order = 0; order < 8; ++order) {
+                const LONG64 code = qr_order_code(epoch, rule, current, order);
+                if (!code || request != "ORDER " + context + " " + std::to_string(order)) continue;
+                if (!match_hold(controls, epoch) ||
+                    InterlockedCompareExchange64(&controls.side_request, code, 0)) return "BUSY";
+                return "QUEUED";
+            }
+            return "BUSY";
+        }
         for (int side = 0; side <= 3; ++side) {
             const LONG64 code = qr_side_code(epoch, rule, side);
             if (!code || side == current || request != "SIDE " + id + " " + std::to_string(side)) continue;
@@ -299,7 +313,8 @@ std::string session_control(const std::string &request) {
         qr::safe_root(state);
         return match_hold(*controls, expected) ? "READY" : "BUSY";
     }
-    if (request.compare(0, 5, "SIDE ") == 0 || request.compare(0, 12, "SIDE_STATUS ") == 0) {
+    if (request.compare(0, 5, "SIDE ") == 0 || request.compare(0, 12, "SIDE_STATUS ") == 0 ||
+        request.compare(0, 6, "ORDER ") == 0 || request.compare(0, 13, "ORDER_STATUS ") == 0) {
         if (!game || !bus || game->data != bus || !game->live() || game->mode != 1 ||
             game->stage >= 0 || game->rules.bots.empty() || !game->skirmish_epoch ||
             !skirmish_rules()) return "BUSY";

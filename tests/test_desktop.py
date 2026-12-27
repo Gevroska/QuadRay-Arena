@@ -204,6 +204,8 @@ class Host:
     var side_state := "SIDE 7 3 1"
     var side_command := ""
     var allow_side := false
+    var order_state := ""
+    var order_command := ""
 
     func _ready() -> void:
         set_process(false)
@@ -224,6 +226,7 @@ class Host:
         controls.back.connect(return_to_setup)
         menu.match_controls_requested.connect(show_match_controls)
         menu.side_requested.connect(request_side)
+        menu.order_requested.connect(request_order)
         add_child(players)
         players.hide()
         attach_appearance()
@@ -244,6 +247,10 @@ class Host:
             checked_mode = int(request.substr(8, 1))
             return "CHECKING"
         if request == "PAUSE_STATUS": return "PAUSED 100" if hold else "RUNNING 100"
+        if request == "ORDER_STATUS 7": return order_state
+        if request.begins_with("ORDER "):
+            order_command = request
+            return "QUEUED" if allow_side else "BUSY"
         if request == "SIDE_STATUS 7": return side_state
         if request.begins_with("SIDE "):
             side_command = request
@@ -1139,6 +1146,55 @@ func run() -> void:
     if "join_blue" not in probe.menu._actions or "join_red" in probe.menu._actions:
         quit(122)
         return
+    for invalid in ["", "ORDERS 8 3 1", "ORDERS 7 3 2", "ORDERS 7 4 1", "ORDERS 7 3 1 "]:
+        probe.order_state = invalid
+        probe.update_sides(true)
+        if "orders" in probe.menu._actions:
+            quit(146)
+            return
+    probe.order_state = "ORDERS 7 3 1"
+    probe.update_sides(true)
+    probe.request_order(1)
+    probe.menu._activate("orders")
+    probe.request_side(2)
+    probe.request_order(7)
+    probe.request_order(-1)
+    session.camera_epoch = 8
+    probe.request_order(1)
+    session.camera_epoch = 7
+    probe.hold = false
+    probe.request_order(1)
+    probe.hold = true
+    if not probe.order_command.is_empty() or not probe.menu.is_ordering():
+        quit(147)
+        return
+    probe.menu._activate("order3")
+    if probe.order_command != "ORDER 7 3 1 3" or not session.suspended or not probe.menu.is_ordering():
+        quit(148)
+        return
+    probe.update_sides(false)
+    if probe.menu.is_ordering() or not probe.order_context.is_empty():
+        quit(149)
+        return
+    probe.update_sides(true)
+    probe.menu._activate("orders")
+    probe.allow_side = true
+    probe.menu._activate("order5")
+    if (probe.order_command != "ORDER 7 3 1 5" or probe.menu.visible or session.suspended
+            or probe.pause_requested or not session.discard_menu_double or not probe.order_context.is_empty()):
+        quit(150)
+        return
+    session.suspended = true
+    session.captured = false
+    session.discard_menu_double = false
+    probe.menu.show_pause()
+    probe.menu.show()
+    probe.menu.set_paused(true)
+    probe.pause_requested = true
+    probe.panel_epoch = 7
+    probe.panel_valid = true
+    probe.allow_side = false
+    probe.update_sides(true)
     probe.request_side(1)
     probe.request_side(0)
     session.camera_epoch = 8

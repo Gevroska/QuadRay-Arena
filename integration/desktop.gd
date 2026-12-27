@@ -468,6 +468,7 @@ func _ready() -> void:
     menu.resume.connect(resume_match)
     menu.match_controls_requested.connect(show_match_controls)
     menu.side_requested.connect(request_side)
+    menu.order_requested.connect(request_order)
     menu.restart.connect(func(): request_action("restart", true))
     menu.leave.connect(func(): request_action("leave", true))
     menu.locate.connect(locate)
@@ -1197,7 +1198,7 @@ func show_controls() -> void:
 # confirmed hold for this player and map can publish a replacement.
 func show_match_controls() -> void:
     if (not active or not active.suspended or not ready_for_play or not connecting or retiring
-            or not menu.visible or menu.is_confirming() or controls.visible or testing
+            or not menu.visible or menu.is_confirming() or menu.is_ordering() or controls.visible or testing
             or not pause_requested or epoch <= 0 or active.camera_epoch != epoch
             or not control("PAUSE_STATUS").begins_with("PAUSED ") or result_pending()): return
     editing_epoch = epoch
@@ -1577,12 +1578,38 @@ func side_snapshot() -> Vector2i:
     if current != 3 and ((rule < 3) != (current == 0)): return unavailable
     return Vector2i(rule, current)
 
+var order_context := ""
+
+func available_orders(snapshot: Vector2i) -> String:
+    if snapshot.x not in [3, 4] or snapshot.y not in [1, 2]: return ""
+    var context := "%d %d %d" % [epoch, snapshot.x, snapshot.y]
+    if control("ORDER_STATUS %d" % epoch) != "ORDERS " + context: return ""
+    return context
+
 func update_sides(held: bool) -> void:
     var snapshot := side_snapshot() if held else Vector2i(-1, -1)
+    var context := available_orders(snapshot)
+    if context != order_context:
+        menu.set_orders(false)
+        order_context = context
     menu.set_sides(snapshot.x, snapshot.y)
+    menu.set_orders(not context.is_empty())
+
+# Check the displayed side and epoch again at activation. A queued order
+# resumes play so that the local server can process it on a live tick.
+func request_order(order: int) -> void:
+    if (testing or editing_epoch >= 0 or not menu.visible or not menu.is_ordering()
+            or order_context.is_empty() or not pause_requested
+            or not control("PAUSE_STATUS").begins_with("PAUSED ")): return
+    var snapshot := side_snapshot()
+    if available_orders(snapshot) != order_context: return
+    if order < 0 or order > 7 or (order == 5 and snapshot.x != 3) or (order >= 6 and snapshot.x != 4): return
+    if control("ORDER %s %d" % [order_context, order]) == "QUEUED":
+        active.discard_menu_double = true
+        resume_match()
 
 func request_side(side: int) -> void:
-    if (testing or editing_epoch >= 0 or not menu.visible or menu.is_confirming()
+    if (testing or editing_epoch >= 0 or not menu.visible or menu.is_confirming() or menu.is_ordering()
             or not pause_requested or not control("PAUSE_STATUS").begins_with("PAUSED ")): return
     var snapshot := side_snapshot()
     if snapshot.x < 0 or side == snapshot.y or side not in [0, 1, 2, 3]: return
@@ -1592,6 +1619,8 @@ func request_side(side: int) -> void:
         resume_match()
 
 func clear_pause() -> void:
+    order_context = ""
+    menu.set_orders(false)
     menu.set_sides(-1, -1)
     if editing_epoch >= 0: end_match_controls()
     if pause_requested: control("PAUSE 0")

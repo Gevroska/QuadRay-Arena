@@ -243,6 +243,137 @@ func _check_sides(rendered: bool) -> void:
     menu.show_home("classic", menu._preset)
     menu.set_paused(false)
 
+func _check_order_box(action: String) -> void:
+    var box := menu._bounds[action]
+    _check(Rect2(52, 214, 424, 240).encloses(box) and menu._bold.get_string_size(
+            Front.LABEL[action], HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= box.size.x - 16,
+            "order button fits " + action)
+    for other in menu._actions:
+        if other != action:
+            _check(not box.intersects(menu._bounds[other]), action + " clears " + other)
+
+func _check_orders(rendered: bool) -> void:
+    var entry := Vector2(408, 245)
+    for profile in ["free", "live", "classic"]:
+        menu.show_home(profile, "faithful")
+        menu.set_paused(profile != "classic")
+        menu.set_sides(3, 1)
+        menu.set_orders(true)
+        menu.show_pause()
+        menu._activate("orders")
+        _check(not menu.is_ordering() and "orders" not in menu._actions and events.is_empty(),
+                "orders require paused Classic " + profile)
+    menu.set_paused(true)
+    _check("orders" not in menu._actions, "pause needs a fresh bot report")
+    for pair in [[0, 0], [1, 3], [3, 3], [4, 3], [4, 0], [-1, -1]]:
+        menu.set_sides(pair[0], pair[1])
+        menu.set_orders(true)
+        _check("orders" not in menu._actions, "orders require a team player")
+    menu.set_sides(3, 1)
+    menu.set_orders(false)
+    _check("orders" not in menu._actions, "no friendly bots")
+    _mouse(entry, true)
+    menu.set_orders(true)
+    _mouse(entry, false)
+    _check(menu._focus == "resume" and not menu.is_ordering() and events.is_empty(),
+            "bot arrival discards overlapping Resume press")
+    _check_order_box("orders")
+    _key(KEY_TAB)
+    _key(KEY_ENTER)
+    _key(KEY_ENTER, true)
+    _key(KEY_ESCAPE, true)
+    _mouse(entry, true, true)
+    _mouse(entry, false)
+    _check(menu.is_ordering() and menu._focus == "back" and events.is_empty(),
+            "safe default ignores repeats and second click")
+    _key(KEY_TAB)
+    _key(KEY_RIGHT)
+    _key(KEY_DOWN)
+    menu.set_paused(true)
+    menu.set_sides(3, 1)
+    menu.set_orders(true)
+    _check(menu._focus == "order3", "stable keyboard order across host polls")
+    _key(KEY_SPACE)
+    _key(KEY_SPACE, true)
+    _expect("order/3")
+    _check(menu.is_ordering() and menu._paused, "host decides whether to resume")
+    _key(KEY_ESCAPE)
+    _check(menu._page == Front.Page.PAUSE and menu._focus == "orders" and events.is_empty(),
+            "Escape returns to Team orders without resuming")
+    for team in [Vector2i(3, 1), Vector2i(4, 2)]:
+        menu.set_sides(team.x, team.y)
+        menu.set_orders(true)
+        _click(408, 245)
+        var allowed := [0, 1, 2, 3, 4, 5] if team.x == 3 else [0, 1, 2, 3, 4, 6, 7]
+        _check(menu.is_ordering() and menu._actions.size() == allowed.size() + 1,
+                "order page has only applicable requests and Back")
+        for action in menu._actions:
+            _check_order_box(action)
+        if rendered:
+            await process_frame
+            await process_frame
+            var image := stage.get_texture().get_image()
+            if image == null or image.get_size() != stage.size:
+                _check(false, "order page readback")
+            else:
+                _check(_has_text(image, Rect2i(52, 150, 128, 28))
+                        and _has_text(image, Rect2i(165, 179, 200, 26)), "order heading and audience")
+                for action in menu._actions:
+                    _check(_has_text(image, Rect2i(menu._bounds[action].grow(-8))), "visible " + action)
+        for stale in ["order", "order01", "order-1", "order8", "resume", "quit", "spectate"]:
+            menu._activate(stale)
+        for order in 8:
+            var action := "order%d" % order
+            if order not in allowed:
+                menu._activate(action)
+                _check(action not in menu._actions and events.is_empty(), "exclude " + action)
+                continue
+            _check(action in menu._bounds, "offer " + action)
+            if action not in menu._bounds: continue
+            var point := menu._bounds[action].get_center()
+            _mouse(point, true)
+            menu.set_sides(team.x, team.y)
+            menu.set_orders(true)
+            _mouse(point, false)
+            _mouse(point, true, true)
+            _mouse(point, false)
+            _expect("order/%d" % order)
+        _click(372, 418)
+        _mouse(Vector2(372, 418), true, true)
+        _mouse(Vector2(372, 418), false)
+        _check(menu._page == Front.Page.PAUSE and menu._focus == "orders" and events.is_empty(),
+                "mouse Back returns to pause")
+    for change in ["pause", "bots", "side", "rule", "epoch", "hidden"]:
+        menu.set_sides(4, 1)
+        menu.set_orders(true)
+        _click(408, 245)
+        _mouse(entry, true)
+        _check(menu.is_ordering() and menu._held == "order1", "hold order before " + change)
+        match change:
+            "pause": menu.set_paused(false)
+            "bots": menu.set_orders(false)
+            "side": menu.set_sides(4, 2)
+            "rule": menu.set_sides(3, 1)
+            "epoch": menu.set_sides(-1, -1)
+            "hidden": menu.hide()
+        menu._activate("order1")
+        _check(not menu.is_ordering() and menu._held.is_empty() and menu._focus == "resume"
+                and (change == "hidden" or "orders" not in menu._actions), "retire order on " + change)
+        menu.show()
+        menu.set_paused(true)
+        menu.set_sides(4, 1)
+        menu.set_orders(true)
+        _mouse(entry, false)
+        _check(not menu.is_ordering() and events.is_empty(), "no leaked release after " + change)
+    menu.show_confirmation("leave")
+    menu._activate("orders")
+    _check(menu.is_confirming() and events.is_empty(), "confirmation excludes orders")
+    menu.show_loading("Preparing match")
+    menu.set_sides(4, 1)
+    menu.show_pause()
+    _check("orders" not in menu._actions, "new match discards old bot report")
+    menu.set_paused(false)
+
 func _check_server_panel(rendered: bool) -> void:
     var rows: Array[String] = [
         "Map\t" + "W".repeat(48), "Mode\tPractice", "Players\t4 / 8",
@@ -310,6 +441,7 @@ func _run() -> void:
     menu.resume.connect(func() -> void: events.append("resume"))
     menu.match_controls_requested.connect(func() -> void: events.append("match_controls"))
     menu.side_requested.connect(func(side: int) -> void: events.append("side/%d" % side))
+    menu.order_requested.connect(func(order: int) -> void: events.append("order/%d" % order))
     menu.restart.connect(func() -> void: events.append("restart"))
     menu.leave.connect(func() -> void: events.append("leave"))
     menu.exit_game.connect(func() -> void: events.append("quit"))
@@ -449,6 +581,7 @@ func _run() -> void:
     _check(events.is_empty(), "mouse release after page change")
     _check_match_controls()
     await _check_sides(rendered)
+    await _check_orders(rendered)
     await _check_server_panel(rendered)
     _mouse(Vector2(410, 390), true)
     menu.show_pause()

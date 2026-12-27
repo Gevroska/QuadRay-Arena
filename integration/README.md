@@ -53,6 +53,8 @@ In Classic, open **Players**, select a slot and choose **Model and skin**. Use t
 
 **Credits** on the main menu lists the project, engine and library contributors and identifies the local license files. Back returns to the same mode and graphics choice.
 
+In a paused Classic Team Deathmatch or Capture the Flag skirmish, choose **Team orders** when a friendly bot is playing. Orders address the whole team. You can ask bots to follow, camp or report, claim leadership or step down. Team Deathmatch adds roaming. Capture the Flag adds base defense and flag retrieval. Escape returns without sending anything. Choosing an order resumes the match. The game module decides how bots respond.
+
 Once an offline match has paused, choose **Controls** to edit the current player’s bindings. Apply saves them for that player and updates this match. Cancel discards the draft. Both return to the match menu. Resume when you are ready to play. If the pause ends while editing, the game discards unsaved changes.
 
 In a Classic skirmish, press Escape and wait for **Match paused**. The bottom row shows your current side. Choose **Spectate** to watch, **Play** to join a free-for-all or duel, or **Join Red** or **Join Blue** in a team game. A request resumes play. The game may delay or refuse a switch, and leaving a duel can count as a loss. Reopen the menu to check your side. Restart uses the original lineup.

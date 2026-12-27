@@ -14,11 +14,12 @@ signal exit_game()
 signal resume()
 signal match_controls_requested()
 signal side_requested(side: int)
+signal order_requested(order: int)
 signal restart()
 signal leave()
 signal locate(profile: String)
 
-enum Page { HOME, LOADING, FAULT, PAUSE, CONFIRM, CREDITS }
+enum Page { HOME, LOADING, FAULT, PAUSE, CONFIRM, CREDITS, ORDERS }
 
 const DESIGN := Vector2(960, 540)
 const PROFILES := ["classic", "free", "live"]
@@ -33,6 +34,9 @@ const LABEL := {
     "play": "PLAY", "campaign": "Campaign", "skirmish": "Skirmish", "quit": "Quit", "retry": "Retry", "locate": "Locate content",
     "safe": "Try Faithful", "back": "Back", "resume": "Resume",
     "restart": "Restart match", "match_controls": "Controls",
+    "orders": "Team orders", "order0": "Claim leadership", "order1": "Follow me",
+    "order2": "Camp here", "order3": "Report status", "order4": "Step down as leader",
+    "order5": "Roam", "order6": "Defend our base", "order7": "Get the enemy flag",
     "join_play": "Play", "join_red": "Join Red", "join_blue": "Join Blue", "spectate": "Spectate",
     "leave": "Return to menu", "cancel": "Cancel loading",
 }
@@ -65,6 +69,7 @@ var _confirmation := ""
 var _paused := false
 var _side_rule := -1
 var _current_side := -1
+var _orders_available := false
 var _match_rows: Array[PackedStringArray] = []
 var _code := ""
 var _lines: Array[String] = []
@@ -84,7 +89,9 @@ func _ready() -> void:
     get_window().focus_exited.connect(_reset_input)
 
 func _reset_input() -> void:
-    if (is_confirming() or _focus in SIDE_ACTIONS) and "resume" in _actions:
+    if is_ordering():
+        show_pause()
+    if (is_confirming() or _focus in SIDE_ACTIONS or _focus == "orders") and "resume" in _actions:
         _focus = "resume"
     _release()
 
@@ -94,7 +101,7 @@ func _release() -> void:
 
 func _begin(page: Page) -> void:
     _page = page
-    if page not in [Page.PAUSE, Page.CONFIRM]:
+    if page not in [Page.PAUSE, Page.CONFIRM, Page.ORDERS]:
         _match_rows.clear()
         set_sides(-1, -1)
     _confirmation = ""
@@ -163,7 +170,11 @@ func show_fault(code: String, message: String, catalog := false, roster := false
 func set_paused(applied: bool) -> void:
     if _paused != applied:
         _paused = applied
-        if _page == Page.PAUSE:
+        if not applied:
+            _orders_available = false
+        if is_ordering():
+            show_pause()
+        elif _page == Page.PAUSE:
             _pause_actions()
         queue_redraw()
 
@@ -181,12 +192,27 @@ func set_sides(rule: int, current: int) -> void:
         return
     _side_rule = rule
     _current_side = current
-    if _page == Page.PAUSE and _paused:
+    _orders_available = false
+    if is_ordering():
+        show_pause()
+    elif _page == Page.PAUSE and _paused:
         if _focus in SIDE_ACTIONS:
             _focus = "resume"
         _pause_actions()
 
-# Copy the host's display snapshot before opening either match page.
+# The host reports friendly bots after set_sides and withdraws access on epoch loss.
+func set_orders(available: bool) -> void:
+    available = (available and _paused and _profile == "classic"
+            and _side_rule in [3, 4] and _current_side in [1, 2])
+    if available == _orders_available:
+        return
+    _orders_available = available
+    if is_ordering():
+        show_pause()
+    elif _page == Page.PAUSE:
+        _pause_actions()
+
+# Copy the host's display snapshot before opening a match page.
 # An empty snapshot restores the seal. Ignore malformed or excess rows.
 func set_match_info(rows: Array[String]) -> void:
     _match_rows.clear()
@@ -218,7 +244,9 @@ func show_pause() -> void:
 func _pause_actions() -> void:
     _actions.clear()
     _bounds.clear()
-    _add("resume", 52, 214, 424, 62)
+    _add("resume", 52, 214, 280 if _orders_available else 424, 62)
+    if _orders_available:
+        _add("orders", 340, 214, 136, 62)
     _add("restart", 52, 287, 208 if _paused else 424, 49)
     if _paused:
         _add("match_controls", 268, 287, 208, 49)
@@ -233,6 +261,20 @@ func _pause_actions() -> void:
         _focus = "resume"
     # A release over a reshaped row must not trigger the replacement action.
     _release()
+
+func is_ordering() -> bool:
+    return _page == Page.ORDERS
+
+func _show_orders() -> void:
+    _begin(Page.ORDERS)
+    var orders := [0, 1, 2, 3, 4, 5] if _side_rule == 3 else [0, 1, 2, 3, 4, 6, 7]
+    for i in orders.size():
+        _add("order%d" % orders[i], 52 + (i % 2) * 216, 214 + (i >> 1) * 60, 208, 49)
+    if _side_rule == 3:
+        _add("back", 52, 394, 424, 49)
+    else:
+        _add("back", 268, 394, 208, 49)
+    _focus = "back"
 
 func is_confirming() -> bool:
     return _page == Page.CONFIRM
@@ -275,9 +317,19 @@ func _scroll_by(step: int) -> void:
     queue_redraw()
 
 func _activate(action: String) -> void:
-    if is_confirming():
-        if action not in _actions:
+    if action not in _actions:
+        return
+    if is_ordering():
+        if not is_visible_in_tree() or not _orders_available:
             return
+        if action == "back":
+            show_pause()
+            _focus = "orders"
+        else:
+            # Only the host may resume after it accepts a request.
+            order_requested.emit(action.trim_prefix("order").to_int())
+        return
+    if is_confirming():
         # Consume this decision once. Signal handlers still need the page identity.
         _actions.clear()
         _bounds.clear()
@@ -326,8 +378,9 @@ func _activate(action: String) -> void:
         resume.emit()
     elif action == "match_controls" and _page == Page.PAUSE and _paused:
         match_controls_requested.emit()
-    elif (action in SIDE_ACTIONS and _page == Page.PAUSE and _paused
-            and action in _actions and is_visible_in_tree()):
+    elif action == "orders" and _orders_available and is_visible_in_tree():
+        _show_orders()
+    elif action in SIDE_ACTIONS and _page == Page.PAUSE and _paused and is_visible_in_tree():
         side_requested.emit(SIDE_ACTIONS.find(action))
     elif action == "restart":
         restart.emit()
@@ -372,7 +425,7 @@ func _input(event: InputEvent) -> void:
                 _activate("resume")
             elif not event.echo and _page == Page.LOADING:
                 _activate("cancel")
-            elif not event.echo and _page in [Page.FAULT, Page.CREDITS]:
+            elif not event.echo and _page in [Page.FAULT, Page.CREDITS, Page.ORDERS]:
                 _activate("back")
         KEY_ENTER, KEY_KP_ENTER, KEY_SPACE:
             if not event.echo:
@@ -393,9 +446,8 @@ func _origin() -> Vector2:
 func _gui_input(event: InputEvent) -> void:
     if not event is InputEventMouse:
         return
-    # The first click may have changed screens. The side and confirmation
-    # buttons share a row, and other screens can overlap home actions.
-    if (_page in [Page.HOME, Page.PAUSE, Page.CONFIRM] and event is InputEventMouseButton
+    # A second click can land on an unrelated action after a page change.
+    if (_page in [Page.HOME, Page.PAUSE, Page.CONFIRM, Page.ORDERS] and event is InputEventMouseButton
             and event.double_click and event.pressed and event.button_index == MOUSE_BUTTON_LEFT):
         _release()
         return
@@ -624,7 +676,7 @@ func _credits_panel() -> void:
 func _draw() -> void:
     _gradient(Rect2(Vector2.ZERO, size), Color("191920"), INK)
     draw_set_transform(_origin(), 0, Vector2.ONE * _zoom())
-    if _page in [Page.PAUSE, Page.CONFIRM] and not _match_rows.is_empty():
+    if _page in [Page.PAUSE, Page.CONFIRM, Page.ORDERS] and not _match_rows.is_empty():
         _server_panel()
     else:
         var center := Vector2(716, 220)
@@ -648,6 +700,10 @@ func _draw() -> void:
                 _text(Vector2(52, 435), SIDE_STATUS[_current_side], 16, FIRE, 136, true, true)
                 _text(Vector2(512, 454), SIDE_HINT, 14, STEEL, 408, true)
             hint = "ESC    Resume         TAB    Navigate         ENTER    Select"
+        Page.ORDERS:
+            _text(Vector2(52, 171), "TEAM ORDERS", 18, FIRE, 424, false, true)
+            _text(Vector2(52, 197), SIDE_STATUS[_current_side] + "    /    All friendly bots", 16, BONE, 424)
+            hint = "ESC    Back to match menu         TAB    Navigate         ENTER    Select"
         Page.CONFIRM:
             _text(Vector2(52, 242), LABEL[_confirmation].to_upper() + "?", 20, FIRE, 424, false, true)
             _text(Vector2(52, 280), "You will lose your progress in this match.", 16, BONE, 424)

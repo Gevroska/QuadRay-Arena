@@ -38,6 +38,7 @@ int main(int argc, char **argv) {
 
 CONTROL = r"""// SPDX-License-Identifier: GPL-2.0-or-later
 #include "native.cpp"
+#include <cassert>
 #include <iostream>
 
 static std::string command(const std::string &request) {
@@ -62,9 +63,82 @@ static void expect(int line, const std::string &request, const std::string &resu
 
 #define CHECK(...) expect(__LINE__, __VA_ARGS__)
 
+static void order_grid(QRDesktopBus &hold) {
+    auto &s = hold.campaign;
+    for (int rule : {0, 1, 2, 3, 4}) {
+        s.rules = rule;
+        for (int side = 0; side <= 3; ++side) {
+            hold.side_observed = hold.order_team = qr_side_code(7, rule, side);
+            const auto context = "7 " + std::to_string(rule) + " " + std::to_string(side);
+            const bool playing = rule >= 3 && (side == 1 || side == 2);
+            assert(side_control(hold, rule, "ORDER_STATUS 7") == (playing ? "ORDERS " + context : "BUSY"));
+            assert(!hold.side_request);
+            for (int id = 0; id <= 7; ++id) {
+                const bool valid = playing && (id <= 4 || (rule == 3 ? id == 5 : id >= 6));
+                const auto request = "ORDER " + context + " " + std::to_string(id);
+                assert(side_control(hold, rule, request) == (valid ? "QUEUED" : "BUSY"));
+                assert(hold.side_request == qr_order_code(7, rule, side, id));
+                assert(bool(hold.side_request) == valid && !hold.order_dispatched);
+                hold.side_request = 0;
+            }
+        }
+    }
+
+    s.rules = 3;
+    const LONG64 red = qr_side_code(7, 3, 1);
+    hold.side_observed = hold.order_team = red;
+    for (auto request : {"ORDER_STATUS", "ORDER_STATUS 07", "ORDER_STATUS 8", "ORDER_STATUS 7 ",
+                         "ORDER", "ORDER 7 3 1", "ORDER 7 3 1 0 1", "ORDER 6 3 1 0", "ORDER 7 4 1 0",
+                         "ORDER 7 3 2 0", "ORDER 07 3 1 0", "ORDER 7 03 1 0", "ORDER 7 3 01 0",
+                         "ORDER 7 3 1 00", "ORDER 7 3 1 +1", "ORDER 7 3 1 -1", "ORDER 7 3 1 8",
+                         "ORDER 7 3 1 4294967296", "ORDER 7 3 1 0;quit", "ORDER 7 3 1 0\n",
+                         "ORDER 7 3 1 0 ", "ORDER 7  3 1 0", "ORDER 7 3 1 everyone roam"}) {
+        assert(side_control(hold, 3, request) == "BUSY" && !hold.side_request);
+    }
+    const std::string order = "ORDER 7 3 1 0";
+    assert(side_control(hold, 3, order + '\0') == "BUSY" && !hold.side_request);
+    auto blocked = [&](auto &field, auto value) {
+        const auto saved = field;
+        field = value;
+        assert(side_control(hold, 3, "ORDER_STATUS 7") == "BUSY");
+        assert(side_control(hold, 3, order) == "BUSY" && !hold.side_request);
+        field = saved;
+    };
+    blocked(hold.order_team, 0);
+    blocked(hold.order_team, qr_side_code(7, 3, 2));
+    blocked(hold.order_team, qr_side_code(6, 3, 1));
+    blocked(hold.side_observed, qr_side_code(7, 3, 2));
+    blocked(hold.pause_request, 0);
+    blocked(hold.pause_applied, 0);
+    blocked(hold.version, 0x51524403);
+    blocked(s.rules, 4);
+    blocked(s.base.connected, 0);
+    blocked(s.base.displayed, 0);
+    blocked(s.base.epoch, 8);
+    blocked(s.base.shutdown, 1);
+    blocked(s.rejected, 1);
+    hold.side_observed = hold.order_team = qr_side_code(6, 3, 1);
+    assert(side_control(hold, 3, "ORDER_STATUS 7") == "BUSY");
+    assert(side_control(hold, 3, order) == "BUSY" && !hold.side_request);
+    hold.side_observed = hold.order_team = red;
+
+    assert(side_control(hold, 3, order) == "QUEUED");
+    assert(side_control(hold, 3, order) == "BUSY");
+    assert(side_control(hold, 3, "SIDE 7 2") == "BUSY");
+    assert(hold.side_request == qr_order_code(7, 3, 1, 0));
+    hold.side_request = 0;
+    assert(side_control(hold, 3, "SIDE 7 2") == "QUEUED");
+    assert(side_control(hold, 3, order) == "BUSY");
+    assert(hold.side_request == qr_side_code(7, 3, 2));
+    assert(hold.side_observed == red && hold.order_team == red && !hold.order_dispatched);
+    hold.side_request = hold.order_team = 0;
+}
+
 static void campaign_grid() {
     using namespace desktop;
     CHECK("RESULT", "RESULT_UNAVAILABLE");
+    CHECK("ORDER_STATUS 7", "BUSY");
+    CHECK("ORDER 7 3 1 0", "BUSY");
     campaign = {};
     for (int i = 0; i < 26; ++i) {
         qr::Stage stage{"arena" + std::to_string(i), "Synthetic", {"One"}, 10 + i, i};
@@ -98,6 +172,7 @@ static void campaign_grid() {
     s.base.magic = QR_MAGIC;
     s.base.displayed = 1;
     verify(match_hold(hold, 7), __LINE__);
+    order_grid(hold);
     s.rules = 3;
     hold.side_observed = qr_side_code(7, 3, 1);
     verify(side_control(hold, 3, "SIDE_STATUS 7") == "SIDE 7 3 1", __LINE__);
@@ -128,6 +203,37 @@ static void campaign_grid() {
     s.player_team = 1;
     verify(skirmish_rules(), __LINE__);
     game->skirmish_epoch = 7;
+    // A private unsignaled event supplies the same zero-time wait result
+    // as a live child. Exercise the public dispatcher without a game.
+    HANDLE running = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    verify(running != nullptr, __LINE__);
+    game->process = running;
+    bus = game->data;
+    hold.side_observed = hold.order_team = qr_side_code(7, 3, 1);
+    game->rules.bots.push_back({1, 3, 1});
+    ++s.slots;
+    ++s.bot_count;
+    ++s.count;
+    auto status = command("ORDER_STATUS 7");
+    auto queued = command("ORDER 7 3 1 3");
+    auto code = hold.side_request;
+    hold.side_request = 0;
+    game->mode = 2;
+    auto wrong_mode = command("ORDER 7 3 1 3");
+    game->mode = 1;
+    game->stage = 0;
+    auto in_campaign = command("ORDER_STATUS 7");
+    game->stage = -1;
+    bus = nullptr;
+    game->process = nullptr;
+    CloseHandle(running);
+    verify(status == "ORDERS 7 3 1" && queued == "QUEUED" && code == qr_order_code(7, 3, 1, 3), __LINE__);
+    verify(wrong_mode == "BUSY" && in_campaign == "BUSY" && !hold.side_request, __LINE__);
+    game->rules.bots.pop_back();
+    --s.slots;
+    --s.bot_count;
+    --s.count;
+    hold.side_observed = hold.order_team = 0;
     s.player_team = 2;
     verify(!skirmish_rules(), __LINE__);
     s.base.epoch = 8; // A warmup restart retained a player-requested switch.

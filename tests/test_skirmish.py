@@ -232,16 +232,18 @@ const char *Info_ValueForKey(const char *info,const char *key) {
 }
 constexpr int qtrue=1;
 const char *immediate;
+static QRDesktopBus controls{};
 void SV_ExecuteClientCommand(client_t *client,const char *text,int allowed) {
     assert(client==&svs.clients[local] && allowed==qtrue);
+    assert(commands.empty() && !controls.side_request && !controls.order_dispatched);
     commands+=text;
     if (immediate) sv.configstrings[player_info]=immediate;
 }
 // SIDE FRAME
 
-static QRDesktopBus controls{};
 constexpr LONG64 epoch=17;
 constexpr LONG64 packed(int side) { return (epoch<<32)|(side+1); }
+constexpr LONG64 red_order=(epoch<<32)|0x13101;
 
 int main() {
     controls.version=QR_DESKTOP_CONTROLS;
@@ -254,6 +256,7 @@ int main() {
     svs.clients[local]={CS_ACTIVE,{NA_LOOPBACK}};
     sv.configstrings[22]="";
     auto &team=sv.configstrings[player_info];
+    auto &bot_team=sv.configstrings[player_info-local];
     auto tick=[](LONG64 request,int slot=local) {
         controls.side_request=request;
         commands.clear();
@@ -268,27 +271,85 @@ int main() {
         for (int from=0;from<4;++from) {
             if (!legal(from)) continue;
             for (int to=0;to<4;++to) {
-                team=sides[from];
+                team=bot_team=sides[from];
                 tick(packed(to));
                 const bool change=legal(to) && from!=to;
                 assert(commands==(change ? expected[to] : ""));
                 assert(controls.side_observed==packed(from)); // VM has not accepted the command.
+                assert(!controls.order_dispatched);
                 tick(0);
                 assert(commands.empty() && controls.side_observed==packed(from));
+                assert(controls.order_team==(rule>=3 && from!=3 ? packed(from) : 0));
                 if (change) {
                     team=sides[to];
                     tick(0);
-                    assert(commands.empty() && controls.side_observed==packed(to));
+                    assert(commands.empty() && controls.side_observed==packed(to) && !controls.order_team);
                 }
             }
         }
     }
 
+    const char *phrases[]={"i am the leader","everyone follow me","everyone camp here",
+                           "everyone report","i stop being the leader","everyone roam",
+                           "everyone defend the base","everyone get enemy flag"};
+    for (int rule : {3,4}) {
+        session.rules=gametype=rule;
+        for (int side : {1,2}) {
+            team=bot_team=sides[side];
+            const LONG64 base=(epoch<<32)|(rule==3 ? 0x13000 : 0x14000)|(side==1 ? 0x100 : 0x200);
+            for (int order=-1;order<=8;++order) {
+                const bool valid=order>=0 && (order<=4 || (rule==3 ? order==5 : order==6 || order==7));
+                const auto code=base+order+1;
+                assert(qr_order_code(epoch,rule,side,order)==(valid ? code : 0));
+                controls.order_dispatched=0;
+                tick(code);
+                assert(controls.side_observed==packed(side) && controls.order_team==packed(side));
+                assert(controls.order_dispatched==(valid ? code : 0));
+                if (valid) assert(commands==std::string("say_team \"")+phrases[order]+"\"");
+                else assert(commands.empty());
+                tick(0);
+                assert(commands.empty()); // No replay on a later frame.
+            }
+        }
+    }
+
     session.rules=gametype=3;
+    team=bot_team="1";
+    for (LONG64 bad : {red_order-(1LL<<32), red_order+(1LL<<32), red_order+0x1000,
+                       red_order+0x100, red_order|0x10, red_order|(1LL<<31)}) {
+        tick(bad);
+        assert(commands.empty() && !controls.order_dispatched && controls.order_team==packed(1));
+    }
+    auto unavailable=[&](int side) {
+        tick(red_order);
+        assert(commands.empty() && !controls.order_dispatched && !controls.order_team);
+        assert(controls.side_observed==packed(side));
+    };
+    for (const char *entry : {"2","3","0","","1x"}) {
+        bot_team=entry;
+        unavailable(1);
+    }
+    bot_team=nullptr;
+    unavailable(1);
+    bot_team="1";
+    svs.clients[0].state=CS_CONNECTED;
+    unavailable(1);
+    svs.clients[0].state=CS_ACTIVE;
+    team="3";
+    unavailable(3);
     team="1";
+    bot_team="2";
+    svs.clients[2]={CS_ACTIVE,{NA_BOT}};
+    sv.configstrings[player_info+1]="1";
+    tick(red_order);
+    assert(commands=="say_team \"i am the leader\"" && controls.order_dispatched==red_order);
+    controls.order_dispatched=0;
+    svs.clients[2].state=0;
+    unavailable(1);
+    bot_team="1";
     immediate="3";
     tick(packed(2));
-    assert(commands=="team blue" && controls.side_observed==packed(3));
+    assert(commands=="team blue" && controls.side_observed==packed(3) && !controls.order_team);
     assert(QR_RosterSide(local)==3); // A following spectator still owns this slot.
     immediate=nullptr;
     team="1";
@@ -299,11 +360,13 @@ int main() {
     auto reject=[&](auto &field,auto invalid,int slot=local) {
         const auto saved=field;
         field=invalid;
+        tick(red_order,slot);
+        assert(commands.empty() && !controls.side_observed && !controls.order_team && !controls.order_dispatched);
         tick(packed(2),slot);
         assert(commands.empty() && !controls.side_observed);
         field=saved;
         tick(0);
-        assert(commands.empty() && controls.side_observed==packed(1));
+        assert(commands.empty() && controls.side_observed==packed(1) && controls.order_team==packed(1));
     };
     reject(controls.version,0);
     reject(session.base.epoch,0);
@@ -330,6 +393,8 @@ int main() {
     reject(svs.clients[2].state,CS_ACTIVE);
     session.rules=gametype=2; // The campaign cannot accept skirmish requests.
     team="0";
+    tick(red_order);
+    assert(commands.empty() && !controls.side_observed && !controls.order_team && !controls.order_dispatched);
     tick(packed(3));
     assert(commands.empty() && !controls.side_observed);
 }

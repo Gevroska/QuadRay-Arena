@@ -69,13 +69,41 @@
 +        if (isolated) observed=qr_side_code(epoch,rule,QR_RosterSide(local));
 +    }
 +    InterlockedExchange64(&controls->side_observed,observed);
++    LONG64 eligible=0;
++    const int team=observed ? QR_RosterSide(local) : -1;
++    if ((rule==3 || rule==4) && (team==1 || team==2)) {
++        for (int i=0;i<sv_maxclients->integer;i++) {
++            if (svs.clients[i].netchan.remoteAddress.type==NA_BOT && QR_RosterSide(i)==team) {
++                eligible=observed;
++                break;
++            }
++        }
++    }
++    InterlockedExchange64(&controls->order_team,eligible);
 +    if (!request || !observed || request==observed) return;
++    if (eligible) {
++        // Fixed team messages only, never caller text. The game VM owns
++        // team chat, leadership, throttling and the actual bot response.
++        static const char *const orders[]={
++            "say_team \"i am the leader\"", "say_team \"everyone follow me\"",
++            "say_team \"everyone camp here\"", "say_team \"everyone report\"",
++            "say_team \"i stop being the leader\"", "say_team \"everyone roam\"",
++            "say_team \"everyone defend the base\"", "say_team \"everyone get enemy flag\""
++        };
++        for (int order=0;order<8;order++) {
++            if (request!=qr_order_code(epoch,rule,team,order)) continue;
++            SV_ExecuteClientCommand(&svs.clients[local],orders[order],qtrue);
++            InterlockedExchange64(&controls->order_dispatched,request);
++            return;
++        }
++    }
 +    // The game module owns cooldowns, auto-balance, duel queues and penalties.
 +    static const char *const commands[]={"team free","team red","team blue","team spectator"};
 +    for (int side=0;side<4;side++) {
 +        if (request==qr_side_code(epoch,rule,side)) {
 +            // Dispatch on this server tick. A queued map restart must not
 +            // carry an untagged command into the replacement round.
++            InterlockedExchange64(&controls->order_team,0);
 +            SV_ExecuteClientCommand(&svs.clients[local],commands[side],qtrue);
 +            // A new pause can precede the next tick. Publish only what the
 +            // VM actually reported, including refusal or a different side.
