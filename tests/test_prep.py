@@ -131,6 +131,16 @@ class BoundaryTests(unittest.TestCase):
                      "catalog.json", "preview.jpg", "capture.dm_68", "results.csv"):
             self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
 
+    def test_skirmish_manifest(self):
+        for name in ("integration/skirmish.hpp", "integration/skirmish.gd",
+                     "integration/skirmish_check.gd", "tests/test_skirmish.py"):
+            guard.check(name, b"source")
+            self.assertRaises(ValueError, guard.check, name, b"text", "120000")
+            self.assertRaises(ValueError, guard.check, name, b"IDP3")
+        for path in ("bots.txt", "roster.bot", "roster.json", "skirmish.gd.uid",
+                     "skirmish.hpp.bak", "bot.aas", "script.cfg", "portrait.tga"):
+            self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
+
     def test_disguised_content(self):
         guard.check("README.md", b"Asset-free instructions")
         for payload in (b"MZtext", b"PK\x03\x04", b"\x00", b"\xff", b"IDP3",

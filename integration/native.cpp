@@ -153,19 +153,20 @@ std::string session_control(const std::string &request) {
         return bus->human_health > 0 ? "ALIVE" : "DEAD";
     if (request == "RESULT" || request == "FINALIZE") return standings(request == "FINALIZE");
     if (scanning.valid()) {
-        if (request != "CATALOG_STATUS") return "BUSY";
+        if (request != (scanning_roster ? "ROSTER_STATUS" : "CATALOG_STATUS")) return "BUSY";
         if (scanning.wait_for(0s) != std::future_status::ready) return "CHECKING";
         campaign = scanning.get();
-        return catalog_reply();
+        return scanning_roster ? roster_reply() : catalog_reply();
     }
     if (request == "ACCEPT") {
         if (!game || !game->live() || !bus || !bus->connected || !bus->displayed)
             return "ENGINE_EXIT";
         if (!campaign_rules()) return "STAGE_RULES";
+        if (!skirmish_rules()) return "SKIRMISH_RULES";
         if (!game->pin.empty()) {
             qr::commit_pin(state, game->mode, game->pin);
             game->pin.clear();
-            if (game->stage >= 0) campaign.selection.clear();
+            if (game->stage >= 0 || !game->rules.bots.empty()) campaign.selection.clear();
         }
         return "READY";
     }
@@ -178,6 +179,8 @@ std::string session_control(const std::string &request) {
         }
         if (!game) return "IDLE";
         if (!game->live()) return "ENGINE_EXIT";
+        if (!game->rules.bots.empty() && reinterpret_cast<QRCampaignBus *>(bus)->rejected)
+            return "SKIRMISH_INVALID";
         if (!bus->connected) return "CONNECTING";
         std::ostringstream s;
         s << "ACTIVE " << bus->epoch << ' ' << bus->end_count << ' ' << bus->shots << ' '
@@ -195,14 +198,31 @@ std::string session_control(const std::string &request) {
         return "READY";
     }
     if (state.empty()) return "ROOT_UNSAFE";
-    if (request.compare(0, 8, "CATALOG ") == 0) {
+    if (request.compare(0, 8, "CATALOG ") == 0 || request.compare(0, 7, "ROSTER ") == 0) {
         campaign = {};
         cancelled = false;
-        scanning = std::async(std::launch::async, load_catalog, state, fs::u8path(request.substr(8)));
+        scanning_roster = request.front() == 'R';
+        scanning = std::async(std::launch::async, load_catalog, state,
+                              fs::u8path(request.substr(scanning_roster ? 7 : 8)), scanning_roster);
         return "CHECKING";
     }
     if (request == "CATALOG_KEY" && !campaign.stages.empty())
         return qr::input_detail::campaign_key(campaign.verified);
+    if (request.compare(0, 6, "MATCH ") == 0) {
+        StageRequest stage;
+        const auto &list = campaign.roster;
+        try { stage.rules = qr::skirmish(list, request.substr(6)); }
+        catch (const std::invalid_argument &) { return "SKIRMISH_INVALID"; }
+        stage.map = list.arenas.at(stage.rules.arena).map;
+        stage.verified = campaign.verified;
+        for (const auto &bot : stage.rules.bots) {
+            stage.names.push_back(list.bots.at(bot.index));
+            stage.characters.push_back(campaign.characters.at(bot.index));
+        }
+        cancelled = false;
+        preparing = std::async(std::launch::async, desktop::prepare, 1, state, campaign.selection, stage);
+        return "CHECKING";
+    }
     if (request.compare(0, 6, "STAGE ") == 0) {
         std::istringstream input(request.substr(6));
         StageRequest stage;

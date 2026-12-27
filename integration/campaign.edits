@@ -20,21 +20,106 @@
 +}
 @@ server/sv_game.c 322 0
 +        QR_Postgame((const char *)VMA(2));
+@@ server/sv_main.c 1057 0
++// Only bounded, validated identifiers can enter the engine command buffer.
++static int QR_QueueRoster(QRCampaignBus *session) {
++    const char *teams[]={"free","red","blue"};
++    if (session->count<1 || session->count>11 || session->local_team<0 || session->local_team>2) return 0;
++    for (int i=0;i<session->count;++i) {
++        const struct QRBotSpec bot=session->bots[i];
++        if (bot.skill<1 || bot.skill>5 || bot.team<0 || bot.team>2 || !bot.name[0] || bot.name[48]) return 0;
++        if (strspn(bot.name,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")!=strlen(bot.name)) return 0;
++        Cbuf_AddText(va("addbot %s %d %s 0\n",bot.name,(int)bot.skill,teams[bot.team]));
++    }
++    return 1;
++}
++// Match each bot once, regardless of slot order. Tournament spectators
++// may wait in line. The first duel must have a human and one bot.
++static int QR_VerifyRoster(const QRCampaignBus *session) {
++    unsigned matched=0;
++    int playing=0;
++    if (session->count<1 || session->count>11) return 0;
++    for (int slot=0;slot<sv_maxclients->integer;slot++) {
++        const client_t *client=&svs.clients[slot];
++        if (client->state!=CS_ACTIVE || client->netchan.remoteAddress.type!=NA_BOT) continue;
++        const int team=SV_GameClientNum(slot)->persistant[3];
++        if (team!=3) ++playing;
++        const double skill=atof(Info_ValueForKey(client->userinfo,"skill"));
++        const char *ai=Info_ValueForKey(client->userinfo,"characterfile");
++        int i;
++        for (i=0;i<session->count;++i) {
++            const struct QRBotSpec *bot=&session->bots[i];
++            if (matched&(1u<<i) || bot->character[64] || !bot->character[0]) continue;
++            if (bot->team!=team && !(session->rules==1 && team==3)) continue;
++            if (skill!=bot->skill || Q_stricmp(ai,bot->character)) continue;
++            matched|=1u<<i;
++            break;
++        }
++        if (i==session->count) return 0;
++    }
++    if (session->rules==1) {
++        // The loser can rotate out to spectate on later duel rounds.
++        if (session->player_team==3 && session->base.epoch>1) {
++            if (playing!=2) return 0;
++        } else if (session->player_team!=0 || playing!=1) return 0;
++    }
++    return matched==((1u<<session->count)-1);
++}
 @@ server/sv_main.c 1078 0
 +    int local=0,opponent=1;
-+    if (getenv("QR_CAMPAIGN")) {
++    const int custom=getenv("QR_SKIRMISH")!=NULL;
++    if (custom || getenv("QR_CAMPAIGN")) {
++        int bots=0;
++        QRCampaignBus *session=(QRCampaignBus *)bus;
 +        local=opponent=-1;
 +        for (int slot=0;slot<sv_maxclients->integer;slot++) {
 +            const client_t *client=&svs.clients[slot];
 +            if (client->state!=CS_ACTIVE) continue;
 +            if (client->netchan.remoteAddress.type==NA_LOOPBACK) local=slot;
-+            if (client->netchan.remoteAddress.type==NA_BOT && opponent<0) opponent=slot;
++            if (client->netchan.remoteAddress.type==NA_BOT) {
++                ++bots;
++                if (opponent<0) opponent=slot;
++            }
 +        }
-+        if (local<0 || opponent<0) return;
++        if (local<0) return;
++        static DWORD joinStarted;
++        if (custom && !queued) {
++            // The server can recognize its local slot before the client can
++            // forward commands. Wait for the first active client snapshot.
++            if (!bus->active) return;
++            queued=1;
++            joinStarted=GetTickCount();
++            // Some modules start the local client as a spectator even when
++            // a team preference was supplied. Use the usual join command.
++            if (session->local_team && SV_GameClientNum(local)->persistant[3]==3)
++                Cbuf_AddText(session->local_team==1 ? "cmd team red\n" : "cmd team blue\n");
++            if (!bots && !QR_QueueRoster(session)) InterlockedExchange(&session->rejected,1);
++            return;
++        }
++        if (opponent<0 || (custom && bots!=session->count)) return;
 +        if (!bus->connected) {
-+            QRCampaignBus *session=(QRCampaignBus *)bus;
++            session->bot_count=bots;
++            session->player_team=SV_GameClientNum(local)->persistant[3];
++            session->slots=sv_maxclients->integer;
++            session->captures=Cvar_VariableIntegerValue("capturelimit");
++            session->friendly=Cvar_VariableIntegerValue("g_friendlyFire");
++            session->warmup=Cvar_VariableIntegerValue("g_doWarmup") ? Cvar_VariableIntegerValue("g_warmup") : 0;
 +            session->player=local;
 +            session->rules=Cvar_VariableIntegerValue("g_gametype");
++            if (custom && ((session->local_team && session->player_team!=session->local_team) ||
++                           !QR_VerifyRoster(session))) {
++                // Active slots may precede the game VM's actual bot spawn.
++                if ((DWORD)(GetTickCount()-joinStarted)<5000u) return;
++                if (session->rejected) return;
++                Com_Printf("QR_SKIRMISH_REJECT local=%d bots=%d\n",session->player_team,bots);
++                for (int i=0;i<sv_maxclients->integer;i++) {
++                    if (svs.clients[i].state!=CS_ACTIVE || svs.clients[i].netchan.remoteAddress.type!=NA_BOT) continue;
++                    Com_Printf("QR_SKIRMISH_SLOT team=%d skill=%d\n",SV_GameClientNum(i)->persistant[3],
++                        atoi(Info_ValueForKey(svs.clients[i].userinfo,"skill")));
++                }
++                InterlockedExchange(&session->rejected,1);
++                return;
++            }
 +            session->skill=Cvar_VariableIntegerValue("g_spSkill");
 +            session->frags=Cvar_VariableIntegerValue("fraglimit");
 +            session->minutes=Cvar_VariableIntegerValue("timelimit");
@@ -46,4 +131,4 @@
 +    }
 +    playerState_t *a=SV_GameClientNum(local),*b=SV_GameClientNum(opponent);
 @@ sdl/sdl_input.c 1279 0
-+            if (getenv("QR_CAMPAIGN")) continue;
++            if (getenv("QR_CAMPAIGN") || getenv("QR_SKIRMISH")) continue;

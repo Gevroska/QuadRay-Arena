@@ -101,6 +101,9 @@
 !/integration/campaign.gd
 !/integration/campaign.edits
 !/integration/campaign_check.gd
+!/integration/skirmish.hpp
+!/integration/skirmish.gd
+!/integration/skirmish_check.gd
 
 # Keep these exclusions when expanding the source tree.
 **/.godot/

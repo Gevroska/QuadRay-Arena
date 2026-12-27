@@ -32,7 +32,7 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 16)
+        self.assertEqual(len(files), 17)
         self.assertIn("player.tscn", files)
         self.assertIn("match.gd", files)
         self.assertNotIn("play.gd", files)

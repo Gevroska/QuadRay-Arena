@@ -4,10 +4,11 @@
 #pragma once
 #include "desktop_inputs.hpp"
 #include <runtime_hashes.h>
-#include "catalog.hpp"
+#include "skirmish.hpp"
 #include "standings.h"
 #include <iomanip>
 #include <chrono>
+#include <cstring>
 #include <atomic>
 #include <fstream>
 #include <future>
@@ -27,6 +28,7 @@ struct Match {
     fs::path work;
     std::string pin;
     int mode = 0, stage = -1, skill = 0;
+    qr::Skirmish rules{};
     bool live() const { return process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT; }
     ~Match() {
         if (data) InterlockedExchange(&data->shutdown, 1);
@@ -92,7 +94,7 @@ inline std::wstring legacy(const fs::path &path) {
     return s;
 }
 
-inline void settings(const fs::path &file, int mode) {
+inline void settings(const fs::path &file, int mode, const qr::Skirmish &rules) {
     std::ofstream out(file);
     out << "set s_musicvolume 0\nset s_volume 0.18\nset cg_autoswitch 1\nset sensitivity 3\n"
            "set s_muteWhenUnfocused 0\nset s_muteWhenMinimized 0\nset timelimit 0\nset fraglimit 3\n"
@@ -104,6 +106,14 @@ inline void settings(const fs::path &file, int mode) {
     for (int i = 1; i <= 9; i++) out << "bind " << i << " \"weapon " << i << "\"\n";
     if (mode == 2) out << "set model relay/default\nset headmodel relay/default\nset bot_nochat 1\n";
     if (mode == 3) out << "set com_blood 0\nset model sarge/default\nset headmodel sarge/default\nset bot_nochat 1\n";
+    if (!rules.bots.empty()) {
+        out << "set g_gametype " << rules.rule << "\nset fraglimit " << rules.frags
+            << "\nset timelimit " << rules.minutes << "\nset capturelimit " << rules.captures
+            << "\nset g_doWarmup " << (rules.warmup != 0) << "\nset g_warmup " << rules.warmup
+            << "\nset g_friendlyFire " << rules.friendly << "\nset sv_maxclients "
+            << (rules.bots.size() + 1 + rules.open) << "\n";
+        if (rules.team) out << "set g_localTeamPref " << (rules.team == 1 ? "red" : "blue") << "\n";
+    }
     out.close();
     if (!out) throw Fault("STATE_WRITE");
 }
@@ -118,16 +128,20 @@ struct Campaign {
     fs::path selection;
     std::string verified;
     std::vector<qr::Stage> stages;
+    qr::Roster roster;
+    // Private comparison strings only. Never exposed to the UI or executed.
+    std::vector<std::string> characters;
 };
 inline Campaign campaign;
 inline std::future<Campaign> scanning;
+inline bool scanning_roster = false;
 
 struct CancellationScope {
     CancellationScope() { qr::cancel_flag = &cancelled; }
     ~CancellationScope() { qr::cancel_flag = nullptr; }
 };
 
-inline Campaign load_catalog(fs::path state, fs::path selection) {
+inline Campaign load_catalog(fs::path state, fs::path selection, bool with_bots) {
     CancellationScope cancel;
     Campaign book;
     book.selection = selection;
@@ -137,15 +151,29 @@ inline Campaign load_catalog(fs::path state, fs::path selection) {
     qr::input_detail::pk3::Selection limits{false};
     for (auto it = files.rbegin(); it != files.rend(); ++it) {
         qr::input_detail::Reader reader(*it);
-        qr::input_detail::pk3::validate(reader, limits, &scripts);
+        qr::input_detail::pk3::validate(reader, limits, &scripts, with_bots);
     }
-    std::vector<std::string> texts;
-    for (const auto &entry : scripts)
-        if (entry.first == "scripts/arenas.txt") texts.push_back(entry.second);
-    for (const auto &entry : scripts)
-        if (entry.first != "scripts/arenas.txt") texts.push_back(entry.second);
-    try { book.stages = qr::catalog(texts); }
-    catch (const std::invalid_argument &) { throw Fault("CATALOG_INVALID"); }
+    std::vector<std::string> texts, bots;
+    for (const auto &[name, text] : scripts) {
+        if (name == "scripts/arenas.txt") texts.push_back(text);
+        if (name == "scripts/bots.txt") bots.push_back(text);
+    }
+    for (const auto &[name, text] : scripts) {
+        if (name.substr(name.size()-6) == ".arena") texts.push_back(text);
+        if (name.substr(name.size()-4) == ".bot") bots.push_back(text);
+    }
+    try {
+        if (with_bots) {
+            book.roster = qr::roster(texts, bots);
+            qr::catalog_detail::each_record(bots, [&](qr::catalog_detail::Fields fields) {
+                const auto ai = fields["aifile"];
+                qr::catalog_detail::require(!ai.empty() && ai.size() < 64);
+                book.characters.emplace_back(ai);
+            });
+        } else book.stages = qr::catalog(texts);
+    } catch (const std::invalid_argument &) {
+        throw Fault(with_bots ? "ROSTER_INVALID" : "CATALOG_INVALID");
+    }
     return book;
 }
 
@@ -166,6 +194,36 @@ inline std::string catalog_reply() {
         s << "]}";
     }
     return s.str() + "]";
+}
+
+inline std::string roster_reply() {
+    std::ostringstream s;
+    s << "ROSTER {\"arenas\":[";
+    const auto &list = campaign.roster;
+    for (size_t i = 0; i < list.arenas.size(); ++i) {
+        const auto &item = list.arenas[i];
+        if (i) s << ',';
+        s << "{\"map\":" << std::quoted(item.map) << ",\"title\":" << std::quoted(item.title)
+          << ",\"modes\":" << item.modes << '}';
+    }
+    s << "],\"bots\":[";
+    for (size_t i = 0; i < list.bots.size(); ++i) {
+        if (i) s << ',';
+        s << std::quoted(list.bots[i]);
+    }
+    return s.str() + "]}";
+}
+
+inline bool skirmish_rules() {
+    if (!game || game->rules.bots.empty()) return true;
+    const auto &r = game->rules;
+    const auto &info = *reinterpret_cast<const QRCampaignBus *>(game->data);
+    const auto count = static_cast<LONG>(r.bots.size());
+    return info.rules == r.rule && info.frags == r.frags && info.minutes == r.minutes &&
+           info.captures == r.captures && info.warmup == r.warmup && info.friendly == r.friendly &&
+           info.slots == 1 + r.open + count && info.bot_count == count && info.player_team == r.team &&
+           !info.map[sizeof(info.map)-1] && qr::catalog_detail::lower(info.map) ==
+               qr::catalog_detail::lower(campaign.roster.arenas.at(r.arena).map);
 }
 
 inline bool campaign_rules() {
@@ -213,6 +271,8 @@ inline std::string standings(bool finish) {
 struct StageRequest {
     int index = -1, skill = 0;
     std::string map, verified;
+    qr::Skirmish rules{};
+    std::vector<std::string> names, characters;
 };
 
 inline Game start(int mode, const fs::path &root, const fs::path &selection, const StageRequest &stage) {
@@ -237,9 +297,11 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     session->mode = mode;
     std::vector<fs::path> media;
     const bool single = stage.index >= 0;
+    const bool custom = !stage.rules.bots.empty();
     std::string verified;
     if (mode != 2) media = qr::inputs(root, mode, selection, &session->pin, &verified);
-    if (single) {
+    if (single || custom) {
+        session->rules = stage.rules;
         if (mode != 1 || stage.verified != verified) throw Fault("INPUT_CHANGED");
         session->stage = stage.index;
         session->skill = stage.skill;
@@ -254,7 +316,7 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     session->work = work;
     auto home = work / "home" / games[mode];
     fs::create_directories(home);
-    settings(home / "local.cfg", mode);
+    settings(home / "local.cfg", mode, stage.rules);
     const wchar_t *files[] = {L"ioquake3.exe", L"renderer_opengl1.dll", L"SDL2.dll"};
     for (int i = 0; i < 3; i++) checked_copy(source/files[i], work/files[i], hashes[i]);
     std::wstring base = L"inputs";
@@ -268,7 +330,7 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     }
     qr::check_cancel();
     auto name = L"Local\\QRArena"+id;
-    const DWORD size = single ? sizeof(QRCampaignBus) : sizeof(QRBus);
+    const DWORD size = (single || custom) ? sizeof(QRCampaignBus) : sizeof(QRBus);
     session->mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
                                           size, name.c_str());
     if (!session->mapping || GetLastError() == ERROR_ALREADY_EXISTS) throw Fault("SESSION_ID");
@@ -276,6 +338,20 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
                                                       0, 0, size));
     if (!session->data) throw Fault("MEMORY");
     session->data->magic = QR_MAGIC;
+    if (custom) {
+        auto &info = *reinterpret_cast<QRCampaignBus *>(session->data);
+        info.count = static_cast<LONG>(stage.rules.bots.size());
+        info.local_team = stage.rules.team;
+        if (info.count > 11 || stage.names.size() != stage.rules.bots.size()) throw Fault("SKIRMISH_INVALID");
+        for (size_t i = 0; i < stage.names.size(); ++i) {
+            if (!qr::catalog_detail::identifier(stage.names[i]) || i >= stage.characters.size() ||
+                stage.characters[i].empty() || stage.characters[i].size() >= 64) throw Fault("SKIRMISH_INVALID");
+            std::memcpy(info.bots[i].character, stage.characters[i].c_str(), stage.characters[i].size()+1);
+            std::memcpy(info.bots[i].name, stage.names[i].c_str(), stage.names[i].size() + 1);
+            info.bots[i].skill = stage.rules.bots[i].skill;
+            info.bots[i].team = stage.rules.bots[i].team;
+        }
+    }
     wchar_t win[32768];
     DWORD length = GetWindowsDirectoryW(win, 32768);
     if (!length || length >= 32768) throw Fault("APP_PATH");
@@ -290,6 +366,7 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
         vars[L"QR_MEDIA_1"] = legacy(media[1]);
     }
     if (single) vars[L"QR_CAMPAIGN"] = L"1";
+    if (custom) vars[L"QR_SKIRMISH"] = L"1";
     std::wstring env;
     for (const auto &item : vars) {
         env += item.first + L"=" + item.second;
@@ -309,6 +386,8 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
         // Only a validated catalog identifier reaches the engine console.
         cmd += L" +set g_spSkill " + std::to_wstring(stage.skill) + L" +spmap " +
                std::wstring(stage.map.begin(), stage.map.end());
+    } else if (custom) {
+        cmd += L" +map " + std::wstring(stage.map.begin(), stage.map.end());
     } else cmd += std::wstring(L" +map ") + maps[mode];
     session->job = CreateJobObjectW(nullptr, nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION policy{};

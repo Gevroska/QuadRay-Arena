@@ -286,9 +286,11 @@ using Scripts = std::vector<std::pair<std::string, std::string>>;
 
 // Collect bounded arena descriptors in central directory order. Mount order
 // is supplied by the caller. Never treat a virtual name as a disk path.
-inline int script(Scripts *scripts, std::string_view name, DWORD length) {
-    if (!scripts || name.size() < 15 || !matches(name.substr(0, 8), "scripts/")) return -1;
-    if (!matches(name, "scripts/arenas.txt") && !matches(name.substr(name.size()-6), ".arena")) return -1;
+inline int script(Scripts *scripts, std::string_view name, DWORD length, bool with_bots) {
+    if (!scripts || name.size() < 13 || !matches(name.substr(0, 8), "scripts/")) return -1;
+    const bool arena = matches(name, "scripts/arenas.txt") || matches(name.substr(name.size()-6), ".arena");
+    const bool bot = matches(name, "scripts/bots.txt") || matches(name.substr(name.size()-4), ".bot");
+    if (!arena && !(with_bots && bot)) return -1;
     require(length < 8192 && name.size() < 128 && scripts->size() < 256);
     std::string key(name);
     for (char &c : key) {
@@ -361,7 +363,8 @@ inline void verify_member(Window &input, const Member &m, UCHAR *output, std::st
 
 // Standard single-disk ZIP. Establish disjoint member ranges and expansion
 // bounds before reading stored bytes or inflating raw DEFLATE streams.
-inline void validate(const Reader &reader, Selection &selection, Scripts *scripts = nullptr) {
+inline void validate(const Reader &reader, Selection &selection, Scripts *scripts = nullptr,
+                     bool with_bots = false) {
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(reader.value, &size)) throw Fault("FILE_READ");
     require(size.QuadPart >= 22 && size.QuadPart <= 0xffffffffLL);
@@ -421,7 +424,7 @@ inline void validate(const Reader &reader, Selection &selection, Scripts *script
         }
         require(stop <= directory);
         members.push_back({offset, data, stop, method, packed, raw, crc, selection.include(name, packed, raw),
-                           script(scripts, name, raw)});
+                           script(scripts, name, raw, with_bots)});
     }
     require(content && pos == directory_end);
     require(selection.expanded <= 16 * 1024 * 1024 || selection.expanded <= selection.compressed * 512);

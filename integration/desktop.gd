@@ -46,18 +46,91 @@ var save_folder := ""
 var version_key := ""
 var close_after_save := false
 
-func request_catalog(graphics: String, folder := "") -> void:
+var skirmish := preload("res://skirmish.gd").new()
+var selecting_roster := false
+var match_request := ""
+var arenas := []
+var bots := []
+var test_skirmish := false
+
+func show_skirmish() -> void:
+    menu.hide()
+    skirmish.show_roster(arenas, bots)
+    skirmish.show()
+
+func read_roster(reply: String) -> void:
+    if not reply.begins_with("ROSTER "):
+        fault(reply)
+        return
+    var items: Variant = JSON.parse_string(reply.substr(7))
+    if not items is Dictionary or not items.get("arenas") is Array or not items.get("bots") is Array:
+        fault("ROSTER_INVALID")
+        return
+    if profile.open_profile(save_folder, selected, 0) != OK:
+        fault("PROFILE_READ")
+        return
+    arenas = items.arenas
+    bots = items.bots
+    for arena in arenas:
+        arena.modes = int(arena.modes)
+        arena.make_read_only()
+    arenas.make_read_only()
+    bots.make_read_only()
+    reading_catalog = false
+    show_skirmish()
+    if test_skirmish:
+        print("QR_SKIRMISH_ROSTER arenas=", arenas.size(), " bots=", bots.size())
+        next_skirmish_check.call_deferred()
+
+func next_skirmish_check() -> void:
+    if passed == 4:
+        next_test()
+        return
+    var rule: int = [0, 1, 3, 4][passed]
+    for i in arenas.size():
+        if int(arenas[i].modes) & (1 << passed):
+            var setup: String = [
+                "0 10 5 0 0 0 0 2 2 0 3 0 1 2 0",
+                "1 10 5 0 0 0 0 0 1 0 3 0",
+                "3 10 5 0 0 1 2 0 3 0 3 1 1 2 2 2 4 1",
+                "4 0 5 3 0 0 1 0 3 0 3 2 1 2 1 2 4 2"
+            ][passed]
+            play_skirmish("%d %s" % [i, setup])
+            return
+    fault("ROSTER_INVALID")
+
+func play_skirmish(request: String) -> void:
+    if active or retiring or connecting or reading_catalog or saving or not selecting_roster: return
+    match_request = request
+    epoch = 0
+    after_epoch = 0
+    minimum_frame = 0
+    ended = false
+    skirmish.hide()
+    menu.show_loading("Loading the skirmish…")
+    menu.show()
+    var reply := control("MATCH " + request)
+    if reply != "CHECKING":
+        fault(reply)
+        return
+    connecting = true
+    deadline = Time.get_ticks_msec() + 180000
+
+func request_catalog(graphics: String, folder := "", roster := false) -> void:
     if active or retiring or connecting or reading_catalog: return
     selected = "classic"
     preset = graphics
     menu.show_home(selected, preset)
-    menu.show_loading("Reading the local campaign…")
+    selecting_roster = roster
+    skirmish.hide()
+    match_request = ""
+    menu.show_loading("Reading local arenas and bots…" if roster else "Reading the local campaign…")
     menu.show()
     campaign.hide()
     stage = -1
     records = []
     reading_catalog = true
-    var reply := control("CATALOG " + folder)
+    var reply := control(("ROSTER " if roster else "CATALOG ") + folder)
     if reply != "CHECKING":
         fault(reply)
         return
@@ -67,8 +140,11 @@ func poll_catalog() -> void:
     if Time.get_ticks_msec() > deadline:
         fault("TIMEOUT")
         return
-    var reply := control("CATALOG_STATUS")
+    var reply := control("ROSTER_STATUS" if selecting_roster else "CATALOG_STATUS")
     if reply == "CHECKING": return
+    if selecting_roster:
+        read_roster(reply)
+        return
     if not reply.begins_with("CATALOG "):
         fault(reply)
         return
@@ -103,6 +179,8 @@ func home() -> void:
         shutdown()
         return
     campaign.hide()
+    skirmish.hide()
+    selecting_roster = false
     menu.show_home(selected, preset)
     menu.show()
     stage = -1
@@ -131,10 +209,12 @@ func play_stage(index: int, difficulty: int) -> void:
     deadline = Time.get_ticks_msec() + 180000
 
 func restart_stage() -> void:
-    menu.show_loading("Restarting the campaign stage…", false)
+    menu.show_loading("Restarting the match…", false)
     menu.show()
     await release_match()
-    if not now_closing: play_stage(stage, skill)
+    if now_closing: return
+    if selecting_roster: play_skirmish(match_request)
+    else: play_stage(stage, skill)
 
 # FINALIZE atomically claims an unfinished session for abandonment. A previously
 # published result takes priority over Restart, Leave, shutdown and child exit.
@@ -217,6 +297,11 @@ func _ready() -> void:
         if saving and not retiring:
             saving = false
             shutdown())
+    add_child(skirmish)
+    skirmish.hide()
+    skirmish.back.connect(home)
+    skirmish.play.connect(play_skirmish)
+    menu.skirmish_requested.connect(func(graphics: String): request_catalog(graphics, "", true))
     menu.single_player.connect(request_catalog)
     menu.launch.connect(start)
     menu.cancel_loading.connect(leave)
@@ -230,7 +315,8 @@ func _ready() -> void:
     full_match = testing and args[0] == "--match-test"
     test_campaign = args.size() == 1 and args[0] in ["--campaign-test", "--campaign-quick"]
     quick_campaign = test_campaign and args[0] == "--campaign-quick"
-    testing = testing or test_campaign
+    test_skirmish = args == PackedStringArray(["--skirmish-test"])
+    testing = testing or test_campaign or test_skirmish
     state = OS.get_environment("QUADRAY_STATE")
     var startup := initialize_storage()
     if not loaded or control("WINDOW") != "READY":
@@ -241,13 +327,13 @@ func _ready() -> void:
         fault(startup)
         return
     save_folder = state
-    if test_campaign:
-        expected_passes = 1
+    if test_campaign or test_skirmish:
+        expected_passes = 4 if test_skirmish else 1
         save_folder = state.path_join("check-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()])
         if "classic" not in supported or DirAccess.make_dir_absolute(save_folder) != OK:
             get_tree().quit(2)
             return
-        request_catalog.call_deferred("faithful")
+        request_catalog.call_deferred("faithful", "", test_skirmish)
         return
     if not testing:
         restore_selection()
@@ -303,6 +389,7 @@ func next_test() -> void:
 func start(mode: String, graphics: String, folder := "") -> void:
     if active or retiring or connecting or mode not in supported: return
     stage = -1
+    selecting_roster = false
     selected = mode
     preset = graphics
     menu.show_loading("Checking the runtime and local files for " + mode.capitalize() + ".")
@@ -466,7 +553,7 @@ func restart() -> void:
     if testing and not ended:
         fault("EARLY_RESTART")
         return
-    if stage >= 0:
+    if stage >= 0 or selecting_roster:
         if not result_pending(true): restart_stage()
         return
     after_epoch = epoch
@@ -488,7 +575,8 @@ func locate(mode: String) -> void:
     picker.title = "Select your trusted " + mode.capitalize() + " installation"
     picker.dir_selected.connect(func(folder: String):
         dismiss_picker()
-        if menu.retry_catalog: request_catalog(preset, folder)
+        if menu.retry_roster: request_catalog(preset, folder, true)
+        elif menu.retry_catalog: request_catalog(preset, folder)
         else: start(mode, preset, folder))
     picker.canceled.connect(dismiss_picker)
     menu.hide()
@@ -517,7 +605,9 @@ func fault(code: String) -> void:
     elif code.begins_with("VIEW_") or code == "TIMEOUT":
         message = "Check Vulkan support and your graphics driver. Try the faithful preset."
     var location := "play" if ready_for_play else ("view" if active else "preflight")
-    var was_campaign := reading_catalog or stage >= 0
+    var was_campaign := (reading_catalog or stage >= 0) and not selecting_roster
+    if code in ["ROSTER_INVALID", "SKIRMISH_INVALID", "SKIRMISH_RULES"]:
+        message = "Arena, bot or rule verification failed. Check your installation and match options."
     if code in ["CATALOG_INVALID", "STAGE_INVALID", "STAGE_RULES", "RESULT_INVALID", "RESULT_UNAVAILABLE"]:
         message = "The local campaign or match result could not be verified. Check your installation before retrying."
     print("QR_DESKTOP_FAIL ", code, " stage=", location)
@@ -526,7 +616,8 @@ func fault(code: String) -> void:
         get_tree().quit(1)
     else:
         campaign.hide()
-        menu.show_fault(code, message, was_campaign)
+        skirmish.hide()
+        menu.show_fault(code, message, was_campaign, selecting_roster)
         menu.show()
 
 func release_match() -> void:
@@ -559,9 +650,12 @@ func leave(success := false) -> void:
     await release_match()
     if stage >= 0 and not testing:
         show_stages(stage, skill)
+    elif selecting_roster and not match_request.is_empty():
+        show_skirmish()
+        if test_skirmish: next_skirmish_check.call_deferred()
     else:
-        menu.show_home(selected, preset)
-    if testing: next_test.call_deferred()
+        if testing: next_test.call_deferred()
+        else: home()
 
 func shutdown() -> void:
     if saving:

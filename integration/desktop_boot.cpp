@@ -62,7 +62,7 @@ std::wstring checks() {
     LocalFree(args);
     if (count == 1) return L"";
     if (count == 2 && (option == L"--menu-test" || option == L"--campaign-quick" ||
-                       option == L"--campaign-test")) return option;
+                       option == L"--campaign-test" || option == L"--skirmish-test")) return option;
     if (count != 3 || (option != L"--verify" && option != L"--match-test") ||
         modes.empty() || modes.size() > 256 || modes.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz,") != std::wstring::npos)
         throw Fault("ARGUMENT");

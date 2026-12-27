@@ -5,6 +5,7 @@ extends Control
 # Pass player-facing messages here, never paths, logs or raw exception strings.
 signal launch(profile: String, preset: String)
 signal single_player(preset: String)
+signal skirmish_requested(preset: String)
 signal cancel_loading()
 signal exit_game()
 signal resume()
@@ -20,7 +21,7 @@ const PRESETS := ["faithful", "enhanced", "rt"]
 const LABEL := {
     "classic": "Classic", "free": "Free", "live": "Live",
     "faithful": "Faithful", "enhanced": "Enhanced", "rt": "Hardware RT",
-    "play": "PLAY", "campaign": "Campaign", "quit": "Quit", "retry": "Retry", "locate": "Locate content",
+    "play": "PLAY", "campaign": "Campaign", "skirmish": "Skirmish", "quit": "Quit", "retry": "Retry", "locate": "Locate content",
     "safe": "Try Faithful", "back": "Back", "resume": "Resume",
     "restart": "Restart match", "leave": "Return to menu", "cancel": "Cancel loading",
 }
@@ -33,6 +34,7 @@ const INK := Color("0d0e13")
 var _page := Page.HOME
 var free_only := false
 var retry_catalog := false
+var retry_roster := false
 var _profile := "classic"
 var _preset := "faithful"
 var _actions: Array[String] = []
@@ -83,6 +85,7 @@ func _add(action: String, x: int, y: int, w: int, h: int) -> void:
 func show_home(profile: String, preset: String) -> void:
     _begin(Page.HOME)
     retry_catalog = false
+    retry_roster = false
     _profile = profile if profile in PROFILES else "classic"
     _preset = preset if preset in PRESETS else "faithful"
     if free_only:
@@ -94,11 +97,13 @@ func show_home(profile: String, preset: String) -> void:
     for i in 3:
         _add(PRESETS[i], 52 + i * 144, 292, 136, 49)
     if _profile == "classic":
-        _add("play", 52, 382, 144, 62)
-        _add("campaign", 204, 382, 128, 62)
+        _add("play", 52, 382, 108, 62)
+        _add("campaign", 168, 382, 108, 62)
+        _add("skirmish", 284, 382, 104, 62)
+        _add("quit", 396, 382, 80, 62)
     else:
         _add("play", 52, 382, 280, 62)
-    _add("quit", 340, 382, 136, 62)
+        _add("quit", 340, 382, 136, 62)
     _focus = "play"
 
 func show_loading(message: String, cancellable: bool = true) -> void:
@@ -108,7 +113,8 @@ func show_loading(message: String, cancellable: bool = true) -> void:
         _add("cancel", 268, 394, 208, 49)
         _focus = "cancel"
 
-func show_fault(code: String, message: String, catalog := false) -> void:
+func show_fault(code: String, message: String, catalog := false, roster := false) -> void:
+    retry_roster = roster
     retry_catalog = catalog
     _begin(Page.FAULT)
     _code = code.left(24).replace("\n", " ")
@@ -182,6 +188,8 @@ func _activate(action: String) -> void:
     if action in PROFILES:
         show_home(action, _preset)
         _focus = action
+    elif action == "skirmish":
+        skirmish_requested.emit(_preset)
     elif action == "campaign":
         single_player.emit(_preset)
     elif action in PRESETS:
@@ -198,7 +206,8 @@ func _activate(action: String) -> void:
     elif action in ["play", "retry", "safe"]:
         if action == "safe":
             _preset = "faithful"
-        if retry_catalog: single_player.emit(_preset)
+        if retry_roster: skirmish_requested.emit(_preset)
+        elif retry_catalog: single_player.emit(_preset)
         else: launch.emit(_profile, _preset)
     elif action == "locate":
         locate.emit(_profile)
@@ -338,7 +347,7 @@ func _plate(action: String) -> void:
     var pos := Vector2(p.x, box.get_center().y + pixels * 0.35)
     var title: String = "Keep playing" if is_confirming() and action == "resume" else LABEL[action]
     _text(pos, title, pixels, INK if primary else BONE, box.size.x, true, true)
-    if primary:
+    if primary and box.size.x >= 140:
         for i in 3:
             var tip := Vector2(e.x - 40 + i * 8, box.get_center().y)
             draw_polyline(PackedVector2Array([tip - Vector2(5, 7), tip, tip + Vector2(-5, 7)]),

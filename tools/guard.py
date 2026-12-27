@@ -42,6 +42,7 @@ integration/desktop_boot.cpp
 tests/test_desktop.py
 integration/catalog.hpp integration/standings.h integration/campaign.gd
 integration/campaign_check.gd integration/campaign.edits tests/test_catalog.py tests/test_standings.py
+integration/skirmish.hpp integration/skirmish.gd integration/skirmish_check.gd tests/test_skirmish.py
 """.split())
 MAX_SIZE = 128 * 1024
 OWNER = re.compile(rb"Gevroska <(?:[0-9]+\+)?Gevroska@users\.noreply\.github\.com> [0-9]+ [+-][0-9]{4}")
