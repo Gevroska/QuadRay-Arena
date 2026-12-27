@@ -35,7 +35,7 @@ const TITLES := {
     "attacker": "Show last attacker", "ammo_warning": "Low ammo warning",
     "team_overlay": "Team overlay", "friend_marks": "Mark teammates", "lagometer": "Lagometer",
     "reduce_gore": "Reduce gore", "hide_brass": "Hide shell casings",
-    "rail_core": "Railgun core", "rail_rings": "Railgun rings",
+    "rail_core": "Railgun core", "rail_rings": "Railgun rings", "hud_scale": "HUD scale",
     "controls": "Controls", "calibrate": "Calibrate", "video": "Video", "audio": "Audio", "defaults": "Restore defaults", "cancel": "Cancel", "apply": "Apply",
 }
 
@@ -78,6 +78,7 @@ func _layout(hud: bool, focus: String) -> void:
     for i in right.size():
         _add(right[i], 494, 94 + i * 42, 414, 36)
     if hud:
+        _add("hud_scale", 52, 425, 414, 36)
         _add("done", 748, 420, 160, 46)
         return
     _add("defaults", 52, 420, 178, 46)
@@ -127,7 +128,7 @@ func _display_value(field: String) -> String:
         "sensitivity": return "%.1f" % (value / 10.0)
         "zoom_fov": return "%.1f°" % (value / 10.0)
         "fov": return "%d°" % value
-        "volume": return "%d%%" % value
+        "volume", "hud_scale": return "%d%%" % value
         "crosshair_size": return str(value)
         "crosshair_style": return "Mode default" if value == 0 else str(value)
         "team_overlay": return OVERLAYS[value]

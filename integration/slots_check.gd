@@ -244,6 +244,7 @@ func _legacy_setup() -> void:
     _check(profile.open_setup(root, "free", 0) == OK and not profile.recovered
             and profile._progress == original and profile.settings == expected
             and profile.settings.crosshair_style == 0 and profile.settings.rail_rings == 5
+            and profile.settings.hud_scale == 100
             and Profile.Preferences.valid(profile.settings), "legacy setup gains editable HUD defaults")
     _check(stale.open_setup(root, "free", 0) == OK and _bank_bytes(root) == before,
             "legacy setup reads leave both banks untouched")
@@ -289,6 +290,55 @@ func _legacy_setup() -> void:
     _check(profile._write_new("setup-free-7.a.json", tampered) == OK
             and profile.open_setup(root, "free", 7) == ERR_FILE_CORRUPT and profile.save() == ERR_UNCONFIGURED,
             "reject tampered legacy setup before migration")
+    _legacy_hud(legacy)
+
+func _legacy_hud(base: Dictionary) -> void:
+    # Freeze all 27 previous fields independently of the current defaults.
+    var old := base.merged({
+        "crosshair_style": 7, "health_color": 0, "target_names": 0, "timer": 1, "rewards": 0,
+        "attacker": 0, "ammo_warning": 0, "team_overlay": 2, "friend_marks": 0, "lagometer": 0,
+        "reduce_gore": 1, "hide_brass": 1, "rail_core": 6, "rail_rings": 3
+    })
+    var full := old.merged({"hud_scale": 100})
+    var scaled := old.merged({"hud_scale": 81})
+    var root := folder.path_join("legacy-hud")
+    var profile := Profile.new()
+    var stale := Profile.new()
+    var setup := {"generation": 4, "settings": old}
+    _check(directory.make_dir("legacy-hud") == OK and profile.open_setup(root, "live", 4) == OK
+            and profile._write_new("setup-live-4.a.json", profile._encode(setup)) == OK, "old HUD setup")
+    var before := _bank_bytes(root)
+    _check(profile.open_setup(root, "live", 4) == OK and not profile.recovered
+            and profile._progress == setup and profile.settings == full
+            and _bank_bytes(root) == before, "setup read supplies only the missing scale")
+    profile.settings = old.duplicate()
+    _check(profile.save() == ERR_INVALID_DATA, "old setup requires an explicit scale on write")
+    profile.settings = scaled.duplicate()
+    _check(profile.save() == OK and _bank_bytes(root, "setup-live-4.b.json") == before
+            and profile.open_setup(root, "live", 4) == OK and profile.settings == scaled
+            and profile._progress.settings == scaled, "persist scaled setup without replacing old bank")
+
+    var configs := {"generation": 2, "settings": {"duel": old, "team": old}}
+    _check(profile.open_configs(root, "live", 4) == OK and profile._write_new(
+            "configs-live-4.a.json", profile._encode(configs)) == OK, "old HUD snapshots")
+    before = _bank_bytes(root)
+    _check(profile.open_configs(root, "live", 4) == OK and not profile.recovered
+            and profile._progress == configs and profile.settings == {"duel": full, "team": full}
+            and stale.open_configs(root, "live", 4) == OK and _bank_bytes(root) == before,
+            "snapshot reads preserve the original bank and supply default scale")
+    _check(profile.put_config("new", old) == ERR_INVALID_DATA and _bank_bytes(root) == before,
+            "new snapshots require the scale")
+    _check(profile.put_config("duel", scaled, true) == OK
+            and stale.remove_config("team") == ERR_BUSY and _bank_bytes(root, "configs-live-4.b.json") == before,
+            "migrating one snapshot preserves the old bank and rejects stale deletion")
+    _check(profile.open_configs(root, "live", 4) == OK and not profile.recovered
+            and profile.settings == {"duel": scaled, "team": full} and profile._progress.settings == profile.settings,
+            "reload edited and untouched snapshots after migration")
+    var invalid := {"generation": 3, "settings": {"duel": old, "team": old.merged({"hud_scale": 74})}}
+    _check(profile.open_configs(root, "live", 5) == OK and profile._write_new(
+            "configs-live-5.a.json", profile._encode(invalid)) == OK
+            and profile.open_configs(root, "live", 5) == ERR_FILE_CORRUPT,
+            "only a missing scale can receive the default during migration")
 
 func _appearance_banks() -> void:
     var root := folder.path_join("appearance")

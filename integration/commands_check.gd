@@ -121,11 +121,17 @@ func _settings() -> void:
             "player-facing units")
     console.execute("s_volume 0.03")
     _check(console.draft().get("volume") == 3, "hundredths")
+    console.execute("set hud_scale 75")
+    _check(console.draft().get("hud_scale") == 75 and console.execute("hud_scale")
+            == PackedStringArray(["hud_scale = 75  (75 to 100, default 100)"]), "HUD scale percent")
+    console.execute("reset hud_scale")
+    _check(console.draft().get("hud_scale") == 100, "reset HUD scale")
 
 func _syntax() -> void:
     for line in ["", "/", "  ", "help extra", "set", "set cg_fov", "set cg_fov 90 91",
             "reset", "reset cg_fov 1", "cg_drawCrosshair 1", "m_pitch 1", "cg_fov 74",
             "cg_fov 131", "cg_fov 90.0", "cg_zoomFov 9.9", "cg_zoomFov 75.1", "cg_drawGun 2",
+            "hud_scale 74", "hud_scale 101", "hud_scale 75.5", "hud_scale 90%",
             "s_volume 18", "s_volume 1.01", "s_volume 0.001", "sensitivity 0", "sensitivity 30.1",
             "cg_fov 90;list", "cg_fov 90\n", "cg_fov\t90", "cg_fov 90\r", "//cg_fov 90",
             "exec ../file", "set cg_fov $(cmd)", "cg_fov ９０", "cg_fov 90".rpad(97)]:
@@ -256,6 +262,7 @@ func _configs() -> void:
     _reject("deleteconfig missing confirm")
     console.execute("cg_fov 103")
     console.execute("color2 7")
+    console.execute("hud_scale 83")
     var original := console.draft()
     console.execute("/WrItEcOnFiG Zoom_1")
     console.execute("cg_fov 112")
@@ -275,7 +282,8 @@ func _configs() -> void:
     _check(not console._configs.is_valid(), "close releases the owner callback")
     _check(console.open(Preferences.DEFAULTS, [], bank.fetch), "new draft after cancel")
     console.execute("exec ZoOm_1")
-    _check(console.draft() == replacement, "load complete saved draft after cancel")
+    _check(console.draft() == replacement and console.draft().get("hud_scale") == 83,
+            "load complete saved draft including HUD scale after cancel")
     console.execute("reset color2")
     _check(bank.settings.get("zoom_1") == replacement, "exec does not alias saved values")
     var before := console.draft()

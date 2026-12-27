@@ -4,8 +4,26 @@ extends SceneTree
 # Standalone synthetic project. No gameplay, extensions, files or content.
 const Front := preload("res://front.gd")
 const RUNNING := "Gameplay continues while this menu is open."
+const DIFFICULTIES := ["I Can Win", "Bring It On", "Hurt Me Plenty", "Hardcore", "Nightmare!"]
+
+class TestFront extends "res://front.gd":
+    var fitted: Dictionary[String, Vector2] = {}
+
+    func _draw() -> void:
+        fitted.clear()
+        super._draw()
+
+    func _text(at: Vector2, value: String, pixels: int, color: Color, width: float,
+            centered := false, bold := false) -> void:
+        super._text(at, value, pixels, color, width, centered, bold)
+        if not is_managing_bots() and _match_rows.is_empty():
+            return
+        var font: Font = _bold if bold else ThemeDB.fallback_font
+        if font.get_string_size(value, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels).x <= width:
+            fitted[" ".join(value.split(" ", false))] = at + Vector2(width * 0.5, 0)
+
 var stage := SubViewport.new()
-var menu: Front
+var menu: TestFront
 var events: Array[String] = []
 var failed := false
 
@@ -534,7 +552,7 @@ func _check_bot_bounds() -> void:
                 _check(not box.intersects(menu._bounds[other]), action + " clears " + other)
 
 func _check_bots() -> void:
-    var catalog := ["Scout", "Pilot", "Drone"]
+    var catalog := ["Scout", "W".repeat(32), "Drone"]
     var rows: Array[Vector3i] = [Vector3i(0, 4, 2), Vector3i(1, 3, 1)]
     menu.show_home("classic", "faithful")
     menu.set_paused(false)
@@ -555,7 +573,15 @@ func _check_bots() -> void:
     _check("bot_drop" not in menu._actions and events.is_empty(), "keep the last opponent")
     menu._activate("bot_next")
     for i in 3:
-        menu._activate("skill_next")
+        _click(75, 280)
+    for level in range(1, 6):
+        var title: String = DIFFICULTIES[level - 1]
+        await process_frame
+        _check(menu._bot_new.y == level and "Skill / " + title in menu.fitted,
+                "add bot selector fits " + title)
+        _check("Hurt Me Plenty" in menu.fitted and menu._bounds["slot1"].has_point(
+                menu.fitted["Hurt Me Plenty"]), "lineup shows full skill beside long name")
+        _click(453, 280)
     menu._activate("team_next")
     menu._activate("bot_add")
     _expect("add/1/5/1")
@@ -608,7 +634,7 @@ func _check_bots() -> void:
 func _check_server_panel(rendered: bool) -> void:
     var rows: Array[String] = [
         "Map\t" + "W".repeat(48), "Mode\tPractice", "Players\t4 / 8",
-        "Time limit\t10 minutes", "Score limit\t20", "Bots\t3", "Skill\tMedium",
+        "Time limit\t10 minutes", "Score limit\t20", "Bots\t3", "Skill\tHurt Me Plenty",
     ]
     for action in ["", "restart"]:
         menu.set_match_info(rows)
@@ -622,6 +648,7 @@ func _check_server_panel(rendered: bool) -> void:
         _check(events.is_empty() and menu._focus == "resume", "server panel is read-only")
         _check(menu._match_rows.size() == 7 and menu._pause_status() == RUNNING,
                 "server panel preserves live status")
+        _check("Hurt Me Plenty" in menu.fitted, "server skill fits without truncation")
         if rendered:
             var image := stage.get_texture().get_image()
             if image == null or image.get_size() != stage.size:
@@ -655,7 +682,7 @@ func _run() -> void:
     root.add_child(stage)
     var host := Node.new()
     stage.add_child(host)
-    menu = Front.new()
+    menu = TestFront.new()
     host.add_child(menu)
     menu.launch.connect(func(profile: String, preset: String) -> void:
         events.append(profile + "/" + preset))
@@ -823,7 +850,7 @@ func _run() -> void:
     _check_match_controls()
     await _check_sides(rendered)
     await _check_orders(rendered)
-    _check_bots()
+    await _check_bots()
     await _check_server_panel(rendered)
     _mouse(Vector2(410, 390), true)
     menu.show_pause()

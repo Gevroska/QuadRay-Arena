@@ -20,7 +20,7 @@ const FIELDS := {
     "cg_drawAmmoWarning": "ammo_warning", "cg_drawTeamOverlay": "team_overlay",
     "cg_drawFriend": "friend_marks", "cg_lagometer": "lagometer",
     "reduce_gore": "reduce_gore", "hide_brass": "hide_brass",
-    "color1": "rail_core", "color2": "rail_rings"
+    "color1": "rail_core", "color2": "rail_rings", "hud_scale": "hud_scale"
 }
 const PLACES := {"sensitivity": 1, "zoom_fov": 1, "volume": 2}
 const COMMANDS := ["help", "list", "bindlist", "bindactions", "bind", "unbind", "savebinds",

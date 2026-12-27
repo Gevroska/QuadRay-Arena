@@ -283,7 +283,11 @@ func save_pair() -> void:
 func wait_pair() -> void:
     RenderingServer.frame_post_draw.connect(compare_pair,CONNECT_ONE_SHOT)
 
+const HudLayout := preload("res://hud_layout.gd")
+var sight: HudLayout.Sight
+
 func _finalize() -> void:
+    if is_instance_valid(sight): sight.detach()
     if texture:
         if is_instance_valid(screen): screen.material = null
         light.set_shader_parameter("depth_map",null)
@@ -316,6 +320,9 @@ func _initialize() -> void:
     screen.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
     screen.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
     root.add_child(screen)
+    sight = HudLayout.Sight.new()
+    screen.add_child(sight)
+    renderer.sight_frame = sight.frame
     origin = Time.get_ticks_usec()
     validating = "--exercise" in OS.get_cmdline_user_args()
     root.window_input.connect(handle)

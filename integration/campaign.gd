@@ -68,8 +68,11 @@ func _catalog() -> void:
         _add("tier%d" % i, 52 + i * 108, 70, 100, 54)
     for i in range(TIERS[_tier], TIERS[_tier + 1]):
         _add("stage%d" % i, 52, 144 + (i - TIERS[_tier]) * 48, 372, 41)
-    for i in Profile.SKILLS:
-        _add("skill%d" % (i + 1), 52 + i * 76, 364, 68, 40)
+    _add("skill1", 52, 338, 104, 31)
+    _add("skill2", 164, 338, 108, 31)
+    _add("skill3", 280, 338, 144, 31)
+    _add("skill4", 52, 375, 182, 31)
+    _add("skill5", 242, 375, 182, 31)
     _wrap(",  ".join(_records[_stage].opponents))
     if _progress.is_unlocked(_stage):
         _add("play", 52, 420, 204, 46)
@@ -198,6 +201,13 @@ func _activate(action: String) -> void:
         _skill = action.trim_prefix("skill").to_int()
         queue_redraw()
 
+func _move_row(direction: int) -> void:
+    # Keep Down from the final arena on the middle difficulty after wrapping.
+    var from_stage := _focus.begins_with("stage")
+    super._move_row(direction)
+    if from_stage and direction > 0 and _focus.begins_with("skill"):
+        _focus = "skill3"
+
 func _menu_input(event: InputEventKey) -> void:
     if event.echo and "confirm_reset" in _actions:
         get_viewport().set_input_as_handled()
@@ -291,9 +301,8 @@ func _draw_catalog() -> void:
         if not _progress.is_unlocked(i):
             tag = "Locked"
         _text(at + Vector2(276, 0), tag, 15, FIRE, 76, true)
-    _text(Vector2(52, 352), "DIFFICULTY     /     1   Easiest      5   Hardest", 14, FIRE, 372, false, true)
     for i in range(1, Profile.SKILLS + 1):
-        _button("skill%d" % i, str(i), i == _skill)
+        _button("skill%d" % i, skill_name(i, true), i == _skill)
     if "play" in _actions:
         _button("play", "PLAY")
     else:
@@ -316,8 +325,9 @@ func _draw_details() -> void:
     for i in mini(_lines.size(), _capacity()):
         _text(Vector2(458, 260 + gap + 21 * i), _lines[_scroll + i], 16, BONE, 450)
     var best := _progress.best_rank(_stage, _skill)
-    var rank_text := "PERSONAL BESTS     /     Rank #%d" % best if best else "No result"
-    _text(Vector2(458, 311 + gap), "SKILL %d     /     %s" % [_skill, rank_text], 15, FIRE, 450, false, true)
+    var rank_text := "Best rank #%d" % best if best else "No result"
+    var heading := "DIFFICULTY    /    %s    /    %s" % [skill_name(_skill, true), rank_text]
+    _text(Vector2(458, 311 + gap), heading, 15, FIRE, 450, false, true)
     var awards := _progress.best_awards(_stage, _skill)
     for i in AWARDS.size():
         var at := Vector2(458 + 230 * (i % 2), 338 + gap + 26 * floori(i / 2.0))
@@ -350,8 +360,10 @@ func _draw_result() -> void:
     _text(Vector2(52, 50), heading, 30, BONE, 372, false, true)
     if _stage < _records.size():
         _text(Vector2(458, 47), _records[_stage].title, 21, FIRE, 450, false, true)
-    var summary := "Rank #%d      /      Score %d      /      Skill %d" % [_result.rank, _result.score, _skill]
-    _text(Vector2(52, 92), summary, 18, BONE, 382, false, true)
+    var difficulty := skill_name(_skill, true)
+    var summary := "Rank #%d      /      Score %d" % [_result.rank, _result.score]
+    _text(Vector2(52, 80), summary, 18, BONE, 382, false, true)
+    _text(Vector2(52, 104), "Difficulty    /    " + difficulty, 16, BONE, 382, false, true)
     _text(Vector2(458, 92), _progress.settings.name, 14, BONE, 450)
     _text(Vector2(52, 135), "PLACE", 14, FIRE, 80, false, true)
     _text(Vector2(144, 135), "PLAYER", 14, FIRE, 160, false, true)
@@ -393,7 +405,8 @@ func _draw_result() -> void:
             _text(Vector2(458, 390), "Next     /     " + _records[_next_stage].title, 16, BONE, 450)
             _button("next", "Next arena")
         elif _result.rank != 1 and "play" in _actions:
-            _text(Vector2(458, 380), "Retry at skill %d or change difficulty in Campaign." % _skill, 16, BONE, 450)
+            _text(Vector2(458, 380), "Retry on " + difficulty, 16, BONE, 450)
+            _text(Vector2(458, 405), "Change difficulty in Campaign.", 16, STEEL, 450)
         var saved := "Campaign complete" if _progress.is_complete() else "Progress saved"
         _text(Vector2(458, 449), saved, 18, FIRE, 238, false, true)
 

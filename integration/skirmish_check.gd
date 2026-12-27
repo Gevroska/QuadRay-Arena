@@ -2,7 +2,29 @@
 extends SceneTree
 
 # Synthetic input only. No installation, save, extension or match is opened.
-const Skirmish := preload("res://skirmish.gd")
+const DIFFICULTIES := ["I Can Win", "Bring It On", "Hurt Me Plenty", "Hardcore", "Nightmare!"]
+
+class Skirmish extends "res://skirmish.gd":
+    var row_title := ""
+    var field_title := ""
+
+    func _draw() -> void:
+        row_title = ""
+        field_title = ""
+        super._draw()
+
+    func _text(at: Vector2, value: String, pixels: int, color: Color, width: float,
+            centered := false, bold := false) -> void:
+        super._text(at, value, pixels, color, width, centered, bold)
+        if not _editing or value not in DIFFICULTIES:
+            return
+        var font: Font = _bold if bold else ThemeDB.fallback_font
+        if font.get_string_size(value, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels).x > width:
+            return
+        if _bounds["row0"].has_point(at):
+            row_title = value
+        elif at.x >= _bounds["skill/-1"].end.x and at.x + width <= _bounds["skill/1"].position.x:
+            field_title = value
 
 var viewport := SubViewport.new()
 var menu := Skirmish.new()
@@ -55,6 +77,23 @@ func _click(x: int, y: int) -> void:
 func _reset_menu() -> void:
     menu.show_roster([], [])
     menu.show_roster(arenas, bots)
+
+func _check_difficulties() -> void:
+    # A long name and a team column must leave the entire skill visible.
+    menu.show_roster([arenas[0]], ["W".repeat(32)])
+    _select("edit")
+    for i in 3:
+        _click(622, 213)
+    for level in range(1, 6):
+        var title: String = DIFFICULTIES[level - 1]
+        await process_frame
+        _check(menu.row_title == title and menu.field_title == title, "row and editor fit " + title)
+        _check(menu._request() == "0 4 0 10 5 0 0 1 0 1 0 %d 2" % level, "numeric request " + title)
+        _click(840, 213)
+    _check(menu._players[0].skill == 5, "upper difficulty limit")
+    _key(KEY_ESCAPE)
+    _select("play")
+    _expect("0 4 0 10 5 0 0 1 0 1 0 5 2")
 
 func _check_lan() -> void:
     _reset_menu()
@@ -215,6 +254,7 @@ func _run() -> void:
     _click(825, 36)
     _check(events.is_empty() and "lan" not in menu._actions, "no file check without an arena")
 
+    await _check_difficulties()
     await _check_lan()
     _check_rotation()
     await _check_previews()

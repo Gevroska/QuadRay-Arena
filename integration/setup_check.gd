@@ -48,12 +48,13 @@ func _click(x: int, y: int) -> void:
 
 func _hud_keyboard(changed: Dictionary) -> void:
     _key(KEY_ENTER)
-    _check(menu._actions == Preferences.HUD_FIELDS + ["done"] and menu._draft == changed,
+    _check(menu._actions == Preferences.HUD_FIELDS + ["hud_scale", "done"] and menu._draft == changed,
             "HUD has only draft fields and Done")
     _check(menu._display_value("crosshair_style") == "Mode default"
             and menu._display_value("team_overlay") == "Off"
             and menu._display_value("rail_core") == "Red"
-            and menu._display_value("rail_rings") == "Magenta", "HUD default labels")
+            and menu._display_value("rail_rings") == "Magenta"
+            and menu._display_value("hud_scale") == "100%", "HUD default labels")
     _key(KEY_TAB, true)
     _check(menu._focus == "done", "reverse HUD wrap")
     _key(KEY_TAB)
@@ -67,6 +68,12 @@ func _hud_keyboard(changed: Dictionary) -> void:
             _key(KEY_RIGHT)
             changed[field] += 1
         _key(KEY_DOWN)
+    _check(menu._focus == "hud_scale", "HUD scale follows rail colors")
+    _key(KEY_LEFT, true)
+    _key(KEY_RIGHT)
+    changed.hud_scale = 91
+    _check(menu._display_value("hud_scale") == "91%", "HUD scale coarse and fine steps")
+    _key(KEY_DOWN)
     _check(menu._focus == "done" and menu._draft == changed, "all HUD edits")
     _key(KEY_ESCAPE, false, true)
     menu._activate("apply")
@@ -176,7 +183,7 @@ func _limits() -> void:
         for field in Setup.LEFT + Setup.RIGHT:
             if field == "hud":
                 _key(KEY_ENTER)
-                for setting in Preferences.HUD_FIELDS:
+                for setting in Preferences.HUD_FIELDS + ["hud_scale"]:
                     if Preferences.LIMITS[setting][1] != 1:
                         _key(KEY_LEFT if side == 0 else KEY_RIGHT, true)
                     _key(KEY_DOWN)
@@ -234,6 +241,13 @@ func _hud_pointer() -> void:
             and menu._display_value("team_overlay") == "Bottom right"
             and menu._display_value("rail_core") == "Cyan"
             and menu._display_value("rail_rings") == "Yellow", "HUD pointer edits")
+    _click(266, 443)
+    _check(menu._focus == "hud_scale" and menu._draft.hud_scale == 99, "HUD scale minus")
+    _mouse(348, 443, true, MOUSE_BUTTON_WHEEL_DOWN)
+    _mouse(348, 443, false, MOUSE_BUTTON_WHEEL_DOWN)
+    _check(menu._draft.hud_scale == 98, "HUD scale wheel")
+    _click(448, 443)
+    _check(menu._draft.hud_scale == 99, "HUD scale plus")
     _click(820, 442)
     _mouse(820, 442, true, MOUSE_BUTTON_LEFT, true)
     _mouse(820, 442, false)
@@ -277,6 +291,13 @@ func _hud_requests() -> void:
     # Freeze the wire order independently of the encoder, even for equal switches.
     var legacy := "SETUP 30 0 90 225 1 1 0 1 24 0 1 0 18"
     _check(Preferences.request(Preferences.DEFAULTS) == legacy, "legacy defaults")
+    var scaled := Preferences.DEFAULTS.duplicate()
+    for percent in range(75, 101):
+        scaled.hud_scale = percent
+        _check(Preferences.request(scaled) == legacy, "presentation scale leaves base request intact")
+    for invalid in [74, 101, 75.5, true, "90"]:
+        scaled.hud_scale = invalid
+        _check(Preferences.request(scaled).is_empty(), "invalid scale cannot be applied")
     var fields := ["crosshair_style", "health_color", "target_names", "timer", "rewards",
             "attacker", "ammo_warning", "team_overlay", "friend_marks", "lagometer",
             "reduce_gore", "hide_brass", "rail_core", "rail_rings"]
@@ -286,8 +307,10 @@ func _hud_requests() -> void:
         values[fields[i]] = edits[i]
         var expected := "0 1 1 0 1 1 1 0 1 1 0 0 4 5".split(" ")
         expected[i] = str(edits[i])
-        _check(Preferences.request(values) == legacy + " 2 " + " ".join(expected),
-                "isolated HUD request " + fields[i])
+        var wire := legacy + " 2 " + " ".join(expected)
+        _check(Preferences.request(values) == wire, "isolated HUD request " + fields[i])
+        values.hud_scale = 75
+        _check(Preferences.request(values) == wire, "scaled HUD request " + fields[i])
 
 func _run() -> void:
     _hud_requests()
@@ -322,6 +345,7 @@ func _run() -> void:
     _hud_fit()
     _click(754, 149)
     _click(1040, 205)
+    _click(515, 591)
     _click(1253, 590)
     _check(menu._focus == "hud" and submissions.is_empty(), "scaled Done")
     _key(KEY_TAB, true)
@@ -331,6 +355,7 @@ func _run() -> void:
     expected.volume += 1
     expected.crosshair_style = 1
     expected.friend_marks = 0
+    expected.hud_scale = 99
     _check(submissions == [expected] and cancelled == 4, "scaled hits and side margin")
     viewport.queue_free()
     await process_frame

@@ -34,6 +34,7 @@ const PRESETS := ["faithful", "enhanced", "rt"]
 const SIDE_ACTIONS := ["join_play", "join_red", "join_blue", "spectate"]
 const SIDE_STATUS := ["Playing", "Red team", "Blue team", "Spectating"]
 const BOT_TEAMS := ["Free", "Red", "Blue"]
+const SKILL_NAMES := ["I Can Win", "Bring It On", "Hurt Me Plenty", "Hardcore", "Nightmare!"]
 const SIDE_HINT := "Requests resume play. Match rules may block a change."
 const DEMO_ROWS := 8
 const RECORD_LABEL := {
@@ -334,6 +335,12 @@ func set_match_info(rows: Array[String]) -> void:
         fields[1] = _fit_field(fields[1].left(48), 218)
         _match_rows.append(fields)
     queue_redraw()
+
+# Only campaign screens use the original all-caps fifth difficulty.
+func skill_name(level: int, campaign := false) -> String:
+    if level < 1 or level > SKILL_NAMES.size():
+        return ""
+    return "NIGHTMARE!" if campaign and level == 5 else SKILL_NAMES[level - 1]
 
 func _fit_field(value: String, width: float) -> String:
     var font := ThemeDB.fallback_font
@@ -722,6 +729,18 @@ func _gradient(box: Rect2, top: Color, bottom: Color) -> void:
     draw_polygon(PackedVector2Array([p, Vector2(e.x, p.y), e, Vector2(p.x, e.y)]),
             PackedColorArray([top, top, bottom, bottom]))
 
+# Reserve the difficulty and team columns before fitting a variable-length bot name.
+func _draw_bot_row(box: Rect2, number: int, bot: String, level: int, team: int) -> void:
+    var y := box.get_center().y + 6
+    var name_x := box.position.x + 40
+    var skill_x := box.end.x - (196 if team >= 0 else 144)
+    var name_width := skill_x - name_x - 8
+    _text(Vector2(box.position.x + 8, y), str(number), 16, FIRE, 24, true, true)
+    _text(Vector2(name_x, y), _fit_field(bot, name_width), 16, BONE, name_width)
+    _text(Vector2(skill_x, y), skill_name(level), 16, BONE, 136)
+    if team >= 0:
+        _text(Vector2(box.end.x - 52, y), BOT_TEAMS[team], 16, BONE, 44)
+
 func _plate(action: String) -> void:
     var box := _bounds[action]
     var p := box.position
@@ -765,11 +784,7 @@ func _plate(action: String) -> void:
     if is_managing_bots() and action.begins_with("slot"):
         var index := action.trim_prefix("slot").to_int()
         var row := _lineup[index]
-        var y := p.y + 19
-        _text(Vector2(524, y), str(index + 1), 16, FIRE, 28, true, true)
-        _text(Vector2(562, y), _fit_field(_bot_catalog[row.x], 186), 16, BONE, 186)
-        _text(Vector2(760, y), "Skill %d" % row.y, 16, BONE, 74)
-        _text(Vector2(844, y), BOT_TEAMS[row.z], 16, BONE, 64)
+        _draw_bot_row(box, index + 1, _bot_catalog[row.x], row.y, row.z)
         return
     if chosen:
         var mark := Vector2(box.get_center().x, e.y - 3)
@@ -928,7 +943,7 @@ func _bots_panel() -> void:
         var name_text := _fit_field("%d / %d    %s" % [
                 _bot_new.x + 1, _bot_catalog.size(), _bot_catalog[_bot_new.x]], 308)
         _text(Vector2(106, 239), name_text, 16, BONE, 316, true)
-        _text(Vector2(106, 286), "Skill %d / 5" % _bot_new.y, 16, BONE, 316, true)
+        _text(Vector2(106, 286), "Skill    /    " + skill_name(_bot_new.y), 16, BONE, 316, true)
         if _side_rule >= 3:
             _text(Vector2(106, 333), BOT_TEAMS[_bot_new.z] + " team", 16, BONE, 316, true)
     else:

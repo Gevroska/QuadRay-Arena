@@ -34,6 +34,7 @@ const Bindings := preload("res://bindings.gd")
 var controls := preload("res://controls.gd").new()
 var bindings := preload("res://profile.gd").new()
 var match_keys := Bindings.defaults()
+var match_hud_scale := 1.0
 var editing_epoch := -1
 var editing_slot := -1
 var editing_mode := ""
@@ -1491,6 +1492,7 @@ func prepare_player() -> bool:
             values.volume = sound_level(values.volume, audio_bank.settings.master)
         else:
             values.volume = 0
+    match_hud_scale = float(values.get("hud_scale", 100)) / 100.0
     if control(Preferences.request(values)) != "READY":
         fault("SETUP_INVALID")
         return false
@@ -1731,6 +1733,7 @@ func open_match() -> void:
         fault("SETUP_INVALID")
         return
     if playing_demo: active.demo_input = demo_input
+    active.renderer.hud_scale = match_hud_scale
     active.selected = preset
     active.suspended = true
     active.menu_requested.connect(open_menu)
@@ -1946,7 +1949,7 @@ func server_rows(reply: String) -> Array[String]:
         rows.append("Slots\t" + data[9])
     elif kind == "campaign":
         rows.append("Opponents\t" + data[10])
-        rows.append("Skill\t" + data[11] + " / 5")
+        rows.append("Skill\t" + menu.skill_name(level, true))
     else:
         rows.append("Bots\t" + data[10])
         rows.append("Slots\t" + data[9])

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 extends RefCounted
 
+const HudLayout := preload("res://hud_layout.gd")
+
 var rd: RenderingDevice
 var target: RID
 var zbuffer: RID
@@ -21,6 +23,7 @@ var triangles := 0
 var failed := false
 var total_work := 0
 var callback: Callable
+var sight_frame: Callable
 
 func fail(reason: String) -> void:
     failed = true
@@ -30,6 +33,8 @@ func fail(reason: String) -> void:
 # Scene size v1. The owner snapshots the physical window at match start.
 # The render thread owns all attachments until this renderer retires.
 var extent := Vector2i.ZERO
+# Set by the desktop before initialization. Immutable for the match.
+var hud_scale := 1.0
 
 static func scene_extent(window_pixels: Vector2i) -> Vector2i:
     var scale := clampi(mini(window_pixels.x / 16, window_pixels.y / 9), 60, 240)
@@ -176,6 +181,21 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
             return
         states.append(rid)
         p += 144
+    var layout := HudLayout.plan(data, hud_scale, extent)
+    var sight := -1
+    if sight_frame.is_valid():
+        for key: int in layout:
+            if data.decode_u32(key+140) != HudLayout.SIGHT or data.decode_u32(key+112) != 6:
+                continue
+            if not layout[key][0].present_last: continue
+            var start_vertex: int = layout[key][0].first
+            var size := HudLayout._quad(data, start_vertex).size * Vector2(0.75, 1.0) * hud_scale
+            if size.x <= 0 or size.y <= 0 or maxf(size.x, size.y) > 240: continue
+            sight = key
+            var image: RID = images[data.decode_u32(key+96)][0]
+            sight_frame.call_deferred(image, size, data.decode_u32(64+start_vertex*32+28))
+            break
+        if sight < 0: sight_frame.call_deferred(RID(), Vector2.ZERO, 0)
     var traced: bool = path_view != null and path_view.begin(rd, fb, extent, snapshot)
     var dl := rd.draw_list_begin(fb,RenderingDevice.DRAW_CLEAR_ALL,PackedColorArray([Color(0.015,0.024,0.033,1),Color(0,0,0,0)]),1.0,0)
     if dl == RenderingDevice.INVALID_ID:
@@ -185,6 +205,9 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
     var last := RID()
     p = length+64
     for i in count:
+        if p == sight:
+            p += 144
+            continue
         # Retain HUD, depth-hacked view models and additive effects. Dynamic
         # light projection is already handled by the scene lighting pass.
         if traced:
@@ -205,15 +228,24 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
         rd.draw_list_bind_uniform_set(dl,images[second][2],1)
         rd.draw_list_bind_uniform_set(dl,mesh_set,2)
         var pc := data.slice(p,p+112)
-        if traced and data.decode_u32(p+136) == 2:
+        var status := layout.has(p) and data.decode_u32(p+136) == 2
+        if status:
             # Reserve the nearest depth range for small 3D status subviews.
             pc.encode_float(64, pc.decode_float(64) * 0.0001)
             pc.encode_float(68, pc.decode_float(68) * 0.0001)
-        pc.encode_u32(88,int(mode!="faithful"))
-        for k in 4:
-            pc.encode_float(96+k*4,float(data.decode_s32(p+116+k*4)))
-        rd.draw_list_set_push_constant(dl,pc,112)
-        rd.draw_list_draw(dl,false,1,data.decode_u32(p+112))
+        pc.encode_u32(88, 2 if status else int(mode!="faithful"))
+        if layout.has(p):
+            for span: HudLayout.Span in layout[p]:
+                pc.encode_float(72, float(span.first))
+                for k in 4:
+                    pc.encode_float(96+k*4, span.viewport[k])
+                rd.draw_list_set_push_constant(dl,pc,112)
+                rd.draw_list_draw(dl,false,1,span.count)
+        else:
+            for k in 4:
+                pc.encode_float(96+k*4,float(data.decode_s32(p+116+k*4)))
+            rd.draw_list_set_push_constant(dl,pc,112)
+            rd.draw_list_draw(dl,false,1,data.decode_u32(p+112))
         p += 144
     rd.draw_list_end()
     if traced: path_view.end_timing(snapshot)
@@ -247,3 +279,4 @@ func close() -> void:
     for rid: RID in [mesh_set,mesh,shader]:
         if rid.is_valid(): rd.free_rid(rid)
     callback = Callable()
+    sight_frame = Callable()

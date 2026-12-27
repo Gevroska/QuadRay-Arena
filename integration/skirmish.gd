@@ -152,6 +152,8 @@ func _spinner(field: String, y: int, large := false) -> void:
     for step in ([-10, -1, 1, 10] if large else [-1, 1]):
         var name_text := field + "/" + str(step)
         var x := 690 if step < 0 else 820
+        if field == "skill" and step < 0:
+            x = 602
         if absi(step) == 10:
             x = 642 if step < 0 else 868
         var title := "-" if step < 0 else "+"
@@ -175,14 +177,7 @@ func _layout(focus: String, offset: int) -> void:
     var thumbnail := not _editing and _preview != null
     for i in mini(_count(), ROWS):
         var index := _scroll + i
-        var title: String
-        if _editing:
-            var player := _players[index]
-            title = "%d    %s    /    Skill %d" % [index + 1, _bots[player.bot], player.skill]
-            if _team_game():
-                title += "    /    " + TEAMS[player.team]
-        else:
-            title = _arenas[_matches[index]].title
+        var title: String = "" if _editing else _arenas[_matches[index]].title
         _button("row%d" % i, title, 52, 154 + i * 42, 208 if thumbnail else 372, 35)
     if _count() > ROWS:
         _button("previous", "Previous", 52, 364, 182, 35)
@@ -325,6 +320,11 @@ func _draw_button(action: String) -> void:
     draw_rect(box, BONE if focused else Color("585961"), false, 2 if focused else 1)
     if chosen:
         draw_line(box.position, box.position + Vector2(0, box.size.y), FIRE, 4)
+    if _editing and action.begins_with("row"):
+        var slot := _scroll + action.trim_prefix("row").to_int()
+        var player := _players[slot]
+        _draw_bot_row(box, slot + 1, _bots[player.bot], player.skill, player.team if _team_game() else -1)
+        return
     var at := Vector2(box.position.x + 4, box.get_center().y + 6)
     _text(at, _labels[action], 18 if primary else 16, INK if primary else BONE,
             box.size.x - 8, true, true)
@@ -373,11 +373,15 @@ func _draw_editor() -> void:
     _text(Vector2(460, 96), _bots[player.bot], 21, BONE, 448, false, true)
     _text(Vector2(460, 140), "EDIT BOT    /    %d" % (_slot + 1), 14, FIRE, 448, false, true)
     _field(154, "Bot", "%d / %d" % [player.bot + 1, _bots.size()])
-    _field(196, "Skill", str(player.skill))
+    var left := _bounds["skill/-1"].end.x
+    var right := _bounds["skill/1"].position.x
+    _text(Vector2(460, 219), "Skill", 16, BONE, 134)
+    _text(Vector2(left, 219), skill_name(player.skill), 16, FIRE, right - left, true, true)
     if _team_game():
         _field(238, "Team")
         _text(Vector2(460, 305), "Your team    /    " + TEAMS[_local_team], 16, BONE, 448)
-    _text(Vector2(460, 338), "Skill 1 is easiest. Skill 5 is hardest.", 16, STEEL, 448)
+    var hint := "Easiest    /    %s        Hardest    /    %s" % [skill_name(1), skill_name(5)]
+    _text(Vector2(460, 338), hint, 16, STEEL, 448)
     if "add" not in _actions:
         _text(Vector2(460, 387), "All slots allocated", 16, STEEL, 216)
     _text(Vector2(460, 449), _problem(), 17, FIRE, 448, false, true)

@@ -328,15 +328,26 @@
 +    else if(backEnd.currentEntity!=&tr.worldEntity) {d->kind=1;h.models++;}
 +    else {d->kind=0;h.world++;}
 +    if(tr.dlightImage && tex==tr.dlightImage->texnum) {d->spare[0]=1;h.lights++;}
++    // HUD layout v1. Export semantic categories, never resource names.
++    // A draw can contain several legacy text runs or multiple sprites.
++    if(backEnd.projection2D && tess.shader) {
++        const char *name=tess.shader->name;
++        if(!Q_stricmpn(name,"gfx/2d/crosshair",16)) d->spare[2]=1;
++        else if(!Q_stricmpn(name,"menu/tab/",9)) d->spare[2]=2;
++        else if(!Q_stricmpn(name,"gfx/2d/bigchars",15)) d->spare[2]=3;
++        else if(!Q_stricmpn(name,"gfx/2d/numbers/",15)) d->spare[2]=4;
++        else if(!Q_stricmp(name,"gfx/2d/select")) d->spare[2]=5;
++    }
 +    // Keep 3D status subviews and entities excluded from actor capture.
 +    // Sample flags only while the scene owns the current entity pointer.
-+    if(qr_continuous && !backEnd.projection2D) {
++    if(!backEnd.projection2D && (backEnd.refdef.rdflags & RDF_NOWORLDMODEL))
++        d->spare[1]=2;
++    else if(qr_continuous && !backEnd.projection2D) {
 +        const trRefEntity_t *entity=backEnd.currentEntity;
 +        QRWorldMaterial test={0};
 +        int handle=(qr_in_scene && entity && entity!=&tr.worldEntity)?entity->e.hModel:0;
 +        model_t *model=handle>0 && handle<tr.numModels && handle<MAX_MOD_KNOWN?tr.models[handle]:NULL;
-+        if(backEnd.refdef.rdflags & RDF_NOWORLDMODEL) d->spare[1]=2;
-+        else if(qr_in_scene && tess.shader && !tess.shader->isSky &&
++        if(qr_in_scene && tess.shader && !tess.shader->isSky &&
 +            qr_world_source(tess.shader,ids,&test)==0) d->spare[1]=1;
 +        else if(qr_in_scene && entity && entity!=&tr.worldEntity &&
 +            (entity->e.reType!=RT_MODEL || !model ||

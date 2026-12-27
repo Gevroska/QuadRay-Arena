@@ -65,7 +65,7 @@ The synthetic checker in `tools/boundary.py` documents the little-endian wire la
 
 - A 64-byte header reports the version, draw count, vertex byte length, missing resources, overflow, counts for world, models, HUD, effects, two-texture passes and dynamic light passes, a presentation time in milliseconds, optional ray section length, sequence and two extension words. The original form sets both words to zero. Version 4.2 puts the nonnegative 32-bit simulation epoch at byte 56 and the tag 0x51520402 at byte 60. Zero is the pre-match epoch. The desktop waits for a completed camera frame from the connected epoch, including after a restart. End the session before the signed epoch counter overflows.
 - Vertices use three binary32 position components in engine units, two UV pairs and four normalized color bytes. Each triple is a triangle. Draws reference consecutive spans without sharing vertices.
-- Each 144-byte draw stores a column-major model-view-projection matrix, depth range, first vertex, reserved float, stage and blend state, combine operation, reserved word, category, two texture IDs, cull and bias flags, vertex count, signed viewport rectangle and three reserved words. The consumer maps clip space and viewport coordinates into Vulkan on the render thread.
+- Each 144-byte draw stores a column-major model-view-projection matrix, depth range, first vertex, reserved float, stage and blend state, combine operation, reserved word, category, two texture IDs, cull and bias flags, vertex count, signed viewport rectangle and three extension words. These identify a projected light pass, the overlay class and an optional HUD role. The consumer maps clip space and viewport coordinates into Vulkan on the render thread.
 - An optional camera header contains eye, forward, left, up, half-angle tangents, caster vertex count and overflow. A flat array of binary32 XYZ triples follows. Only complete triangles are valid. No temporal history is transferred.
 
 This checker exercises independent synthetic packets. It provides no evidence of a match by itself. Reject version confusion, inconsistent sizes or counts, incomplete texture bindings, malformed spans, nonfinite geometry and truncated camera sections. Host and renderer checks remain separate.
@@ -116,6 +116,16 @@ The host checks the active page, mode, slot and storage root for each operation.
 The desktop snapshots the physical window size on the Godot owner thread at match creation. It passes a copy to the render thread. A 16 by 9 grid uses the largest whole multiplier fitting both axes, clamped to 60 through 240. This retains the camera projection and centered aspect ratio, including on ultrawide displays. A window resize during play scales the current scene until the next match.
 
 The renderer allocates matching color, distance, depth and shadow images. On a recoverable attachment or framebuffer failure it releases the partial set and tries smaller sizes in descending order, using 1440p, 1080p, 720p and 540p as applicable. It reports the actual size. Exhausting the list fails initialization. The desktop retains its saved display choice.
+
+### Match HUD layout v1
+
+The last draw word at byte 140 describes a flat draw. Zero means unspecified, 1 means sight, 2 means score header, 3 means text, 4 means number and 5 means weapon selection. Other values are invalid. The overlay class at byte 136 uses 2 for a separate no-world model view. The camera section distinguishes gameplay from standalone menus. Consumers that ignore the hints still receive the original vertices and viewport. Hints contain no resource names.
+
+The render thread groups quads in packet order and anchors edge panels to the aspect-fitted gameplay area. The source rectangle expands 640 × 480 to 960 × 540. Multiplying X by 0.75 restores uniform units. Central content scales about the center. Small model views use the same anchors, their own clip bounds and a near depth range. Full-width blends retain their original bounds. A scoreboard can use the fallback texture for its header.
+
+An unobstructed single sight quad uses a Godot canvas pass at output resolution. Its center rounds down on odd dimensions. A later overlapping HUD run keeps the sight in submission order in the scene. The main thread detaches the borrowed texture before the render thread retires the images. Camera transforms, input coordinates and the simulation clock are independent of these draw adjustments.
+
+HUD scale is a local presentation preference from 75 to 100 percent. Older configuration and setup records acquire a 100 percent default after digest verification. Neither SETUP wire version transmits the new field.
 
 The 960 × 540 viewport in the draw packet defines the source coordinate system. The vertex shader maps it to normalized clip coordinates. The Vulkan framebuffer determines the raster size. Ray dispatch and shadow lookup use the same extent as scene distance. The display, sampling rate and dispatch dimensions cannot modify input timestamps, gameplay or the simulation clock. The standalone inspection tools keep their original capture dimensions.
 

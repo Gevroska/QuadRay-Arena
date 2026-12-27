@@ -246,17 +246,20 @@ func _valid_setup(data: Dictionary) -> bool:
         return _valid_audio(values)
     return _decode_preferences(values, true)
 
-# Only the standalone Setup bank accepts the complete legacy schema.
-# Keep the original fields for the digest.
-static func _decode_preferences(values: Dictionary, allow_legacy: bool) -> bool:
-    var legacy := allow_legacy and values.size() == Preferences.BASE_FIELDS.size()
-    var fields: Array = Preferences.BASE_FIELDS if legacy else Preferences.DEFAULTS.keys()
+# Both banks predate HUD scale. Only standalone Setup predates the HUD fields.
+# Decode an exact schema and keep its original keys through digest verification.
+static func _decode_preferences(values: Dictionary, allow_base: bool) -> bool:
+    var fields := Preferences.DEFAULTS.keys()
+    if allow_base and values.size() == Preferences.BASE_FIELDS.size():
+        fields = Preferences.BASE_FIELDS
+    elif not values.has("hud_scale"):
+        fields = Preferences.BASE_FIELDS + Preferences.HUD_FIELDS
     if values.size() != fields.size(): return false
     for key in fields:
         var limits: Array = Preferences.LIMITS[key]
         if not _integer(values.get(key), limits[0], limits[1]): return false
         values[key] = int(values[key])
-    return legacy or Preferences.valid(values)
+    return not values.has("hud_scale") or Preferences.valid(values)
 
 func _encode(progress: Dictionary) -> String:
     var data := progress.duplicate()
@@ -404,6 +407,9 @@ func _load_banks() -> Error:
             _progress = {"generation": 0, "settings": settings.duplicate(true)}
             return OK
         _progress = _empty_profile(0)
+    if _bank == Bank.CONFIGS:
+        settings = _config_candidate().settings
+        return OK
     settings = _progress.settings.duplicate(true)
     if _bank == Bank.SETUP:
         # Only the editable copy gains HUD defaults. Stale checks compare
@@ -506,8 +512,14 @@ func save() -> Error:
         return ERR_UNAVAILABLE
     return _commit(_progress.duplicate())
 
-# Named configs expose a detached view. Edit a private candidate so a failed
-# write never changes the visible collection or the stale-writer comparison.
+# Expand verified snapshots on a detached copy for display or a new write.
+# Stale checks still compare the original fields until the commit succeeds.
+func _config_candidate() -> Dictionary:
+    var next := _progress.duplicate(true)
+    for snapshot in next.settings.values():
+        snapshot.merge(Preferences.DEFAULTS)
+    return next
+
 func put_config(label: String, values: Dictionary, overwrite: bool = false) -> Error:
     if _dir == null:
         return ERR_UNCONFIGURED
@@ -520,7 +532,7 @@ func put_config(label: String, values: Dictionary, overwrite: bool = false) -> E
         return ERR_OUT_OF_MEMORY
     if not Preferences.valid(values):
         return ERR_INVALID_DATA
-    var next := _progress.duplicate(true)
+    var next := _config_candidate()
     next.settings[label] = values.duplicate(true)
     return _commit(next)
 
@@ -531,7 +543,7 @@ func remove_config(label: String) -> Error:
         return ERR_INVALID_PARAMETER
     if not _progress.settings.has(label):
         return ERR_DOES_NOT_EXIST
-    var next := _progress.duplicate(true)
+    var next := _config_candidate()
     next.settings.erase(label)
     return _commit(next)
 

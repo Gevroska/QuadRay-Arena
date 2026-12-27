@@ -1,0 +1,235 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+extends SceneTree
+
+# Opt-in Vulkan probe. The main thread owns the canvas and reads completed
+# frames. The production renderer owns the device resources until retirement.
+const Renderer := preload("res://native_render.gd")
+const SIZES := [Vector2i(1360, 765), Vector2i(960, 720), Vector2i(1280, 720), Vector2i(1600, 1000),
+        Vector2i(2520, 1080), Vector2i(1365, 767)]
+const GEOMETRY := 7 * 6 * 32
+const DRAWS := 64 + GEOMETRY
+const CAMERA := DRAWS + 5 * 144
+var renderer := Renderer.new()
+var target := Texture2DRD.new()
+var canvas := SubViewport.new()
+var screen := TextureRect.new()
+var sight := preload("res://hud_layout.gd").Sight.new()
+signal completed(number: int)
+
+func _image(ring: bool) -> PackedByteArray:
+    var image := Image.create_empty(64, 64, false, Image.FORMAT_RGBA8)
+    image.fill(Color.WHITE)
+    if ring:
+        image.fill(Color(1.0, 1.0, 1.0, 0.0))
+        for y in 64:
+            for x in 64:
+                var radius := Vector2(x - 31.5, y - 31.5).length()
+                if radius >= 16 and radius < 24: image.set_pixel(x, y, Color.WHITE)
+    var bytes := PackedInt32Array([64, 64, 1, 0]).to_byte_array()
+    bytes.append_array(image.get_data())
+    return bytes
+
+func _quad(data: PackedByteArray, index: int, rect: Rect2, rgba: int) -> void:
+    # Emulate the independent X/Y scaling of the 640 x 480 source layout.
+    var p := 64 + index * 6 * 32
+    for uv: Vector2 in [Vector2.ZERO, Vector2.RIGHT, Vector2.ONE,
+            Vector2.ZERO, Vector2.ONE, Vector2.DOWN]:
+        var xy := (rect.position + rect.size * uv) * Vector2(1.5, 1.125)
+        data.encode_float(p, xy.x)
+        data.encode_float(p + 4, xy.y)
+        data.encode_float(p + 12, uv.x)
+        data.encode_float(p + 16, uv.y)
+        data.encode_u32(p + 28, rgba)
+        p += 32
+
+func _draw(data: PackedByteArray, index: int, first: int, count: int, role: int) -> void:
+    var p := DRAWS + 144 * index
+    data.encode_float(p, 2.0 / 960)
+    data.encode_float(p + 20, -2.0 / 540)
+    data.encode_float(p + 40, 1.0)
+    data.encode_float(p + 48, -1.0)
+    data.encode_float(p + 52, 1.0)
+    data.encode_float(p + 60, 1.0)
+    data.encode_float(p + 68, 1.0)
+    data.encode_float(p + 72, first)
+    data.encode_u32(p + 80, 0x00010065) # Source alpha and inverse source alpha, no depth test.
+    data.encode_u32(p + 92, 2)
+    data.encode_u32(p + 96, 1 if role == 1 else 2)
+    data.encode_u32(p + 112, count)
+    data.encode_u32(p + 124, 960)
+    data.encode_u32(p + 128, 540)
+    data.encode_u32(p + 140, role)
+
+func _packet(seq: int, side: int, zoom: bool) -> PackedByteArray:
+    var data := PackedByteArray()
+    data.resize(CAMERA + 64)
+    data.fill(0)
+    data.encode_u32(0, 0x51520004)
+    data.encode_u32(4, 5)
+    data.encode_u32(20, 1)
+    data.encode_u32(24, 1)
+    data.encode_u32(8, GEOMETRY)
+    data.encode_u32(28, 3)
+    data.encode_u32(48, 64)
+    data.encode_u32(52, seq)
+    data.encode_u32(56, 1)
+    data.encode_u32(60, 0x51520402)
+    var size := Vector2.ONE * side
+    # Also exercise a displaced source quad so unchanged input cannot pass
+    # the centering check by accident.
+    var aim := Vector2(322, 239) if seq == 3 else Vector2(320, 240)
+    _quad(data, 0, Rect2(aim - size * 0.5, size), 0xffffffff)
+    _quad(data, 1, Rect2(16, 16, 16, 16), 0xff0000ff)
+    _quad(data, 2, Rect2(40, 16, 16, 16), 0xff0000ff)
+    _quad(data, 3, Rect2(584, 16, 16, 16), 0xff00ff00)
+    _quad(data, 4, Rect2(608, 16, 16, 16), 0xff00ff00)
+    _draw(data, 0, 0, 6, 1)
+    _draw(data, 1, 6, 12, 3)
+    _draw(data, 2, 18, 12, 3)
+    # A near foreground surface overlaps a status model whose geometry
+    # extends beyond the source clip planes in both directions.
+    _quad(data, 5, Rect2(0, 360, 180, 120), 0xff111111)
+    _quad(data, 6, Rect2(-320, -240, 1280, 960), 0xffff0000)
+    _draw(data, 3, 30, 6, 0)
+    _draw(data, 4, 36, 6, 0)
+    for i in [3, 4]:
+        var p: int = DRAWS + 144 * i
+        data.encode_u32(p + 80, 0x100)
+        data.encode_u32(p + 92, i - 3)
+        if i == 3:
+            data.encode_float(p + 68, 0.1)
+        else:
+            data.encode_u32(p + 116, 24)
+            data.encode_u32(p + 120, 18)
+            data.encode_u32(p + 124, 72)
+            data.encode_u32(p + 128, 54)
+            data.encode_u32(p + 136, 2)
+    for offset in [12, 28, 44]: data.encode_float(CAMERA + offset, 1.0)
+    var tangent := 0.3 if zoom else 1.0
+    data.encode_float(CAMERA + 48, tangent)
+    data.encode_float(CAMERA + 52, tangent * 9.0 / 16.0)
+    return data
+
+func _bounds(image: Image, region: Rect2i, color: Color) -> Rect2i:
+    region = region.intersection(Rect2i(Vector2i.ZERO, image.get_size()))
+    var low := region.end
+    var high := region.position
+    for y in range(region.position.y, region.end.y):
+        for x in range(region.position.x, region.end.x):
+            var c := image.get_pixel(x, y)
+            if (absf(c.r - color.r) < 0.4 and absf(c.g - color.g) < 0.4
+                    and absf(c.b - color.b) < 0.4):
+                low = low.min(Vector2i(x, y))
+                high = high.max(Vector2i(x + 1, y + 1))
+    return Rect2i(low, high - low) if high.x > low.x else Rect2i()
+
+func _measure(image: Image, pixels: Vector2i, side: int, zoom: bool) -> String:
+    if image == null or image.get_size() != pixels: return "readback"
+    var center := Vector2(pixels) * 0.5
+    var scale := minf(pixels.x / 960.0, pixels.y / 540.0)
+    var corner := center - Vector2(480, 270) * scale
+    var unit := scale * 540.0 / 480.0 * renderer.hud_scale
+    var radius := ceili(side * unit)
+    var ring := _bounds(image, Rect2i(Vector2i(center) - Vector2i.ONE * radius,
+            Vector2i.ONE * 2 * radius), Color.WHITE)
+    var error := (Vector2(ring.position + ring.end) * 0.5 - center).abs()
+    print("QR_HUD_SAMPLE pixels=", pixels, " size=", side, " scale=", renderer.hud_scale, " zoom=", zoom,
+            " ring=", ring.size, " error_px=", error)
+    if ring.size.x != ring.size.y or absf(ring.size.x - side * unit * 0.75) > 2.5:
+        return "ring size"
+    if maxf(error.x, error.y) > 0.5: return "ring center"
+    if image.get_pixelv(Vector2i(center)).r > 0.4: return "ring opening"
+    var origin := Vector2(corner.x, pixels.y - corner.y - 80 * unit)
+    var icon := _bounds(image, Rect2i(Vector2i(origin), Vector2i.ONE * ceili(80 * unit)), Color.BLUE)
+    if (absf(icon.size.x - 48 * unit) > 1.5 or absf(icon.size.y - 48 * unit) > 1.5
+            or absf(icon.position.x - corner.x - 16 * unit) > 1.5
+            or absf(pixels.y - corner.y - icon.end.y - 16 * unit) > 1.5):
+        return "status depth or clip"
+    # One shared scale predicts both margins, each square and the gap in
+    # each two-glyph run. Split the search in the middle of the expected gap.
+    for right: bool in [false, true]:
+        var edge := pixels.x - corner.x if right else corner.x
+        var direction := -1 if right else 1
+        var split := roundi(edge + direction * 36 * unit)
+        var span := roundi(36 * unit)
+        var previous := Rect2i()
+        for i in 2:
+            var start := split + (i - 1 if not right else -i) * span
+            var region := Rect2i(start, floori(corner.y), span, ceili(48 * unit))
+            var block := _bounds(image, region, Color.GREEN if right else Color.RED)
+            var inset := edge - block.end.x if right else block.position.x - edge
+            if (absf(inset - (16 + 24 * i) * unit) > 1.5
+                    or absf(block.position.y - corner.y - 16 * unit) > 1.5
+                    or absf(block.size.x - 16 * unit) > 1.5
+                    or absf(block.size.y - 16 * unit) > 1.5):
+                return "corner glyph"
+            if i == 1:
+                var gap := previous.position.x - block.end.x if right else block.position.x - previous.end.x
+                if absf(gap - 8 * unit) > 1.5: return "group spacing"
+            previous = block
+    return ""
+
+func _done(rid: RID, number: int) -> void:
+    if number == 0: target.texture_rd_rid = rid
+    completed.emit(number)
+
+func _exercise() -> String:
+    RenderingServer.call_on_render_thread(renderer.init.bind(_done, Vector2i(1360, 765)))
+    var initialized: int = await completed
+    if initialized != 0: return "initialization"
+    screen.texture = target
+    for seq in range(1, 5):
+        var side := 48 if seq == 3 else 32
+        if seq == 4:
+            # Switch only between completed frames in this synthetic fixture.
+            renderer.hud_scale = 0.75
+        var zoom := seq > 1
+        var textures := {1: _image(true), 2: _image(false)} if seq == 1 else {}
+        var packet := _packet(seq, side, zoom)
+        RenderingServer.call_on_render_thread(renderer.draw.bind(packet, textures, "faithful"))
+        var drawn: int = await completed
+        if drawn != seq: return "draw"
+        for pixels: Vector2i in SIZES:
+            canvas.size = pixels
+            canvas.render_target_update_mode = SubViewport.UPDATE_ONCE
+            await process_frame
+            await RenderingServer.frame_post_draw
+            var issue := _measure(canvas.get_texture().get_image(), pixels, side, zoom)
+            if not issue.is_empty(): return issue
+    return ""
+
+func _initialize() -> void:
+    canvas.disable_3d = true
+    canvas.transparent_bg = true
+    root.add_child(canvas)
+    screen.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+    screen.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+    screen.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+    canvas.add_child(screen)
+    screen.add_child(sight)
+    renderer.sight_frame = sight.frame
+    _run.call_deferred()
+
+func _run() -> void:
+    if (RenderingServer.get_rendering_device() == null
+            or RenderingServer.get_current_rendering_driver_name() != "vulkan"
+            or RenderingServer.get_current_rendering_method() != "forward_plus"):
+        _finish("renderer")
+        return
+    var issue := await _exercise()
+    sight.detach()
+    screen.texture = null
+    target.texture_rd_rid = RID()
+    RenderingServer.call_on_render_thread(_retire.bind(issue))
+
+func _retire(issue: String) -> void:
+    renderer.close()
+    _finish.call_deferred(issue)
+
+func _finish(issue: String) -> void:
+    if issue.is_empty():
+        print("QR_HUD_RENDER_OK")
+        quit(0)
+    else:
+        printerr("QR_HUD_RENDER_FAIL ", issue)
+        quit(2)

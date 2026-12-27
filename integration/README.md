@@ -105,6 +105,10 @@ In **Setup**, open **Controls** to set a primary and alternate input for each ac
 
 Choose **Players** to select one of eight local slots for the current mode. Use F2 to edit a name, then **Use player** to save. Renaming a slot preserves its progress. The previous default player uses the first slot. Classic careers stay separate for each validated content version. The last selected slot is restored for each mode. A recovered slot uses the last readable save. An unavailable slot cannot be overwritten from this screen. Keep the entire private state directory when backing up.
 
+Campaign difficulty runs from **I Can Win** through **Bring It On**, **Hurt Me Plenty**, **Hardcore** and **NIGHTMARE!**. Bot selectors use **Nightmare!** for the last level. Saves and game requests keep the original numbers 1 through 5.
+
+Use **HUD scale** in Setup to adjust match elements between 75% and 100%. The native view keeps edge groups at the gameplay edges and the sight at the aiming center. Bars outside the 16:9 scene are excluded. The optional Vulkan probe `hud_render_check.gd` runs in an external desktop test project and reads synthetic frames at several output sizes. It is excluded from the player package.
+
 Choose **Skirmish** in Classic for a local bot match. Select Free For All, Tournament, Team Deathmatch or Capture the Flag, then choose a compatible arena. Use **Bots** to adjust the lineup and each skill level. Team games also offer side selection and friendly fire. Open slots reserve space in the local server. The game stays offline. The launcher checks the effective rules, team assignments and bot characters and skills before entering play.
 
 Run `--skirmish-test` with a validated Classic installation to exercise one eligible arena per rule set in the same window. This checks startup, movement, firing and fresh frames. Complete matches, rotation and exhaustive arena coverage require separate checks.

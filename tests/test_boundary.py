@@ -68,6 +68,28 @@ class NativeScene(unittest.TestCase):
             struct.pack_into("<f", second, 72, first)
             self.assertRaises(ValueError, boundary.inspect_scene, prefix + bytes(second))
 
+    def test_hud_roles_and_status_views(self):
+        blob = bytearray(self.packet())
+        start = 64 + 96
+        for offset, value in ((132, 1), (136, 1), (136, 2)):
+            row = blob.copy()
+            struct.pack_into("<I", row, start + offset, value)
+            self.assertEqual(boundary.inspect_scene(bytes(row)), (7, 1, 1))
+        for offset, value in ((132, 2), (136, 3), (140, 1)):
+            row = blob.copy()
+            struct.pack_into("<I", row, start + offset, value)
+            self.assertRaises(ValueError, boundary.inspect_scene, bytes(row))
+        struct.pack_into("<I", blob, 20, 0)
+        struct.pack_into("<I", blob, 28, 1)
+        struct.pack_into("<I", blob, start + 92, 2)
+        for tag in range(6):
+            struct.pack_into("<I", blob, start + 140, tag)
+            self.assertEqual(boundary.inspect_scene(bytes(blob)), (7, 1, 1))
+        for offset, value in ((132, 1), (136, 2), (140, 6)):
+            row = blob.copy()
+            struct.pack_into("<I", row, start + offset, value)
+            self.assertRaises(ValueError, boundary.inspect_scene, bytes(row))
+
     def test_corrupt_draw_camera_and_attachment(self):
         cases = ((0, 0x51520003), (4, 4097), (8, 97), (12, 1), (16, 1), (20, 2),
                  (36, 1), (48, 1), (64, 0x7f800000), (160, 0x7fc00000),

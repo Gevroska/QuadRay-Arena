@@ -52,7 +52,9 @@ def inspect_scene(packet: bytes, previous: int = 0) -> tuple[int, int, int]:
         combine, reserved, kind, primary, secondary, cull, bias, n = record[21:29]
         if (not all(math.isfinite(x) for x in record[:20])
                 or not all(0 <= z <= 1 for z in record[16:18])
-                or record[18] != vertices or record[19] or reserved or any(record[33:])
+                or record[18] != vertices or record[19] or reserved
+                or record[33] > 1 or record[34] > 2 or record[35] > 5
+                or (kind == 2 and (record[33] or record[34])) or (kind != 2 and record[35])
                 or kind >= 4 or combine >= 4 or cull >= 3 or bias >= 2
                 or not 1 <= primary < 8192 or secondary >= 8192
                 or bool(secondary) != bool(combine) or not n or n % 3

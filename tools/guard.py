@@ -31,6 +31,7 @@ integration/integrity.py integration/live.edits integration/livepack.py
 integration/menu.py integration/native.cpp integration/native.edits
 integration/native.gd integration/native.gdextension integration/native_bus.h
 integration/native_pipeline.gd integration/native_render.gd integration/native_trace.gd
+integration/hud_layout.gd integration/hud_layout_check.gd integration/hud_render_check.gd
 integration/native_trace.glsl integration/play.cpp integration/play.gd
 docs/dlss.md docs/latency.md docs/scene.md
 integration/dlss.hpp integration/latency.hpp integration/motion.glsl

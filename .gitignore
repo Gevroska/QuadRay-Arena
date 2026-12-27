@@ -74,6 +74,9 @@
 !/integration/native_bus.h
 !/integration/native_pipeline.gd
 !/integration/native_render.gd
+!/integration/hud_layout.gd
+!/integration/hud_layout_check.gd
+!/integration/hud_render_check.gd
 !/integration/native_trace.gd
 !/integration/native_trace.glsl
 !/integration/dlss.hpp

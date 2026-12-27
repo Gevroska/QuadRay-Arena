@@ -33,7 +33,8 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 39)
+        self.assertEqual(len(files), 40)
+        self.assertIn("hud_layout.gd", files)
         self.assertIn("lan.gd", files)
         self.assertTrue({"players.gd", "appearance.gd", "pose_mesh.gd", "pose_config.gd", "pose_view.gd", "slots.gd", "setup.gd", "commands.gd", "console.gd", "preferences.gd", "bindings.gd", "controls.gd", "display.gd", "video_session.gd", "video_platform.gd", "sound.gd", "content.gd", "video.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
         self.assertFalse(any(name.endswith("_check.gd") for name in files))
@@ -144,7 +145,7 @@ int main() {
                        QR_SLOT_TEST=str(work / "saves"))
             for name, data in avatars.resources().items():
                 (work / Path(name).name).write_bytes(data)
-            for check in ("players", "appearance", "pose_mesh", "pose_config", "pose_view", "slots", "campaign", "ui", "skirmish", "rotation", "setup", "commands", "console", "bindings", "controls", "calibration", "preview", "display", "video", "sound", "content"):
+            for check in ("hud_layout", "players", "appearance", "pose_mesh", "pose_config", "pose_view", "slots", "campaign", "ui", "skirmish", "rotation", "setup", "commands", "console", "bindings", "controls", "calibration", "preview", "display", "video", "sound", "content"):
                 script = check + "_check.gd"
                 shutil.copyfile(desktop.HERE / script, work / script)
                 result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
@@ -518,7 +519,7 @@ func run() -> void:
         first.skill = 4
         var single := "SERVER 1 3 campaign deck 2 20 15 0 8 5 4 0"
         if first.server_rows(single) != ["Game type\\tCampaign", "Arena\\tdeck", "Frag limit\\t20",
-                "Time limit\\t15 min", "Opponents\\t5", "Skill\\t4 / 5"]:
+                "Time limit\\t15 min", "Opponents\\t5", "Skill\\tHardcore"]:
             quit(76)
             return
         for bad in [quick, "SERVER_UNAVAILABLE", single + " ", single.replace("1 3", "1 4"),
@@ -1148,11 +1149,12 @@ func run() -> void:
         return
     probe.show_setup("classic", "enhanced")
     var hud := draft.duplicate()
-    hud.merge({"crosshair_style": 10, "health_color": 0, "timer": 1, "team_overlay": 3,
+    hud.merge({"hud_scale": 81, "crosshair_style": 10, "health_color": 0, "timer": 1, "team_overlay": 3,
             "lagometer": 0, "reduce_gore": 1, "hide_brass": 1, "rail_core": 7, "rail_rings": 3}, true)
     probe.apply_setup(hud)
     probe.last_setup = ""
     if (probe.setup.visible or not probe.prepare_player() or probe.options.settings != hud
+            or not is_equal_approx(probe.match_hud_scale, 0.81)
             or probe.last_setup != "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45 2 10 0 1 1 1 1 1 3 1 0 1 1 7 3"):
         quit(74)
         return

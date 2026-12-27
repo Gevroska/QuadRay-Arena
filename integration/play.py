@@ -55,7 +55,7 @@ def select_build(lab, mode, renderer):
 def project_files(target, script):
     files = ["project.godot", script, target+".gdextension"]
     if target == "native":
-        files += ["native_render.gd", "native_pipeline.gd", "scene.vert", "scene.frag",
+        files += ["native_render.gd", "native_pipeline.gd", "hud_layout.gd", "scene.vert", "scene.frag",
                   "native_trace.gd", "native_trace.glsl"]
     if target == "fx":
         files += ["dynamic.gd", "dynamic.glsl"]

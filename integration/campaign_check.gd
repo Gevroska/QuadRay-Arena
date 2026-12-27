@@ -2,9 +2,24 @@
 extends SceneTree
 
 # Synthetic catalog and versioned saves. The runner disposes of QR_SLOT_TEST.
-const Campaign := preload("res://campaign.gd")
 const Profile := preload("res://profile.gd")
 const TIER_ENDS := [0, 4, 8, 12, 16, 20, 24, 25]
+const DIFFICULTIES := ["I Can Win", "Bring It On", "Hurt Me Plenty", "Hardcore", "NIGHTMARE!"]
+
+# Observe the menu's own font, available width and placement even in headless runs.
+class Campaign extends "res://campaign.gd":
+    var fitted: Dictionary[String, Vector2] = {}
+
+    func _draw() -> void:
+        fitted.clear()
+        super._draw()
+
+    func _text(at: Vector2, value: String, pixels: int, color: Color, width: float,
+            centered := false, bold := false) -> void:
+        super._text(at, value, pixels, color, width, centered, bold)
+        var font: Font = _bold if bold else ThemeDB.fallback_font
+        if font.get_string_size(value, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels).x <= width:
+            fitted[" ".join(value.split(" ", false))] = at + Vector2(width * 0.5, 0)
 
 var viewport := SubViewport.new()
 var menu := Campaign.new()
@@ -136,6 +151,42 @@ func _mouse(x: int, y: int, down: bool, double_click := false) -> void:
 func _click(x: int, y: int) -> void:
     _mouse(x, y, true)
     _mouse(x, y, false)
+
+func _check_difficulties() -> void:
+    # Start on a full tier so all four stage rows compete for space.
+    for level in range(1, 6):
+        var action := "skill%d" % level
+        var box := menu._bounds[action]
+        _check(Rect2(52, 144, 372, 276).encloses(box), "visible " + action)
+        for other in menu._actions:
+            if other != action:
+                _check(not box.intersects(menu._bounds[other]), action + " clears " + other)
+    _reopen(0, 1, "difficulty selection", 7)
+    await process_frame
+    for level in range(1, 6):
+        var title: String = DIFFICULTIES[level - 1]
+        var box := menu._bounds["skill%d" % level]
+        _check(title in menu.fitted and box.has_point(menu.fitted[title]), "button fits " + title)
+        var point := menu._origin() + box.get_center() * menu._zoom()
+        _click(roundi(point.x), roundi(point.y))
+        await process_frame
+        _check(menu._skill == level and menu._focus == "skill%d" % level
+                and "DIFFICULTY / %s / No result" % title in menu.fitted, "select " + title)
+        point = menu._origin() + menu._bounds["play"].get_center() * menu._zoom()
+        _click(roundi(point.x), roundi(point.y))
+        _expect("0/%d" % level)
+        _check(progress.record(0, level, 2, Profile.EMPTY) == OK, "save " + title)
+        menu.show_result({"index": 0, "skill": level, "rank": 2, "score": -1,
+                "awards": Profile.EMPTY, "board": []}, progress, true)
+        await process_frame
+        _check("Difficulty / " + title in menu.fitted and "Retry on " + title in menu.fitted,
+                "result and retry fit " + title)
+        _key(KEY_ENTER)
+        _expect("0/%d" % level)
+        _reopen(0, level, title, 7)
+        await process_frame
+        _check(progress.best_rank(0, level) == 2 and "DIFFICULTY / %s / Best rank #2" % title in menu.fitted,
+                "restore name and rank for " + title)
 
 func _check_reset() -> void:
     _reopen(0, 1, "empty reset slot", 6)
@@ -313,6 +364,7 @@ func _run() -> void:
     menu.show_result(result, progress, false)
     _mouse(145, 445, false)
     await process_frame
+    _check("Difficulty / NIGHTMARE!" in menu.fitted, "unsaved result difficulty")
     menu.show_catalog(records, progress, 0, 1)
     menu.resume_catalog(records, progress)
     _key(KEY_ESCAPE)
@@ -370,6 +422,7 @@ func _run() -> void:
     _win(0, 5)
     menu.show_result(result, progress, true)
     await process_frame
+    _check("Difficulty / NIGHTMARE!" in menu.fitted, "victory difficulty")
     _check(menu._focus == "next" and menu._unlock_notice() == "Tier 1 unlocked",
             "saved training win unlocks the first tier")
     _key(KEY_ENTER)
@@ -465,6 +518,7 @@ func _run() -> void:
     _expect("25/4")
     _win(3, 2)
     _reopen(3, 2, "completed career keeps last replay and skill")
+    await _check_difficulties()
     _check_careers()
     viewport.queue_free()
     await process_frame
