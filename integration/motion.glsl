@@ -16,6 +16,7 @@ layout(set=0, binding=4, std430, column_major) readonly buffer Motion {
 layout(set=0, binding=5, rg16f) uniform writeonly image2D motion;
 layout(set=0, binding=6, r8) uniform writeonly image2D validity;
 layout(set=0, binding=7, r32f) uniform writeonly image2D device_depth;
+layout(set=0, binding=8, r32f) uniform writeonly image2D previous_depth;
 
 bool finite4(vec4 x) { return !any(isnan(x)) && !any(isinf(x)); }
 
@@ -34,6 +35,7 @@ void main() {
     imageStore(motion, px, vec4(0));
     imageStore(validity, px, vec4(0));
     imageStore(device_depth, px, vec4(1));
+    imageStore(previous_depth, px, vec4(0));
 
     uvec3 hit = imageLoad(primary, px).rgb;
     vec2 now;
@@ -76,6 +78,8 @@ void main() {
     vec2 delta = (previous - now) * vec2(extent) * 0.5;
     if (!finite4(vec4(now, delta)) || any(greaterThan(abs(delta), vec2(65504)))) return;
     imageStore(motion, px, vec4(delta, 0, 0));
-    if (all(lessThanEqual(abs(previous), vec2(1))))
+    if (all(lessThanEqual(abs(previous), vec2(1)))) {
+        if (hit.x != 0xffffffffu) imageStore(previous_depth, px, vec4(old.w));
         imageStore(validity, px, vec4(1));
+    }
 }

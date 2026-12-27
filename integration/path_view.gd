@@ -1,0 +1,350 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+extends RefCounted
+
+# Developer view. Only prepare() accesses the main-thread cache. Frames handed
+# to the render thread own immutable snapshots, including the atlas revision.
+const Probe := preload("res://world_trace.gd")
+const Atlas := preload("res://world_atlas.gd")
+const Scene := preload("res://path_scene.gd")
+const Images := preload("res://reconstruction_images.gd")
+const Targets := preload("res://path_targets.gd")
+var _cache := preload("res://path_materials.gd").new()
+var _received := 0
+var _retired := 0
+var _exercise := "--exercise" in OS.get_cmdline_user_args()
+var _check_targets := _exercise and OS.get_environment("QR_CHECK_TARGETS") == "1"
+var _timing := _exercise and not _check_targets and OS.get_environment("QR_PATH_TIMING") == "1"
+
+func available(rd: RenderingDevice) -> bool:
+    return Scene.supported(rd)
+
+# Failure-only classification. The normal packet gate always runs first.
+# Log fixed categories only, never raw values from the engine.
+const ISSUES := ["unknown", "light", "map", "memory", "actor", "mesh", "material",
+        "pose", "blend", "axis", "transform", "brush", "capacity"]
+
+static func packet_issue(frame: PackedByteArray, tail: int, epoch: int) -> String:
+    if tail < 0 or tail + 48 > frame.size(): return "short"
+    var version := frame.decode_u32(tail)
+    if version not in [0x51524601, 0x51524602, 0x51524603]: return "version"
+    var word := frame.decode_u32(tail + 44)
+    if word & 0x80000000:
+        var issue := frame.decode_u32(tail + 36) - 0x51520000
+        if (version == 0x51524602 and word == 0x80000000 and tail + 48 == frame.size()
+                and frame.decode_u32(tail + 24) == 0 and frame.decode_u32(tail + 32) == 0
+                and issue > 0 and issue < ISSUES.size()):
+            return ISSUES[issue]
+        return "producer"
+    if version == 0x51524601 and word: return "reserved"
+    if (frame.decode_u32(tail + 36) & 0xffff0000) == 0x51520000: return "producer"
+    if frame.decode_u32(tail + 4) != epoch: return "generation"
+    var counts := frame.decode_u32(tail + 24)
+    var dynamic_count := counts & 0xffff
+    var lamps := counts >> 16
+    if dynamic_count > 32 or lamps > 4064 or (version == 0x51524603) != (lamps > 0):
+        return "counts"
+    if frame.decode_u32(tail + 28) >> dynamic_count: return "mask"
+    return "length"
+
+func prepare(frame: PackedByteArray, pos: int, fetch: Callable = Probe._fetch) -> Dictionary:
+    if pos < 64 or frame.size() < pos + 64 or frame.decode_u32(60) != 0x51520403: return {}
+    var epoch := frame.decode_u32(56)
+    # The pending-frame barrier ensures the previous render callback has
+    # returned before the main thread observes any disabled generation.
+    if _disabled > _retired:
+        _retired = _disabled
+        _cache.clear()
+        fetch.call(-4294967296 - _retired)
+    if epoch <= _retired: return {"epoch": epoch, "error": "retired"}
+    var count := frame.decode_s32(pos + 56)
+    if epoch < _received or count < 0 or count > 36864 or count % 3:
+        return {"epoch": epoch, "error": "layout"}
+    var tail := pos + 64 + count * 12
+    if not Probe.valid_frame(frame, tail, epoch):
+        return {"epoch": epoch, "error": "packet", "issue": packet_issue(frame, tail, epoch)}
+    var data := PackedByteArray()
+    if epoch != _received:
+        var response: Variant = fetch.call(-epoch)
+        if not response is PackedByteArray: return {"epoch": epoch, "error": "world"}
+        data = response
+        _received = epoch
+    var counts := frame.decode_u32(tail + 24)
+    var first := tail + 48 + Probe.light_count(counts) * 32
+    if not _cache.update(epoch, data, frame.slice(first), fetch):
+        return {"epoch": epoch, "error": _cache.last_error}
+    return {"epoch": epoch, "seq": frame.decode_u32(52), "time_ms": frame.decode_u32(tail + 8),
+        "continuity": frame.decode_u32(tail + 44),
+        "map_lights": counts >> 16,
+        "camera": frame.slice(pos, pos + 56), "lights": frame.slice(tail + 48, first),
+        "planes": Vector2(frame.decode_float(tail + 16), frame.decode_float(tail + 20)),
+        "pack": _cache.pack, "revision": _cache.revision, "actors": _cache.actors,
+        "skipped": frame.decode_u32(tail + 12) + frame.decode_u32(tail + 36)}
+
+# The provisional eye light only supports maps without retained point sources.
+# Dynamic effects must not switch it on and off as they enter the scene.
+static func scene_lights(packet: Dictionary) -> PackedByteArray:
+    if packet.map_lights > 0: return packet.lights
+    var lights: PackedByteArray = packet.lights.duplicate()
+    lights.append_array(packet.camera.slice(0, 12))
+    lights.append_array(PackedFloat32Array([0, 32768, 32768, 32768, 0]).to_byte_array())
+    return lights
+
+# Render thread only. All references below retire before the framebuffer.
+var _scene := Scene.new()
+var _motion := preload("res://motion_pass.gd").new()
+var _resolve := preload("res://path_resolve.gd").new()
+var _camera := preload("res://path_camera.gd").new()
+var _present := preload("res://path_present.gd").new()
+var _image := RID()
+var _device: RenderingDevice
+var _capacity := 0
+var _revision := 0
+var _bound := false
+var _disabled := 0
+var _generation := 0
+var _frames := 0
+var _eligible := 0
+var _submitted := 0
+var _reused := 0
+var _fallbacks := 0
+var _reasons: Dictionary[String, int] = {}
+var _resets := 0
+
+# One RenderingDevice report covers one device frame. Never splice incomplete
+# reports together or wait for a late frame. Only successful draws enter the queue.
+const TIME_LIMIT := 32
+const TIME_STAGES := ["/start", "/cast", "/motion", "/resolve", "/overlay"]
+var _timing_key := ""
+var _pending_times: Dictionary[String, int] = {}
+
+func _time_key(epoch: int, seq: int) -> String:
+    return "QRPath_%d_%d_%d" % [get_instance_id(), epoch, seq]
+
+func _queue_time(key: String, seq: int) -> void:
+    if _pending_times.size() >= TIME_LIMIT:
+        _pending_times.erase(_pending_times.keys()[0])
+    _pending_times[key] = seq
+
+func _time_line(key: String, seq: int, samples: Array) -> String:
+    if key != _time_key(_generation, seq) or samples.size() != TIME_STAGES.size(): return ""
+    var cpu := PackedStringArray()
+    var gpu := PackedStringArray()
+    var prev_us := 0
+    var prev_ns := 0
+    for i in samples.size():
+        var sample: Dictionary = samples[i]
+        if sample.name != key + TIME_STAGES[i]: return ""
+        var us: int = sample.cpu_us
+        var ns: int = sample.gpu_ns
+        if us <= 0 or ns <= 0 or us < prev_us or ns < prev_ns: return ""
+        if i > 0:
+            cpu.append(str(us - prev_us))
+            gpu.append(str(ns - prev_ns))
+        prev_us = us
+        prev_ns = ns
+    return "QR_PATH_TIME generation=%d frame=%d cpu_us=%s gpu_ns=%s" % [
+            _generation, seq, ",".join(cpu), ",".join(gpu)]
+
+func _time_lines(report: Array[Dictionary]) -> PackedStringArray:
+    var groups: Dictionary[String, Array] = {}
+    for sample in report:
+        var name: String = sample.name
+        var key := name.get_slice("/", 0)
+        if not _pending_times.has(key): continue
+        if not groups.has(key): groups[key] = []
+        groups[key].append(sample)
+    var lines := PackedStringArray()
+    for key in groups:
+        var line := _time_line(key, _pending_times[key], groups[key])
+        if line.is_empty(): continue
+        lines.append(line)
+        _pending_times.erase(key)
+    return lines
+
+func _poll_times(rd: RenderingDevice) -> void:
+    if _pending_times.is_empty(): return
+    var report: Array[Dictionary] = []
+    for i in rd.get_captured_timestamps_count():
+        var name := rd.get_captured_timestamp_name(i)
+        if not name.begins_with("QRPath_"): continue
+        report.append({"name": name, "cpu_us": rd.get_captured_timestamp_cpu_time(i),
+                "gpu_ns": rd.get_captured_timestamp_gpu_time(i)})
+    for line in _time_lines(report): print(line)
+
+# Render thread, immediately after draw_list_end() for a traced frame.
+func end_timing(packet: Dictionary) -> void:
+    if _timing_key.is_empty() or _timing_key != _time_key(packet.epoch, packet.seq): return
+    _device.capture_timestamp(_timing_key + "/overlay")
+    _queue_time(_timing_key, packet.seq)
+    _timing_key = ""
+
+func _release() -> void:
+    _present.close()
+    _bound = false
+    _resolve.close()
+    _motion.close()
+    _scene.close()
+    _camera.discard()
+    if _image.is_valid(): _device.free_rid(_image)
+    _image = RID()
+    _revision = 0
+
+func _report() -> void:
+    if _generation:
+        print("QR_PATH_COVERAGE generation=", _generation, " eligible=", _eligible,
+                " submitted=", _submitted, " reused=", _reused)
+
+func close() -> void:
+    if _timing and is_instance_valid(_device) and _device == RenderingServer.get_rendering_device():
+        _poll_times(_device)
+    _pending_times.clear()
+    _timing_key = ""
+    _report()
+    _release()
+    if _exercise:
+        for reason in _reasons:
+            print("QR_PATH_REASON ", reason, " count=", _reasons[reason])
+    print("QR_PATH_SUMMARY frames=", _frames, " resets=", _resets, " fallbacks=", _fallbacks)
+
+func _fallback(reason: String, disable_epoch := 0) -> bool:
+    _timing_key = ""
+    _camera.discard()
+    _fallbacks += 1
+    if _exercise: _reasons[reason] = _reasons.get(reason, 0) + 1
+    if _fallbacks == 1: print("QR_PATH_FALLBACK ", reason)
+    if disable_epoch > 0:
+        _disabled = disable_epoch
+        _release()
+    return false
+
+func _start(rd: RenderingDevice, extent: Vector2i, packet: Dictionary, moving: int) -> bool:
+    _release()
+    var pack: Atlas = packet.pack
+    if not Scene.supported(rd): return _fallback("unsupported", packet.epoch)
+    var fmt := RDTextureFormat.new()
+    fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+    fmt.width = pack.atlas.get_width()
+    fmt.height = pack.atlas.get_height()
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    _device = rd
+    _image = rd.texture_create(fmt, RDTextureView.new(), [pack.atlas.get_data()])
+    if not _image.is_valid(): return _fallback("atlas", packet.epoch)
+    _capacity = nearest_po2(maxi(1024, moving))
+    if not _scene.start(packet.epoch, extent, pack.world, _capacity, pack.materials, _image):
+        return _fallback("scene_" + _scene.last_error, packet.epoch)
+    if not _motion.start(_scene): return _fallback("motion_start", packet.epoch)
+    if not _resolve.start(_scene, _motion): return _fallback("resolve_start", packet.epoch)
+    _revision = packet.revision
+    return true
+
+# Test-only resource validation. Never display an unevaluated output.
+func _check_images(epoch: int, seq: int, size: Vector2i) -> bool:
+    if not _camera.reset: return false
+    if size in Images.TARGETS:
+        var targets := Targets.new()
+        if not targets.start(_device, size): return false
+        for mode in [Images.SR, Images.RR]:
+            var color := _resolve.color if mode == Images.SR else RID()
+            var count := 6 if mode == Images.SR else 10
+            if (not targets.prepare(_scene, _motion, epoch, seq, mode, color)
+                    or targets.textures.size() != count or targets.manifest.size() != 40 + count * 24):
+                targets.close()
+                return false
+            print("QR_PATH_INPUTS generation=", epoch, " frame=", seq,
+                    " mode=", mode, " input=1280x720 output=", size.x, "x", size.y, " images=", count)
+            targets.clear()
+        targets.close()
+        return true
+    return false
+
+# Test-only readback. Inspect the resolved scene before any overlay draw.
+func _sample(extent: Vector2i, packet: Dictionary) -> bool:
+    var color := _device.texture_get_data(_resolve.color, 0)
+    var depth := _device.texture_get_data(_scene.depth, 0)
+    var pixels := extent.x * extent.y
+    if color.size() != pixels * 8 or depth.size() != pixels * 4: return false
+    var lit := 0
+    var hits := 0
+    for i in range(0, pixels, 31):
+        var z := depth.decode_float(i * 4)
+        if not is_finite(z) or z < 0: return false
+        if z == 0: continue
+        hits += 1
+        var energy := 0.0
+        for c in 3:
+            var v := color.decode_half(i * 8 + c * 2)
+            if not is_finite(v) or v < 0.0: return false
+            energy += v
+        if energy > 0.0001: lit += 1
+    print("QR_PATH_SAMPLE generation=", packet.epoch, " frame=", packet.seq,
+            " hits=", hits, " lit=", lit)
+    return lit >= 100
+
+# No readbacks during interactive play. Rejected frames use native raster.
+func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary) -> bool:
+    _timing_key = ""
+    # Collect any results for the previous map before retiring its names.
+    if _timing and rd != null and rd == _device: _poll_times(rd)
+    if packet.is_empty():
+        _camera.discard()
+        return false
+    var epoch: int = packet.epoch
+    if epoch != _generation:
+        _pending_times.clear()
+        _report()
+        _generation = epoch
+        _eligible = 0
+        _submitted = 0
+        _reused = 0
+    _eligible += 1
+    if epoch <= _disabled: return _fallback("retired")
+    if packet.has("issue"): return _fallback("packet_" + packet.issue)
+    if packet.has("error"): return _fallback(packet.error)
+    var seq: int = packet.seq
+    var output := extent
+    if _check_targets:
+        extent = Images.INPUT
+        output = Images.TARGETS[mini(_submitted, Images.TARGETS.size() - 1)]
+    var moving: int = packet.actors.size() / 120
+    if _revision != packet.revision or moving > _capacity or _scene.extent() != extent:
+        if not _start(rd, extent, packet, moving): return false
+    if not _camera.prepare(epoch, seq, packet.time_ms, packet.camera, packet.planes,
+            _scene.world_count, moving, extent, output, packet.continuity):
+        return _fallback("camera")
+    var lights := scene_lights(packet)
+    if _timing and _submitted > 0:
+        _timing_key = _time_key(epoch, seq)
+        rd.capture_timestamp(_timing_key + "/start")
+    if not _scene.cast_frame(epoch, seq, packet.camera, packet.actors, lights,
+            Vector3(0.1, 0.1, 0.1), _camera.jitter, packet.planes):
+        return _fallback("trace_" + _scene.last_error, epoch)
+    if not _timing_key.is_empty(): rd.capture_timestamp(_timing_key + "/cast")
+    if not _motion.dispatch(epoch, seq, _camera.params, _camera.poses):
+        return _fallback("motion", epoch)
+    if not _timing_key.is_empty(): rd.capture_timestamp(_timing_key + "/motion")
+    if not _resolve.resolve(epoch, seq, _camera.jitter, _camera.reset):
+        return _fallback("resolve_" + _resolve.last_error, epoch)
+    if not _timing_key.is_empty(): rd.capture_timestamp(_timing_key + "/resolve")
+    if not _bound:
+        if not _present.start(rd, fb, _resolve.color, _scene.depth, _motion.device_depth):
+            return _fallback("present_" + _present.last_error, epoch)
+        _bound = true
+    if _check_targets and _submitted < Images.TARGETS.size() and not _check_images(epoch, seq, output):
+        return _fallback("target_images", epoch)
+    if _exercise and _submitted == 0 and not _sample(extent, packet):
+        return _fallback("readback", epoch)
+    return true
+
+func draw(list: int, packet: Dictionary) -> bool:
+    _present.draw(list)
+    if not _present.last_error.is_empty(): return _fallback(_present.last_error)
+    if not _camera.commit(packet.seq): return _fallback("commit")
+    _frames += 1
+    if _camera.reset: _resets += 1
+    elif packet.continuity > 0: _reused += 1
+    _submitted += 1
+    if _submitted == 1:
+        print("QR_PATH_VIEW generation=", _generation, " triangles=", _scene.world_count,
+                " moving=", packet.actors.size() / 120, " lights=", packet.lights.size() / 32,
+                " map_lights=", packet.map_lights, " skipped=", packet.skipped)
+    return true

@@ -152,6 +152,36 @@ struct Reader : Handle {
     }
 };
 
+struct Sha256 {
+    BCRYPT_ALG_HANDLE provider = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    Sha256() = default;
+    Sha256(const Sha256 &) = delete;
+    Sha256 &operator=(const Sha256 &) = delete;
+    ~Sha256() {
+        if (hash) BCryptDestroyHash(hash);
+        if (provider) BCryptCloseAlgorithmProvider(provider, 0);
+    }
+};
+
+inline void start_hash(Sha256 &sha) {
+    if (BCryptOpenAlgorithmProvider(&sha.provider, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0 ||
+        BCryptCreateHash(sha.provider, &sha.hash, nullptr, 0, nullptr, 0, 0) < 0)
+        throw Fault("HASH_FAILED");
+}
+
+inline std::string finish_hash(Sha256 &sha) {
+    UCHAR bytes[32];
+    if (BCryptFinishHash(sha.hash, bytes, sizeof(bytes), 0) < 0) throw Fault("HASH_FAILED");
+    constexpr char digits[] = "0123456789abcdef";
+    std::string result;
+    for (UCHAR byte : bytes) {
+        result += digits[byte >> 4];
+        result += digits[byte & 15];
+    }
+    return result;
+}
+
 // Independent read windows let us walk the central directory and cross-check
 // local headers on the same handle. No member is written to disk.
 namespace pk3 {
@@ -225,6 +255,11 @@ inline bool matches(std::string_view name, std::string_view wanted) {
     return true;
 }
 
+inline void check_live_size(Kind kind, DWORD raw) {
+    if (kind == Kind::world) require(raw >= world_header && raw < 80000000);
+    if (kind == Kind::navigation) require(raw > 1024 && raw < 80000000);
+}
+
 // Inspection limits apply across the whole selection, before inflation.
 struct Selection {
     bool live;
@@ -238,12 +273,14 @@ struct Selection {
         require(raw <= 512 * mib && expanded <= 16 * 1024 * mib &&
                 (raw <= 16 * mib || raw <= Offset(packed) * 512));
         if (live && matches(name, "maps/campgrounds.bsp")) {
-            require(!world && raw >= world_header && raw < 80000000);
+            require(!world);
+            check_live_size(Kind::world, raw);
             world = true;
             return Kind::world;
         }
         if (live && matches(name, "maps/campgrounds.aas")) {
-            require(!navigation && raw > 1024 && raw < 80000000);
+            require(!navigation);
+            check_live_size(Kind::navigation, raw);
             navigation = true;
             return Kind::navigation;
         }
@@ -283,9 +320,21 @@ struct Member {
     Kind kind;
     int descriptor, preview;
     std::string *portrait;
+    std::string *digest = nullptr;
 };
 
 using Scripts = std::vector<std::pair<std::string, std::string>>;
+using MemberDigests = std::vector<std::pair<std::string, std::string>>;
+
+inline Kind digest_kind(std::string_view path) {
+    if (path == "vm/qagame.qvm" || path == "vm/cgame.qvm") return Kind::ordinary;
+    require(path.size() > 9 && path.substr(0, 5) == "maps/" &&
+            catalog_detail::skirmish_map(path.substr(5, path.size() - 9)) &&
+            catalog_detail::lower(path) == path);
+    const auto extension = path.substr(path.size() - 4);
+    require(extension == ".bsp" || extension == ".aas");
+    return extension == ".bsp" ? Kind::world : Kind::navigation;
+}
 
 // The catalog worker walks packages in mount order. Keep the first occurrence
 // per virtual name, including a tombstone for a shadowing oversized member.
@@ -365,15 +414,19 @@ struct Inflater {
 constexpr DWORD block_bytes = 64 * 1024;
 
 inline void verify_member(Window &input, const Member &m, UCHAR *output, std::string *text = nullptr) {
+    Sha256 sha;
+    if (m.digest) start_hash(sha);
     DWORD remaining = m.packed, written = 0;
     uLong crc = crc32(0, Z_NULL, 0);
     UCHAR prefix[world_header]{};
     const DWORD keep = m.kind == Kind::world ? world_header : (m.kind == Kind::navigation ? 8 : 0);
-    auto consume = [&](const UCHAR *bytes, DWORD count) {
+    auto consume = [&](UCHAR *bytes, DWORD count) {
         require(count <= m.raw - written);
         if (written < keep)
             std::copy_n(bytes, std::min<DWORD>(count, keep - written), prefix + written);
         if (text) text->append(reinterpret_cast<const char *>(bytes), count);
+        if (m.digest && count && BCryptHashData(sha.hash, bytes, count, 0) < 0)
+            throw Fault("HASH_FAILED");
         crc = crc32(crc, bytes, count);
         written += count;
     };
@@ -411,13 +464,30 @@ inline void verify_member(Window &input, const Member &m, UCHAR *output, std::st
     }
     require(written == m.raw && crc == m.crc);
     check_header(m.kind, prefix, m.raw);
+    if (m.digest) *m.digest = finish_hash(sha);
 }
 
 // Standard single-disk ZIP. Establish disjoint member ranges and expansion
 // bounds before reading stored bytes or inflating raw DEFLATE streams.
+// Borrow the caller's requests exclusively for this call. Keep results local
+// until all members pass and the reader has returned to the start.
 inline void validate(const Reader &reader, Selection &selection, Scripts *scripts = nullptr,
                      bool with_bots = false, Previews *previews = nullptr,
-                     AppearanceCatalog *looks = nullptr) {
+                     AppearanceCatalog *looks = nullptr, MemberDigests *digests = nullptr) {
+    struct Pending {
+        Kind kind;
+        bool found;
+        std::string value;
+    } pending[4]{};
+    if (digests) {
+        for (auto &entry : *digests) entry.second.clear();
+        require(!scripts && !previews && !looks && !digests->empty() && digests->size() <= 4);
+        for (size_t j = 0; j < digests->size(); ++j) {
+            const auto &path = (*digests)[j].first;
+            pending[j].kind = digest_kind(path);
+            for (size_t k = 0; k < j; ++k) require((*digests)[k].first != path);
+        }
+    }
     if (previews) previews->begin_package();
     if (looks) looks->begin_package();
     LARGE_INTEGER size{};
@@ -482,6 +552,22 @@ inline void validate(const Reader &reader, Selection &selection, Scripts *script
                            script(scripts, name, raw, with_bots),
                            previews ? previews->include(name, raw) : -1,
                            looks ? looks->include(name, raw) : nullptr});
+        if (digests) {
+            for (size_t j = 0; j < digests->size(); ++j) {
+                const auto &path = (*digests)[j].first;
+                if (!matches(name, path)) continue;
+                auto &slot = pending[j];
+                require(raw && !slot.found);
+                slot.found = true;
+                if (selection.live && slot.kind != Kind::ordinary) {
+                    require(name == path);
+                    check_live_size(slot.kind, raw);
+                    members.back().kind = slot.kind;
+                }
+                members.back().digest = &slot.value;
+                break;
+            }
+        }
     }
     require(content && pos == directory_end);
     require(selection.expanded <= 16 * 1024 * 1024 || selection.expanded <= selection.compressed * 512);
@@ -506,38 +592,11 @@ inline void validate(const Reader &reader, Selection &selection, Scripts *script
             verify_member(input, member, output.data(), &scripts->at(member.descriptor).second);
     }
     reader.seek(0);
+    if (digests)
+        for (size_t j = 0; j < digests->size(); ++j)
+            (*digests)[j].second.swap(pending[j].value);
 }
 } // namespace pk3
-
-struct Sha256 {
-    BCRYPT_ALG_HANDLE provider = nullptr;
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    Sha256() = default;
-    Sha256(const Sha256 &) = delete;
-    Sha256 &operator=(const Sha256 &) = delete;
-    ~Sha256() {
-        if (hash) BCryptDestroyHash(hash);
-        if (provider) BCryptCloseAlgorithmProvider(provider, 0);
-    }
-};
-
-inline void start_hash(Sha256 &sha) {
-    if (BCryptOpenAlgorithmProvider(&sha.provider, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0 ||
-        BCryptCreateHash(sha.provider, &sha.hash, nullptr, 0, nullptr, 0, 0) < 0)
-        throw Fault("HASH_FAILED");
-}
-
-inline std::string finish_hash(Sha256 &sha) {
-    UCHAR bytes[32];
-    if (BCryptFinishHash(sha.hash, bytes, sizeof(bytes), 0) < 0) throw Fault("HASH_FAILED");
-    constexpr char digits[] = "0123456789abcdef";
-    std::string result;
-    for (UCHAR byte : bytes) {
-        result += digits[byte >> 4];
-        result += digits[byte & 15];
-    }
-    return result;
-}
 
 inline std::string digest(const Path &file, bool archive, pk3::Selection *selecting = nullptr) {
     check_cancel();

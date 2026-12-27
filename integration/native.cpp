@@ -6,8 +6,13 @@
 #include "gdextension_interface.h"
 #include "native_bus.h"
 #include <timeapi.h>
+#ifndef QR_DESKTOP
+#define QR_WORLD_TRANSPORT
+#include "world_bus.h"
+#endif
 #ifdef QR_DESKTOP
 #include "desktop.hpp"
+#include "lan_exchange.hpp"
 #include "sound_session.hpp"
 #endif
 namespace {
@@ -15,6 +20,10 @@ GDExtensionInterfaceGetProcAddress lookup;
 GDExtensionClassLibraryPtr library;
 std::thread::id owner;
 QRBus *bus;
+#ifndef QR_DESKTOP
+QRWorld *world;
+HANDLE world_handle;
+#endif
 unsigned last;
 template<class T> T api(const char *s) {return reinterpret_cast<T>(lookup(s));}
 struct Name {
@@ -76,6 +85,32 @@ void receive(void *,GDExtensionClassInstancePtr,const GDExtensionConstVariantPtr
         GDExtensionInt id=0;
         api<GDExtensionInterfaceGetVariantToTypeConstructor>("get_variant_to_type_constructor")(
             GDEXTENSION_VARIANT_TYPE_INT)(&id,const_cast<void *>(args[1]));
+#ifndef QR_DESKTOP
+        // Developer-only selector below the signed 32-bit generation range.
+        if (id < -4294967296LL && id >= -4294967296LL - 2147483647LL) {
+            qr_world_retire(world, (uint32_t)(-4294967296LL - id));
+            nil(result);
+            return;
+        }
+        // A negative generation selects one complete static world. Busy or
+        // stale returns nil. A rejected generation returns empty bytes.
+        if (id < 0 && world && bus->connected && id == -(int64_t)bus->epoch) {
+            volatile LONG *state = qr_world_state(world);
+            LONG old = InterlockedCompareExchange(state, 0, 0);
+            if ((old != 2 && old != -1) || InterlockedCompareExchange(state, 3, old) != old) {
+                nil(result); return;
+            }
+            if (world->generation != (uint32_t)-id) nil(result);
+            else if (old == -1 || world->version != QR_WORLD_VERSION ||
+                     !world->triangles || world->triangles > QR_WORLD_TRIANGLES ||
+                     !world->materials || world->materials > QR_WORLD_MATERIALS)
+                api<GDExtensionInterfaceVariantNewCopy>("variant_new_copy")(result,args[0]);
+            else if(copy_bytes(args[0],result,reinterpret_cast<const unsigned char *>(world),
+                              QR_WORLD_PREFIX + world->triangles * 120u)) old = 4;
+            InterlockedExchange(state,old);
+            return;
+        }
+#endif
         if(id<=0 || id>=QR_TEXTURES){nil(result);return;}
         auto &t=bus->textures[id];
         length=InterlockedCompareExchange(&t.size,0,0);
@@ -109,6 +144,7 @@ void send_event(void *,GDExtensionClassInstancePtr,const GDExtensionConstVariant
 #ifdef QR_DESKTOP
     if (desktop::game && desktop::game->replay) return;
 #endif
+    const uint64_t ingress=qr_timing ? qr_input_stamp_us() : 0;
     const DWORD stamp=qr_stamp();
     auto type=api<GDExtensionInterfaceVariantGetType>("variant_get_type");
     auto decode=api<GDExtensionInterfaceGetVariantToTypeConstructor>(
@@ -126,6 +162,7 @@ void send_event(void *,GDExtensionClassInstancePtr,const GDExtensionConstVariant
     }
     auto &ev=bus->events[index];
     ev.stamp=stamp;ev.kind=(uint32_t)words[0];ev.a=(int32_t)words[1];ev.b=(int32_t)words[2];
+    if (qr_timing) qr_input_publish(qr_timing,(unsigned)index,ingress);
     InterlockedExchange(&bus->write,(index+1)%512);
 }
 #ifdef QR_DESKTOP
@@ -138,7 +175,7 @@ void preview(void *, GDExtensionClassInstancePtr, const GDExtensionConstVariantP
     auto type = api<GDExtensionInterfaceVariantGetType>("variant_get_type");
     error->error = GDEXTENSION_CALL_OK;
     if (std::this_thread::get_id() != owner || n != 3 || game || preparing.valid() ||
-        looking.valid() || checking.valid() || scanning.valid() || stopping.valid() || type(args[0]) != GDEXTENSION_VARIANT_TYPE_PACKED_BYTE_ARRAY ||
+        looking.valid() || checking.valid() || checking_lan.valid() || scanning.valid() || stopping.valid() || type(args[0]) != GDEXTENSION_VARIANT_TYPE_PACKED_BYTE_ARRAY ||
         type(args[1]) != GDEXTENSION_VARIANT_TYPE_INT || type(args[2]) != GDEXTENSION_VARIANT_TYPE_INT) {
         nil(result);
         return;
@@ -325,6 +362,16 @@ static std::string side_control(QRDesktopBus &controls, int rule, const std::str
     return "BUSY";
 }
 
+// Owner-thread only. Discard addresses on cancellation and before consuming
+// the worker result, including exceptions. Local file checks never bind.
+struct PeerPlan {
+    qr::peer::Kind role{};
+    std::string here, remote;
+    unsigned port = 0;
+};
+PeerPlan peer_plan;
+qr::lan::Exchange peer_link;
+
 std::string session_control(const std::string &request) {
     using namespace desktop;
     using namespace std::chrono_literals;
@@ -339,6 +386,8 @@ std::string session_control(const std::string &request) {
         return ok ? "READY" : "WINDOW_SIGNAL";
     }
     if (request == "STOP") {
+        peer_link.close();
+        peer_plan = {};
         sound.close();
         cancelled = true;
         candidate = {};
@@ -350,6 +399,10 @@ std::string session_control(const std::string &request) {
         if (looking.valid()) {
             if (looking.wait_for(0s) != std::future_status::ready) return "STOPPING";
             try { looking.get(); } catch (...) {}
+        }
+        if (checking_lan.valid()) {
+            if (checking_lan.wait_for(0s) != std::future_status::ready) return "STOPPING";
+            try { checking_lan.get(); } catch (...) {}
         }
         if (checking.valid()) {
             if (checking.wait_for(0s) != std::future_status::ready) return "STOPPING";
@@ -370,11 +423,26 @@ std::string session_control(const std::string &request) {
         }
         if (stopping.valid()) {
             if (stopping.wait_for(0s) != std::future_status::ready) return "STOPPING";
-            if (!stopping.get()) return "DEMO_WRITE";
+            if (!stopping.get() && !exit_uncertain) return "DEMO_WRITE";
         }
-        return "IDLE";
+        return exit_uncertain ? "STOP_FAILED" : "IDLE";
     }
     if (stopping.valid()) return "STOPPING";
+    if (exit_uncertain) return "STOP_FAILED";
+    if (peer_link.active()) {
+        if (request != "LAN_STATUS") return "BUSY";
+        return peer_link.poll(GetTickCount64());
+    }
+    if (checking_lan.valid()) {
+        if (request != "LAN_STATUS") return "BUSY";
+        if (checking_lan.wait_for(0s) != std::future_status::ready) return "CHECKING";
+        const auto plan = std::move(peer_plan);
+        peer_plan = {};
+        const auto identity = checking_lan.get();
+        if (cancelled) return "CANCELLED";
+        if (!plan.port) return "LAN_VERIFIED";
+        return peer_link.start(plan.role, identity, plan.here, plan.remote, plan.port, GetTickCount64());
+    }
     if (demo_listing.valid()) {
         if (request != "DEMO_LIST_STATUS") return "BUSY";
         if (demo_listing.wait_for(0s) != std::future_status::ready) return "CHECKING";
@@ -472,6 +540,19 @@ std::string session_control(const std::string &request) {
         if (InterlockedCompareExchange(&controls->sound_ready, 0, 0) != 1) return "NO_OUTPUT";
         return controls->output[0] ? "SELECTED" : "DEFAULT";
     }
+    if (request == "ROUND_STATUS") {
+        // The VM can already have entered the next epoch. Keep the first
+        // completed one until this particular match owner is retired.
+        if (!game || !bus || game->replay || game->stage >= 0 || !game->live() ||
+            game->rules.bots.empty() || game->skirmish_epoch <= 0) return "SKIRMISH_INVALID";
+        auto &controls = *reinterpret_cast<QRDesktopBus *>(bus);
+        if (controls.version != QR_DESKTOP_CONTROLS || controls.campaign.rejected)
+            return "SKIRMISH_INVALID";
+        const LONG finished = InterlockedCompareExchange(&controls.round_exit_epoch, 0, 0);
+        if (!finished) return "PLAYING";
+        if (finished < game->skirmish_epoch || finished > bus->epoch) return "SKIRMISH_INVALID";
+        return "FINISHED " + std::to_string(finished);
+    }
     if (request == "STAGE_ROSTER") {
         if (!game || game->stage < 0 || !campaign_rules(false)) return "STAGE_RULES";
         return campaign_rules() ? "READY" : "PENDING";
@@ -557,6 +638,48 @@ std::string session_control(const std::string &request) {
         return "READY";
     }
     if (state.empty()) return "ROOT_UNSAFE";
+    if (request == "LAN_STATUS") return "LAN_IDLE";
+    const bool direct = request.compare(0, 9, "LAN_PEER ") == 0;
+    if (direct || request.compare(0, 10, "LAN_FILES ") == 0) {
+        int mode, rule;
+        unsigned index;
+        constexpr unsigned masks[] = {1, 2, 0, 4, 8};
+        std::istringstream fields(request.substr(direct ? 9 : 10));
+        if (!(fields >> mode >> rule >> index) ||
+            mode < 1 || mode > 3 || rule < 0 || rule > 4 || !masks[rule]) return "LAN_INVALID";
+        PeerPlan plan;
+        auto canonical = std::string(direct ? "LAN_PEER " : "LAN_FILES ") + std::to_string(mode) + " " +
+                         std::to_string(rule) + " " + std::to_string(index);
+        if (direct) {
+            std::string role;
+            if (!(fields >> role >> plan.here >> plan.remote >> plan.port) ||
+                plan.port < 1024 || plan.port > 65535 || plan.here == plan.remote ||
+                !qr::lan::allowed(plan.here) || !qr::lan::allowed(plan.remote) ||
+                (plan.here.find("127.") == 0) != (plan.remote.find("127.") == 0)) return "LAN_INVALID";
+            if (role == "host") plan.role = qr::peer::Kind::offer;
+            else if (role == "join") plan.role = qr::peer::Kind::join;
+            else if (role == "spectate") plan.role = qr::peer::Kind::spectate;
+            else return "LAN_INVALID";
+            canonical += " " + role + " " + plan.here + " " + plan.remote + " " + std::to_string(plan.port);
+        }
+        if (request != canonical) return "LAN_INVALID";
+        ContentChoice source;
+        std::string map;
+        if (mode == 1) {
+            if (!scanning_roster || campaign.verified.empty() || index >= campaign.roster.arenas.size() ||
+                !(campaign.roster.arenas[index].modes & masks[rule])) return "LAN_INVALID";
+            source = {mode, campaign.selection, campaign.verified};
+            map = campaign.roster.arenas[index].map;
+        } else {
+            if (rule || index) return "LAN_INVALID";
+            source = source_for(mode, {});
+            map = mode == 2 ? "relay" : "campgrounds";
+        }
+        cancelled = false;
+        checking_lan = std::async(std::launch::async, check_lan, state, std::move(source), rule, std::move(map));
+        peer_plan = std::move(plan);
+        return "CHECKING";
+    }
     if (request.size() == 11 && request.compare(0, 10, "DEMO_LIST ") == 0) {
         const int mode = request[10] - '0';
         if (mode < 1 || mode > 3) return "DEMO_INVALID";
@@ -749,6 +872,7 @@ void init(void *,GDExtensionInitializationLevel level) {
 #ifndef QR_DESKTOP
     bus=qr_connect();
     if(!bus) return;
+    world=qr_world_map(&world_handle);
 #endif
     Name cls("ArenaTransport"), parent("Object"), method("receive"), empty("");
     GDExtensionClassCreationInfo6 info{};
@@ -808,6 +932,7 @@ void fini(void *,GDExtensionInitializationLevel level) {
         library,&cls.p);
 #ifndef QR_DESKTOP
     InterlockedExchange(&bus->shutdown,1);
+    if(world){UnmapViewOfFile(world); CloseHandle(world_handle); world=nullptr; world_handle=nullptr;}
     UnmapViewOfFile(bus); bus=nullptr;
 #endif
 }

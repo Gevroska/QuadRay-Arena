@@ -9,6 +9,7 @@ signal setup_requested(profile: String, preset: String)
 signal players_requested(profile: String, preset: String)
 signal single_player(preset: String)
 signal skirmish_requested(preset: String)
+signal direct_requested(profile: String, preset: String)
 signal demos_requested()
 signal demo_requested(id: String)
 signal demo_back()
@@ -44,7 +45,7 @@ const LABEL := {
     "faithful": "Faithful", "enhanced": "Enhanced", "rt": "Hardware RT",
     "credits": "Credits", "content": "Content", "players": "Players", "setup": "Setup",
     "demos": "Demos", "play_demo": "Play demo", "demo_prev": "Previous", "demo_next": "Next",
-    "play": "PLAY", "campaign": "Campaign", "skirmish": "Skirmish", "quit": "Quit", "retry": "Retry", "locate": "Locate content",
+    "play": "PLAY", "campaign": "Campaign", "skirmish": "Skirmish", "direct": "Direct LAN", "quit": "Quit", "retry": "Retry", "locate": "Locate content",
     "safe": "Try Faithful", "back": "Back", "resume": "Resume",
     "restart": "Restart match", "match_controls": "Controls",
     "bots": "Bots", "bot_add": "Add bot", "bot_drop": "Remove bot",
@@ -167,7 +168,8 @@ func show_home(profile: String, preset: String) -> void:
         _add("skirmish", 284, 382, 104, 62)
         _add("quit", 396, 382, 80, 62)
     else:
-        _add("play", 52, 382, 280, 62)
+        _add("play", 52, 382, 156, 62)
+        _add("direct", 216, 382, 116, 62)
         _add("quit", 340, 382, 136, 62)
     _add("players", 510, 354, 290, 44)
     _add("setup", 808, 354, 110, 44)
@@ -557,6 +559,8 @@ func _activate(action: String) -> void:
         players_requested.emit(_profile, _preset)
     elif action == "demos" and is_visible_in_tree():
         demos_requested.emit()
+    elif action == "direct" and _page == Page.HOME:
+        direct_requested.emit(_profile, _preset)
     elif action == "skirmish":
         skirmish_requested.emit(_preset)
     elif action == "campaign":

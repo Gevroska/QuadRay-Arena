@@ -183,6 +183,98 @@ static VKAPI_ATTR void VKAPI_CALL timings(VkDevice, VkSwapchainKHR, VkGetLatency
     r.driverEndTimeUs = 4;
 }
 
+static unsigned queries;
+static VKAPI_ATTR void VKAPI_CALL delayed(VkDevice, VkSwapchainKHR, VkGetLatencyMarkerInfoNV *info) {
+    assert(info->timingCount >= 4);
+    auto *r = info->pTimings;
+    info->timingCount = 0;
+    if (++queries == 1) return;
+    info->timingCount = 4;
+    r[0].presentID = 101;
+    r[0].driverStartTimeUs = r[0].driverEndTimeUs = 50;
+    r[1].presentID = 99; // Unrelated, even if its timestamps are valid.
+    r[1].gpuRenderStartTimeUs = 1;
+    r[1].gpuRenderEndTimeUs = 900;
+    r[2].presentID = 100;
+    r[2].gpuRenderStartTimeUs = 5;
+    r[2].gpuRenderEndTimeUs = queries == 2 ? 11 : 100;
+    r[2].osRenderQueueStartTimeUs = 10;
+    r[2].osRenderQueueEndTimeUs = queries == 2 ? 9 : 13;
+    r[3] = r[2];
+}
+
+static VKAPI_ATTR void VKAPI_CALL ignore_marker(VkDevice, VkSwapchainKHR,
+                                                const VkSetLatencyMarkerInfoNV *) {}
+
+static void diagnostics(Device d) {
+    d.timings = delayed;
+    d.marker = ignore_marker;
+    signal_value = 0;
+    Reflex r;
+    Diagnostics run;
+    Trace t{100, 4, {11, 12, 14, 17, 18, 19, 21}, 9, 8, 13};
+    assert(!run.reset(r, 4) && !run.record(t) && !run.poll());
+    assert(r.open(d, Mode::off) && !run.reset(r, 0) && run.reset(r, 4));
+    auto present = [&](uint64_t id) {
+        assert(r.begin(id, 1));
+        assert(!run.record(t));
+        for (unsigned i = 0; i < unsigned(Stage::count); ++i) assert(r.mark(id, Stage(i)));
+    };
+    present(100);
+    auto wrong = t;
+    wrong.map_generation = 5;
+    assert(!run.record(wrong));
+    wrong = t;
+    wrong.frame_id = 99;
+    assert(!run.record(wrong));
+    assert(run.record(t) && !run.record(t) && run.poll());
+    auto s = run.summary();
+    assert(s.mode == Mode::off && s.map_generation == 4 && !s.dropped);
+    assert(s.simulation.count == 1 && s.handoff.median_us == 3 && s.submission.p99_us == 1);
+    assert(s.present_call.median_us == 2 && s.sample_to_return.p95_us == 9);
+    assert(!s.gpu_render.count && !s.gpu_render.median_us && !s.gpu_render.p99_us);
+    t = {101, 4, {30, 30, 30, 30, 30, 30, 30}};
+    present(101);
+    assert(run.record(t) && run.poll() && queries == 2);
+    s = run.summary();
+    assert(s.simulation.count == 2 && s.simulation.median_us == 0);
+    assert(s.queue_age.count == 1 && s.queue_age.p95_us == 5 && s.arrival_to_return.p99_us == 13);
+    assert(s.driver.count == 1 && s.driver.median_us == 0 && !s.os_queue.count);
+    assert(s.gpu_render.count == 1 && s.gpu_render.p99_us == 6);
+    assert(run.poll() && run.poll());
+    s = run.summary();
+    assert(s.os_queue.count == 1 && s.os_queue.median_us == 3);
+    assert(s.gpu_render.count == 1 && s.gpu_render.p99_us == 6);
+    t.frame_id = 102;
+    t.stamps_us[2] = 0;
+    present(102);
+    assert(!run.record(t) && !run.record(t) && run.summary().dropped == 1);
+    assert(r.set_mode(Mode::on) && r.set_mode(Mode::off) && !run.poll());
+    assert(r.set_mode(Mode::boost) && run.reset(r, 5));
+    s = run.summary();
+    assert(s.mode == Mode::boost && !s.dropped && !s.simulation.count && !s.gpu_render.count);
+    for (size_t i = 0; i <= Diagnostics::capacity; ++i) {
+        const uint64_t start = 1000 + 200 * i;
+        const uint64_t end = start + 100 - i % 100;
+        t = {103 + i, 5, {start, start, end, end, end, end, end}};
+        present(t.frame_id);
+        assert(run.record(t) == (i < Diagnostics::capacity));
+        if (i == 99) {
+            s = run.summary();
+            assert(s.simulation.count == 100 && s.simulation.median_us == 50);
+            assert(s.simulation.p95_us == 95 && s.simulation.p99_us == 99);
+        }
+    }
+    assert(run.poll());
+    s = run.summary();
+    assert(s.dropped == 1 && s.simulation.count == Diagnostics::capacity && !s.gpu_render.count);
+    assert(run.reset(r, 5) && !run.record(t) && !run.summary().simulation.count);
+    assert(r.close() && r.open(d, Mode::boost) && !run.poll());
+    assert(run.reset(r, 5));
+    r.observe_device_result(d.device, VK_ERROR_DEVICE_LOST);
+    assert(!run.poll() && r.close_after_device_loss(d.device, Reflex::HostAccess::quiescent));
+}
+
 static void vulkan() {
     Device d{reinterpret_cast<VkDevice>(1), reinterpret_cast<VkSwapchainKHR>(2),
              reinterpret_cast<VkSemaphore>(3), configure, pace, poll, mark, timings,
@@ -246,6 +338,7 @@ static void vulkan() {
     assert(r.open(d, Mode::off) && r.begin(100, 1));
     for (unsigned i = 0; i < unsigned(Stage::count); ++i) assert(r.mark(100, Stage(i)));
     assert(!r.begin(100, 1) && !r.available() && r.close());
+    diagnostics(d);
 }
 #endif
 

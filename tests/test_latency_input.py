@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Synthetic Windows x64 event queue timing tests, independent of the game and GPU."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from tools import prep
+
+
+HARNESS = r"""// SPDX-License-Identifier: GPL-2.0-or-later
+#include "latency_input.h"
+#include <assert.h>
+#include <stddef.h>
+#ifdef __cplusplus
+#include "latency.hpp"
+#endif
+
+static void layout_and_clock(void) {
+    assert(QR_LATENCY_INPUT_VERSION == 1 && sizeof(QRLatencyInput) == 88336);
+    assert(offsetof(QRLatencyInput, published) == 0);
+    assert(offsetof(QRLatencyInput, producer_invalid) == 8);
+    assert(offsetof(QRLatencyInput, measured) == 64);
+    assert(offsetof(QRLatencyInput, invalid) == 72);
+    assert(offsetof(QRLatencyInput, max_us) == 80);
+    assert(offsetof(QRLatencyInput, last_sequence) == 88);
+    assert(offsetof(QRLatencyInput, last_consumed_us) == 96);
+    assert(offsetof(QRLatencyInput, histogram) == 128);
+    assert(offsetof(QRLatencyInput, slots) == 80144 && sizeof(QRInputTiming) == 16);
+    const uint64_t before = qr_input_stamp_us();
+#ifdef __cplusplus
+    const uint64_t middle = qr::latency::qpc_us();
+#else
+    const uint64_t middle = qr_input_stamp_us();
+#endif
+    assert(before && before <= middle && middle <= qr_input_stamp_us());
+    qr_input_publish(NULL, 0, before);
+    qr_input_consume(NULL, 0, middle);
+}
+
+static void histogram(void) {
+    static QRLatencyInput q;
+    const uint64_t ages[] = {0, 1, 10, 11, 99999, 100000, 100001, UINT64_MAX - 1};
+    for (unsigned i = 0; i < sizeof ages / sizeof ages[0]; ++i) {
+        qr_input_publish(&q, i, 1);
+        qr_input_consume(&q, i, 1 + ages[i]);
+    }
+    assert(q.published == 8 && q.measured == 8 && !q.invalid && !q.producer_invalid);
+    assert(q.histogram[0] == 1 && q.histogram[1] == 2 && q.histogram[2] == 1);
+    assert(q.histogram[10000] == 2 && q.histogram[10001] == 2);
+    assert(q.max_us == UINT64_MAX - 1);
+    uint64_t total = 0;
+    for (unsigned i = 0; i <= QR_INPUT_OVERFLOW; ++i) total += q.histogram[i];
+    assert(total == q.measured);
+}
+
+static void retirement(void) {
+    static QRLatencyInput q;
+    qr_input_publish(&q, 512, 10);
+    qr_input_consume(&q, 512, 15);
+    qr_input_consume(&q, 0, 15);
+    assert(!q.published && q.producer_invalid == 1 && q.invalid == 2);
+
+    qr_input_publish(&q, 511, 20);
+    qr_input_publish(&q, 0, 20);
+    qr_input_consume(&q, 0, 40);
+    qr_input_consume(&q, 511, 40); // Out of order.
+    qr_input_consume(&q, 0, 40);   // Duplicate.
+    assert(q.last_sequence == 2 && q.measured == 1 && q.invalid == 4);
+
+    qr_input_publish(&q, 1, 19);  // Regressing ingress.
+    qr_input_consume(&q, 1, 41);
+    qr_input_publish(&q, 2, 0);
+    qr_input_consume(&q, 2, 42);
+    qr_input_publish(&q, 3, 21);
+    qr_input_consume(&q, 3, 39);  // Regressing consumption.
+    qr_input_publish(&q, 4, 50);
+    qr_input_consume(&q, 4, 49);  // Before ingress.
+    qr_input_consume(&q, 4, 60);  // Failed sample cannot be retried.
+    qr_input_publish(&q, 5, 50);
+    qr_input_consume(&q, 5, 0);
+    assert(q.published == 7 && q.last_sequence == 7 && q.last_consumed_us == 40);
+    assert(q.producer_invalid == 3 && q.invalid == 10 && q.measured == 1);
+    assert(q.max_us == 20 && q.histogram[2] == 1);
+}
+
+static void reuse(void) {
+    static QRLatencyInput q;
+    // Abandon 511 pending events, then wrap and reclaim those slots.
+    for (unsigned i = 0; i < 511; ++i) qr_input_publish(&q, i, 5);
+    for (unsigned i = 511; i < 1535; ++i) {
+        qr_input_publish(&q, i % 512, i);
+        qr_input_consume(&q, i % 512, i + 1);
+    }
+    assert(q.published == 1535 && q.last_sequence == 1535 && q.measured == 1024);
+    assert(!q.invalid && !q.producer_invalid && q.max_us == 1 && q.histogram[1] == 1024);
+
+    // Check counter width and exhaustion without a long-running loop.
+    q.published = q.measured = q.histogram[1] = UINT64_MAX - 1;
+    qr_input_publish(&q, 511, 1600);
+    qr_input_consume(&q, 511, 1601);
+    qr_input_publish(&q, 0, 1700);
+    qr_input_consume(&q, 0, 1701);
+    assert(q.published == UINT64_MAX && q.measured == UINT64_MAX && q.histogram[1] == UINT64_MAX);
+    assert(!q.slots[0].sequence && q.producer_invalid == 1 && q.invalid == 1);
+}
+
+int main(void) {
+    layout_and_clock();
+    histogram();
+    retirement();
+    reuse();
+    return 0;
+}
+"""
+
+
+@unittest.skipUnless(os.name == "nt" and os.environ.get("QUADRAY_LAB"), "External Windows lab required")
+class LatencyInputTests(unittest.TestCase):
+    def build_and_run(self, compiler, standard, suffix):
+        if not shutil.which(compiler):
+            self.skipTest(f"{compiler} required")
+        include = Path(__file__).resolve().parents[1] / "integration"
+        with tempfile.TemporaryDirectory(dir=prep.external("QUADRAY_LAB"), prefix="input-age-") as temp:
+            work = Path(temp)
+            env = dict(os.environ, TEMP=temp, TMP=temp, TMPDIR=temp)
+            source = work / ("fixture" + suffix)
+            source.write_text(HARNESS, encoding="ascii", newline="\n")
+            runner = work / "test.exe"
+            subprocess.run([compiler, "-std=" + standard, "-Wall", "-Wextra", "-Werror", "-I", include,
+                            source, "-o", runner], cwd=work, env=env, check=True, timeout=90)
+            subprocess.run([runner], cwd=work, env=env, check=True, timeout=15)
+
+    def test_c(self):
+        self.build_and_run("gcc", "c11", ".c")
+
+    def test_cpp(self):
+        self.build_and_run("g++", "c++17", ".cpp")

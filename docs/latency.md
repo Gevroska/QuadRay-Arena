@@ -2,6 +2,14 @@
 
 The C++17 helpers in [latency.hpp](../integration/latency.hpp) and the [motion compute pass](../integration/motion.glsl) require host integration. Synthetic tests exercise dispatch and temporal pairing. A passing test does not qualify a driver, measure input-to-photon latency or enable a graphics option in the game.
 
+## Developer event queue
+
+Use `python -B integration/play.py classic --quick --input-timing` after rebuilding the native engine. The developer launcher appends an optional 88,336-byte block to the scene mapping. Each input owner maps the same suffix. The desktop, campaign and comparison layouts stay unchanged. No raw input value goes into the timing block.
+
+The extension samples QPC on entry to its native event handler. It stores a sequence and microsecond stamp for the slot before publishing the ring write index. The engine stamps the dequeue before releasing that slot. Existing ring ownership orders these reads and writes. The clock never supplies an event timestamp to gameplay. A discarded queue leaves gaps, and a reused slot receives a fresh identity. The two processes must stop before reading the histogram.
+
+The launcher reports counts, nearest-rank p50, p95 and p99 upper bounds in 10-microsecond buckets through 100 ms and the exact maximum in microseconds. A percentile beyond the last regular bucket prints `>100000`. Counts exclude events refused before enqueue. Unmeasured enqueues can include shutdown and overflow losses. Failed stamps or inconsistent records invalidate the run. The delay covers native handler ingress through ring dequeue. It excludes device polling, later command processing, rendering, presentation and display. No driver mode is changed.
+
 ## Timing ownership
 
 Use one session-wide real frame ID from 1 through INT64_MAX. Copy it and the map generation through the input, engine, Godot and present boundaries. Preserve the engine's clocks, user commands and order. Never allocate a real frame for interpolated or generated output. Drop incomplete traces and count drops separately.
@@ -18,6 +26,14 @@ The optional `QR_LATENCY_VULKAN` build uses external Vulkan headers. The [Khrono
 2. Resolve the five typed device functions in `Device` from the active device and supply a dedicated zero-initialized timeline semaphore. The host owns the handles. Set the capability flags only after successful checks. Use `open` per swapchain, then `set_mode` between frames for Off, On or On with Boost. Boost can raise power consumption. Lack of support must leave ordinary timing and all independent graphics choices usable.
 3. Serialize calls externally and use one in-flight real frame per instance. Call [begin](https://docs.vulkan.org/refpages/latest/refpages/source/vkLatencySleepNV.html) once before sampling input with a bounded wait in nanoseconds, at most 50 ms. Use a presentation pacing thread where a wait cannot block gameplay progression. Supply [live markers](https://docs.vulkan.org/refpages/latest/refpages/source/VkLatencyMarkerNV.html) via `mark` in the same order as the trace. Use `click` on a real left click during sampling. The Off mode retains markers with no requested pacing interval. Never replay a child process's stored timestamps into the Vulkan driver. If live simulation hooks or the actual Vulkan present boundary cannot be reached, keep `live_simulation_hooks` false and use CPU traces alone.
 4. Query completed IDs after presentation. No GPU wait is needed for [timing reports](https://docs.vulkan.org/refpages/latest/refpages/source/VkGetLatencyMarkerInfoNV.html). On a timeout, invalid marker sequence, dropped presentation, resize, device change or failed configuration, end the session with `close`. An outstanding signal can require later nonblocking retries. Keep borrowed handles alive until success or use the engine's device-loss cleanup. Reopen with a fresh semaphore. Never retry by changing simulation timing.
+
+### Device and swapchain creation
+
+The optional [device adapter](../integration/latency_device.hpp) takes engine dispatch functions, the physical device, public extension properties and the active surface. It requires Vulkan 1.2 or newer and an instance with the surface capabilities query enabled. It leaves the original creation structures untouched. An empty optional means the extension route was unavailable. A returned Vulkan result must be handled before deciding whether a normal retry is safe. A successful creation transfers the handle even if the optional pacing path subsequently fails.
+
+Keep one adapter per device lifetime. Only try the latency swapchain for a fresh surface binding with no old swapchain, after establishing the single live presentation route. The session owns its timeline semaphore. All driver pointers, allocators and parent objects must outlive it. Check actual availability after creation. Retire the session before releasing its swapchain. A timeout alone does not permit semaphore destruction. For confirmed device loss, record the driver result for the affected device and call `close_after_device_loss` only after external users have stopped and before destroying the device.
+
+The current process split cannot place [live markers](https://docs.vulkan.org/refpages/latest/refpages/source/VkLatencyMarkerNV.html) directly at both simulation and presentation boundaries. Receiving a scene packet occurs later. The renderer must leave the live simulation flag disabled here. Actual support requires direct device callbacks at those boundaries and verified real submission attribution without a simulation wait.
 
 ## Temporal packet and shader
 
@@ -38,9 +54,22 @@ Bind set 0 as follows. Keep all storage images at the same input extent and disp
 | 5 | RG16F unjittered current-to-previous motion in input pixels. Divide by the corresponding input width and height for UV units. |
 | 6 | R8_UNORM correspondence validity. Zero on reset, unmatched geometry or offscreen history. |
 | 7 | R32F forward device depth, sky at 1. |
+| 8 | R32F expected previous linear depth in engine units, zero for sky or invalid correspondence. |
 
 Insert a write-to-read barrier before temporal consumers. Sky motion uses rotation only. Correspondence validity cannot establish prior visibility behind an occluder. Use the consumer's depth and disocclusion checks before accumulation. Call `commit(frame_id)` once after successful reconstruction. Call `invalidate()` on failure or abandoned work. Discard history on teardown.
 
+## Developer trace timings
+
+Use `python -B integration/play.py classic --path-view --exercise --path-timing` from the operator environment. The quick, series and warm exercises also accept this switch. Keep target allocation checks separate. Timing is off by default. The path viewer tags five render-thread timestamps outside active lists. They surround scene tracing, motion, independent resolution and the final draw including native overlays. For this developer route the initial sample reads the scene back and is excluded in each map generation. The viewer polls before a map transition and again at shutdown without waiting. Short runs can end before the device returns any timestamps. Use enough frames for at least one complete pair on every map. Missing results count against coverage.
+
+The launcher groups valid results by generation and reports complete and missing counts. Each clock reports nearest-rank p50, p95 and p99 values for the four stages and for their per-frame sum. CPU microseconds measure elapsed time between the render-thread calls. GPU nanoseconds use the Vulkan timestamp query results. These intervals include any work between markers and the instrumentation itself. Keep CPU and GPU clocks separate. The interval ends before presentation and excludes input, simulation and preceding resource setup. These measurements cannot establish end-to-end response, Reflex operation or a frame-rate target.
+
+## Per-run diagnostics
+
+On the render owner, call `Diagnostics::reset(reflex, map_generation)` between frames. The borrowed Reflex instance must outlive the collector. Call `record(trace)` after the actual present-end marker and before the next frame begins. Call `poll()` for delayed driver reports. The first valid value per interval and frame wins. A device, swapchain, mode, map, content or graphics settings change requires a new run.
+
+Collect at most 4,096 valid frames per run. Outside the measured loop, `summary()` returns separate valid counts and nearest-rank median, p95 and p99 microseconds for each interval. Missing fields stay absent. Check the dropped count for invalid traces or excess samples. Record incomplete coverage with the result. These metrics do not measure display scanout, PC latency or end-to-end response. The synthetic harness exercises the collector with a mock driver. The live desktop still lacks the required source markers.
+
 ## Isolated verification
 
-With a disposable external lab, UCRT64 compiler on PATH and `QUADRAY_VULKAN_INCLUDE` pointing to an existing external include directory containing `vulkan/vulkan_core.h`, run `python -B -m unittest discover -s tests -p test_latency.py -v`. The mock dispatch never opens a device. The operator must separately verify shader compilation, camera and animated motion, sky rotation, occlusion, cuts, resource lifetime, live markers, unsupported devices, resize, device loss, latency distributions and unchanged gameplay replay.
+With a disposable external lab, UCRT64 compiler on PATH and `QUADRAY_VULKAN_INCLUDE` pointing to an existing external include directory containing `vulkan/vulkan_core.h`, run `python -B -m unittest discover -s tests -p "test_latency*.py" -v`. The mock dispatch never opens a device. The operator must separately verify shader compilation, camera and animated motion, sky rotation, occlusion, cuts, resource lifetime, live markers, unsupported devices, resize, device loss, latency distributions and unchanged gameplay replay.

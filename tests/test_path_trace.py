@@ -6,8 +6,14 @@ These synthetic CPU checks do not qualify GLSL compilation or GPU behavior.
 from pathlib import Path
 from struct import Struct, unpack_from
 import math
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
+
+from tools import prep
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "integration"
@@ -57,6 +63,41 @@ def ray(x, y, jitter=(0, 0), size=(64, 64)):
     return unit(sub(sub(FORWARD, scale(LEFT, u)), scale(UP, v)))
 
 
+def emitter_mean(half_width):
+    """Integrate the direct red radiance over the square, independent of sampling PDFs."""
+    cells = 32
+    step = 2 * half_width / cells
+    centers = [(i + .5) * step - half_width for i in range(cells)]
+    gap = 8 - 1 / 64 - (-2)
+    alpha_sq = .7 ** 4
+
+    def smith(cosine):
+        tangent_sq = 1 / cosine ** 2 - 1
+        return 2 / (1 + math.sqrt(1 + alpha_sq * tangent_sq))
+
+    # Mirror symmetry in both image axes reduces the 16x16 mean to one quadrant.
+    total = 0.0
+    for y in range(32, 40):
+        for x in range(32, 40):
+            view = scale(ray(x, y), -1)
+            _, wall_y, wall_z = scale(view, 8 / view[0])
+            nv = -view[0]
+            for u in centers:
+                for v in centers:
+                    offset = (-gap, u - wall_y, v - wall_z)
+                    light = unit(offset)
+                    nl = -light[0]
+                    halfway = unit(add(light, view))
+                    nh_sq = halfway[0] ** 2
+                    ggx = alpha_sq / (math.pi * (1 - nh_sq + alpha_sq * nh_sq) ** 2)
+                    fresnel = .04 + .96 * (1 - dot(view, halfway)) ** 5
+                    specular = fresnel * ggx * smith(nv) * smith(nl) / (4 * nv * nl)
+                    brdf = (1 - fresnel) / math.pi + specular
+                    # Parallel planes give equal receiver and emitter cosines.
+                    total += 16 * brdf * nl ** 2 * step ** 2 / dot(offset, offset)
+    return total / (8 * 8)
+
+
 def square(x, y, z, radius, material=0):
     vertices = [VERTEX.pack(x, y + (u * 2 - 1) * radius, z + (v * 2 - 1) * radius,
                             u, v, material, WHITE, 0, 0, 0)
@@ -89,6 +130,65 @@ def nearest(mesh, origin, direction, limit=math.inf, transparent=(), minimum=.00
 
 
 class PathTraceTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
+                         "External Godot and lab required")
+    def test_render_inputs_headless(self):
+        names = ("path_camera", "world_atlas", "path_materials", "path_targets", "path_view")
+        with tempfile.TemporaryDirectory(dir=prep.external("QUADRAY_LAB"), prefix="view-") as tmp:
+            work = Path(tmp)
+            (work / "AppData" / "Local").mkdir(parents=True)
+            env = dict(os.environ, TEMP=tmp, TMP=tmp, TMPDIR=tmp, USERPROFILE=tmp, HOME=tmp,
+                       APPDATA=tmp, LOCALAPPDATA=tmp, XDG_DATA_HOME=tmp, XDG_CONFIG_HOME=tmp,
+                       XDG_CACHE_HOME=tmp)
+            (work / "project.godot").write_text("config_version=5\n", encoding="ascii")
+            for script in (*names, *(name + "_check" for name in names), "path_present", "world_trace",
+                           "path_resolve", "path_scene", "motion_pass", "reconstruction_images",
+                           "reconstruction_images_check"):
+                shutil.copyfile(SOURCE / (script + ".gd"), work / (script + ".gd"))
+            for name in names:
+                with self.subTest(script=name):
+                    log = work / (name + ".log")
+                    run = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
+                                          "--path", work, "--script", name + "_check.gd", "--log-file", log],
+                                         cwd=work, env=env, capture_output=True, timeout=60)
+                    output = log.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(run.returncode, 0)
+                    self.assertFalse(any("ERROR:" in line for line in output))
+                    self.assertEqual(output.count("QR_" + name.upper() + "_OK"), 1)
+
+    def test_emitter_sampling_contract(self):
+        self.assertIn("LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 5", SCENE)
+        self.assertIn("_uniform(13, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, emitters)", SCENE)
+        self.assertIn("binding=13, std430) readonly buffer Emitters", SHADER)
+        self.assertIn("visible.id != id", SHADER)
+        self.assertIn("hit.id < view.counts.x", SHADER)
+        self.assertIn("0.5 * float(emitter_words[0]) * abs(dot(edge_cross,direction))", SHADER)
+        self.assertIn("emission *= bsdf_term / (hit.distance*hit.distance + bsdf_term)", SHADER)
+        self.assertIn("continuation ? pdf * projected : 0.0", SHADER)
+        self.assertIn("float scale = projected / (d2 + bsdf_term)", SHADER)
+        # Uniform selection, then uniform area. Subdividing an emitter into
+        # equal triangles preserves its solid-angle density at the same point.
+        for pieces in (1, 2, 1024):
+            for cosine in (-1.0, 0.0001, 0.75):
+                area = 8.0 / pieces
+                distance_sq = 36.0
+                projected = pieces * area * abs(cosine)
+                light_pdf = distance_sq / projected
+                self.assertAlmostEqual(light_pdf, 4.5 / abs(cosine))
+                for bsdf_pdf in (0.0, 0.125, 1024.0):
+                    scale = projected / (distance_sq + bsdf_pdf * projected)
+                    self.assertAlmostEqual(scale * light_pdf + bsdf_pdf * scale, 1.0)
+
+    def test_emitter_radiance_reference(self):
+        probe = (SOURCE / "path_check.gd").read_text(encoding="utf-8")
+        for size, half_width in (("SMALL", 1), ("LARGE", 8)):
+            with self.subTest(half_width=half_width):
+                match = re.search(rf"const EMITTER_{size}_MEAN := ([0-9.]+)", probe)
+                self.assertIsNotNone(match)
+                expected = float(match[1])
+                # Only midpoint discretization and rounding affect the CPU reference.
+                self.assertAlmostEqual(emitter_mean(half_width), expected, delta=.001 * expected)
+
     def test_packed_records_and_full_width_sequence(self):
         for name, fmt in (("VERTEX", VERTEX), ("MATERIAL", MATERIAL), ("LIGHT", LIGHT)):
             self.assertIn(f"const {name}_BYTES := {fmt.size}", SCENE)

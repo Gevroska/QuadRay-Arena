@@ -1,5 +1,54 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // QuadRay Arena changes to ioquake3, 2026-12-27. See NOTICE.md and COPYING.
+@@ client/cl_cgame.c 28 0
++#include "play_bus.h"
++#define QR_OBSERVE_VIEW 1
++// Client-thread observer for developer path views. The latest received
++// snapshot can be ahead of the submitted camera. Never use a future state.
++// State fields follow the pinned arena VM conventions. No game code runs here.
++static unsigned QR_ViewIdentity(int time) {
++    static unsigned identity;
++    static int prior[7], lastTime, lastMessage, known;
++    const clSnapshot_t *sample=NULL;
++    if (clc.state==CA_ACTIVE && cl.snap.valid) {
++        for (int i=0;i<PACKET_BACKUP && i<=cl.snap.messageNum;i++) {
++            int number=cl.snap.messageNum-i;
++            const clSnapshot_t *s=&cl.snapshots[number & PACKET_MASK];
++            if (!s->valid || s->messageNum!=number || s->serverTime>time) continue;
++            if (!(s->snapFlags & SNAPFLAG_NOT_ACTIVE)) sample=s;
++            break;
++        }
++    }
++    if (!sample) { known=0; return 0; }
++    const playerState_t *ps=&sample->ps;
++    // Follow target, movement type, teleport toggle, follow mode, team,
++    // spawn count and the server restart toggle. Never export player data.
++    const int key[]={ps->clientNum,ps->pm_type,ps->eFlags & 4,ps->pm_flags & 4096,
++                     ps->persistant[3],ps->persistant[4],sample->snapFlags & SNAPFLAG_SERVERCOUNT};
++    if (!known || time<lastTime || sample->messageNum<lastMessage ||
++        sample->messageNum-lastMessage>=PACKET_BACKUP || memcmp(prior,key,sizeof(key))) {
++        identity=identity<0x7fffffffu ? identity+1u : 1u;
++        memcpy(prior,key,sizeof(key));
++    }
++    lastTime=time;
++    lastMessage=sample->messageNum;
++    known=1;
++    return identity;
++}
++static void QR_SubmitViewIdentity(const refdef_t *view) {
++    static int enabled=-1;
++    static QRBus *owner;
++    if (enabled<0) {
++        const char *path=getenv("QR_PATH_VIEW");
++        enabled=path && !strcmp(path,"1");
++    }
++    if (!enabled || !view || (view->rdflags & RDF_NOWORLDMODEL) || view->x || view->y ||
++        view->width!=QR_W || view->height!=QR_H) return;
++    if (!owner) owner=qr_connect();
++    if (!owner || !qr_view_stamp) return;
++    unsigned id=QR_ViewIdentity(view->time);
++    InterlockedExchange64(qr_view_stamp,((LONG64)id<<32) | (unsigned)view->time);
++}
 @@ client/cl_main.c 969 0
 +        if (getenv("QR_DESKTOP") && getenv("QR_DEMO_PLAY")) {
 +            extern void QR_DemoEnd(void);
@@ -88,6 +137,9 @@
 +    if (clc.demoplaying) msec=QR_DemoMsec(msec);
 @@ renderergl1/tr_backend.c 914 2
 +extern void QR_Start(void);
+@@ renderergl1/tr_backend.c 930 0
++    extern void QR_CaptureActors(float,float);
++    QR_CaptureActors(r_znear->value,v->zFar);
 @@ renderergl1/tr_backend.c 933 9
 @@ renderergl1/tr_backend.c 978 1
 +	QR_Start();
@@ -100,6 +152,26 @@
 +            QR_Image(scaled_width,scaled_height,scaledBuffer );
 @@ renderergl1/tr_image.c 886 0
 +	QR_ImageStart(image->texnum,image->flags);
+@@ renderergl1/tr_init.c 1271 0
++    extern void QR_EndCapture(void);
++    QR_EndCapture();
+@@ renderergl1/tr_local.h 325 0
++    unsigned qr_surface_light;
+@@ renderergl1/tr_shader.c 1538 0
++            // Read only the leading decimal value. Keep the existing parser
++            // cursor and line skipping intact for every shader stage.
++            if (!Q_stricmp(token,"q3map_surfacelight")) {
++                const char *q = *text;
++                unsigned value = 0;
++                if (q) {
++                    while (*q == ' ' || *q == '\t') ++q;
++                    while (*q >= '0' && *q <= '9') {
++                        value = value * 10u + (unsigned)(*q++ - '0');
++                        if (value >= 65535u) { value = 65535u; break; }
++                    }
++                }
++                shader.qr_surface_light = value;
++            }
 @@ renderergl1/tr_shade.c 163 0
 +// GPL-2.0-or-later local integration. Native scene producer, 2026-12-27.
 +#include "play_bus.h"
@@ -115,7 +187,7 @@
 +    uint32_t magic,draws,geometry,missing,overflow,world,models,hud,effects,dual,lights,ms,scene_bytes,seq,unused[2];
 +} QRHead;
 +static QRBus *shared;
-+static unsigned ids[65536],offset,nextid;
++static unsigned ids[65536],pool_offset,nextid;
 +static QRDraw calls[4096];
 +static QRHead h;
 +static unsigned char geometry[QR_BLOCK];
@@ -123,6 +195,43 @@
 +static QRBus *connect_native(void) {
 +    if(!shared) shared=qr_connect();
 +    return shared;
++}
++#define QR_WORLD_TRANSPORT
++#include "world_bus.h"
++#include "world_extract.h"
++#include "world_models.h"
++#include "world_frame.h"
++static int QR_SubmitWorld(void) {
++    static int enabled = -1;
++    static LONG published;
++    if (enabled < 0) enabled = qr_world_enabled();
++    if (!enabled || !qr_ready || !shared->connected) return 0;
++    LONG epoch = shared->epoch;
++    if (epoch <= 0) return 0;
++    if (published == epoch) return 1;
++    QRWorld *out = qr_world_map(0);
++    if (!out) return 0;
++    volatile LONG *state = qr_world_state(out);
++    LONG old = InterlockedCompareExchange(state, 0, 0);
++    if ((old == 0 || old == 2 || old == 4 || old == -1) && InterlockedCompareExchange(state, 1, old) == old) {
++        memset((unsigned char *)out + 4, 0, QR_WORLD_PREFIX - 4);
++        out->version = QR_WORLD_VERSION;
++        out->generation = (unsigned)epoch;
++        const world_t *world = tr.world;
++        const bmodel_t *model = world ? world->bmodels : NULL;
++        int valid = 0;
++        if (model && world->surfaces && model->numSurfaces > 0 &&
++            model->numSurfaces <= world->numsurfaces) {
++            uintptr_t offset = (uintptr_t)model->firstSurface - (uintptr_t)world->surfaces;
++            size_t stride = sizeof(msurface_t);
++            if (!(offset % stride) && offset / stride <= (unsigned)(world->numsurfaces - model->numSurfaces))
++                valid = qr_extract_world(out, model, ids);
++        }
++        published = epoch;
++        InterlockedExchange(state, valid ? 2 : -1);
++    }
++    UnmapViewOfFile(out);
++    return published == epoch;
 +}
 +void QR_ImageStart(int id,int flags) {qr_image=id;qr_flags=flags;}
 +void QR_Image(int w,int height,const void *data) {
@@ -139,18 +248,19 @@
 +            return;
 +        }
 +    }
-+    if(nextid>=QR_TEXTURES-1 || size+16>QR_POOL-offset) {
++    if(nextid>=QR_TEXTURES-1 || size+16>QR_POOL-pool_offset) {
 +        ids[qr_image]=0; return;
 +    }
 +    unsigned id=++nextid;
-+    memcpy(shared->pool+offset,meta,16);
-+    memcpy(shared->pool+offset+16,data,size);
-+    shared->textures[id].start=offset;
++    memcpy(shared->pool+pool_offset,meta,16);
++    memcpy(shared->pool+pool_offset+16,data,size);
++    shared->textures[id].start=pool_offset;
 +    InterlockedExchange(&shared->textures[id].size,size+16);
-+    offset+=size+16;
++    pool_offset+=size+16;
 +    ids[qr_image]=id;
 +}
 +void QR_Start(void) {
++    qr_discard_frame();
 +    memset(&h,0,sizeof(h));
 +    h.magic=QR_MAGIC;
 +    qr_ready=0;
@@ -217,7 +327,26 @@
 +    else if((d->state&0xff)==0x22 || (d->state&0xff)==0x25 || (tr.dlightImage && tex==tr.dlightImage->texnum)) {d->kind=3; h.effects++;}
 +    else if(backEnd.currentEntity!=&tr.worldEntity) {d->kind=1;h.models++;}
 +    else {d->kind=0;h.world++;}
-+    if(tr.dlightImage && tex==tr.dlightImage->texnum) h.lights++;
++    if(tr.dlightImage && tex==tr.dlightImage->texnum) {d->spare[0]=1;h.lights++;}
++    // Keep 3D status subviews and entities excluded from actor capture.
++    // Sample flags only while the scene owns the current entity pointer.
++    if(qr_continuous && !backEnd.projection2D) {
++        const trRefEntity_t *entity=backEnd.currentEntity;
++        QRWorldMaterial test={0};
++        int handle=(qr_in_scene && entity && entity!=&tr.worldEntity)?entity->e.hModel:0;
++        model_t *model=handle>0 && handle<tr.numModels && handle<MAX_MOD_KNOWN?tr.models[handle]:NULL;
++        if(backEnd.refdef.rdflags & RDF_NOWORLDMODEL) d->spare[1]=2;
++        else if(qr_in_scene && tess.shader && !tess.shader->isSky &&
++            qr_world_source(tess.shader,ids,&test)==0) d->spare[1]=1;
++        else if(qr_in_scene && entity && entity!=&tr.worldEntity &&
++            (entity->e.reType!=RT_MODEL || !model ||
++             (model->type!=MOD_MESH && model->type!=MOD_BRUSH) ||
++             (model->type==MOD_MESH && tess.shader && (tess.shader->numDeforms ||
++              (tess.shader->numUnfoggedPasses>0 && tess.shader->stages[0] &&
++               (tess.shader->stages[0]->stateBits & (GLS_SRCBLEND_BITS|GLS_DSTBLEND_BITS))))) ||
++             (entity->e.renderfx &
++             (RF_FIRST_PERSON | RF_THIRD_PERSON | RF_DEPTHHACK | RF_NOSHADOW)))) d->spare[1]=1;
++    }
 +    d->depth[2]=(float)(h.geometry/32);
 +    d->count=n;
 +    QRVertex *v=(QRVertex *)(geometry+h.geometry);
@@ -236,19 +365,26 @@
 +    shared->width=glConfig.vidWidth;shared->height=glConfig.vidHeight;
 +    if(!h.draws || !h.geometry)return;
 +    h.ms=backEnd.refdef.time;
-+    h.scene_bytes=qr_ready?64+qr_scene.count*12:0;
++    int tracing=QR_SubmitWorld();
++    unsigned scene=qr_ready?64+qr_scene.count*12:0;
++    unsigned available=QR_BLOCK-sizeof(h)-h.geometry-h.draws*sizeof(QRDraw)-scene;
++    unsigned extra=tracing?qr_frame_size(available):0;
++    h.scene_bytes=scene+extra;
 +    for(int i=0;i<2;i++) {
 +        QRSlot *slot=&shared->slots[i];
 +        if(InterlockedCompareExchange(&slot->state,1,0)!=0)continue;
 +        h.seq=InterlockedIncrement(&shared->produced);
 +        h.unused[0]=(unsigned)shared->epoch;
 +        h.unused[1]=0x51520402; // Desktop camera epoch extension, bytes 56 and 60.
++        // Mark every connected camera, including a rejected or missing extension.
++        if(qr_continuous && scene && shared->connected) h.unused[1]=0x51520403;
 +        unsigned char *out=slot->data;
 +        unsigned length=sizeof(h)+h.geometry+h.draws*sizeof(QRDraw)+h.scene_bytes;
 +        memcpy(out,&h,sizeof(h));out+=sizeof(h);
 +        memcpy(out,geometry,h.geometry);out+=h.geometry;
 +        memcpy(out,calls,h.draws*sizeof(QRDraw));out+=h.draws*sizeof(QRDraw);
-+        if(h.scene_bytes)memcpy(out,&qr_scene,h.scene_bytes);
++        if(scene)memcpy(out,&qr_scene,scene);
++        if(extra)qr_write_frame(out+scene);
 +        slot->length=length;
 +        slot->number=h.seq;
 +        InterlockedExchange(&slot->state,2);
@@ -260,6 +396,8 @@
 @@ renderergl1/tr_shade.c 164 0
 +    QR_Draw(numIndexes,indexes);return;
 +
+@@ sdl/sdl_input.c 1262 0
++        if (qr_timing) qr_input_consume(qr_timing,(unsigned)index,qr_input_stamp_us());
 @@ sdl/sdl_glimp.c 1188 26
 +extern void QR_Geometry(void);
 +static void QR_Submit(void) { QR_Geometry(); }

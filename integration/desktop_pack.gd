@@ -8,7 +8,7 @@ func _initialize() -> void:
         quit(1)
         return
     for name in [".godot/global_script_class_cache.cfg", "project.godot", "desktop.gd",
-            "player.tscn", "front.gd", "campaign.gd", "skirmish.gd", "players.gd", "appearance.gd", "pose_mesh.gd", "pose_config.gd", "pose_view.gd", "slots.gd", "preferences.gd", "setup.gd", "commands.gd", "console.gd", "bindings.gd", "controls.gd", "display.gd", "video.gd", "video_session.gd", "video_platform.gd", "sound.gd", "content.gd", "calibration.gd", "arena_menu.gd", "preview.gd", "profile.gd", "match.gd", "native.gdextension",
+            "player.tscn", "front.gd", "campaign.gd", "skirmish.gd", "lan.gd", "players.gd", "appearance.gd", "pose_mesh.gd", "pose_config.gd", "pose_view.gd", "slots.gd", "preferences.gd", "setup.gd", "commands.gd", "console.gd", "bindings.gd", "controls.gd", "display.gd", "video.gd", "video_session.gd", "video_platform.gd", "sound.gd", "content.gd", "calibration.gd", "arena_menu.gd", "preview.gd", "profile.gd", "match.gd", "native.gdextension",
             "native_render.gd", "native_pipeline.gd", "scene.vert", "scene.frag",
             "native_trace.gd", "native_trace.glsl", "lighting.gdshader"]:
         var path: String = "res://" + name

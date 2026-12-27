@@ -137,7 +137,7 @@ The host sends `DEMO_RATE quarters` with 0 for pause or 1, 2, 4, 8 or 16 for ¼�
 
 ## Desktop pause control v1
 
-The Windows player allocates the same extended mapping for every offline match. The existing native scene and campaign regions precede a 32-bit version word (0x51524407), a signed 32-bit pause request and a signed 32-bit pause acknowledgement. Desktop mapping v7 retains audio fields from v2, sides from v3, team orders from v4 and live skirmish edits from v5. It appends an aligned demo request, recorder state, playback state and transport fields. The host initializes both pause fields to zero. Reject unpaired builds. Developer scene transfers retain their original layout.
+The Windows player allocates the same extended mapping for every offline match. The existing native scene and campaign regions precede a 32-bit version word (0x51524408), a signed 32-bit pause request and a signed 32-bit pause acknowledgement. Desktop mapping v8 retains audio fields from v2, sides from v3, team orders from v4 and live skirmish edits from v5. It preserves the demo request, recorder state, playback state and transport fields from v6 and v7. The final field is a signed 32-bit skirmish exit epoch. The host initializes both pause fields to zero. Reject unpaired builds. Developer scene transfers retain their original layout.
 
 The Godot owner thread sends PAUSE 1 or PAUSE 0 while a simulation is live. A READY reply acknowledges delivery only. The server checks for exactly one active loopback player, no other connected human and disabled networking before requesting its built-in pause. Bot connections do not prevent pausing. The engine retains the final decision. Only the server updates the applied flag. Both sides exchange the control words with interlocked operations. PAUSE_STATUS returns PAUSED or RUNNING followed by the last observed simulation time in milliseconds. Use that time for diagnostics only. A paused server keeps its simulation time stationary. The Godot menu, rendering and control transport remain live. Resume, restart and teardown clear the request. Release the engine pause only if the desktop set it and its modification counter is unchanged. Each match gets a fresh mapping.
 
@@ -304,6 +304,55 @@ Copy the saved map into a fresh router before the match accepts input. For keys 
 | 8–11 | Attack, zoom, next weapon, previous weapon |
 | 12–20 | Weapons 1–9 |
 | 21–23 | Scores, engine Enter, use item |
+
+## Private LAN compatibility v1
+
+The [peer codec](../integration/peer.hpp) compares two independently verified gameplay identities before a QuadRay host or client proceeds. This is a local compatibility check. It opens no sockets and provides no authentication. Only explicit submission of the Direct LAN form starts a peer check after fresh local verification. Offline play never sends discovery traffic. The [synthetic tests](../tests/test_peer.py) use invented bytes and do not establish multiplayer operation.
+
+Each message is exactly 128 bytes. Encode unsigned integers little endian without compiler padding. Digests contain binary SHA-256 values. A packet never carries a path, archive inventory, map name, player name, credential, executable, asset or cosmetic setting.
+
+| Bytes | Field |
+| --- | --- |
+| 0–3 | ASCII QRLP |
+| 4 | Format version 1 |
+| 5 | Offer 1, join 2 or spectate 3 |
+| 6 | Classic 1, Free 2 or Live 3 |
+| 7 | Free For All 0, Tournament 1, Team Deathmatch 3 or Capture the Flag 4 |
+| 8–11 | Nonzero gameplay protocol |
+| 12–15 | Reserved zero |
+| 16–23 | Nonzero host session identifier |
+| 24–31 | Nonzero map generation |
+| 32–63 | Compatible simulation build digest |
+| 64–95 | Gameplay module set digest |
+| 96–127 | Required arena digest |
+
+The host supplies a fresh session identifier and a verified local identity. The single lobby owner starts generation 1 and increments it for each rotation, including a return to the same arena. A failed rotation closes the offer. Reject malformed lengths and fields, unsupported versions, zero digests and unexpected roles. Reject stale session or generation before comparing profile, protocol, build, modules, arena and rule in order. The local respond helper creates a compatible reply only after all checks pass. The Direct LAN diagnostic below compares session tags in both directions even on mismatch. Recheck the response against the current map after asynchronous work. Close invalidates all pending requests. Independent callers can use the stateless codec on any thread with separate outputs.
+
+The Classic skirmish menu can check local files for a selected arena. The owner thread sends LAN_FILES with three canonical decimal fields separated by single spaces. They specify profile, rule and absolute roster index. Classic requires a verified roster and a rule supported by that arena. Free and Live currently accept only rule and index zero through the native interface. The worker takes copied local selections. Poll LAN_STATUS for CHECKING, LAN_VERIFIED or a terminal failure. STOP requests cancellation and drains the worker before reuse. No match is launched and no installation record is written. Discard the result after display and repeat the check before hosting or joining.
+
+The [local identity builder](../integration/peer_content.hpp) verifies the embedded manifest pin and runtime payloads. The build field contains the SHA-256 digest of the pinned engine executable. The client protocol is 71. Each group digest hashes ASCII lines terminated with LF, including the last line. The first line is QR_MODULES_1 for gameplay or QR_ARENA_1 for the arena. The gameplay lines that follow are lowercase hexadecimal SHA-256 digests of the effective server and client game modules in that order. The arena lines are the lowercase local map identifier, then the BSP and AAS digests in that order. Hash uncompressed member bytes. Ignore presentation settings, compression and unrelated assets.
+
+Keep paths stable during verification. The worker holds each package open read-shared across pin verification and member reads. It walks Classic packages in reverse load order, retaining the first match per virtual name. Free uses bundled support for both groups. Live uses bundled gameplay modules and the exact local map and navigation names from verified media. Ambiguous entries within one package, empty selected entries, missing required members and malformed archives fail the check. The [synthetic cases](../tests/test_peer_content.py) exercise this boundary without installed game data.
+
+### Direct LAN check v2
+
+Choose Direct LAN in the Classic skirmish menu after selecting an arena and game type. Free and Live expose this action on their home screens for their current training arenas. Both players choose matching content independently. Select Host on one PC, Join or Spectate on the other. On each, enter the local and other PC's numeric private IPv4 addresses and the same host port. Use Check files on the host first. Viewing or editing the form does not open a socket. Cancel stops any verification, closes the socket and clears the address fields.
+
+The desktop owner sends LAN_PEER with the same three selection fields as LAN_FILES, then host, join or spectate, the local IPv4 address, peer IPv4 address and host port. Use canonical decimal octets and port 1024 through 65535. Both addresses must be distinct and private. The current filter excludes last octets 0 and 255. The loopback test pair is isolated from private endpoints. There is no DNS, multicast, broadcast or automatic discovery. Do not log commands or addresses. LAN_STATUS polls the copied selection check and then the owner-thread socket. STOP cancels both. Gameplay remains offline.
+
+The [exchange](../integration/lan_exchange.hpp) sends fixed 144-byte UDP datagrams through a [nonblocking socket](../integration/lan_socket.hpp). The first 16 bytes contain ASCII QRLC, version 2, phase, two zero bytes and a random nonzero little-endian 64-bit client token. The remaining 128 bytes are zero for hello (1), a host QRLP offer for offer (2), a local join or spectate packet for request (3) and the original host offer for receipt (4). Each side compares independently. The receipt confirms processing only. The three QRLP digest fields on this wire contain single-attempt comparison tags. Each tag is SHA-256 over 54 bytes in order, ASCII QRLC, byte 2, field byte (1 build, 2 gameplay or 3 arena), little-endian uint64 client token and host session, then the 32-byte local digest. Fresh contributions from both peers prevent a stable file identifier from being sent. The tags and challenges are public. An observer with matching files can recognize them. Neither side sends file bytes, names, local paths or the stable digests. Both sides reject the old envelope. Correlation values and endpoint filtering do not authenticate anyone. Use trusted peers.
+
+The owner polls at most eight datagrams per tick. The client retries every 500 ms for up to 30 seconds. The host waits up to 90 seconds, limits duplicate replies, and can accept a new hello after two quiet seconds before a request arrives. A new attempt replaces the session. A 1.6 second grace period permits lost receipts to be retried. Each side caps transmissions at 96 per attempt. A failed or cancelled attempt never reserves a game slot. The [loopback tests](../tests/test_lan_socket.py) compare synthetic identities, malformed packets, role selection and cancellation recovery.
+
+Actual gameplay transport, password handling, peer authentication, discovery, slot assignment, match hosting and real multi-machine tests remain separate gates. Never select content from remote input, download missing files or accept remote code.
+
+## Classic skirmish rotation v1
+
+The player can switch **Map rotation** from **Off** to **Cycle** when two or more arenas support the selected rules. Cycle starts on the selected arena, follows catalog order and wraps. It skips incompatible arenas. A different roster resets the option. Manual Restart stays on the current map. Leave returns to its setup screen. With rotation off, the VM retains normal round and tournament behavior.
+
+The server observes the local VM's appended exit command during Classic intermission. Only an isolated active skirmish with a matching rule and a connected local player can publish the first eligible exit epoch. Tournament waits one completed duel per configured opponent, counted once per distinct epoch. The VM keeps its normal winner and spectator queue between duels. The observer never modifies the command. An intermission starting, a frag count or a restart during warmup cannot advance the selection. The owner thread polls `ROUND_STATUS` only for an accepted rotating match. A valid `FINISHED epoch` can arrive while a new round is connecting. A paused or suspended player keeps the pending result until resume. Reject earlier epochs or invalid owners.
+
+A change of arena retires the child and finishes its recording before launching a fresh match. The local host validates the next index and all original rules and bot slots again. Mid-match team changes, live bot edits and the duel queue belong to the previous arena. A new match never writes campaign results. Close during teardown prevents relaunch. A failed recording stops rotation and leaves a warning for the next demo list. Unconfirmed engine exit blocks further starts until the player closes the application.
 
 ## Classic skirmish request v1
 

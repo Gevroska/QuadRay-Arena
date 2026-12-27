@@ -27,6 +27,8 @@ layout(set=0, binding=9, rgba16f) uniform writeonly image2D diffuse;
 layout(set=0, binding=10, rgba16f) uniform writeonly image2D specular;
 layout(set=0, binding=11, r32f) uniform writeonly image2D hit_distance;
 layout(set=0, binding=12, rgba32ui) uniform writeonly uimage2D primary;
+// Count followed by the unique static triangle IDs with emissive materials.
+layout(set=0, binding=13, std430) readonly buffer Emitters { uint emitter_words[]; };
 layout(push_constant, std430) uniform View {
     vec4 eye_tan_x;
     vec4 forward_tan_y;
@@ -54,9 +56,13 @@ uint scramble(uint x) {
     return x ^ (x >> 16);
 }
 
-float random01() {
+uint random_word() {
     seed += 0x9e3779b9u;
-    return float(scramble(seed) >> 8) * (1.0 / 16777216.0);
+    return scramble(seed);
+}
+
+float random01() {
+    return float(random_word() >> 8) * (1.0 / 16777216.0);
 }
 
 vec3 around(vec3 axis, float cosine) {
@@ -93,20 +99,23 @@ vec3 linear_rgb(vec3 c) {
     return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
 }
 
-vec4 texel(ivec2 position, ivec4 rect) {
-    // Wrap each tap within its own rectangle. No bleed from adjacent tiles.
-    ivec2 uv = (position + rect.zw) % rect.zw;
+vec4 texel(ivec2 position, ivec4 rect, bool edge) {
+    // Filter only within the selected tile, including the alpha cutout.
+    ivec2 uv = edge ? clamp(position, ivec2(0), rect.zw - 1) : (position + rect.zw) % rect.zw;
     vec4 s = texelFetch(atlas, rect.xy + uv, 0);
     return vec4(linear_rgb(s.rgb), s.a);
 }
 
 vec4 surface_color(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
-    vec2 uv = fract(w.x*a.uv + w.y*b.uv + w.z*c.uv) * vec2(m.rect.zw) - 0.5;
-    ivec2 p = ivec2(floor(uv));
+    bool edge = (m.rect.z & 0x80000000u) != 0u;
     ivec4 r = ivec4(m.rect);
+    r.z &= 0x7fffffff;
+    vec2 st = w.x*a.uv + w.y*b.uv + w.z*c.uv;
+    vec2 uv = (edge ? clamp(st, 0.0, 1.0) : fract(st)) * vec2(r.zw) - 0.5;
+    ivec2 p = ivec2(floor(uv));
     vec2 f = fract(uv);
-    vec4 color = mix(mix(texel(p,r), texel(p+ivec2(1,0),r), f.x),
-                     mix(texel(p+ivec2(0,1),r), texel(p+ivec2(1,1),r), f.x), f.y);
+    vec4 color = mix(mix(texel(p,r,edge), texel(p+ivec2(1,0),r,edge), f.x),
+                     mix(texel(p+ivec2(0,1),r,edge), texel(p+ivec2(1,1),r,edge), f.x), f.y);
     return color * (a.tint*w.x + b.tint*w.y + c.tint*w.z) * vec4(m.tint_cutoff.rgb,1.0);
 }
 
@@ -150,13 +159,22 @@ struct Surface {
     float roughness;
 };
 
-Surface evaluate(Hit hit, vec3 outgoing) {
+// Uniform triangle and area sampling give p_light = distance^2 / projected.
+// Use the projected area directly in both balance weights to stay finite at
+// grazing angles and for degenerate triangles. Emitters radiate on both sides.
+float projected_area(vec3 edge_cross, vec3 direction) {
+    return 0.5 * float(emitter_words[0]) * abs(dot(edge_cross,direction));
+}
+
+Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf) {
     Vertex a = vertex(hit.id, 0u);
     Vertex b = vertex(hit.id, 1u);
     Vertex c = vertex(hit.id, 2u);
     Material m = materials[a.material];
     vec3 w = hit.weights;
-    vec3 g = normalize(cross(b.position-a.position, c.position-a.position));
+    vec3 edge_cross = cross(b.position-a.position, c.position-a.position);
+    float norm2 = dot(edge_cross,edge_cross);
+    vec3 g = norm2 > 1e-30 ? edge_cross * inversesqrt(norm2) : outgoing;
     if (dot(g, outgoing) < 0.0) g = -g;
     vec3 n = a.normal*w.x + b.normal*w.y + c.normal*w.z;
     if (dot(n,n) < 1e-8) n = g;
@@ -164,7 +182,16 @@ Surface evaluate(Hit hit, vec3 outgoing) {
     if (dot(n,g) < 0.0) n = -n;
     if (dot(n,outgoing) <= 0.0) n = g;
     vec3 color = surface_color(a,b,c,w,m).rgb;
-    return Surface(g, n, color, color*m.emission_roughness.rgb, m.emission_roughness.a);
+    vec3 emission = color*m.emission_roughness.rgb;
+    // Camera hits and moving emitters have no competing light sample.
+    if (previous_pdf > 0.0 && hit.id < view.counts.x && any(greaterThan(emission,vec3(0.0)))) {
+        float projected = projected_area(edge_cross,outgoing);
+        if (projected > 0.0) {
+            float bsdf_term = previous_pdf * projected;
+            emission *= bsdf_term / (hit.distance*hit.distance + bsdf_term);
+        }
+    }
+    return Surface(g, n, color, emission, m.emission_roughness.a);
 }
 
 // Dielectric GGX and Lambert diffuse share a mixture PDF for path sampling.
@@ -187,7 +214,9 @@ vec3 scatter(Surface s, vec3 wo, vec3 wi, out float pdf) {
     float nv = max(dot(s.normal, wo), 0.00001);
     float nl = dot(s.normal, wi);
     if (nl <= 0.0 || dot(s.geometric, wi) <= 0.0) return vec3(0.0);
-    vec3 h = normalize(wo + wi);
+    vec3 h = wo + wi;
+    if (dot(h,h) <= 1e-30) return vec3(0.0);
+    h = normalize(h);
     float nh = clamp(dot(s.normal,h), 0.0, 1.0);
     float vh = clamp(dot(wo,h), 0.00001, 1.0);
     float a2 = alpha_squared(s.roughness);
@@ -245,6 +274,45 @@ vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
     return bsdf * source.intensity.rgb * (float(count)*falloff);
 }
 
+vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool continuation) {
+    uint count = emitter_words[0];
+    if (count == 0u) return vec3(0.0);
+    // Discard the incomplete residue cycle so every ID has probability 1/N.
+    uint threshold = (0u-count) % count;
+    uint word = random_word();
+    while (word < threshold) word = random_word();
+    uint id = emitter_words[1u + word % count];
+    Vertex a = vertex(id,0u);
+    Vertex b = vertex(id,1u);
+    Vertex c = vertex(id,2u);
+    vec3 ab = b.position-a.position;
+    vec3 ac = c.position-a.position;
+    float radius = sqrt(random01());
+    vec3 offset = (a.position-origin) + radius*mix(ab,ac,random01());
+    float d2 = dot(offset,offset);
+    if (d2 < 0.001*0.001 || d2 > MAX_DISTANCE*MAX_DISTANCE) return vec3(0.0);
+    vec3 wi = offset * inversesqrt(d2);
+    float projected = projected_area(cross(ab,ac),wi);
+    if (projected <= 0.0) return vec3(0.0);
+    float pdf;
+    vec3 bsdf = scatter(s,wo,wi,pdf);
+    if (pdf <= 0.0) return vec3(0.0);
+    // Require the sampled face to be the first accepted surface. This shares
+    // cutouts with continuation rays and catches blockers right at the light.
+    Hit visible = trace_scene(origin,wi,0.001,MAX_DISTANCE,false);
+    if (visible.id != id) return vec3(0.0);
+    Material m = materials[a.material];
+    vec3 emission = surface_color(a,b,c,visible.weights,m).rgb * m.emission_roughness.rgb;
+    // Balance weight divided by p_light. No BSDF ray leaves the final vertex.
+    float bsdf_term = continuation ? pdf * projected : 0.0;
+    float scale = projected / (d2 + bsdf_term);
+    vec3 weighted = throughput * (bsdf * emission);
+    // A very close, large emitter can have a tiny PDF. Saturate only values
+    // that would exceed the output range before multiplying by its reciprocal.
+    if (scale > 1.0) weighted = min(weighted,vec3(65504.0 / scale));
+    return weighted * scale;
+}
+
 void write_guides(ivec2 p, Hit hit, vec3 ray, vec3 origin, Surface s) {
     // The specular guide uses the unperturbed reflection, independent of the
     // random lobe selected for the continuation ray. Misses have zero length.
@@ -254,7 +322,9 @@ void write_guides(ivec2 p, Hit hit, vec3 ray, vec3 origin, Surface s) {
         length_spec = trace_scene(origin, reflection, 0.001, MAX_DISTANCE, false).distance;
     imageStore(depth, p, vec4(hit.distance * dot(ray,view.forward_tan_y.xyz)));
     imageStore(normals, p, vec4(s.normal,linear_roughness(s.roughness)));
-    imageStore(diffuse, p, vec4(s.color*(1.0-F0),1.0));
+    // Diffuse alpha marks filter eligibility. Keep primary emitters sharp.
+    float filterable = any(greaterThan(s.emission,vec3(0.0))) ? 0.0 : 1.0;
+    imageStore(diffuse, p, vec4(s.color*(1.0-F0),filterable));
     imageStore(specular, p, vec4(F0,1.0));
     imageStore(hit_distance, p, vec4(length_spec));
     imageStore(primary, p, uvec4(hit.id,floatBitsToUint(hit.weights.yz),0u));
@@ -282,6 +352,7 @@ void main() {
     vec3 origin = view.eye_tan_x.xyz;
     vec3 result = vec3(0.0);
     vec3 throughput = vec3(1.0);
+    float previous_pdf = 0.0;
     for (int bounce = 0; bounce < MAX_BOUNCES; ++bounce) {
         // Clip the camera only. Secondary rays still see off-camera geometry.
         vec2 bounds = bounce == 0 ? view.planes.xy / dot(ray,view.forward_tan_y.xyz)
@@ -293,16 +364,19 @@ void main() {
             break;
         }
         vec3 wo = -ray;
-        Surface s = evaluate(hit,wo);
+        Surface s = evaluate(hit,wo,previous_pdf);
         origin += ray*hit.distance + s.geometric*BIAS;
         if (bounce == 0) write_guides(p,hit,ray,origin,s);
         result += throughput * (s.emission + direct_light(s,origin,wo));
-        if (bounce + 1 == MAX_BOUNCES) break;
+        bool continuation = bounce + 1 < MAX_BOUNCES;
+        result += direct_emitter(s,origin,wo,throughput,continuation);
+        if (!continuation) break;
         ray = sample_direction(s,wo);
         float pdf;
         vec3 weighted = scatter(s,wo,ray,pdf);
         if (pdf <= 0.0) break;
         throughput *= weighted / pdf;
+        previous_pdf = pdf;
     }
     imageStore(radiance,p,vec4(clamp(result,vec3(0.0),vec3(65504.0)),1.0));
 }

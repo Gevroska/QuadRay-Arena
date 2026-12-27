@@ -122,7 +122,7 @@ static func supported(device: RenderingDevice) -> bool:
         and device.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE)
         and device.has_feature(RenderingDevice.SUPPORTS_BUFFER_DEVICE_ADDRESS)
         and device.limit_get(RenderingDevice.LIMIT_MAX_STORAGE_IMAGES_PER_SHADER_STAGE) >= 7
-        and device.limit_get(RenderingDevice.LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 4
+        and device.limit_get(RenderingDevice.LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 5
         and device.texture_is_format_supported_for_usage(HDR, OUTPUT_USAGE)
         and device.texture_is_format_supported_for_usage(SCALAR, OUTPUT_USAGE)
         and device.texture_is_format_supported_for_usage(IDS, OUTPUT_USAGE))
@@ -159,6 +159,7 @@ static func _valid_mesh(data: PackedByteArray, material_count: int) -> bool:
 
 # Each material contains float4s (linear tint RGB, alpha cutoff) and
 # (linear emissive multiplier RGB, roughness), then uint4 atlas xywh in pixels.
+# Bit 31 of width selects clamp to edge. Clear selects repeat.
 # The atlas is RGBA8 UNORM with sRGB-encoded RGB and linear alpha, mip 0.
 static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> bool:
     if (fmt == null or fmt.texture_type != RenderingDevice.TEXTURE_TYPE_2D
@@ -167,7 +168,7 @@ static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> boo
             or fmt.format != RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM):
         return false
     for p in range(0,data.size(),MATERIAL_BYTES):
-        var width := data.decode_u32(p+40)
+        var width := data.decode_u32(p+40) & 0x7fffffff
         var height := data.decode_u32(p+44)
         if (width == 0 or height == 0 or data.decode_u32(p+32)+width > fmt.width
                 or data.decode_u32(p+36)+height > fmt.height
@@ -274,6 +275,22 @@ static func _uniform(slot: int, kind: RenderingDevice.UniformType, handle: RID) 
     u.add_id(handle)
     return u
 
+# After mesh and material validation. One count and one world index for
+# each emitting triangle, independent of tint, winding and texture cutout.
+# Rebuild with the static BLAS, never per bounce or per frame.
+static func _emitters(world: PackedByteArray, materials: PackedByteArray) -> PackedByteArray:
+    var indices := PackedInt32Array()
+    if indices.resize(1 + world.size() / TRIANGLE_BYTES) != OK: return PackedByteArray()
+    var count := 0
+    for i in range(0, world.size(), TRIANGLE_BYTES):
+        var offset := world.decode_u32(i + 20) * MATERIAL_BYTES + 16
+        if _vector(materials, offset) == Vector3.ZERO: continue
+        count += 1
+        indices[count] = i / TRIANGLE_BYTES
+    indices[0] = count
+    if indices.resize(1 + count) != OK: return PackedByteArray()
+    return indices.to_byte_array()
+
 func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID) -> bool:
     var source := RDShaderSource.new()
     source.source_compute = FileAccess.get_file_as_string("res://path_trace.glsl")
@@ -296,7 +313,10 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID) -> b
     var surfaces := _own(_rd.storage_buffer_create(materials.size(),materials))
     _lights = _own(_rd.storage_buffer_create(MAX_LIGHTS * LIGHT_BYTES))
     var sampler := _own(_rd.sampler_create(RDSamplerState.new()))
-    for rid: RID in [world_vertices,moving_vertices,surfaces,_lights,sampler]:
+    var table := _emitters(world, materials)
+    if table.size() < 4: return _fail("emitter_table")
+    var emitters := _own(_rd.storage_buffer_create(table.size(), table))
+    for rid: RID in [world_vertices,moving_vertices,surfaces,_lights,sampler,emitters]:
         if not rid.is_valid():
             return _fail("buffers")
     _world_blas = _blas(world_vertices,world_count)
@@ -326,6 +346,7 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID) -> b
         if not image.is_valid():
             return _fail("outputs")
         uniforms.append(_uniform(uniforms.size(),RenderingDevice.UNIFORM_TYPE_IMAGE,image))
+    uniforms.append(_uniform(13, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, emitters))
     _bindings = _own(_rd.uniform_set_create(uniforms,shader,0))
     if not _bindings.is_valid():
         return _fail("bindings")

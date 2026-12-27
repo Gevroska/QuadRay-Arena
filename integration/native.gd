@@ -184,6 +184,7 @@ var hold := false
 var paired := false
 var casting := false
 var has_camera := false
+var world_probe: Variant = null
 
 func set_mode(target: String) -> void:
     mode = target
@@ -301,6 +302,14 @@ func _initialize() -> void:
     if GDExtensionManager.load_extension("res://native.gdextension") != GDExtensionManager.LOAD_STATUS_OK or not ClassDB.class_exists("ArenaTransport"):
         quit(3)
         return
+    if OS.get_environment("QR_PATH_VIEW") == "1":
+        var candidate: Variant = load("res://path_view.gd").new()
+        if candidate.available(RenderingServer.get_rendering_device()):
+            renderer.path_view = candidate
+        else:
+            print("QR_PATH_FALLBACK unsupported")
+    elif OS.get_environment("QR_TRACE_WORLD") == "1":
+        world_probe = load("res://world_trace.gd").new()
     screen = TextureRect.new()
     screen.flip_v = false
     screen.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
@@ -358,6 +367,11 @@ func _process(_delta: float) -> bool:
             resident[id] = true
             new_images[id] = raw
     has_camera = b.decode_u32(48)>=64
+    var snapshot: Dictionary = {}
+    if renderer.path_view != null and has_camera and mode == "faithful":
+        snapshot = renderer.path_view.prepare(b, end)
+    if world_probe != null and has_camera:
+        world_probe.submit(b, end)
     casting = false
     if mode != "faithful" and has_camera:
         var size := b.decode_s32(end+56)
@@ -373,5 +387,5 @@ func _process(_delta: float) -> bool:
     else:
         screen.material=null
     pending = true
-    RenderingServer.call_on_render_thread(renderer.draw.bind(b,new_images,mode))
+    RenderingServer.call_on_render_thread(renderer.draw.bind(b,new_images,mode,snapshot))
     return false

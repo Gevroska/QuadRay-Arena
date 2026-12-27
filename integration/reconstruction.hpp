@@ -20,6 +20,46 @@ struct Inputs {
     dlss::Pass pass;
 };
 
+// Godot resource manifest v1. Decode metadata on the render thread before
+// resolving engine-owned IDs on the same live device. IDs are not pointers
+// or Vulkan handles. A valid packet alone cannot prove resource lifetime.
+inline bool decode_images(const void *source, std::size_t length, dlss::Pass pass,
+                          dlss::Extent output, std::uint64_t frame, std::uint64_t generation,
+                          dlss::Images &result) noexcept {
+    result = {};
+    const bool rr = pass == dlss::Pass::rr;
+    const unsigned count = rr ? 10 : 6;
+    if (!source || (!rr && pass != dlss::Pass::sr) || length != 40 + count * 24 ||
+        !latency::valid_id(frame) || !latency::valid_id(generation) ||
+        !(output == dlss::performance || output == dlss::ultra_performance)) return false;
+    const auto *bytes = static_cast<const unsigned char *>(source);
+    auto u32 = [&](unsigned pos) {
+        std::uint32_t value = 0;
+        for (unsigned i = 0; i < 4; ++i) value |= std::uint32_t(bytes[pos + i]) << (8 * i);
+        return value;
+    };
+    auto u64 = [&](unsigned pos) { return u32(pos) | (std::uint64_t(u32(pos + 4)) << 32); };
+    if (u32(0) != 0x51524901 || u32(4) != (rr ? 2u : 1u) || u64(8) != frame ||
+        u64(16) != generation || u32(24) != dlss::input.width || u32(28) != dlss::input.height ||
+        u32(32) != output.width || u32(36) != output.height) return false;
+    dlss::Images images{};
+    images.noisy_path_radiance = rr;
+    images.frame_id = frame;
+    images.map_generation = generation;
+    dlss::Image *slots[] = {&images.color, &images.depth, &images.motion, &images.validity,
+                            &images.exposure, &images.output, &images.diffuse, &images.specular,
+                            &images.normal_roughness, &images.specular_distance};
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned p = 40 + 24 * i;
+        if (u32(p + 20) != 0 || u32(p + 16) > unsigned(dlss::Format::r32f)) return false;
+        *slots[i] = {u64(p), {u32(p + 8), u32(p + 12)}, dlss::Format(u32(p + 16))};
+    }
+    if (images.depth.format != dlss::Format::device_r32f ||
+        !dlss::detail::valid(images, output, pass)) return false;
+    result = images;
+    return true;
+}
+
 // One viewport on its render thread. A borrowed provider must outlive the
 // session and defer GPU destruction until the last referencing submission.
 // Configure before allocating any targets. When disabled, the caller keeps
@@ -71,6 +111,22 @@ public:
         return &*pending_;
     }
     const auto &previous_poses() const { return history_.previous_poses(); }
+
+    // Never recover stale history from a malformed or rejected manifest.
+    [[nodiscard]] dlss::Result resolve_packet(std::uint64_t frame_id, const void *packet,
+                                              std::size_t length) {
+        dlss::Images images;
+        if (!pending_ || pending_->temporal.frame_id != frame_id) {
+            discard();
+            return {dlss::Status::sequence};
+        }
+        if (!decode_images(packet, length, pass_, output_, frame_id,
+                           pending_->temporal.map_generation, images)) {
+            discard();
+            return {dlss::Status::resources};
+        }
+        return resolve(frame_id, images);
+    }
 
     // Use only images generated for this exact input. An evaluation error
     // cannot be retried on the same frame or credited as an upscale.

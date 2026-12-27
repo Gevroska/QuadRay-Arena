@@ -17,6 +17,7 @@
 #define QR_BYTES (QR_W*QR_H*4)
 #define QR_MAGIC 0x51520004
 #include "fx.h"
+#include "latency_input.h"
 #define QR_BLOCK (16*1024*1024)
 #define QR_TEXTURES 8192
 #define QR_POOL (256*1024*1024)
@@ -59,9 +60,9 @@ typedef struct {
     volatile LONG rejected;
     LONG captures, warmup, friendly, slots, player_team, bot_count;
 } QRCampaignBus;
-// Desktop v7 controls follow the existing campaign region in every desktop
+// Desktop v8 controls follow the existing campaign region in every desktop
 // mapping. Developer sessions retain the unextended scene mapping.
-#define QR_DESKTOP_CONTROLS 0x51524407
+#define QR_DESKTOP_CONTROLS 0x51524408
 typedef struct {
     QRCampaignBus campaign;
     uint32_t version;
@@ -87,6 +88,8 @@ typedef struct {
     // multiplier. Only the client publishes elapsed playback milliseconds.
     LONG demo_target;
     volatile LONG demo_rate, demo_ms;
+    // First completed skirmish intermission in this child. Zero until exit.
+    volatile LONG round_exit_epoch;
 } QRDesktopBus;
 static inline LONG64 qr_record_code(LONG epoch, int start) {
     if (epoch <= 0 || (start != 0 && start != 1)) return 0;
@@ -111,6 +114,16 @@ static inline LONG64 qr_bot_code(LONG epoch, int rule, int side, int index) {
     if (!qr_side_code(epoch, rule, side) || index < -1 || index > 10) return 0;
     return ((LONG64)epoch << 32) | 0x20000 | (rule << 12) | (side << 8) | (index + 2);
 }
+// Input timing v1 is an optional developer suffix to the unextended bus.
+// Each input owner maps it once. No timing samples enter gameplay events.
+typedef char QRTimingLayout[sizeof(QRLatencyInput) == 88336 &&
+    sizeof(QRBus) == 32 + 2 * (QR_BLOCK + 12) + 96 + 8192 + 65536 + QR_POOL ? 1 : -1];
+static QRLatencyInput *qr_timing;
+// Optional developer suffix after timing, if present. A client publishes
+// one atomic pair before submitting the view. Low 32 bits are refdef time
+// in milliseconds. High 32 bits are a continuity ID, zero when unknown.
+static volatile LONG64 *qr_view_stamp;
+typedef char QRViewStampLayout[sizeof(QRBus)%8==0 && sizeof(QRLatencyInput)%8==0 ? 1 : -1];
 static inline QRBus *qr_connect(void) {
     const char *name = getenv("QR_SESSION");
     if (!name || strncmp(name, "Local\\QRArena", 13) || strlen(name)!=45) return NULL;
@@ -118,6 +131,12 @@ static inline QRBus *qr_connect(void) {
     if (!h) return NULL;
     SIZE_T size = (getenv("QR_CAMPAIGN") || getenv("QR_SKIRMISH")) ? sizeof(QRCampaignBus) : sizeof(QRBus);
     if (getenv("QR_DESKTOP")) size=sizeof(QRDesktopBus);
+    const char *opt = getenv("QR_INPUT_TIMING");
+    int timed = size == sizeof(QRBus) && opt && !strcmp(opt, "1");
+    const char *path = getenv("QR_PATH_VIEW");
+    int tracing = size == sizeof(QRBus) && path && !strcmp(path, "1");
+    if (timed) size += sizeof(QRLatencyInput);
+    if (tracing) size += sizeof(LONG64);
     QRBus *bus = (QRBus *)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
     CloseHandle(h);
     if (bus && bus->magic!=QR_MAGIC) { UnmapViewOfFile(bus); return NULL; }
@@ -125,5 +144,7 @@ static inline QRBus *qr_connect(void) {
         UnmapViewOfFile(bus);
         return NULL;
     }
+    qr_timing = bus && timed ? (QRLatencyInput *)(bus + 1) : NULL;
+    qr_view_stamp = bus && tracing ? (volatile LONG64 *)((unsigned char *)bus + size - 8) : NULL;
     return bus;
 }

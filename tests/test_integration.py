@@ -2,8 +2,10 @@
 """Synthetic checks of the offline build and launch contracts."""
 from pathlib import Path
 import json
+import mmap
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -84,10 +86,18 @@ class IntegrationTests(unittest.TestCase):
                             code = tree / "code"
                             changes = "\n".join(p.read_text(encoding="utf-8") for p in code.rglob("*.c"))
                             changes = "".join(changes.split())
+                            client = (code / "client" / "cl_cgame.c").read_text(encoding="utf-8")
+                            call = ("#ifdef QR_OBSERVE_VIEW\n        QR_SubmitViewIdentity(VMA(1));\n"
+                                    "#endif\n        re.RenderScene( VMA(1) );")
+                            self.assertEqual(client.count(call), 1)
+                            self.assertEqual(client.count("QR_SubmitViewIdentity(VMA(1))"), 1)
+                            self.assertEqual(client.count("#define QR_OBSERVE_VIEW 1"), int(target == "native"))
                             if target == "native":
+                                self.assertLess(client.index("static unsigned QR_ViewIdentity"), client.index(call))
                                 self.assertIn("QR_Draw(numIndexes,indexes);return;", changes)
                                 self.assertIn("staticvoidQR_Submit(void){QR_Geometry();}", changes)
                                 self.assertIn("memcpy(out,geometry,h.geometry)", changes)
+                                self.assertIn("sizeof(calls)+sizeof(QRScene)>QR_BLOCK", changes)
                                 for token in ("glReadPixels", "slot->rgba", "slot->distance", "qr_pre", "qr_depth"):
                                     self.assertNotIn(token, changes)
                             else:
@@ -111,6 +121,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(play.layout("play"), (0x51520002, 4_147_248, 4_155_536))
         self.assertEqual(play.layout("fx"), (0x51520003, 9_179_312, 9_187_600))
         self.assertEqual(play.layout("native"), (0x51520004, 33_554_488, 302_063_768))
+        self.assertEqual(play.VIEW_STAMP_BYTES, 8)
         self.assertEqual(len(play.FIELDS), 24)
 
     def test_offline_commands_and_local_settings(self):
@@ -141,17 +152,304 @@ class IntegrationTests(unittest.TestCase):
         self.assertFalse((self.root / "home/baseq3/local.cfg").exists())
         self.assertEqual(args[args.index("s_initsound")+1], "0")
 
+    def test_world_trace_verification(self):
+        opts = SimpleNamespace(mode="classic", preset="faithful", deny_rt=False, warm=False,
+                               exercise=True, replay=None, trace_world=True, series=False)
+        # A global environment clear can discard empty Git settings on Windows.
+        with patch.object(play, "os", SimpleNamespace(environ={"SystemRoot": "system"})):
+            children = play.environments("sample", self.root, self.root, {}, opts)
+        self.assertTrue(all(child["QR_TRACE_WORLD"] == "1" for child in children))
+        self.assertNotIn("world_trace.gd", play.project_files("native", "native.gd"))
+        row = ("QR_WORLD_CAST generation=1 triangles=4 surfaces=7 omitted=3 approximate=1 "
+               "moving=7 lights=1 skipped=1 actor_omitted=0 actor_approximate=2 hits=240 lit=220\n")
+        with patch("builtins.print"):
+            play.verify_world(row, opts, 1)
+            self.assertRaises(ValueError, play.verify_world, row, opts, 2)
+            self.assertRaises(ValueError, play.verify_world, row + 'QR_WORLD_CAST bad', opts, 1)
+            for report in ("", row + row, row + "QR_WORLD_FAIL", row.replace("lit=220", "lit=241"),
+                           row.replace("lights=1", "lights=33"), row.replace("generation=1", "generation=2")):
+                self.assertRaises(ValueError, play.verify_world, report, opts, 1)
+            opts.series = True
+            self.assertRaises(ValueError, play.verify_world, row, opts, 1)
+            play.verify_world("".join(row.replace("generation=1", f"generation={i}") for i in (1, 2, 3)), opts, 3)
+
+    def test_interactive_lighting_reports(self):
+        opts = SimpleNamespace(mode="classic", path_view=True, exercise=False, replay=None)
+        (self.root / "engine.txt").write_text("QR_ACTIVE local net=0\n", encoding="ascii")
+        sample = "QR_PATH_VIEW generation=1 triangles=4 moving=2 lights=3 map_lights=2 skipped=0"
+        fallback = "QR_PATH_FALLBACK packet"
+        lines = [sample, fallback, sample + " unexpected", fallback + " unexpected", "QR_PATH_FALLBACK /file"]
+        (self.root / "presentation.txt").write_text("\n".join(lines), encoding="ascii")
+        for enabled in (True, False):
+            opts.path_view = enabled
+            with patch("builtins.print") as output:
+                play.verify(self.root, opts, "native", 0)
+                self.assertEqual([call.args[0] for call in output.call_args_list],
+                                 [sample, fallback] if enabled else [])
+
+    def test_path_submissions(self):
+        opts = SimpleNamespace(mode="classic", preset="faithful", deny_rt=False, warm=False,
+                               exercise=True, replay=None, path_view=True, series=False)
+        with patch.object(play, "os", SimpleNamespace(environ={"SystemRoot": "system"})):
+            children = play.environments("sample", self.root, self.root, {}, opts)
+        self.assertTrue(all(c["QR_TRACE_WORLD"] == c["QR_PATH_VIEW"] == "1" for c in children))
+        row = ("QR_PATH_SAMPLE generation=1 frame=4 hits=180 lit=170\n"
+               "QR_PATH_VIEW generation=1 triangles=4 moving=2 lights=1 map_lights=0 skipped=0\n"
+               "QR_PATH_COVERAGE generation=1 eligible=8 submitted=8 reused=7\n")
+        end = "QR_PATH_SUMMARY frames=8 resets=1 fallbacks=0\n"
+        with patch("builtins.print"):
+            play.verify_path(row + end, opts, 1, 8)
+            play.verify_path(row.replace("lights=1 map_lights=0", "lights=4096 map_lights=4064") + end, opts, 1, 8)
+            for report in (row, end, row + end * 2, row + end + "QR_PATH_FALLBACK motion",
+                           row + end + "QR_PATH_REASON packet_axis count=1\n",
+                           row + end.replace("fallbacks=0", "fallbacks=1"),
+                           row.replace("generation=1", "generation=2") + end,
+                           row.replace("lights=1", "lights=33") + end,
+                           row.replace(" map_lights=0", "") + end,
+                           row.replace("map_lights=0", "map_lights=2") + end,
+                           row.replace("lights=1 map_lights=0", "lights=4065 map_lights=4065") + end,
+                           row.replace("eligible=8", "eligible=998") + end,
+                           row.replace("lit=170", "lit=90") + end,
+                           row.replace("=8", "=6") + end, row.split("\n", 1)[1] + end):
+                self.assertRaises(ValueError, play.verify_path, report, opts, 1, 8)
+            self.assertRaises(ValueError, play.verify_path, row + end, opts, 1, 7)
+            self.assertRaises(ValueError, play.verify_path, row + end, opts, 2, 8)
+            lost = row.replace("reused=7", "reused=0") + end.replace("resets=1", "resets=8")
+            self.assertRaises(ValueError, play.verify_path, lost, opts, 1, 8)
+            observation = "QR_PATH_TIME generation=1 frame=6 cpu_us=1,2,3,4 gpu_ns=5,6,7,8\n"
+            self.assertRaises(ValueError, play.verify_path, row + observation + end, opts, 1, 8)
+            opts.path_timing = True
+            self.assertRaises(ValueError, play.verify_path, row + end, opts, 1, 8)
+            play.verify_path(row + observation + end, opts, 1, 8)
+            opts.path_timing = False
+            opts.check_targets = opts.input_timing = True
+            with patch.object(play, "os", SimpleNamespace(environ={"SystemRoot": "system"})):
+                both = play.environments("timed", self.root, self.root, {}, opts)
+            self.assertTrue(all(c["QR_INPUT_TIMING"] == c["QR_CHECK_TARGETS"] == "1" for c in both))
+            sets = "".join(f"QR_PATH_INPUTS generation=1 frame={frame} mode={mode} input=1280x720 "
+                           f"output={size} images={count}\n"
+                           for frame, size in ((4, "2560x1440"), (6, "3840x2160"))
+                           for mode, count in ((1, 6), (2, 10)))
+            self.assertRaises(ValueError, play.verify_path, sets + row + end, opts, 1, 8)
+            row = row.replace("reused=7", "reused=6")
+            end = end.replace("resets=1", "resets=2")
+            short = row.replace("=8", "=2").replace("reused=6", "reused=0")
+            play.verify_path(sets + short + end.replace("frames=8", "frames=2"), opts, 1, 2)
+            self.assertRaises(ValueError, play.verify_path, sets + lost, opts, 1, 8)
+            play.verify_path(sets + row + end, opts, 1, 8)
+            for bad in ("", sets * 2, sets.replace("frame=4", "frame=8"),
+                        sets.replace("frame=6", "frame=4"), sets.replace("frame=6", "frame=4294967296"),
+                        sets.replace("1280x720", "1920x1080"), sets.replace("images=10", "images=6")):
+                self.assertRaises(ValueError, play.verify_path, bad + row + end, opts, 1, 8)
+
+    def test_path_timing_view_only(self):
+        opts = SimpleNamespace(mode="classic", preset="faithful", deny_rt=False, warm=False,
+                               exercise=True, replay=None, path_view=True, path_timing=False)
+        parent = {"SystemRoot": "system", "QR_PATH_TIMING": "1"}
+        with patch.object(play, "os", SimpleNamespace(environ=parent)):
+            for child in play.environments("sample", self.root, self.root, {}, opts):
+                self.assertNotIn("QR_PATH_TIMING", child)
+            opts.path_timing = True
+            engine, view = play.environments("sample", self.root, self.root, {}, opts)
+        self.assertNotIn("QR_PATH_TIMING", engine)
+        self.assertEqual(view["QR_PATH_TIMING"], "1")
+
+    def test_path_timing_percentiles_by_generation(self):
+        # Opposing stage trends make the percentile of totals different from the sum of percentiles.
+        rows = [f"QR_PATH_TIME generation=1 frame={21 + i} cpu_us={i},{101 - i},3,4 "
+                f"gpu_ns={10 * i},{20 * (101 - i)},0,1" for i in range(100, 0, -1)]
+        rows.insert(1, "QR_PATH_TIME generation=2 frame=4294967295 "
+                       "cpu_us=0,0,10000000,1 gpu_ns=0,0,1,10000000000")
+        rows.insert(2, "QR_PATH_SUMMARY frames=104 resets=2 fallbacks=0")
+        self.assertEqual(play.path_timings("\n".join(rows), [(21, 101), (122, 3)]), [
+            dict(samples=100, missing=0,
+                 cpu_us=[(50, 95, 99), (50, 95, 99), (3,) * 3, (4,) * 3, (108,) * 3],
+                 gpu_ns=[(500, 950, 990), (1000, 1900, 1980), (0,) * 3, (1,) * 3,
+                         (1511, 1961, 2001)]),
+            dict(samples=1, missing=1,
+                 cpu_us=[(0,) * 3, (0,) * 3, (10000000,) * 3, (1,) * 3, (10000001,) * 3],
+                 gpu_ns=[(0,) * 3, (0,) * 3, (1,) * 3, (10000000000,) * 3, (10000000001,) * 3]),
+        ])
+
+    def test_path_timing_generation_boundaries(self):
+        first = "QR_PATH_TIME generation=1 frame=23 cpu_us=1,2,3,4 gpu_ns=5,6,7,8\n"
+        second = "QR_PATH_TIME generation=2 frame=31 cpu_us=5,6,7,8 gpu_ns=1,2,3,4\n"
+        spans = [(22, 3), (30, 3)]
+        for report in ("", first, second, first + second + first,
+                       first + first.replace("23", "24") + first.replace("23", "25") + second):
+            with self.subTest(report=report):
+                self.assertRaises(ValueError, play.path_timings, report, spans)
+        for frame in (0, 21, 22, 30, 32):
+            with self.subTest(frame=frame):
+                self.assertRaises(ValueError, play.path_timings, first.replace("23", str(frame)) + second, spans)
+        self.assertRaises(ValueError, play.path_timings, first + second.replace("31", "4294967296"), spans)
+
+    def test_path_timing_rejects_bad_rows_among_valid_samples(self):
+        good = "QR_PATH_TIME generation=1 frame=23 cpu_us=1,2,3,4 gpu_ns=5,6,7,8\n"
+        row = good.replace("23", "24")
+        for bad in ("QR_PATH_TIME", row.rstrip() + " extra", row.replace("generation=1", "generation=0"),
+                    row.replace("generation=1", "generation=2"), row.replace("24", "+24"),
+                    row.replace("1,2,3,4", "0,0,0,0"), row.replace("5,6,7,8", "0,0,0,0"),
+                    row.replace("1,2", "-1,2"), row.replace("7,8", "7,+8"),
+                    row.replace("1,2", "1.5,2"), row.replace("7,8", "7,x"),
+                    row.replace("3,4", "3"), row.replace("7,8", "7,8,9"),
+                    row.replace("3,4", "3,10000001"), row.replace("5,6", "10000000001,6")):
+            with self.subTest(bad=bad):
+                self.assertRaises(ValueError, play.path_timings, good + bad, [(22, 3)])
+
+    @unittest.skipUnless(os.name == "nt" and os.environ.get("QUADRAY_LAB") and shutil.which("gcc"),
+                         "External Windows compiler required")
+    def test_event_clock_mapping(self):
+        # Use the actual named mapping with separate producer and consumer processes.
+        source = r"""
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+// Observe the requested length as well as opening the real mapping.
+static SIZE_T requested;
+#define MapViewOfFile(h,a,hi,lo,n) MapViewOfFile(h,a,hi,lo,(requested=(n)))
+#include "native_bus.h"
+#undef MapViewOfFile
+#include <assert.h>
+#include <stdio.h>
+#include <stddef.h>
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "layouts")) {
+        printf("%zu %zu %zu %u\n", sizeof(QRCampaignBus), sizeof(QRDesktopBus),
+               offsetof(QRDesktopBus, version), (unsigned)QR_DESKTOP_CONTROLS);
+        return 0;
+    }
+    assert(argc == 5);
+    int timed = atoi(argv[2]), view = atoi(argv[3]);
+    QRBus *bus = qr_connect();
+    assert(bus && requested == strtoull(argv[4], NULL, 10));
+    assert(qr_timing == (timed ? (QRLatencyInput *)(bus+1) : NULL));
+    if (view) {
+        size_t offset = sizeof(QRBus) + (timed ? sizeof(QRLatencyInput) : 0);
+        assert(qr_view_stamp == (volatile LONG64 *)((unsigned char *)bus + offset));
+        assert((uintptr_t)qr_view_stamp % 8 == 0);
+        if (argv[1][0] == 'p') {
+            LONG64 stamp = ((LONG64)INT32_MAX << 32) | 0xfedcba98u;
+            assert(InterlockedExchange64(qr_view_stamp, UINT32_MAX) == 0);
+            assert(InterlockedExchange64(qr_view_stamp, stamp) == UINT32_MAX);
+        }
+    } else assert(!qr_view_stamp);
+    if (argv[1][0] != 'o') {
+        for (int n=0; n<1600; ++n) {
+            ULONGLONG start=GetTickCount64();
+            if (argv[1][0]=='p') {
+                LONG index=bus->write;
+                while ((index+1)%512==InterlockedCompareExchange(&bus->read,0,0)) {
+                    assert(GetTickCount64()-start<15000);
+                    Sleep(1);
+                }
+                bus->events[index].a=n;
+                qr_input_publish(qr_timing,index,qr_input_stamp_us());
+                InterlockedExchange(&bus->write,(index+1)%512);
+            } else {
+                LONG index=bus->read;
+                while (index==InterlockedCompareExchange(&bus->write,0,0)) {
+                    assert(GetTickCount64()-start<15000);
+                    Sleep(1);
+                }
+                assert(bus->events[index].a==n);
+                qr_input_consume(qr_timing,index,qr_input_stamp_us());
+                InterlockedExchange(&bus->read,(index+1)%512);
+            }
+        }
+    }
+    // The consumer checks only after the producer has published all events.
+    if (view && argv[1][0] == 'c') {
+        LONG64 stamp = InterlockedCompareExchange64(qr_view_stamp, 0, 0);
+        assert((uint32_t)stamp == 0xfedcba98u && (stamp >> 32) == INT32_MAX);
+    }
+    assert(UnmapViewOfFile(bus));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory(dir=play.external("QUADRAY_LAB"), prefix="ring-") as tmp:
+            work = Path(tmp)
+            env = {k: v for k, v in os.environ.items() if not k.upper().startswith("QR_")}
+            env.update(TEMP=tmp, TMP=tmp, TMPDIR=tmp)
+            (work / "clock.c").write_text(source, encoding="utf-8")
+            exe = work / "clock.exe"
+            subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", play.HERE,
+                            "clock.c", "-o", exe], cwd=work, env=env, check=True, timeout=90)
+            version, _, size = play.layout("native")
+            for timed in (0, 1):
+                for view in (0, 1):
+                    name = "Local\\QRArena" + os.urandom(16).hex()
+                    child = dict(env, QR_SESSION=name, QR_PATH_VIEW=str(view))
+                    offset = size + timed * play.INPUT_TIMING_BYTES
+                    length = offset + view * play.VIEW_STAMP_BYTES
+                    args = [str(timed), str(view), str(length)]
+                    with self.subTest(timed=timed, view=view), mmap.mmap(-1, length, tagname=name) as buf:
+                        struct.pack_into("<I", buf, 0, version)
+                        subprocess.run([exe, "off", "0", "0", str(size)], cwd=work,
+                                       env=dict(env, QR_SESSION=name), check=True, timeout=30)
+                        if timed:
+                            child["QR_INPUT_TIMING"] = "1"
+                        with subprocess.Popen([exe, "consumer", *args], cwd=work, env=child) as consumer:
+                            subprocess.run([exe, "producer", *args], cwd=work, env=child, check=True, timeout=30)
+                            self.assertEqual(consumer.wait(timeout=30), 0)
+                        if timed:
+                            summary = play.input_timing(buf[size:offset])
+                            self.assertEqual((summary["published"], summary["measured"]), (1600, 1600))
+                        if view:
+                            self.assertEqual(struct.unpack_from("<II", buf, offset), (0xfedcba98, 0x7fffffff))
+
+            layouts = subprocess.check_output([exe, "layouts"], cwd=work, env=env, timeout=30)
+            campaign, desktop, controls, tag = map(int, layouts.split())
+            for flag, length in (("QR_CAMPAIGN", campaign), ("QR_SKIRMISH", campaign), ("QR_DESKTOP", desktop)):
+                name = "Local\\QRArena" + os.urandom(16).hex()
+                child = dict(env, QR_SESSION=name, QR_PATH_VIEW="1", QR_INPUT_TIMING="1")
+                child[flag] = "1"
+                with self.subTest(flag=flag), mmap.mmap(-1, length, tagname=name) as buf:
+                    struct.pack_into("<I", buf, 0, version)
+                    if flag == "QR_DESKTOP":
+                        struct.pack_into("<I", buf, controls, tag)
+                    subprocess.run([exe, "off", "0", "0", str(length)], cwd=work, env=child, check=True, timeout=30)
+
+    def test_event_timing_summary(self):
+        data = bytearray(play.INPUT_TIMING_BYTES)
+        self.assertRaises(ValueError, play.input_timing, data)
+        struct.pack_into("<3Q", data, 0, 105, 0, 250000)
+        struct.pack_into("<5Q", data, 64, 100, 0, 140000, 101, 260000)
+        for i, count in ((0, 1), (12, 49), (51, 45), (10001, 5)):
+            struct.pack_into("<Q", data, 128 + i * 8, count)
+        self.assertEqual(play.input_timing(data),
+                         dict(published=105, measured=100, unmeasured=5, p50=120, p95=510,
+                              p99=">100000", max=140000))
+        for offset, value in [(0, 100), (8, 1), (64, 1), (72, 1), (80, 510), (88, 106), (128, 8)]:
+            bad = data.copy()
+            struct.pack_into("<Q", bad, offset, value)
+            self.assertRaises(ValueError, play.input_timing, bad)
+        self.assertRaises(ValueError, play.input_timing, data[:-1])
+        single = bytearray(play.INPUT_TIMING_BYTES)
+        struct.pack_into("<3Q", single, 0, 1, 0, 100)
+        struct.pack_into("<5Q", single, 64, 1, 0, 0, 1, 100)
+        struct.pack_into("<Q", single, 128, 1)
+        self.assertEqual(play.input_timing(single)["measured"], 1)
+        for ingress in (99, 101):
+            struct.pack_into("<Q", single, 16, ingress)
+            self.assertRaises(ValueError, play.input_timing, single)
+
     def test_child_environments(self):
         state = self.root / "cache"
         opts = SimpleNamespace(mode="live", preset="rt", deny_rt=True, warm=False,
                                exercise=False, replay=None)
         parent = {"SystemRoot": "system", "PATH": "tools", "QUADRAY_DATA": "unrelated",
-                  "QR_LIVE_ROOT": "input", "QR_MEDIA_1": "stale", "QR_EXACT": "stale"}
+                  "QR_TRACE_WORLD": "1", "QR_PATH_VIEW": "1", "QR_INPUT_TIMING": "1",
+                  "QR_CHECK_TARGETS": "1", "QR_LIVE_ROOT": "input", "QR_MEDIA_1": "stale", "QR_EXACT": "stale"}
         with patch.object(play, "os", SimpleNamespace(environ=parent)):
             engine, view = play.environments("sample", state, self.root, {"QR_MEDIA_0": "media"}, opts)
             opts.mode, opts.replay = "classic", 100
             replay, display = play.environments("second", state, self.root, {}, opts)
         for env in (engine, view, replay, display):
+            self.assertNotIn("QR_TRACE_WORLD", env)
+            self.assertNotIn("QR_PATH_VIEW", env)
+            self.assertNotIn("QR_INPUT_TIMING", env)
+            self.assertNotIn("QR_CHECK_TARGETS", env)
             self.assertTrue({"QUADRAY_DATA", "QR_LIVE_ROOT", "QR_MEDIA_1"}.isdisjoint(env))
             self.assertEqual(env["PATH"], str(Path("system") / "System32"))
             self.assertEqual(env["APPDATA"], str(state))

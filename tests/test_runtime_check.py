@@ -209,6 +209,33 @@ static void campaign_grid() {
     verify(running != nullptr, __LINE__);
     game->process = running;
     bus = game->data;
+    CHECK("ROUND_STATUS", "PLAYING");
+    s.base.end_count = 1;
+    CHECK("ROUND_STATUS", "PLAYING"); // Intermission started, no exit yet.
+    hold.round_exit_epoch = 6;
+    CHECK("ROUND_STATUS", "SKIRMISH_INVALID");
+    hold.round_exit_epoch = 8;
+    CHECK("ROUND_STATUS", "SKIRMISH_INVALID");
+    hold.round_exit_epoch = 7;
+    CHECK("ROUND_STATUS", "FINISHED 7");
+    s.base.connected = 0;
+    s.base.epoch = 8;
+    CHECK("ROUND_STATUS", "FINISHED 7"); // Delayed poll after automatic restart.
+    s.base.epoch = 7;
+    s.base.connected = 1;
+    game->stage = 0;
+    CHECK("ROUND_STATUS", "SKIRMISH_INVALID");
+    game->stage = -1;
+    game->replay = true;
+    CHECK("ROUND_STATUS", "SKIRMISH_INVALID");
+    game->replay = false;
+    game->skirmish_epoch = 0;
+    CHECK("ROUND_STATUS", "SKIRMISH_INVALID");
+    game->skirmish_epoch = 7;
+    s.rejected = 1;
+    CHECK("ROUND_STATUS", "SKIRMISH_INVALID");
+    s.rejected = 0;
+    hold.round_exit_epoch = s.base.end_count = 0;
     CHECK("RECORD_STATUS 7", "READY");
     for (auto bad : {"RECORD_START 6", "RECORD_START 07", "RECORD_START 7 path",
                      "RECORD_STOP 7", "RECORD_START 7;quit", "RECORD_START 7 "})
@@ -481,6 +508,38 @@ int main() {
     const auto select = "CONTENT 1 " + (root / "source folder").generic_u8string();
     CHECK("CONTENT 2 ", "ROOT_UNSAFE");
     CHECK(home, "READY");
+    CHECK("LAN_STATUS", "LAN_IDLE");
+    for (auto args : {"1 0 0", "2 4 0", "2 0 1", "3 0 -1", "3 0 00", "2 0", "1 2 0",
+                      "4 0 0", "2 +0 0", "2 0 0 ", "2 0 0 quit", "2 0 4294967296"})
+        CHECK(std::string("LAN_FILES ") + args, "LAN_INVALID");
+    CHECK("LAN_FILES 2 0 0", "CHECKING");
+    CHECK(other, "BUSY");
+    CHECK("LAN_STATUS", "INPUT_LAYOUT", "CHECKING");
+    CHECK("LAN_FILES 2 0 0", "CHECKING");
+    CHECK("STOP", "IDLE", "STOPPING");
+    CHECK("LAN_STATUS", "LAN_IDLE");
+    for (auto args : {"", "play 127.0.0.1 127.0.0.2 27980", "host 127.0.0.1 127.0.0.2 027980",
+                      "host 127.0.0.1 127.0.0.1 27980", "join 127.0.0.1 10.1.1.1 27980",
+                      "join 127.0.0.1 127.0.0.2 12", "spectate localhost 127.0.0.2 27980"})
+        CHECK(std::string("LAN_PEER 2 0 0 ") + args, "LAN_INVALID");
+    CHECK("LAN_PEER 2 0 0 host 127.0.0.1 127.0.0.2 27980", "CHECKING");
+    CHECK("LAN_STATUS", "INPUT_LAYOUT", "CHECKING");
+    assert(!peer_link.active() && !peer_plan.port);
+    CHECK("LAN_PEER 2 0 0 join 127.0.0.1 127.0.0.2 27980", "CHECKING");
+    CHECK("STOP", "IDLE", "STOPPING");
+    assert(!peer_link.active() && !peer_plan.port);
+    peer_plan = {qr::peer::Kind::join, "127.0.0.1", "127.0.0.2", 27980};
+    desktop::cancelled = false;
+    desktop::checking_lan = std::async(std::launch::async, [] {
+        return qr::peer::Identity{2, 0, 71, {1}, {2}, {3}};
+    });
+    CHECK("LAN_STATUS", "LAN_WAIT", "CHECKING");
+    assert(peer_link.active() && !peer_plan.port);
+    CHECK(other, "BUSY");
+    CHECK("DEMO_LIST 1", "BUSY");
+    CHECK("STOP", "IDLE", "STOPPING");
+    CHECK("LAN_STATUS", "LAN_IDLE");
+    assert(!peer_link.active() && !peer_plan.port);
     CHECK("DEMO_LIST 4", "DEMO_INVALID");
     CHECK("DEMO_LIST 1", "CHECKING");
     CHECK(other, "BUSY");
@@ -529,6 +588,10 @@ int main() {
     CHECK("CONTENT 1 ", "CHECKING");
     CHECK("CONTENT_STATUS", "INPUT_MISSING", "CHECKING");
     CHECK("STOP", "IDLE", "STOPPING");
+    desktop::exit_uncertain = true;
+    CHECK("STOP", "STOP_FAILED");
+    CHECK("MATCH 0 0 20 10 0 0 0 0 0 1 0 3 0", "STOP_FAILED");
+    CHECK("START 1 ", "STOP_FAILED");
 }
 """
 
@@ -618,7 +681,7 @@ class RuntimeCheckTests(unittest.TestCase):
                        cwd=self.root, env=env, check=True, capture_output=True, timeout=30)
         subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-static", "-O1",
                         "-DQR_DESKTOP", "-DSDL_MAIN_HANDLED", "-I.", "-I", include, "-I", headers,
-                        "control.cpp", "-o", "control.exe", "-lwinmm", "-lbcrypt", "-lcrypt32", "-lz"],
+                        "control.cpp", "-o", "control.exe", "-lwinmm", "-lbcrypt", "-lcrypt32", "-lws2_32", "-lz"],
                        cwd=self.root, env=env, check=True, timeout=120)
         subprocess.run([self.root/"control.exe"], cwd=self.root, env=env, check=True, timeout=30)
         for folder in ("home", "other"):

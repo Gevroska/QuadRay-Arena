@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+extends RefCounted
+
+# Render thread only. Start and close outside lists. The caller retains the
+# framebuffer and three distinct sampled images until close, and synchronizes
+# their use. Start after the first successful resolve. Restart on RID changes.
+var last_error: String = ""
+var _rd: RenderingDevice
+var _shader: RID
+var _pipeline: RID
+var _linear: RID
+var _nearest: RID
+var _bindings: RID
+
+func close() -> void:
+    if not _rd: return
+    if _bindings.is_valid() and _rd.uniform_set_is_valid(_bindings):
+        _rd.free_rid(_bindings)
+    for handle: RID in [_nearest, _linear, _pipeline, _shader]:
+        if handle.is_valid(): _rd.free_rid(handle)
+    _bindings = RID()
+    _nearest = RID()
+    _linear = RID()
+    _pipeline = RID()
+    _shader = RID()
+    _rd = null
+
+func _fail(reason: String) -> bool:
+    last_error = reason
+    close()
+    return false
+
+func _extent(image: RID, format_id: RenderingDevice.DataFormat) -> Vector2i:
+    if not image.is_valid() or not _rd.texture_is_valid(image): return Vector2i.ZERO
+    var fmt := _rd.texture_get_format(image)
+    if (not fmt or fmt.format != format_id or fmt.texture_type != RenderingDevice.TEXTURE_TYPE_2D
+            or fmt.samples != RenderingDevice.TEXTURE_SAMPLES_1 or fmt.mipmaps != 1
+            or (fmt.usage_bits & RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT) == 0):
+        return Vector2i.ZERO
+    return Vector2i(fmt.width, fmt.height)
+
+func start(rd: RenderingDevice, framebuffer: RID, color: RID, depth: RID, device_depth: RID) -> bool:
+    if _rd:
+        last_error = "already_started"
+        return false
+    _rd = rd
+    if not rd or not framebuffer.is_valid() or not rd.framebuffer_is_valid(framebuffer):
+        return _fail("framebuffer")
+    # Reconstructed color may have a larger extent than the primary guides.
+    var size := _extent(depth, RenderingDevice.DATA_FORMAT_R32_SFLOAT)
+    if (size == Vector2i.ZERO or depth == device_depth
+            or size != _extent(device_depth, RenderingDevice.DATA_FORMAT_R32_SFLOAT)
+            or _extent(color, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT) == Vector2i.ZERO):
+        return _fail("inputs")
+
+    var source := RDShaderSource.new()
+    source.source_vertex = FileAccess.get_file_as_string("res://path_present.vert")
+    source.source_fragment = FileAccess.get_file_as_string("res://path_present.frag")
+    if source.source_vertex.is_empty() or source.source_fragment.is_empty():
+        return _fail("source")
+    var code := rd.shader_compile_spirv_from_source(source, false)
+    if not code or not code.compile_error_vertex.is_empty() or not code.compile_error_fragment.is_empty():
+        return _fail("compile")
+    _shader = rd.shader_create_from_spirv(code)
+    if not _shader.is_valid(): return _fail("shader")
+
+    var raster := RDPipelineRasterizationState.new()
+    raster.cull_mode = RenderingDevice.POLYGON_CULL_DISABLED
+    var z := RDPipelineDepthStencilState.new()
+    z.enable_depth_test = true
+    z.enable_depth_write = true
+    z.depth_compare_operator = RenderingDevice.COMPARE_OP_ALWAYS
+    var blend := RDPipelineColorBlendState.new()
+    blend.attachments = [RDPipelineColorBlendStateAttachment.new(), RDPipelineColorBlendStateAttachment.new()]
+    _pipeline = rd.render_pipeline_create(_shader, rd.framebuffer_get_format(framebuffer),
+            RenderingDevice.INVALID_ID, RenderingDevice.RENDER_PRIMITIVE_TRIANGLES, raster,
+            RDPipelineMultisampleState.new(), z, blend)
+    if not _pipeline.is_valid(): return _fail("pipeline")
+
+    var state := RDSamplerState.new()
+    state.repeat_u = RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE
+    state.repeat_v = RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE
+    state.min_filter = RenderingDevice.SAMPLER_FILTER_NEAREST
+    state.mag_filter = RenderingDevice.SAMPLER_FILTER_NEAREST
+    state.mip_filter = RenderingDevice.SAMPLER_FILTER_NEAREST
+    _nearest = rd.sampler_create(state)
+    state.min_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
+    state.mag_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
+    _linear = rd.sampler_create(state)
+    if not _nearest.is_valid() or not _linear.is_valid(): return _fail("sampler")
+    var entries: Array[RDUniform] = []
+    for image: RID in [color, depth, device_depth]:
+        var item := RDUniform.new()
+        item.binding = entries.size()
+        item.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+        item.add_id(_linear if item.binding == 0 else _nearest)
+        item.add_id(image)
+        entries.append(item)
+    _bindings = rd.uniform_set_create(entries, _shader, 0)
+    if not _bindings.is_valid(): return _fail("bindings")
+    last_error = ""
+    return true
+
+# First draw of the caller's full-viewport list on the borrowed framebuffer.
+# The caller checks frame freshness and rebinds its own pipeline for overlays.
+func draw(list: int) -> void:
+    if not _rd or list == RenderingDevice.INVALID_ID or not _rd.uniform_set_is_valid(_bindings):
+        last_error = "draw_inputs"
+        return
+    _rd.draw_list_bind_render_pipeline(list, _pipeline)
+    _rd.draw_list_bind_uniform_set(list, _bindings, 0)
+    _rd.draw_list_draw(list, false, 1, 3)
+    last_error = ""

@@ -1,10 +1,18 @@
 # DLSS Super Resolution and Ray Reconstruction
 
+## Resource checks
+
+Use `python -B integration/play.py classic --quick --path-view --check-targets` with the authorized local environment and rebuilt native engine. The developer exercise traces at 1280 × 720. It prepares SR with resolved color and RR with noisy radiance. Each generation uses its first submitted view for 2560 × 1440 and its second for 3840 × 2160. Each target starts with fresh history and its own jitter cycle of 32 or 72 samples respectively. The exercise keeps the second target for later views. It validates six or ten resource descriptors respectively against the same frame and generation. The [target owner](../integration/path_targets.gd) allocates constant unit exposure and a writable HDR output. It clears the borrowed bindings before switching routes and retires each allocation after inspection. The normal developer window displays the independent resolve. No provider writes or presents those target images. Keep this exercise separate from timing measurements.
+
+The [Vulkan validator](../integration/reconstruction_device.hpp) checks the selected device, queue family, frame, generation, lifetime token, image role, depth convention, usage, format, descriptor layout and nonoverlapping memory ranges. A future host adapter must supply accurate native metadata and keep the backing resources alive through GPU completion. The synchronous callback borrows those bindings. Opaque engine IDs are never converted directly to Vulkan handles. The [mock tests](../tests/test_reconstruction_device.py) use external Vulkan headers and synthetic metadata.
+
 ## Scope and evidence
 
 [dlss.hpp](../integration/dlss.hpp) implements the render-thread routing and validation contract. [The synthetic test](../tests/test_dlss.py) drives a CPU mock provider with no vendor files or GPU. Run `python -B -m unittest discover -s tests -p test_dlss.py -v` with g++ and an external lab as described in [setup](setup.md). A skipped test provides no evidence.
 
 The mock exercises option selection, image metadata, reset sequencing, rejection, cleanup and retry. A successful mock evaluation says nothing about driver support, real images, latency, license clearance or a working runtime. No SDK, vendor provider, runtime loader or download is included here. Keep the existing renderer available with no provider.
+
+The [Godot resource adapter](../integration/reconstruction_images.gd) collects matching scene and motion outputs on the render thread. Its [wire format](scene.md#reconstruction-resource-manifest-v1) feeds the [native decoder](../integration/reconstruction.hpp). Run `python -B -m unittest discover -s tests -p test_reconstruction.py -v` with the pinned external Godot executable available through `QUADRAY_GODOT` to test the four synthetic route and resolution combinations across both languages.
 
 ## Contract v1
 

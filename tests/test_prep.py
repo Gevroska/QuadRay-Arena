@@ -18,14 +18,57 @@ class BoundaryTests(unittest.TestCase):
                      "integration/motion.glsl",
                      "integration/motion_pass.gd",
                      "integration/path_check.gd",
+                     "integration/path_camera.gd",
+                     "integration/path_camera_check.gd",
+                     "integration/path_materials.gd",
+                     "integration/path_materials_check.gd",
+                     "integration/path_present.frag",
+                     "integration/path_present.gd",
+                     "integration/path_present.vert",
+                     "integration/path_view.gd",
+                     "integration/path_view_check.gd",
                      "integration/path_scene.gd",
                      "integration/path_trace.glsl",
                      "integration/reconstruction.hpp",
+                     "integration/world_atlas.gd",
+                     "integration/world_atlas_check.gd",
+                     "integration/world_bus.h",
+                     "integration/world_extract.h",
+                     "integration/world_frame.h",
+                     "integration/world_lamps.h", "tests/test_world_lamps.py",
+                     "integration/world_models.h",
+                     "integration/world_trace.gd",
+                     "tests/test_world_extract.py",
+                     "tests/test_world_models.py",
+                     "tests/test_world_transport.py",
+                     "integration/latency_input.h",
+                     "integration/reconstruction_device.hpp",
+                     "integration/path_targets.gd",
+                     "integration/path_targets_check.gd",
+                     "tests/test_latency_input.py",
+                     "tests/test_reconstruction_device.py",
+                     "integration/latency_device.hpp",
+                     "integration/reconstruction_images.gd",
+                     "integration/reconstruction_images_check.gd",
+                     "tests/test_latency_device.py",
+                     "integration/path_resolve.gd",
+                     "integration/path_temporal.glsl",
+                     "integration/path_spatial.glsl",
+                     "tests/test_path_resolve.py",
                      "integration/view_packet.hpp"):
             guard.check(name, b"source")
             self.assertRaises(ValueError, guard.check, name, b"text", "120000")
             self.assertRaises(ValueError, guard.check, name, b"MZ")
         for path in ("integration/SDK/latency.hpp", "integration/dlss.dll",
+                     "integration/world_atlas.png", "integration/world_models.h.bak",
+                     "integration/world_lamps.h.bak", "tests/test_world_lamps.pyc",
+                     "integration/world_frame.bin", "tests/test_world_transport.exe",
+                     "integration/latency_input.dll", "integration/reconstruction_device.hpp.bak",
+                     "integration/path_targets.gd.uid", "tests/test_latency_input.log",
+                     "integration/latency_device.dll", "integration/reconstruction_images.bin",
+                     "integration/path_temporal.spv", "integration/path_resolve.gd.uid",
+                     "integration/path_view.gd.uid", "integration/path_present.frag.spv",
+                     "integration/path_materials.gd.bak", "integration/path_camera.png",
                      "integration/motion.spv", "integration/path_scene.gd.uid",
                      "integration/quadray.nv-gpudmp", "tests/path_check.png"):
             self.assertRaises(ValueError, guard.check, path, b"text")
@@ -151,13 +194,29 @@ class BoundaryTests(unittest.TestCase):
 
     def test_skirmish_manifest(self):
         for name in ("integration/skirmish.hpp", "integration/skirmish.gd",
-                     "integration/skirmish_check.gd", "tests/test_skirmish.py"):
+                     "integration/skirmish_check.gd", "tests/test_skirmish.py",
+                     "integration/rotation_check.gd", "tests/test_rotation.py"):
             guard.check(name, b"source")
             self.assertRaises(ValueError, guard.check, name, b"text", "120000")
             self.assertRaises(ValueError, guard.check, name, b"IDP3")
         for path in ("bots.txt", "roster.bot", "roster.json", "skirmish.gd.uid",
+                     "rotation_check.gd.uid", "rotation.json", "cycle.cfg",
                      "skirmish.hpp.bak", "bot.aas", "script.cfg", "portrait.tga"):
             self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
+
+    def test_peer_manifest(self):
+        for name in ("integration/peer.hpp", "tests/test_peer.py",
+                     "integration/peer_content.hpp", "tests/test_peer_content.py",
+                     "integration/lan.gd", "integration/lan_check.gd", "integration/lan_socket.hpp",
+                     "integration/lan_exchange.hpp", "tests/test_lan_socket.py"):
+            guard.check(name, b"source")
+            self.assertRaises(ValueError, guard.check, name, b"text", "120000")
+            self.assertRaises(ValueError, guard.check, name, b"PK\x03\x04")
+        for path in ("integration/peer.hpp.bak", "integration/peers.txt", "tests/peer.bin",
+                     "tests/test_peer.pyc", "integration/peer_content.hpp.bak",
+                     "integration/lan.gd.import", "tests/test_lan_socket.pyc", "integration/lan_socket.hpp.bak",
+                     "tests/test_peer_content.pyc", "tests/identity.txt", "integration/server.cfg", "integration/lan.json"):
+            self.assertRaises(ValueError, guard.check, path, b"text")
 
     def test_demo_manifest(self):
         for name in ("integration/demo_store.hpp", "tests/test_demo_store.py"):

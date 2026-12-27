@@ -83,6 +83,13 @@ var records := []
 var stage := -1
 var skill := 1
 var reading_catalog := false
+var checking_lan := false
+var lan := preload("res://lan.gd").new()
+var peer_query := ""
+var peer_title := ""
+var peer_rule := ""
+var peer_busy := false
+var peer_waiting := false
 var result := {}
 var saving := false
 var test_campaign := false
@@ -96,6 +103,8 @@ var close_after_save := false
 var skirmish := preload("res://skirmish.gd").new()
 var selecting_roster := false
 var match_request := ""
+var rotation_next := -1
+var rotation_start := 0
 var arenas := []
 var bots := []
 var test_skirmish := false
@@ -142,6 +151,113 @@ func show_skirmish() -> void:
     skirmish.show_roster(arenas, bots)
     skirmish.show()
 
+func attach_peer() -> void:
+    add_child(lan)
+    lan.hide()
+    menu.direct_requested.connect(open_direct)
+    skirmish.peer_selected.connect(open_skirmish_peer)
+    lan.check_peer.connect(check_peer)
+    lan.back.connect(close_peer)
+
+func peer_available() -> bool:
+    return not (active or retiring or connecting or reading_catalog or saving or testing or now_closing
+            or peer_busy or lan.visible or checking_content or loading_looks or listing_demos)
+
+func open_direct(mode: String, graphics: String) -> void:
+    if not peer_available() or not menu.visible or mode not in supported or mode == "classic": return
+    selected = mode
+    preset = graphics
+    peer_query = "%d 0 0" % (MODES.find(mode) + 1)
+    menu.hide()
+    show_peer_panel("Relay" if mode == "free" else "Campgrounds", "Free For All")
+
+func open_skirmish_peer(index: int, rule: int) -> void:
+    if not peer_available() or not skirmish.visible or not selecting_roster or selected != "classic": return
+    if index < 0 or index >= arenas.size() or rule not in skirmish.CODES: return
+    peer_query = "1 %d %d" % [rule, index]
+    skirmish.hide()
+    show_peer_panel(arenas[index].title, skirmish.RULES[skirmish.CODES.find(rule)])
+
+func show_peer_panel(title: String, rule: String) -> void:
+    peer_title = title
+    peer_rule = rule
+    lan.show_peer(selected, title, rule)
+    lan.show()
+
+func check_peer(role: String, here: String, remote: String, port: int) -> void:
+    if not lan.visible or peer_query.is_empty() or retiring or now_closing or peer_busy: return
+    peer_busy = true
+    peer_waiting = false
+    deadline = Time.get_ticks_msec() + 180000
+    lan.show_status("Verifying local files before opening the connection…", true)
+    # Pass the addresses only to the native owner. Never retain or log the command.
+    peer_reply(control("LAN_PEER %s %s %s %s %d" % [peer_query, role, here, remote, port]))
+
+func peer_reply(reply: String) -> void:
+    if reply == "CHECKING": return
+    if reply == "LAN_WAIT":
+        if not peer_waiting:
+            peer_waiting = true
+            deadline = Time.get_ticks_msec() + 95000
+            lan.show_status("Waiting for the selected peer. Start the check on both PCs.", true)
+        return
+    peer_busy = false
+    peer_waiting = false
+    var message := "Could not verify local files. Check your installation in Content."
+    match reply:
+        "LAN_MATCH": message = "Build, gameplay modules, arena and game type match. No match has started."
+        "LAN_RANDOM", "LAN_CLOCK": message = "Could not start a reliable LAN check. Please try again."
+        "LAN_LOCAL_TIMEOUT": message = "Local verification timed out before opening a connection."
+        "LAN_MODULES": message = "Missing gameplay modules. Check your installation."
+        "LAN_ARENA": message = "Missing arena or bot navigation data. Choose another arena."
+        "LAN_INVALID": message = "Check your addresses, port and selected rules."
+        "LAN_SOCKET": message = "Could not use that address or port. Check the local adapter and firewall."
+        "LAN_TIMEOUT": message = "Peer did not respond. Check both addresses and the host port, then retry."
+        "LAN_PROFILE": message = "Different content profiles. Choose the same profile on both PCs."
+        "LAN_BUILD", "LAN_PROTOCOL": message = "Different game builds. Use the same version on both PCs."
+        "LAN_GAMEPLAY": message = "Gameplay modules differ. Verify both installations."
+        "LAN_MAP": message = "Arena data differs. Choose the same arena and verify both installations."
+        "LAN_RULES": message = "Rules differ. Choose the same match type on both PCs."
+        "INPUT_CHANGED": message = "Files changed. Check the originals, then select the folder again in Content."
+    lan.show_status(message, false)
+
+func close_peer() -> void:
+    if retiring or not lan.visible: return
+    peer_query = ""
+    lan.hide()
+    if peer_busy:
+        menu.show_loading("Closing the LAN check…", false)
+        menu.show()
+        await release_match()
+    if now_closing: return
+    if selected == "classic": show_skirmish()
+    else: home()
+
+func check_lan_files(index: int, rule: int) -> void:
+    if (not skirmish.visible or not selecting_roster or selected != "classic"
+            or active or retiring or connecting or reading_catalog or saving or testing or now_closing): return
+    reading_catalog = true
+    checking_lan = true
+    skirmish.hide()
+    menu.show_loading("Checking local LAN files…")
+    menu.show()
+    deadline = Time.get_ticks_msec() + 180000
+    finish_lan_check(control("LAN_FILES 1 %d %d" % [rule, index]))
+
+func finish_lan_check(reply: String) -> void:
+    if reply == "CHECKING": return
+    checking_lan = false
+    reading_catalog = false
+    var message := "Could not verify local files. Check your installation and try again."
+    match reply:
+        "LAN_VERIFIED": message = "Arena and gameplay modules verified locally. No network connection opened."
+        "LAN_MODULES": message = "Missing gameplay modules. Check your installation."
+        "LAN_ARENA": message = "Missing arena or bot navigation data. Choose another arena."
+        "INPUT_CHANGED": message = "Files changed. Check the originals, then select the folder again in Content."
+        "CANCELLED": message = "Local file check cancelled."
+    show_skirmish()
+    skirmish.show_lan_result(message)
+
 func read_roster(reply: String) -> void:
     if not reply.begins_with("ROSTER "):
         fault(reply)
@@ -185,6 +301,12 @@ func next_skirmish_check() -> void:
 func play_skirmish(request: String) -> void:
     if active or retiring or connecting or reading_catalog or saving or not selecting_roster: return
     if not route_sound(): return
+    var order := skirmish.rotation_order()
+    if not order.is_empty() and (order.size() < 2 or request.get_slice(" ", 0) != str(order[0])):
+        fault("SKIRMISH_INVALID")
+        return
+    rotation_next = -1 if order.is_empty() else order[1]
+    rotation_start = 0
     match_request = request
     epoch = 0
     after_epoch = 0
@@ -199,6 +321,40 @@ func play_skirmish(request: String) -> void:
         return
     connecting = true
     deadline = Time.get_ticks_msec() + 180000
+
+# Only an accepted child can advance. The VM exit signal survives the
+# transition through CONNECTING, a warmup restart alone has no such signal.
+func poll_rotation() -> bool:
+    if (rotation_next < 0 or rotation_start <= 0 or not selecting_roster
+            or selected != "classic" or stage >= 0 or playing_demo or not active
+            or not ready_for_play or not connecting or retiring or now_closing
+            or saving or pause_requested or active.suspended or menu.visible):
+        return false
+    var reply := control("ROUND_STATUS")
+    if reply == "PLAYING": return false
+    var value := reply.trim_prefix("FINISHED ")
+    var completed := value.to_int()
+    if (completed < rotation_start or completed > 2147483647 or reply != "FINISHED " + str(completed)
+            or rotation_next >= arenas.size() or match_request.find(" ") <= 0):
+        fault("SKIRMISH_INVALID")
+        return true
+    start_next_arena(rotation_next, match_request.substr(match_request.find(" ")))
+    return true
+
+func start_next_arena(index: int, settings: String) -> void:
+    # Each new map reuses the configured starting lineup and limits. Retire
+    # the previous child and any local recording before accessing a new map.
+    menu.show_loading("Next arena   /   " + str(arenas[index].title), false)
+    menu.show()
+    var stopped := await release_match()
+    if now_closing: return
+    if stopped != "IDLE":
+        fault("DEMO_WRITE" if stopped == "DEMO_WRITE" else "STOP_FAILED")
+        return
+    if not selecting_roster or not skirmish.select_rotated(index):
+        fault("SKIRMISH_INVALID")
+        return
+    play_skirmish(str(index) + settings)
 
 func request_catalog(graphics: String, folder := "", roster := false) -> void:
     if active or retiring or connecting or reading_catalog: return
@@ -462,6 +618,8 @@ func _ready() -> void:
     skirmish.hide()
     skirmish.back.connect(home)
     skirmish.play.connect(play_skirmish)
+    skirmish.lan_check.connect(check_lan_files)
+    attach_peer()
     menu.skirmish_requested.connect(func(graphics: String): request_catalog(graphics, "", true))
     menu.single_player.connect(request_catalog)
     menu.launch.connect(start)
@@ -754,6 +912,11 @@ func request_appearance(slot: int) -> void:
     menu.show()
 
 func cancel_loading() -> void:
+    if checking_lan:
+        menu.show_loading("Closing the local file check…", false)
+        await release_match()
+        if not now_closing: finish_lan_check("CANCELLED")
+        return
     if playing_demo:
         finish_demo()
         return
@@ -1522,7 +1685,6 @@ func record_status() -> String:
             or playing_demo or testing or editing_epoch >= 0 or epoch <= 0 or active.camera_epoch != epoch
             or not pause_requested): return ""
     var status := control("RECORD_STATUS %d" % epoch)
-    if status == "SAVED": demo_save_failed.erase(selected)
     return status
 
 func request_record(start_recording: bool) -> void:
@@ -1607,6 +1769,20 @@ func _process(_delta: float) -> void:
     update_video()
     update_sound()
     if retiring: return
+    if peer_busy:
+        if Time.get_ticks_msec() > deadline:
+            var failure := "LAN_TIMEOUT" if peer_waiting else "LAN_LOCAL_TIMEOUT"
+            lan.hide()
+            menu.show_loading("Closing the LAN check…", false)
+            menu.show()
+            await release_match()
+            if not now_closing:
+                menu.hide()
+                show_peer_panel(peer_title, peer_rule)
+                peer_reply(failure)
+        else:
+            peer_reply(control("LAN_STATUS"))
+        return
     if listing_demos:
         poll_demos()
         return
@@ -1615,6 +1791,12 @@ func _process(_delta: float) -> void:
         return
     if checking_content:
         poll_content()
+        return
+    if checking_lan:
+        if Time.get_ticks_msec() > deadline:
+            fault("TIMEOUT")
+        else:
+            finish_lan_check(control("LAN_STATUS"))
         return
     if reading_catalog:
         poll_catalog()
@@ -1641,6 +1823,7 @@ func _process(_delta: float) -> void:
     if (testing or not ready_for_play) and Time.get_ticks_msec() > deadline:
         fault("TIMEOUT")
         return
+    if (status == "CONNECTING" or status.begins_with("ACTIVE ")) and poll_rotation(): return
     if status in ["CHECKING", "CONNECTING"]:
         if playing_demo and active: minimum_frame = active.frames
         if editing_epoch >= 0: return_to_setup()
@@ -1674,6 +1857,7 @@ func _process(_delta: float) -> void:
                 fault("STATE_WRITE")
                 return
         ready_for_play = true
+        if selecting_roster and rotation_next >= 0: rotation_start = epoch
         menu.hide()
         active.suspended = false
         if testing:
@@ -2098,6 +2282,10 @@ func fault(code: String) -> void:
         message = "Check Vulkan support and your graphics driver. Try the faithful preset."
     var location := "play" if ready_for_play else ("view" if active else "preflight")
     var was_campaign := (reading_catalog or stage >= 0) and not selecting_roster
+    if code == "STOP_FAILED":
+        message = "Could not confirm the previous match closed. Exit the game before starting another match."
+    if code == "DEMO_WRITE":
+        message = "Map rotation stopped because the recording could not be saved. Check your storage."
     if code in ["ROSTER_INVALID", "SKIRMISH_INVALID", "SKIRMISH_RULES"]:
         message = "Arena, bot or rule verification failed. Check your installation and match options."
     if code in ["CATALOG_INVALID", "STAGE_INVALID", "STAGE_RULES", "RESULT_INVALID", "RESULT_UNAVAILABLE"]:
@@ -2115,12 +2303,18 @@ func fault(code: String) -> void:
         menu.show_fault(code, message, was_campaign, was_roster)
         menu.show()
 
-func release_match() -> void:
+func release_match() -> String:
+    var stopped := "IDLE"
     retiring = true
+    rotation_next = -1
+    rotation_start = 0
     clear_pause()
     pause_check = PauseCheck.START
     connecting = false
     reading_catalog = false
+    checking_lan = false
+    peer_busy = false
+    peer_waiting = false
     ready_for_play = false
     if active:
         active.suspended = true
@@ -2133,7 +2327,7 @@ func release_match() -> void:
         demo_hint = null
         active = null
     if loaded:
-        var stopped := control("STOP")
+        stopped = control("STOP")
         while stopped == "STOPPING":
             await get_tree().process_frame
             stopped = control("STOP")
@@ -2141,7 +2335,11 @@ func release_match() -> void:
             demo_save_failed[selected] = true
             print("QR_DEMO_WRITE_FAILED")
     retiring = false
-    if now_closing: get_tree().quit(1 if testing and not verified else 0)
+    if now_closing: finish_shutdown()
+    return stopped
+
+func finish_shutdown() -> void:
+    get_tree().quit(1 if testing and not verified else 0)
 
 func leave(success := false) -> void:
     if retiring or result_pending(true): return

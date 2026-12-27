@@ -117,6 +117,12 @@ The launcher prepares the profile-relative `AppData/Local` folder under the chos
 
 The executable accepts `--menu-test`, `--verify free,live,classic` and `--match-test free,live,classic`. Use a private test state with the required records, or specify just `free`. The first test opens the menu. Verification requires movement, weapon fire, bot movement and fresh rendered frames. The `--verify`, `--campaign-quick` and `--skirmish-test` checks also require a valid server information snapshot, an acknowledged menu pause with a stationary server clock for at least 750 milliseconds and two server ticks after resuming. Match tests additionally wait for intermission, request a restart and check the new session epoch. Inspect the private window log for each pass and the final `QR_DESKTOP_OK` marker on gameplay runs. Report physical input, audio and hardware coverage separately. Retain the prototype workflow below for comparison.
 
+### Compare two local installations
+
+For Classic, select a skirmish arena and match type, then choose **Direct LAN**. In the Free and Live prototypes the same button on the home screen selects the current training arena. Select Host on the first PC and Join or Spectate on the second. Enter each PC's own private IPv4 address first, the other PC's address second and the same host port on both. Choose **Check files** on the host first. Opening the form alone sends nothing.
+
+The [direct check](../docs/boundary.md#direct-lan-check-v2) compares the selected game type and gameplay files with a trusted peer. It does not authenticate the other PC, open the game server, transfer missing files or start multiplayer. Only loopback has been exercised. Back cancels the check and clears the addresses.
+
 ## Play the developer build
 
 Choose a mode, renderer and preset, then press **Start match**. The first Vulkan startup may be slow. The launcher retries a stalled startup once before starting the game. Keep the terminal open. Run one match at a time. Click to capture the mouse. Escape releases it while play continues.

@@ -34,9 +34,23 @@ integration/native_pipeline.gd integration/native_render.gd integration/native_t
 integration/native_trace.glsl integration/play.cpp integration/play.gd
 docs/dlss.md docs/latency.md docs/scene.md
 integration/dlss.hpp integration/latency.hpp integration/motion.glsl
+integration/path_camera.gd integration/path_camera_check.gd integration/path_materials.gd
+integration/path_materials_check.gd integration/path_present.frag integration/path_present.gd
+integration/path_present.vert integration/path_view.gd integration/path_view_check.gd
 integration/motion_pass.gd integration/path_check.gd integration/path_scene.gd
 integration/path_trace.glsl integration/reconstruction.hpp integration/view_packet.hpp
-tests/test_dlss.py tests/test_latency.py tests/test_path_trace.py
+tests/test_dlss.py tests/test_latency.py tests/test_path_trace.py tests/test_path_resolve.py
+integration/path_resolve.gd integration/path_spatial.glsl integration/path_temporal.glsl
+integration/latency_input.h integration/reconstruction_device.hpp
+integration/path_targets.gd integration/path_targets_check.gd
+tests/test_latency_input.py tests/test_reconstruction_device.py
+integration/latency_device.hpp tests/test_latency_device.py
+integration/reconstruction_images.gd integration/reconstruction_images_check.gd
+integration/world_atlas.gd integration/world_atlas_check.gd integration/world_bus.h
+integration/world_extract.h integration/world_frame.h
+integration/world_lamps.h tests/test_world_lamps.py
+integration/world_models.h integration/world_trace.gd
+tests/test_world_extract.py tests/test_world_models.py tests/test_world_transport.py
 tests/test_reconstruction.py tests/test_view_packet.py
 integration/play.gdextension integration/play.py integration/play_bus.h
 integration/project.godot integration/qr_bus.h integration/scene.frag
@@ -49,6 +63,11 @@ tests/test_desktop.py
 integration/catalog.hpp integration/standings.h integration/campaign.gd
 integration/campaign_check.gd integration/campaign.edits tests/test_catalog.py tests/test_standings.py
 integration/skirmish.hpp integration/skirmish.gd integration/skirmish_check.gd tests/test_skirmish.py
+integration/rotation_check.gd tests/test_rotation.py
+integration/peer.hpp tests/test_peer.py
+integration/peer_content.hpp tests/test_peer_content.py
+integration/lan.gd integration/lan_check.gd
+integration/lan_socket.hpp integration/lan_exchange.hpp tests/test_lan_socket.py
 integration/appearance.hpp integration/appearance.gd integration/appearance_check.gd tests/test_appearance.py
 integration/pose_mesh.gd integration/pose_mesh_check.gd
 integration/pose_config.gd integration/pose_config_check.gd

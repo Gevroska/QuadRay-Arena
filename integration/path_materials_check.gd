@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+extends SceneTree
+
+# Standalone headless CPU check with path_materials.gd and world_atlas.gd.
+const Cache := preload("res://path_materials.gd")
+const PREFIX := Cache.Atlas.PREFIX
+var cache := Cache.new()
+var empty := PackedByteArray()
+var calls: Array[int] = []
+var missing := -1
+
+func _fetch(id: int) -> Variant:
+    calls.append(id)
+    if id == missing:
+        return null
+    return PackedInt32Array([1, 1, 0, 0, id]).to_byte_array()
+
+static func _packet(generation: int, ids: Array) -> PackedByteArray:
+    var n := ids.size()
+    var data := PackedByteArray()
+    data.resize(PREFIX + 120 * n)
+    data.fill(0)
+    var header := PackedInt32Array([3, Cache.Atlas.VERSION, generation, n, n, n, 0, 0])
+    for i in header.size():
+        data.encode_u32(i * 4, header[i])
+    for i in n:
+        data.encode_u32(32 + 16 * i, ids[i])
+        data.encode_float(44 + 16 * i, 0.5)
+        for corner in 3:
+            var p := PREFIX + i * 120 + corner * 40
+            data.encode_float(p, float(ids[i]))
+            data.encode_float(p + 4, float(corner == 1))
+            data.encode_float(p + 8, float(corner == 2))
+            data.encode_u32(p + 20, i)
+            data.encode_u32(p + 24, 0xffffffff)
+    return data
+
+func _frame(generation: int, world: PackedByteArray, moving: PackedByteArray,
+        revision: int, fetches: Array, indices: Array) -> bool:
+    var before := cache.pack
+    var original := moving.duplicate()
+    var expected := PackedByteArray()
+    if not moving.is_empty():
+        expected = moving.slice(PREFIX)
+    if expected.size() != indices.size() * 120:
+        return false
+    for i in indices.size():
+        for corner in 3:
+            expected.encode_u32(i * 120 + corner * 40 + 20, indices[i])
+    calls.clear()
+    return (cache.update(generation, world, moving, _fetch)
+            and cache.last_error.is_empty() and cache.revision == revision
+            and calls == fetches and (before == cache.pack) == fetches.is_empty()
+            and moving == original and cache.actors == expected and cache.pack.actors.is_empty()
+            and (world.is_empty() or cache.pack.world == world.slice(PREFIX)))
+
+func _reject(generation: int, world: PackedByteArray, moving: PackedByteArray,
+        fetches: Array = []) -> bool:
+    var revision := cache.revision
+    var before := cache.pack
+    calls.clear()
+    return (not cache.update(generation, world, moving, _fetch)
+            and not cache.last_error.is_empty() and calls == fetches
+            and cache.revision == revision and cache.pack == before and cache.actors.is_empty())
+
+func _run() -> String:
+    var world := _packet(7, [1, 2])
+    var first := _packet(7, [2, 3, 2])
+    if not _reject(7, empty, first) or not _reject(7, world.slice(0, PREFIX), first):
+        return "missing_world"
+    if not _frame(7, world, first, 1, [1, 2, 3], [2, 3, 2]):
+        return "first"
+    var old_pack := cache.pack
+    var old_actors := cache.actors
+    var snapshot := old_actors.duplicate()
+    world.fill(0)
+    if (not _frame(7, empty, _packet(7, [3, 2]), 1, [], [3, 2])
+            or not _frame(7, empty, empty, 1, [], [])
+            or not _frame(7, empty, _packet(7, [3]), 1, [], [3])):
+        return "reuse"
+    if (not _frame(7, empty, _packet(7, [4, 2]), 2, [1, 2, 3, 4], [4, 2])
+            or not _frame(7, empty, first, 2, [], [2, 3, 2])
+            or cache.pack.world != old_pack.world or old_pack.materials.size() != 4 * 48
+            or old_actors != snapshot):
+        return "union"
+
+    var variants := _packet(7, [2, 2, 2, 2])
+    variants.encode_float(40, 0.25)
+    variants.encode_float(60, 0.75)
+    variants.encode_u32(68, 1)
+    if (not _frame(7, empty, variants, 3, [1, 2, 3, 4], [5, 6, 7, 2])
+            or cache.pack.materials.decode_float(5 * 48 + 12) != 0.25
+            or cache.pack.materials.decode_float(6 * 48 + 28) != 0.75):
+        return "material_identity"
+    for pair in [[0, 2], [4, 0], [8, 6], [12, 0], [16, 8193], [36, 2],
+            [40, 0x7fc00000], [PREFIX + 60, 1], [PREFIX + 100, 4]]:
+        var bad := first.duplicate()
+        bad.encode_u32(pair[0], pair[1])
+        if not _reject(7, empty, bad):
+            return "invalid_packet"
+    var invalid := first.duplicate()
+    for corner in 3:
+        invalid.encode_u32(PREFIX + 20 + 40 * corner, 3)
+    if (not _reject(7, empty, invalid)
+            or not _reject(7, empty, first.slice(0, first.size() - 1))
+            or not _reject(7, _packet(7, [2]), empty)
+            or not _reject(6, _packet(6, [1]), empty)):
+        return "stale_or_invalid"
+    missing = 5
+    if (not _reject(7, empty, _packet(7, [5]), [1, 2, 3, 4, 5])
+            or not _frame(7, empty, first, 3, [], [2, 3, 2])):
+        return "failed_growth"
+    missing = -1
+    if not _frame(7, empty, _packet(7, [5]), 4, [1, 2, 3, 4, 5], [8]):
+        return "retry"
+
+    if (not _frame(8, _packet(8, [1]), empty, 5, [1], [])
+            or not _reject(8, empty, first)
+            or not _frame(8, empty, _packet(8, [3]), 6, [1, 3], [1])):
+        return "new_map"
+    cache.clear()
+    if (cache.pack.atlas != null or not cache.actors.is_empty() or cache.revision != 6
+            or not cache.last_error.is_empty() or not _reject(1, empty, empty)):
+        return "reset"
+    var once := _packet(1, [6])
+    missing = 6
+    calls.clear()
+    if (cache.update(1, once, empty, _fetch) or calls != [6]
+            or cache.revision != 6 or cache.pack.atlas != null):
+        return "first_fetch"
+    once.fill(0)
+    missing = -1
+    if not _frame(1, empty, empty, 7, [6], []):
+        return "one_shot_retry"
+
+    # Fill the union with distinct records sharing a single texture.
+    var full := _packet(1, [6])
+    full.encode_u32(16, 8192)
+    for i in 8192:
+        full.encode_u32(32 + 16 * i, 6)
+        full.encode_float(44 + 16 * i, float(i) / 8192.0)
+    for corner in 3:
+        full.encode_u32(PREFIX + 20 + 40 * corner, 8191)
+    if (not _frame(1, empty, full, 8, [6], [8192])
+            or not _reject(1, empty, _packet(1, [7]))
+            or cache.last_error != "actor_capacity"
+            or not _frame(1, empty, _packet(1, [6]), 8, [], [4097])):
+        return "capacity"
+    return ""
+
+func _initialize() -> void:
+    var failure := _run()
+    if failure.is_empty():
+        print("QR_PATH_MATERIALS_OK")
+        quit(0)
+    else:
+        print("QR_PATH_MATERIALS_FAILED ", failure, " ", cache.last_error)
+        quit(2)

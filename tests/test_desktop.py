@@ -33,13 +33,18 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 38)
+        self.assertEqual(len(files), 39)
+        self.assertIn("lan.gd", files)
         self.assertTrue({"players.gd", "appearance.gd", "pose_mesh.gd", "pose_config.gd", "pose_view.gd", "slots.gd", "setup.gd", "commands.gd", "console.gd", "preferences.gd", "bindings.gd", "controls.gd", "display.gd", "video_session.gd", "video_platform.gd", "sound.gd", "content.gd", "video.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
         self.assertFalse(any(name.endswith("_check.gd") for name in files))
         self.assertIn("player.tscn", files)
         self.assertIn("match.gd", files)
         self.assertNotIn("play.gd", files)
         self.assertNotIn("native.gd", files)
+        self.assertFalse(any(name.startswith(("world_", "path_", "reconstruction_")) for name in files))
+        match = (self.work / "match.gd").read_text(encoding="utf-8")
+        self.assertNotIn("QR_TRACE_WORLD", match)
+        self.assertNotIn("world_probe", match)
         project = (self.work/"project.godot").read_text(encoding="utf-8")
         # Only the normal launcher opts into fullscreen. Safe launch must
         # also work when initial fullscreen creation itself would fail.
@@ -139,7 +144,7 @@ int main() {
                        QR_SLOT_TEST=str(work / "saves"))
             for name, data in avatars.resources().items():
                 (work / Path(name).name).write_bytes(data)
-            for check in ("players", "appearance", "pose_mesh", "pose_config", "pose_view", "slots", "campaign", "ui", "skirmish", "setup", "commands", "console", "bindings", "controls", "calibration", "preview", "display", "video", "sound", "content"):
+            for check in ("players", "appearance", "pose_mesh", "pose_config", "pose_view", "slots", "campaign", "ui", "skirmish", "rotation", "setup", "commands", "console", "bindings", "controls", "calibration", "preview", "display", "video", "sound", "content"):
                 script = check + "_check.gd"
                 shutil.copyfile(desktop.HERE / script, work / script)
                 result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",

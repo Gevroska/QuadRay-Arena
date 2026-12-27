@@ -5,6 +5,8 @@ extends "res://arena_menu.gd"
 # It revalidates the decimal selection before creating a local match.
 signal back()
 signal play(request: String)
+signal lan_check(arena: int, rule: int)
+signal peer_selected(arena: int, rule: int)
 
 enum Rule { FFA, TOURNAMENT, TEAM, CTF }
 const RULES := ["Free For All", "Tournament", "Team Deathmatch", "Capture the Flag"]
@@ -18,6 +20,8 @@ var _bots: Array = []
 var _matches: Array[int] = []
 var _rule := Rule.FFA
 var _arena := -1
+var _lan_result := ""
+var _cycle_maps := false
 var _limits: Dictionary[String, int] = {}
 var _local_team := 1
 var _friendly := false
@@ -29,12 +33,15 @@ var _steps: Dictionary[String, int] = {}
 
 func _init() -> void:
     _begin(Page.HOME)
+    hidden.connect(func() -> void: _lan_result = "")
 
 func show_roster(arenas: Array, bots: Array) -> void:
     clear_preview()
+    _lan_result = ""
     if _limits.is_empty() or arenas != _arenas or bots != _bots:
         _arenas = arenas
         _bots = bots
+        _cycle_maps = false
         _limits = {"frags": 20, "minutes": 10, "captures": 5, "warmup": 0, "open": 0}
         _local_team = 1
         _friendly = false
@@ -52,7 +59,38 @@ func show_roster(arenas: Array, bots: Array) -> void:
     var offset := clampi(selected, 0, maxi(0, _count() - ROWS))
     _layout("row%d" % (selected - offset), offset)
 
+# The host restores the roster before supplying a short local file check outcome.
+func show_lan_result(message: String) -> void:
+    if "lan" not in _actions:
+        return
+    _lan_result = message
+    _focus = "lan"
+    _release()
+
+# Return a snapshot of absolute catalog indices for the host's current match.
+func rotation_order() -> PackedInt32Array:
+    var order := PackedInt32Array()
+    if not _cycle_maps or _matches.size() < 2:
+        return order
+    var first := _matches.find(_arena)
+    if first >= 0:
+        for i in _matches.size():
+            order.append(_matches[(first + i) % _matches.size()])
+    return order
+
+# The host advances while this menu is hidden. Defer preview lookup to show_roster.
+func select_rotated(index: int) -> bool:
+    if not _cycle_maps or _matches.size() < 2 or index not in _matches:
+        return false
+    if index != _arena:
+        clear_preview()
+        _lan_result = ""
+        _arena = index
+    return true
+
 func _filter(index: int) -> void:
+    if index != _rule:
+        _lan_result = ""
     _rule = index as Rule
     _matches.clear()
     for i in _arenas.size():
@@ -129,6 +167,9 @@ func _layout(focus: String, offset: int) -> void:
     _scroll = clampi(offset, 0, maxi(0, _count() - ROWS))
     if not _editing:
         _select_preview(_arena)
+        if _arena in _matches:
+            _button("direct", "Direct LAN", 614, 16, 120, 40)
+            _button("lan", "Check LAN files", 742, 16, 166, 40)
         for i in RULES.size():
             _button("rule%d" % i, RULES[i], 52 + i * 216, 68, 208, 43)
     var thumbnail := not _editing and _preview != null
@@ -167,6 +208,9 @@ func _layout(focus: String, offset: int) -> void:
         _button("back", "Back", 52, 420, 160, 46)
         if not _players.is_empty():
             _button("edit", "Bots    /    %d" % _players.size(), 220, 420, 204, 46)
+        if _matches.size() >= 2:
+            var mode := "Cycle" if _cycle_maps else "Off"
+            _button("rotation", "Map rotation    /    " + mode, 460, 420, 228, 46)
         if _problem().is_empty():
             _button("play", "PLAY", 704, 420, 204, 46)
         if thumbnail:
@@ -203,10 +247,17 @@ func _activate(action: String) -> void:
         var index := _scroll + action.trim_prefix("row").to_int()
         if _editing:
             _slot = index
-        else:
+        elif _arena != _matches[index]:
+            _lan_result = ""
             _arena = _matches[index]
     else:
         match action:
+            "direct":
+                peer_selected.emit(_arena, CODES[_rule])
+                return
+            "lan":
+                lan_check.emit(_arena, CODES[_rule])
+                return
             "preview":
                 _toggle_preview()
                 return
@@ -222,6 +273,7 @@ func _activate(action: String) -> void:
                 _layout("edit", _matches.find(_arena))
                 return
             "edit":
+                _lan_result = ""
                 _editing = true
                 _layout("bot/1", _slot)
                 return
@@ -230,6 +282,8 @@ func _activate(action: String) -> void:
                 return
             "friendly":
                 _friendly = not _friendly
+            "rotation":
+                _cycle_maps = not _cycle_maps
             "local":
                 _local_team = 3 - _local_team
             "team":
@@ -262,7 +316,8 @@ func _draw_button(action: String) -> void:
     var box := _bounds[action]
     var primary := action == "play" or (_editing and action == "back")
     var index := _slot if _editing else _matches.find(_arena)
-    var chosen := action == "rule%d" % _rule or action == "row%d" % (index - _scroll)
+    var chosen := (action == "rule%d" % _rule or action == "row%d" % (index - _scroll)
+            or (action == "rotation" and _cycle_maps))
     var high := FIRE if primary else Color("8c291e" if chosen else "35333a")
     var low := Color("f25224") if primary else Color("47171b" if chosen else "18191e")
     _gradient(box, low if _held == action else high, low)
@@ -278,13 +333,25 @@ func _field(y: int, label: String, value := "") -> void:
     _text(Vector2(460, y + 23), label, 16, BONE, 178)
     _text(Vector2(730, y + 23), value, 16, FIRE, 90, true, true)
 
+func _duel_hint() -> String:
+    if not _cycle_maps or _matches.size() < 2:
+        return "Extra entrants wait for their turn to duel."
+    return "Next map after 1 duel." if _players.size() == 1 else "Next map after %d duels." % _players.size()
+
 func _draw_options() -> void:
     if _preview != null:
-        _text(Vector2(272, 26), _arenas[_arena].title, 17, BONE, 636, false, true)
-        _text(Vector2(272, 49), _arenas[_arena].map, 15, FIRE, 636)
+        _text(Vector2(272, 26), _arenas[_arena].title, 17, BONE, 330, false, true)
+        _text(Vector2(272, 49), _arenas[_arena].map, 15, FIRE, 330)
     elif _arena >= 0:
-        _text(Vector2(460, 47), _arenas[_arena].map, 18, FIRE, 448, false, true)
-    _text(Vector2(460, 140), "MATCH SETTINGS", 14, FIRE, 448, false, true)
+        _text(Vector2(272, 47), _arenas[_arena].map, 18, FIRE, 330, false, true)
+    _text(Vector2(460, 140), "MATCH SETTINGS", 14, FIRE, 168, false, true)
+    var issue := _problem()
+    if not issue.is_empty():
+        _text(Vector2(636, 140), issue, 15, FIRE, 272, false, true)
+    else:
+        var closed := MAX_BOTS - _players.size() - _limits.open
+        var slots := "1 closed slot" if closed == 1 else "%d closed slots" % closed
+        _text(Vector2(636, 140), slots, 15, STEEL, 272)
     if _rule == Rule.CTF:
         _field(154, "Capture limit", str(_limits.captures))
     else:
@@ -296,13 +363,9 @@ func _draw_options() -> void:
         _field(322, "Friendly fire")
         _field(364, "Your team")
     elif _rule == Rule.TOURNAMENT:
-        _text(Vector2(460, 345), "Extra entrants queue for rotation.", 16, STEEL, 448)
-    var issue := _problem()
-    if not issue.is_empty():
-        _text(Vector2(460, 449), issue, 17, FIRE, 448, false, true)
-    else:
-        var closed := MAX_BOTS - _players.size() - _limits.open
-        _text(Vector2(460, 449), "%d closed slots" % closed, 16, STEEL, 230)
+        _text(Vector2(460, 345), _duel_hint(), 16, STEEL, 448)
+    if _matches.size() < 2:
+        _text(Vector2(460, 449), "Map rotation needs 2 maps", 15, STEEL, 228, true)
 
 func _draw_editor() -> void:
     var player := _players[_slot]
@@ -341,7 +404,14 @@ func _draw() -> void:
             _draw_preview()
         else:
             _draw_button(action)
-    draw_line(Vector2(52, 484), Vector2(908, 484), Color("4a3836"), 1)
-    draw_line(Vector2(52, 484), Vector2(133, 484), RED, 3)
+    if _lan_result.is_empty():
+        draw_line(Vector2(52, 484), Vector2(908, 484), Color("4a3836"), 1)
+        draw_line(Vector2(52, 484), Vector2(133, 484), RED, 3)
+    else:
+        _text(Vector2(52, 490), _lan_result, 15, FIRE, 856, true, true)
     _text(Vector2(52, 516), "ESC    Back       TAB    Navigate       ENTER    Select", 15, STEEL, 405)
-    _text(Vector2(460, 516), "Left / Right    Adjust       Wheel or PgUp / PgDn    Scroll", 15, STEEL, 448)
+    if _focus == "rotation":
+        var hint := "Cycle plays all %d maps in order from your selection." % _matches.size()
+        _text(Vector2(460, 516), hint, 15, STEEL, 448)
+    else:
+        _text(Vector2(460, 516), "Left / Right    Adjust       Wheel or PgUp / PgDn    Scroll", 15, STEEL, 448)

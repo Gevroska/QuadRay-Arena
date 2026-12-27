@@ -1,0 +1,207 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+extends RefCounted
+
+# Main thread. Borrow immutable packets and the synchronous transport callback
+# only during build() or build_pair(). Retain the successful outputs as
+# immutable values through upload. Failure discards all previous outputs.
+const VERSION := 0x51525701
+const MAX_TRIANGLES := 1048576
+const MAX_MATERIALS := 8192
+const PREFIX := 32 + MAX_MATERIALS * 16
+const TEXTURE_SLOTS := 8192
+const POOL_BYTES := 256 * 1024 * 1024
+const MAX_SIDE := 8192
+
+var world := PackedByteArray()
+var actors := PackedByteArray()
+var materials := PackedByteArray()
+var atlas: Image
+var last_error := ""
+
+class Tile:
+    var id: int
+    var image: Image
+    var edge_clamp := false
+    var size: Vector2i
+    var origin: Vector2i
+
+func _fail(reason: String) -> bool:
+    world = PackedByteArray()
+    actors = PackedByteArray()
+    materials = PackedByteArray()
+    atlas = null
+    last_error = reason
+    return false
+
+static func _valid_material(packet: PackedByteArray, pos: int) -> bool:
+    var id := packet.decode_u32(pos)
+    var flags := packet.decode_u32(pos + 4)
+    var cutoff := packet.decode_float(pos + 8)
+    var roughness := packet.decode_float(pos + 12)
+    return (id < TEXTURE_SLOTS and (flags & 0xfffe) == 0
+        and (flags < 65536 or (flags & 1) == 1)
+        and (id != 0 or ((flags & 1) == 1 and cutoff == 0.0))
+        and cutoff >= 0.0 and cutoff <= 1.0 and roughness >= 0.0 and roughness <= 1.0)
+
+static func _decode(data: PackedByteArray) -> Image:
+    if data.size() < 20:
+        return null
+    var w := data.decode_u32(0)
+    var h := data.decode_u32(4)
+    if (w < 1 or w > MAX_SIDE or h < 1 or h > MAX_SIDE
+            or data.size() != 16 + w * h * 4
+            or data.decode_u32(8) > 1 or data.decode_u32(12) > 1):
+        return null
+    return Image.create_from_data(w, h, false, Image.FORMAT_RGBA8, data.slice(16))
+
+static func _before(a: Tile, b: Tile) -> bool:
+    if a.size.y != b.size.y:
+        return a.size.y > b.size.y
+    if a.size.x != b.size.x:
+        return a.size.x > b.size.x
+    return a.id < b.id
+
+# Descending height makes the first image on each shelf its tallest.
+# Retry at wider row limits if needed. Never resize or crop an image.
+static func _layout(tiles: Array[Tile], width: int) -> Vector2i:
+    var x := 0
+    var y := 0
+    var extent := Vector2i.ZERO
+    for tile in tiles:
+        if x + tile.size.x > width:
+            x = 0
+            y = extent.y
+        if y + tile.size.y > MAX_SIDE:
+            return Vector2i.ZERO
+        tile.origin = Vector2i(x, y)
+        x += tile.size.x
+        extent.x = maxi(extent.x, x)
+        extent.y = maxi(extent.y, y + tile.size.y)
+    return extent
+
+func _validate(packet: PackedByteArray, generation: int) -> bool:
+    if (packet.size() < PREFIX or packet.decode_u32(0) != 3 or packet.decode_u32(4) != VERSION
+            or generation <= 0 or packet.decode_u32(8) != generation):
+        return _fail("world_header")
+    var triangles := packet.decode_u32(12)
+    var count := packet.decode_u32(16)
+    var surfaces := packet.decode_u32(20)
+    if (triangles < 1 or triangles > MAX_TRIANGLES or packet.size() != PREFIX + triangles * 120
+            or count < 1 or count > MAX_MATERIALS or surfaces < 1
+            or packet.decode_u32(24) + packet.decode_u32(28) > surfaces):
+        return _fail("world_counts")
+    for i in count:
+        if not _valid_material(packet, 32 + i * 16):
+            return _fail("world_material")
+    # Validate local indices before rebasing. PathScene checks numeric ranges before upload.
+    for p in range(PREFIX + 20, packet.size(), 120):
+        var index := packet.decode_u32(p)
+        if index >= count or packet.decode_u32(p + 40) != index or packet.decode_u32(p + 80) != index:
+            return _fail("world_index")
+    return true
+
+func build(packet: PackedByteArray, generation: int, fetch: Callable) -> bool:
+    return build_pair(packet, PackedByteArray(), generation, fetch)
+
+# Both packets address the same texture slots but have independent material
+# tables. Only actor material indices change. Empty moving bytes mean no actors.
+func build_pair(packet: PackedByteArray, moving: PackedByteArray, generation: int,
+        fetch: Callable) -> bool:
+    if not _validate(packet, generation):
+        return false
+    var base := packet.decode_u32(16)
+    var count := base
+    var table := packet.slice(32, 32 + base * 16)
+    if not moving.is_empty():
+        if not _validate(moving, generation):
+            return false
+        var extra := moving.decode_u32(16)
+        table.append_array(moving.slice(32, 32 + extra * 16))
+        count += extra
+    if table.size() != count * 16:
+        return _fail("material_table")
+    if not _build_atlas(table, count, fetch):
+        return false
+
+    world = packet.slice(PREFIX)
+    if world.size() != packet.size() - PREFIX:
+        return _fail("world_size")
+    actors = PackedByteArray()
+    if not moving.is_empty():
+        actors = moving.slice(PREFIX)
+        if actors.size() != moving.size() - PREFIX:
+            return _fail("actor_size")
+        for p in range(20, actors.size(), 40):
+            actors.encode_u32(p, base + actors.decode_u32(p))
+    last_error = ""
+    return true
+
+func _build_atlas(table: PackedByteArray, count: int, fetch: Callable) -> bool:
+    var tiles: Array[Tile] = []
+    var lookup: Dictionary[int, Tile] = {}
+    var remaining := POOL_BYTES
+    var area := 0
+    var widest := 1
+    for i in count:
+        var id := table.decode_u32(i * 16)
+        if lookup.has(id):
+            continue
+        var tile := Tile.new()
+        tile.id = id
+        if id == 0:
+            # Approximate opaque surface without a diffuse source.
+            tile.image = Image.create_from_data(1, 1, false, Image.FORMAT_RGBA8,
+                    PackedByteArray([255, 255, 255, 255]))
+        else:
+            if not fetch.is_valid():
+                return _fail("texture_fetch")
+            var data: Variant = fetch.call(id)
+            if not data is PackedByteArray or data.size() > remaining:
+                return _fail("texture_data")
+            remaining -= data.size()
+            tile.image = _decode(data)
+            if tile.image != null: tile.edge_clamp = data.decode_u32(8) == 1
+        if tile.image == null or tile.image.is_empty():
+            return _fail("texture_image")
+        tile.size = tile.image.get_size()
+        widest = maxi(widest, tile.size.x)
+        area += tile.size.x * tile.size.y
+        tiles.append(tile)
+        lookup[id] = tile
+
+    tiles.sort_custom(_before)
+    var width := nearest_po2(maxi(widest, ceili(sqrt(float(area)))))
+    var extent := _layout(tiles, width)
+    while extent == Vector2i.ZERO and width < MAX_SIDE:
+        width *= 2
+        extent = _layout(tiles, width)
+    if extent == Vector2i.ZERO:
+        return _fail("atlas_size")
+    # Each mip-zero tap clamps or wraps within one tile.
+    atlas = Image.create_empty(extent.x, extent.y, false, Image.FORMAT_RGBA8)
+    if atlas == null or atlas.is_empty():
+        return _fail("atlas_image")
+    atlas.fill(Color.TRANSPARENT)
+    for tile in tiles:
+        atlas.blit_rect(tile.image, Rect2i(Vector2i.ZERO, tile.size), tile.origin)
+
+    materials = PackedByteArray()
+    if materials.resize(count * 48) != OK:
+        return _fail("material_size")
+    materials.fill(0) # No baked light contribution.
+    for i in count:
+        var src := i * 16
+        var dst := i * 48
+        var tile := lookup[table.decode_u32(src)]
+        # Map compiler intensities are relative. This scale is provisional.
+        var emission := float(table.decode_u32(src + 4) >> 16) / 128.0
+        for channel in 3:
+            materials.encode_float(dst + 16 + channel * 4, emission)
+            materials.encode_float(dst + channel * 4, 1.0)
+        materials.encode_float(dst + 12, table.decode_float(src + 8))
+        materials.encode_float(dst + 28, table.decode_float(src + 12))
+        materials.encode_u32(dst + 32, tile.origin.x)
+        materials.encode_u32(dst + 36, tile.origin.y)
+        materials.encode_u32(dst + 40, tile.size.x | (0x80000000 if tile.edge_clamp else 0))
+        materials.encode_u32(dst + 44, tile.size.y)
+    return true

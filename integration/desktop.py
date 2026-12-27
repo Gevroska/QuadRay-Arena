@@ -69,6 +69,12 @@ def match_adapter(text):
         nonlocal text
         require(text.count(old) == 1, "Match adapter anchor changed.")
         text = text.replace(old, new)
+    # The desktop has no diagnostic transport or external probe script.
+    edit('var world_probe: Variant = null\n', '')
+    edit("    if OS.get_environment(\"QR_PATH_VIEW\") == \"1\":\n        var candidate: Variant = load(\"res://path_view.gd\").new()\n        if candidate.available(RenderingServer.get_rendering_device()):\n            renderer.path_view = candidate\n        else:\n            print(\"QR_PATH_FALLBACK unsupported\")\n    elif OS.get_environment(\"QR_TRACE_WORLD\") == \"1\":\n        world_probe = load(\"res://world_trace.gd\").new()\n", '')
+    edit("    var snapshot: Dictionary = {}\n    if renderer.path_view != null and has_camera and mode == \"faithful\":\n        snapshot = renderer.path_view.prepare(b, end)\n", '')
+    edit('renderer.draw.bind(b,new_images,mode,snapshot)', 'renderer.draw.bind(b,new_images,mode)')
+    edit("    if world_probe != null and has_camera:\n        world_probe.submit(b, end)\n", '')
     edit("extends SceneTree", """extends Node
 var root: Window
 var suspended := false
@@ -201,7 +207,7 @@ def project(work, free_only=False):
     for name in project_files("native", "native.gd"):
         if name not in ("project.godot", "native.gd"):
             shutil.copyfile(HERE / name, work / name)
-    for name in ("front.gd", "desktop.gd", "campaign.gd", "skirmish.gd", "players.gd", "appearance.gd", "pose_mesh.gd", "pose_config.gd", "pose_view.gd", "slots.gd", "preferences.gd", "setup.gd", "commands.gd", "console.gd", "bindings.gd", "controls.gd", "display.gd", "video.gd", "video_session.gd", "video_platform.gd", "sound.gd", "content.gd", "calibration.gd", "arena_menu.gd", "preview.gd", "profile.gd", "player.tscn"):
+    for name in ("front.gd", "desktop.gd", "campaign.gd", "skirmish.gd", "lan.gd", "players.gd", "appearance.gd", "pose_mesh.gd", "pose_config.gd", "pose_view.gd", "slots.gd", "preferences.gd", "setup.gd", "commands.gd", "console.gd", "bindings.gd", "controls.gd", "display.gd", "video.gd", "video_session.gd", "video_platform.gd", "sound.gd", "content.gd", "calibration.gd", "arena_menu.gd", "preview.gd", "profile.gd", "player.tscn"):
         shutil.copyfile(HERE / name, work / name)
     shutil.copyfile(ROOT/"tests"/"lighting.gdshader", work/"lighting.gdshader")
     match_source = match_adapter((HERE/"native.gd").read_text(encoding="utf-8"))
@@ -267,7 +273,7 @@ def main():
         run(editor, "--headless", "--dump-gdextension-interface", cwd=work, quiet=True)
         run("g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-static", "-O2",
             "-DQR_DESKTOP", "-DSDL_MAIN_HANDLED", "-I.", "-I", headers, "-shared", HERE/"native.cpp", "-o", "native.dll",
-            "-lwinmm", "-lbcrypt", "-lcrypt32", "-lz", cwd=work)
+            "-lwinmm", "-lbcrypt", "-lcrypt32", "-lws2_32", "-lz", cwd=work)
         shutil.copyfile(work/"native.dll", out/"native.dll")
         scene = work/"project"
         scene.mkdir()

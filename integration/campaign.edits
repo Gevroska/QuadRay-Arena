@@ -2,6 +2,40 @@
 // QuadRay Arena changes to ioquake3, 2026-12-27. See NOTICE.md and COPYING.
 @@ server/sv_game.c 292 0
 +#include "play_bus.h"
++// Observe the Classic VM's intermission exit. Never execute, change or
++// suppress commands here. Warmup can issue the same restart without CS 22.
++static void QR_RoundExit(int when,const char *text) {
++    static QRDesktopBus *controls;
++    if (when!=EXEC_APPEND || !text || !sv.configstrings[22] || strcmp(sv.configstrings[22],"1") ||
++        !getenv("QR_DESKTOP") || !getenv("QR_SKIRMISH") || getenv("QR_CAMPAIGN") ||
++        !svs.clients || !sv_maxclients || Cvar_VariableIntegerValue("net_enabled")) return;
++    if (!controls) controls=(QRDesktopBus *)qr_connect();
++    if (!controls || controls->version!=QR_DESKTOP_CONTROLS || controls->round_exit_epoch) return;
++    const QRCampaignBus *session=&controls->campaign;
++    const LONG epoch=session->base.epoch;
++    const int local=session->player,rule=session->rules;
++    if (epoch<=0 || !session->base.connected || !session->base.active || session->base.shutdown ||
++        session->rejected || local<0 || local>=sv_maxclients->integer ||
++        svs.clients[local].state!=CS_ACTIVE || svs.clients[local].netchan.remoteAddress.type!=NA_LOOPBACK ||
++        Cvar_VariableIntegerValue("g_gametype")!=rule) return;
++    if (rule==1) {
++        if (strcmp(text,"map_restart 0\n")) return;
++    } else if ((rule!=0 && rule!=3 && rule!=4) ||
++               (strcmp(text,"vstr nextmap\n") && strcmp(text,"vstr d1\n"))) return;
++    for (int i=0;i<sv_maxclients->integer;i++)
++        if (i!=local && svs.clients[i].state>=CS_CONNECTED && svs.clients[i].netchan.remoteAddress.type!=NA_BOT)
++            return;
++    // Give the VM one duel per configured opponent before cycling. Preserve
++    // the VM's winner and spectator queue between these ordinary rounds.
++    if (rule==1) {
++        static LONG lastDuel,duels,goal;
++        if (epoch<=lastDuel || session->count<1 || session->count>11) return;
++        if (!goal) goal=session->count;
++        lastDuel=epoch;
++        if (++duels<goal) return;
++    }
++    InterlockedCompareExchange(&controls->round_exit_epoch,epoch,0);
++}
 +// Observe the local game VM command before normal dispatch. Never rewrite it.
 +static void QR_Postgame(const char *text) {
 +    static QRCampaignBus *session;
@@ -25,6 +59,7 @@
 +    InterlockedCompareExchange(&session->result_ready,1,0);
 +}
 @@ server/sv_game.c 322 0
++        QR_RoundExit((int)args[1],(const char *)VMA(2));
 +        QR_Postgame((const char *)VMA(2));
 @@ server/sv_main.c 1057 0
 +// Only bounded, validated identifiers can enter the engine command buffer.
@@ -354,5 +389,5 @@
 @@ server/sv_main.c 1084 1
 +    }
 +    playerState_t *a=SV_GameClientNum(local),*b=SV_GameClientNum(opponent);
-@@ sdl/sdl_input.c 1279 0
+@@ sdl/sdl_input.c 1280 0
 +            if (getenv("QR_CAMPAIGN") || getenv("QR_SKIRMISH")) continue;

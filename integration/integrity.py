@@ -14,6 +14,8 @@ def media_sources(build, target):
 
 def native_recipe(mode):
     names = ("common.edits", "native.edits", "native_bus.h", "fx.h", "qr_bus.h",
+             "latency_input.h", "world_bus.h", "world_extract.h", "world_models.h", "world_lamps.h",
+             "world_frame.h", "native.cpp",
              "campaign.edits" if mode == "classic" else mode + ".edits")
     return {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest() for name in names}
 

@@ -33,6 +33,9 @@
 +            extern void QR_View(const refdef_t *);
 +            QR_View(VMA(1));
 +        }
++#ifdef QR_OBSERVE_VIEW
++        QR_SubmitViewIdentity(VMA(1));
++#endif
 +        re.RenderScene( VMA(1) );
 @@ client/cl_input.c 631 0
 +// Local replay experiment, GPL-2.0-or-later. Changed 2026-12-26.

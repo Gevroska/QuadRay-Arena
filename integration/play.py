@@ -136,6 +136,34 @@ def engine_args(mode, run, data, replay):
     return args + ["+map", MAP[mode]]
 
 
+# Quiescent developer mapping only. No raw event values or timestamps leave it.
+INPUT_TIMING_BYTES = 88336
+VIEW_STAMP_BYTES = 8
+
+
+def input_timing(data):
+    require(len(data) == INPUT_TIMING_BYTES, "Invalid timing layout.")
+    published, producer_bad, ingress = struct.unpack_from("<3Q", data)
+    measured, invalid, maximum, sequence, consumed = struct.unpack_from("<5Q", data, 64)
+    buckets = struct.unpack_from("<10002Q", data, 128)
+    require(not producer_bad and not invalid and 0 < measured <= sequence <= published
+            and ingress and consumed > maximum and sum(buckets) == measured
+            and (sequence != published or 0 <= consumed - ingress <= maximum),
+            "Missing or inconsistent input timings.")
+    high = min((maximum + 9) // 10, 10001)
+    require(buckets[high] and not any(buckets[high + 1:]), "Invalid timing maximum.")
+
+    def percentile(p):
+        remaining = (measured * p + 99) // 100
+        for index, count in enumerate(buckets):
+            remaining -= count
+            if remaining <= 0:
+                return index * 10 if index < 10001 else ">100000"
+
+    return {"published": published, "measured": measured, "unmeasured": published - measured,
+            "p50": percentile(50), "p95": percentile(95), "p99": percentile(99), "max": maximum}
+
+
 def environments(session, state, run, media, opts):
     allowed = ("SystemRoot", "WINDIR", "SystemDrive", "ComSpec", "PROCESSOR_ARCHITECTURE",
                "NUMBER_OF_PROCESSORS")
@@ -143,6 +171,14 @@ def environments(session, state, run, media, opts):
     base.update(QR_SESSION=session, APPDATA=str(state), LOCALAPPDATA=str(state), USERPROFILE=str(run),
                 TEMP=str(run), TMP=str(run), __GL_SHADER_DISK_CACHE_PATH=str(state),
                 DOTNET_CLI_TELEMETRY_OPTOUT="1", PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
+    if getattr(opts, "trace_world", False) or getattr(opts, "path_view", False):
+        base["QR_TRACE_WORLD"] = "1"
+    if getattr(opts, "path_view", False):
+        base["QR_PATH_VIEW"] = "1"
+    if getattr(opts, "input_timing", False):
+        base["QR_INPUT_TIMING"] = "1"
+    if getattr(opts, "check_targets", False):
+        base["QR_CHECK_TARGETS"] = "1"
     engine = dict(base, **media, QR_LOG=str(run / "engine.txt"))
     if opts.exercise or opts.replay:
         engine["SDL_AUDIODRIVER"] = "dummy"
@@ -151,6 +187,8 @@ def environments(session, state, run, media, opts):
     view = dict(base, QR_MODE=opts.mode, QR_PRESET=opts.preset, QR_DENY=str(int(opts.deny_rt)),
                 QR_CAP=str(run), QR_FINISH=str(run/"finish"), QR_START=str(run/"start"),
                 QR_WARM=str(int(opts.warm)))
+    if getattr(opts, "path_timing", False):
+        view["QR_PATH_TIMING"] = "1"
     return engine, view
 
 
@@ -169,9 +207,14 @@ def monitor(engine, view, buf, offset, run, opts):
     samples, warm = [], []
     connected = None
     restarts = 0
+    last_epoch = 0
     matches = (3 if opts.mode == "classic" else 2) if opts.series else 1
     while engine.poll() is None and view.poll() is None:
         elapsed = time.monotonic() - start
+        if getattr(opts, "trace_world", False) or getattr(opts, "path_view", False):
+            observed = struct.unpack_from("<24i", buf, offset)
+            if observed[FIELDS.index("connected")]:
+                last_epoch = max(last_epoch, observed[FIELDS.index("epoch")])
         if opts.replay:
             require(elapsed < 420, "Replay deadline.")
         elif opts.exercise:
@@ -216,14 +259,156 @@ def monitor(engine, view, buf, offset, run, opts):
                     warm[-1][1] <= 1.3*warm[0][1], "Unexpected reload growth.")
         if opts.series:
             require(v["epoch"] == matches, "Unexpected restart count.")
+    return last_epoch
 
 
-def verify(run, opts, target, delivered):
+def verify_world(report, opts, last_epoch):
+    samples = re.findall(r"^QR_WORLD_CAST generation=([1-9]\d*) triangles=([1-9]\d*) "
+                         r"surfaces=([1-9]\d*) omitted=(\d+) approximate=(\d+) "
+                         r"moving=(\d+) lights=(\d+) skipped=(\d+) actor_omitted=(\d+) "
+                         r"actor_approximate=(\d+) hits=(\d+) lit=(\d+)$", report, re.MULTILINE)
+    require(samples and len(samples) == report.count("QR_WORLD_CAST") and "QR_WORLD_FAIL" not in report, "Missing full world diagnostic.")
+    generations = []
+    for sample in samples:
+        (epoch, triangles, surfaces, omitted, approximate, moving, lights, skipped,
+         actor_omitted, actor_approximate, hits, lit) = map(int, sample)
+        require(100 <= lit <= hits <= 160 * 90 and omitted + approximate <= surfaces
+                and omitted < surfaces and triangles <= 1048576 and moving <= 1048576
+                and lights <= 32 and skipped <= 1023, "Invalid world sample.")
+        generations.append(epoch)
+        print("World sample", epoch, "triangles", triangles, "omitted", omitted,
+              "approximate", approximate, "moving", moving, "lights", lights, "skipped", skipped,
+              "actor omissions", actor_omitted, "actor approximations", actor_approximate,
+              "hits", hits, "lit", lit)
+    expected = 6 if opts.warm else ((3 if opts.mode == "classic" else 2) if opts.series else 1)
+    require(generations == list(range(1, len(samples) + 1)) and len(samples) == last_epoch >= expected,
+            "Missing world generation.")
+
+
+def path_timings(report, spans):
+    """Group complete timestamp pairs by map. Exclude its initial readback."""
+    require(spans, "Missing path timing coverage.")
+    samples = [[] for _ in spans]
+    seen = set()
+    prior = 0
+    for first, submitted in spans:
+        require(prior < first <= 0xffffffff and submitted >= 2, "Invalid map interval.")
+        prior = first
+    pattern = re.compile(r"QR_PATH_TIME generation=([1-9][0-9]{0,9}) frame=([1-9][0-9]{0,9}) "
+                         r"cpu_us=([0-9]{1,8}(?:,[0-9]{1,8}){3}) "
+                         r"gpu_ns=([0-9]{1,11}(?:,[0-9]{1,11}){3})")
+    for line in report.splitlines():
+        if "QR_PATH_TIME" not in line:
+            continue
+        match = pattern.fullmatch(line)
+        require(match, "Malformed path timing.")
+        generation, sequence = int(match[1]), int(match[2])
+        require(1 <= generation <= len(spans), "Unexpected timing generation.")
+        first, submitted = spans[generation - 1]
+        end = spans[generation][0] if generation < len(spans) else 1 << 32
+        bucket = samples[generation - 1]
+        require(first < sequence < end and sequence not in seen and len(bucket) < submitted - 1,
+                "Invalid path timing frame.")
+        seen.add(sequence)
+        cpu, gpu = ([int(x) for x in field.split(",")] for field in (match[3], match[4]))
+        require(sum(cpu) and max(cpu) <= 10_000_000 and sum(gpu) and max(gpu) <= 10_000_000_000,
+                "Unavailable or implausible path interval.")
+        bucket.append((cpu + [sum(cpu)], gpu + [sum(gpu)]))
+
+    def ranks(column):
+        ordered = sorted(column)
+        return tuple(ordered[(len(ordered) * percent - 1) // 100] for percent in (50, 95, 99))
+
+    result = []
+    for bucket, (_, submitted) in zip(samples, spans):
+        require(bucket, "No complete CPU and GPU timestamp pair for this generation.")
+        row = {"samples": len(bucket), "missing": submitted - 1 - len(bucket)}
+        for part, key in enumerate(("cpu_us", "gpu_ns")):
+            row[key] = [ranks(column) for column in zip(*(sample[part] for sample in bucket))]
+        result.append(row)
+    return result
+
+
+def verify_path(report, opts, last_epoch, delivered):
+    samples = re.findall(r"^QR_PATH_VIEW generation=([1-9]\d*) triangles=([1-9]\d*) "
+                         r"moving=(\d+) lights=(\d+) map_lights=(\d+) skipped=(\d+)$", report, re.MULTILINE)
+    totals = re.findall(r"^QR_PATH_SUMMARY frames=(\d+) resets=(\d+) fallbacks=(\d+)$",
+                        report, re.MULTILINE)
+    counts = re.findall(r"^QR_PATH_COVERAGE generation=([1-9]\d*) eligible=(\d+) submitted=(\d+) reused=(\d+)$",
+                        report, re.MULTILINE)
+    readbacks = re.findall(r"^QR_PATH_SAMPLE generation=([1-9]\d*) frame=([1-9]\d*) "
+                           r"hits=(\d+) lit=(\d+)$", report, re.MULTILINE)
+    require(len(counts) == report.count("QR_PATH_COVERAGE") == last_epoch
+            and len(readbacks) == report.count("QR_PATH_SAMPLE") == last_epoch
+            and len(totals) == report.count("QR_PATH_SUMMARY") == 1
+            and len(samples) == report.count("QR_PATH_VIEW") == last_epoch
+            and "QR_PATH_FALLBACK" not in report and "QR_PATH_REASON" not in report,
+            "Incomplete path view or raster fallback.")
+    frames, resets, fallbacks = map(int, totals[0])
+    expected = 6 if opts.warm else ((3 if opts.mode == "classic" else 2) if opts.series else 1)
+    require(last_epoch >= expected and last_epoch <= resets <= frames <= delivered
+            and frames >= 2 * last_epoch and not fallbacks, "Incomplete path submissions.")
+    for number, sample in enumerate(samples, 1):
+        epoch, triangles, moving, lights, lamps, skipped = map(int, sample)
+        require(epoch == number and triangles <= 1048576 and moving <= 1048576
+                and lamps <= 4064 and 0 <= lights - lamps <= 32
+                and skipped <= 1023 + 1048576, "Invalid path sample.")
+        print("Path view generation", epoch, "map lights", lamps, "eye light", lamps == 0)
+    check = getattr(opts, "check_targets", False)
+    pixels_total = 1280 * 720 if check else 960 * 540
+    required_sets = []
+    target_frames = re.findall(r"^QR_PATH_INPUTS generation=[1-9]\d* frame=([1-9]\d*) mode=1 "
+                               r"input=1280x720 output=3840x2160 images=6$", report, re.MULTILINE)
+    if check:
+        require(len(target_frames) == last_epoch and resets >= 2 * last_epoch,
+                "Missing reconstruction target transition.")
+    spans = []
+    total = prior = reused_total = 0
+    for number, (coverage, pixels) in enumerate(zip(counts, readbacks), 1):
+        epoch, eligible, submitted, reused = map(int, coverage)
+        required_resets = 2 if check else 1
+        require(int(submitted > required_resets) <= reused <= submitted - required_resets,
+                "Missing stable camera history or impossible reuse count.")
+        reused_total += reused
+        observed, frame, hits, lit = map(int, pixels)
+        require(epoch == observed == number and eligible == submitted >= 2
+                and prior < frame and 100 <= lit <= hits <= (pixels_total + 30) // 31,
+                "Missing traced camera or pre-overlay sample.")
+        spans.append((frame, submitted))
+        prior = frame
+        total += submitted
+        if check:
+            prior = int(target_frames[number - 1])
+            require(frame < prior <= 0xffffffff, "Reused or invalid reconstruction frame.")
+            for output, sequence in (("2560x1440", frame), ("3840x2160", prior)):
+                for mode, count in ((1, 6), (2, 10)):
+                    required_sets.append(f"QR_PATH_INPUTS generation={epoch} frame={sequence} mode={mode} "
+                                         f"input=1280x720 output={output} images={count}")
+    actual = [line for line in report.splitlines() if "QR_PATH_INPUTS" in line]
+    require(actual == required_sets, "Unexpected or missing reconstruction inputs.")
+    require(total == frames and reused_total + resets == frames, "Path totals disagree.")
+    if getattr(opts, "path_timing", False):
+        for generation, row in enumerate(path_timings(report, spans), 1):
+            print("Path stages cast/motion/resolve/overlay/total p50/p95/p99 generation", generation, row)
+    else:
+        require("QR_PATH_TIME" not in report, "Unexpected path timing.")
+    print("Path view submissions", frames, "generations", last_epoch, "resets", resets)
+
+
+def verify(run, opts, target, delivered, last_epoch=0):
     log = (run / "engine.txt").read_text(errors="replace")
     report = (run / "presentation.txt").read_text(errors="replace")
     for line in report.splitlines():
         if line.startswith(("QR_PRESET ", "QR_FALLBACK ", "QR_VIEW_OK ")):
             print(line)
+        elif getattr(opts, "path_view", False) and not opts.exercise:
+            # Interactive runs may continue with raster. Surface only bounded
+            # renderer diagnostics, never the rest of the private log.
+            if re.fullmatch(r"QR_PATH_FALLBACK [a-z0-9_]{1,64}", line):
+                print(line)
+            elif re.fullmatch(r"QR_PATH_VIEW generation=[1-9][0-9]{0,9} triangles=[1-9][0-9]{0,6} "
+                              r"moving=[0-9]{1,7} lights=[0-9]{1,4} map_lights=[0-9]{1,4} skipped=[0-9]{1,7}", line):
+                print(line)
     require(re.search(r"QR_ACTIVE [^\n]+ net=0", log), "Engine did not enter offline play.")
     require(not any(error in report for error in ("ERROR:", "QR_NATIVE_FAIL", "QR_RAY_ERROR")),
             "Godot reported an error. Inspect the local presentation log.")
@@ -239,6 +424,10 @@ def verify(run, opts, target, delivered):
         if opts.mode == "live":
             require("QR_MEDIA_FILTERED" in log and "AAS initialized." in log,
                     "Live filter or navigation unavailable.")
+    if getattr(opts, "trace_world", False):
+        verify_world(report, opts, last_epoch)
+    if getattr(opts, "path_view", False) and opts.exercise:
+        verify_path(report, opts, last_epoch, delivered)
     if not (opts.exercise or opts.replay):
         return
     require(delivered > 0 and "QR_VIEW_OK" in report, "Presentation did not finish.")
@@ -288,6 +477,15 @@ def launch(opts):
     print("Local session", run.name, flush=True)
     require(len(str(run)) < 175, "Shorten the external run directory.")
     project = prepare(run, build, opts.mode, target, script)
+    (run / "AppData" / "Local").mkdir(parents=True, exist_ok=True)
+    if getattr(opts, "path_view", False):
+        for name in ("path_targets.gd", "reconstruction_images.gd", "path_view.gd", "path_camera.gd", "path_materials.gd", "path_present.gd",
+                     "path_present.vert", "path_present.frag", "motion_pass.gd", "motion.glsl",
+                     "path_resolve.gd", "path_temporal.glsl", "path_spatial.glsl"):
+            shutil.copyfile(HERE / name, project / name)
+    if getattr(opts, "trace_world", False) or getattr(opts, "path_view", False):
+        for name in ("world_atlas.gd", "world_trace.gd", "path_scene.gd", "path_trace.glsl"):
+            shutil.copyfile(HERE / name, project / name)
     data, media = mount(opts.mode, data, lab, runs, run, build, target)
     args = engine_args(opts.mode, run, data, opts.replay)
     session = "Local\\QRArena"+secrets.token_hex(16)
@@ -300,7 +498,9 @@ def launch(opts):
     version, offset, size = layout(target)
     output = run / "presentation.txt"
     engine = view = None
-    with mmap.mmap(-1, size, tagname=session) as buf, output.open("wb") as console, \
+    extra = INPUT_TIMING_BYTES if getattr(opts, "input_timing", False) else 0
+    view_stamp = VIEW_STAMP_BYTES if getattr(opts, "path_view", False) else 0
+    with mmap.mmap(-1, size + extra + view_stamp, tagname=session) as buf, output.open("wb") as console, \
             (run / "client.txt").open("wb") as stream:
         struct.pack_into("<I", buf, 0, version)
         try:
@@ -324,8 +524,11 @@ def launch(opts):
                 struct.pack_into("<I", buf, 4, 0)
                 print("Retrying cold viewer startup once.", flush=True)
             ctypes.windll.kernel32.SetErrorMode(0x8003)
+            if getattr(opts, "path_view", False) and b"QR_PATH_FALLBACK unsupported" in output.read_bytes():
+                engine_env.pop("QR_PATH_VIEW", None)
+                engine_env.pop("QR_TRACE_WORLD", None)
             engine = sp.Popen(args, cwd=run, env=engine_env, stdout=stream, stderr=sp.STDOUT)
-            monitor(engine, view, buf, offset, run, opts)
+            last_epoch = monitor(engine, view, buf, offset, run, opts)
         finally:
             (run / "finish").touch()
             if opts.exercise:
@@ -335,7 +538,9 @@ def launch(opts):
             stop(view)
         require(engine.returncode == view.returncode == 0, "Check the local engine and presentation logs.")
         delivered = struct.unpack_from("<8I", buf)[4]
-    verify(run, opts, target, delivered)
+        if extra:
+            print("Native event queue in microseconds, rounded-up percentiles", input_timing(buf[size:size + extra]))
+    verify(run, opts, target, delivered, last_epoch)
 
 
 def main():
@@ -344,12 +549,34 @@ def main():
     parser.add_argument("--renderer", choices=RENDERERS, default="native")
     parser.add_argument("--preset", choices=PRESETS, default="faithful")
     parser.add_argument("--deny-rt", action="store_true")
+    parser.add_argument("--input-timing", action="store_true",
+                        help="Measure the developer event queue from ingress to engine dequeue.")
+    parser.add_argument("--path-timing", action="store_true",
+                        help="Measure the path stages using paired device timestamps.")
+    parser.add_argument("--check-targets", action="store_true",
+                        help="Check SR and RR resource sets for both output targets without evaluation.")
+    parser.add_argument("--path-view", action="store_true",
+                        help="Experimental scene tracing with native overlays and raster fallback.")
+    parser.add_argument("--trace-world", action="store_true",
+                        help="Sample scene ray queries offscreen once per generation.")
     tests = parser.add_mutually_exclusive_group()
     for flag in ("exercise", "quick", "series", "warm"):
         tests.add_argument("--"+flag, action="store_true")
     tests.add_argument("--replay", type=int, metavar="COMMANDS")
     parser.add_argument("--rate", type=int, choices=(0, 60, 85, 125), default=85)
     opts = parser.parse_args()
+    if opts.input_timing and (opts.renderer != "native" or opts.replay is not None):
+        parser.error("Input timing requires native rendering and live events.")
+    if opts.path_timing and (not opts.path_view or opts.check_targets
+                             or not (opts.quick or opts.exercise or opts.series or opts.warm)):
+        parser.error("Use --path-timing with --path-view and an exercise without --check-targets.")
+    if opts.check_targets and (not opts.path_view or not (opts.quick or opts.exercise or opts.series)):
+        parser.error("Use --check-targets with --path-view and --quick, --exercise or --series.")
+    if opts.path_view and (opts.renderer != "native" or opts.deny_rt or opts.trace_world
+                           or opts.replay is not None or opts.preset != "faithful"):
+        parser.error("Use --path-view alone with native faithful rendering and live frames.")
+    if opts.trace_world and (opts.renderer != "native" or opts.deny_rt or opts.replay is not None):
+        parser.error("World diagnostics require native rendering, enabled ray queries and live frames.")
     opts.exercise = opts.exercise or opts.quick or opts.series or opts.warm
     if opts.renderer != "native" and (opts.warm or opts.series or opts.replay is not None):
         parser.error("Use native for reload, series and replay tests.")

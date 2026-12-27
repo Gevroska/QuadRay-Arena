@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -260,15 +261,30 @@ struct DriverIntervals {
 };
 
 class Reflex {
+    friend class Diagnostics;
     Device d_{};
+    uint64_t configuration_{}; // Survives close and reopen, including handle reuse.
+    Mode mode_{};
     uint64_t serial_{}, id_{};
     unsigned next_ = unsigned(Stage::count);
-    bool active_{}, pending_{}, failed_{};
+    bool active_{}, pending_{}, failed_{}, lost_{};
+
+    bool success(VkResult result) {
+        observe_device_result(d_.device, result);
+        return result == VK_SUCCESS;
+    }
+
+    void reset() {
+        d_ = {};
+        serial_ = id_ = 0;
+        next_ = unsigned(Stage::count);
+        active_ = pending_ = failed_ = lost_ = false;
+    }
 
     bool ready(uint64_t timeout_ns) {
         VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0,
                                  1, &d_.timeline, &serial_};
-        if (d_.wait(d_.device, &info, timeout_ns) != VK_SUCCESS) return false;
+        if (!success(d_.wait(d_.device, &info, timeout_ns))) return false;
         pending_ = false;
         return true;
     }
@@ -277,7 +293,7 @@ class Reflex {
         active_ = false;
         if (d_.device) {
             failed_ = true;
-            d_.configure(d_.device, d_.swapchain, nullptr);
+            if (!lost_) success(d_.configure(d_.device, d_.swapchain, nullptr));
         }
         return false;
     }
@@ -294,6 +310,16 @@ public:
     Reflex &operator=(const Reflex &) = delete;
 
     bool available() const { return active_; }
+    bool device_lost() const { return lost_; }
+
+    // The host can also observe loss on another call, e.g. queue submission.
+    // Serialize this notification with all other calls on the same instance.
+    void observe_device_result(VkDevice device, VkResult result) {
+        if (device && device == d_.device && result == VK_ERROR_DEVICE_LOST) {
+            active_ = false;
+            failed_ = lost_ = true;
+        }
+    }
 
     // All handles and dispatch pointers are borrowed. Close before swapchain teardown.
     bool open(const Device &d, Mode mode) {
@@ -307,7 +333,9 @@ public:
             (mode != Mode::off && mode != Mode::on && mode != Mode::boost)) return fault();
         VkLatencySleepModeInfoNV info{VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV, nullptr,
                                       mode != Mode::off, mode == Mode::boost, 0};
-        if (d_.configure(d_.device, d_.swapchain, &info) != VK_SUCCESS) return fault();
+        if (!success(d_.configure(d_.device, d_.swapchain, &info))) return fault();
+        mode_ = mode;
+        ++configuration_;
         active_ = true;
         return true;
     }
@@ -320,7 +348,7 @@ public:
         id_ = id;
         VkLatencySleepInfoNV info{VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV, nullptr,
                                   d_.timeline, ++serial_};
-        if (d_.sleep(d_.device, d_.swapchain, &info) != VK_SUCCESS) return fault();
+        if (!success(d_.sleep(d_.device, d_.swapchain, &info))) return fault();
         pending_ = true;
         if (!ready(timeout_ns)) return fault();
         next_ = 0;
@@ -347,40 +375,166 @@ public:
         return true;
     }
 
-    std::optional<DriverIntervals> query(uint64_t id) const {
-        if (!active_ || !valid_id(id) || id > id_ ||
-            (id == id_ && next_ != unsigned(Stage::count))) return {};
+private:
+    template<class Visitor>
+    void visit_reports(Visitor visit) const {
         std::array<VkLatencyTimingsFrameReportNV, 64> reports{};
         for (auto &r : reports) r.sType = VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV;
         VkGetLatencyMarkerInfoNV info{VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV,
                                      nullptr, uint32_t(reports.size()), reports.data()};
         d_.timings(d_.device, d_.swapchain, &info);
-        if (info.timingCount > reports.size()) return {};
+        if (info.timingCount > reports.size()) return;
         auto delta = [](uint64_t a, uint64_t b) -> std::optional<uint64_t> {
             if (!a || b < a) return {};
             return b - a;
         };
         for (unsigned i = 0; i < info.timingCount; ++i) {
             const auto &r = reports[i];
-            if (r.presentID == id)
-                return DriverIntervals{id, delta(r.gpuRenderStartTimeUs, r.gpuRenderEndTimeUs),
-                                       delta(r.driverStartTimeUs, r.driverEndTimeUs),
-                                       delta(r.osRenderQueueStartTimeUs, r.osRenderQueueEndTimeUs)};
+            visit(DriverIntervals{r.presentID, delta(r.gpuRenderStartTimeUs, r.gpuRenderEndTimeUs),
+                                  delta(r.driverStartTimeUs, r.driverEndTimeUs),
+                                  delta(r.osRenderQueueStartTimeUs, r.osRenderQueueEndTimeUs)});
         }
-        return {};
+    }
+
+public:
+    std::optional<DriverIntervals> query(uint64_t id) const {
+        if (!active_ || !valid_id(id) || id > id_ ||
+            (id == id_ && next_ != unsigned(Stage::count))) return {};
+        std::optional<DriverIntervals> result;
+        visit_reports([&](const DriverIntervals &report) {
+            if (!result && report.frame_id == id) result = report;
+        });
+        return result;
     }
 
     // On failure keep handles alive, retry after the signal or use device-loss teardown.
     bool close() {
         active_ = false;
         if (!d_.device) return true;
-        if (pending_ && !ready(0)) return false;
-        if (d_.configure(d_.device, d_.swapchain, nullptr) != VK_SUCCESS) return false;
-        d_ = {};
-        serial_ = id_ = 0;
-        failed_ = false;
-        next_ = unsigned(Stage::count);
+        if (lost_ || (pending_ && !ready(0))) return false;
+        if (!success(d_.configure(d_.device, d_.swapchain, nullptr))) return false;
+        reset();
         return true;
+    }
+
+    enum class HostAccess { busy, quiescent };
+
+    // Only the host can confirm the lost device and that all external users
+    // have stopped. An ordinary timeout never authorizes skipping the signal.
+    [[nodiscard]] bool close_after_device_loss(VkDevice confirmed_lost_device, HostAccess access) {
+        if (!lost_ || d_.device != confirmed_lost_device || access != HostAccess::quiescent)
+            return false;
+        reset();
+        return true;
+    }
+};
+
+struct Distribution {
+    size_t count{};
+    std::optional<uint64_t> median_us, p95_us, p99_us;
+};
+
+struct RunSummary {
+    uint64_t map_generation{}, dropped{};
+    Mode mode{};
+    Distribution simulation, handoff, submission, present_call, sample_to_return;
+    Distribution queue_age, arrival_to_return, gpu_render, driver, os_queue;
+};
+
+// Render owner only. The borrowed Reflex must outlive the run. Reset between
+// frames on map, profile, graphics or device changes and before each comparison.
+// Only source-local intervals are measured. Present return is not display time.
+class Diagnostics {
+    struct Sample {
+        CpuIntervals cpu;
+        DriverIntervals driver;
+    };
+    const Reflex *source_{};
+    uint64_t configuration_{}, map_{}, last_id_{}, dropped_{};
+    Mode mode_{};
+    std::vector<Sample> samples_;
+
+    bool current() const {
+        return source_ && source_->available() && configuration_ == source_->configuration_;
+    }
+
+public:
+    static constexpr size_t capacity = 4096;
+
+    bool reset(const Reflex &source, uint64_t map_generation) {
+        samples_.clear();
+        source_ = nullptr;
+        map_ = last_id_ = dropped_ = 0;
+        mode_ = Mode::off;
+        if (!valid_id(map_generation) || !source.available() ||
+            source.next_ != unsigned(Stage::count)) return false;
+        samples_.reserve(capacity);
+        source_ = &source;
+        configuration_ = source.configuration_;
+        mode_ = source.mode_;
+        map_ = map_generation;
+        last_id_ = source.id_;
+        return true;
+    }
+
+    // Call once after the real present-end marker, before the next begin.
+    // Count malformed or excess traces once. Ignore duplicates and foreign IDs.
+    bool record(const Trace &trace) {
+        if (!current() || trace.map_generation != map_ || trace.frame_id <= last_id_ ||
+            trace.frame_id != source_->id_ || source_->next_ != unsigned(Stage::count)) return false;
+        last_id_ = trace.frame_id;
+        auto cpu = correlate(trace);
+        if (!cpu || samples_.size() == capacity) {
+            ++dropped_;
+            return false;
+        }
+        samples_.push_back({*cpu, {last_id_, {}, {}, {}}});
+        return true;
+    }
+
+    // One nonblocking timing query. Late reports may fill individual missing
+    // fields. Never overwrite the first valid measurement for an interval.
+    bool poll() {
+        if (!current()) return false;
+        if (!samples_.empty()) source_->visit_reports([&](const DriverIntervals &r) {
+            auto it = std::lower_bound(samples_.begin(), samples_.end(), r.frame_id,
+                [](const Sample &s, uint64_t id) { return s.cpu.frame_id < id; });
+            if (it == samples_.end() || it->cpu.frame_id != r.frame_id) return;
+            auto &d = it->driver;
+            if (!d.gpu_render_us) d.gpu_render_us = r.gpu_render_us;
+            if (!d.driver_us) d.driver_us = r.driver_us;
+            if (!d.os_queue_us) d.os_queue_us = r.os_queue_us;
+        });
+        return true;
+    }
+
+    // Snapshot outside the measured frame loop. Each interval has its own
+    // denominator and nearest ranks, including genuine zero durations.
+    RunSummary summary() const {
+        std::vector<uint64_t> values;
+        values.reserve(samples_.size());
+        auto metric = [&](auto part, auto member) {
+            values.clear();
+            for (const auto &s : samples_) {
+                std::optional<uint64_t> us = (s.*part).*member;
+                if (us) values.push_back(*us);
+            }
+            if (values.empty()) return Distribution{};
+            std::sort(values.begin(), values.end());
+            auto rank = [&](size_t p) { return values[(values.size() * p - 1) / 100]; };
+            return Distribution{values.size(), rank(50), rank(95), rank(99)};
+        };
+        return {map_, dropped_, mode_,
+                metric(&Sample::cpu, &CpuIntervals::simulation_us),
+                metric(&Sample::cpu, &CpuIntervals::handoff_us),
+                metric(&Sample::cpu, &CpuIntervals::submission_us),
+                metric(&Sample::cpu, &CpuIntervals::present_call_us),
+                metric(&Sample::cpu, &CpuIntervals::sample_to_return_us),
+                metric(&Sample::cpu, &CpuIntervals::queue_age_us),
+                metric(&Sample::cpu, &CpuIntervals::arrival_to_return_us),
+                metric(&Sample::driver, &DriverIntervals::gpu_render_us),
+                metric(&Sample::driver, &DriverIntervals::driver_us),
+                metric(&Sample::driver, &DriverIntervals::os_queue_us)};
     }
 };
 #endif

@@ -77,6 +77,9 @@ def prepare(src, dest, mode, target):
         changed |= apply_edits(code, "baseline" if target == "play" else "native")
     if mode == "classic" and target == "native":
         changed |= apply_edits(code, "campaign")
+    if target == "native":
+        for name in ("world_bus.h", "world_extract.h", "world_models.h", "world_lamps.h", "world_frame.h"):
+            shutil.copyfile(HERE / name, code / "renderergl1" / name)
     for key in changed:
         path = code / key
         notice = "// Modified for QuadRay Arena, 2026-12-27. See COPYING.txt.\n"
@@ -88,6 +91,8 @@ def prepare(src, dest, mode, target):
             shutil.copyfile(HERE / "qr_bus.h", code / sub / "qr_bus.h")
         if sub != "renderergl1" or target != "play":
             shutil.copyfile(HERE / (target + "_bus.h"), code / sub / "play_bus.h")
+            if target == "native":
+                shutil.copyfile(HERE / "latency_input.h", code / sub / "latency_input.h")
 
 
 def logged(folder, name, args, cwd):

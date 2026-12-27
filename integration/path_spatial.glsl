@@ -1,0 +1,121 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Dispatch at widths 1, 2 and 4, alternating disjoint color images with a
+// write-to-read barrier. Always use the current unfiltered primary guides.
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0, binding=0) uniform sampler2D source_color;
+layout(set=0, binding=1) uniform sampler2D depth;
+layout(set=0, binding=2) uniform sampler2D normals;
+layout(set=0, binding=3) uniform sampler2D diffuse;
+layout(set=0, binding=4, rgba16f) uniform writeonly image2D filtered;
+layout(push_constant, std430) uniform Spatial {
+    uint step_width;
+    uint last_pass;
+    uint reserved0;
+    uint reserved1;
+} pc;
+
+const float DEPTH_FLOOR = 0.001;
+const float DEPTH_SCALE = 0.005;
+const float NORMAL_MIN = 0.95;
+const float ROUGHNESS_LIMIT = 0.08;
+const float ALBEDO_LIMIT = 0.08;
+const float MAX_HDR = 65504.0;
+const int SIDE = 16; // 8 pixels plus a maximum halo of 4 on each side
+shared vec4 normal_tile[SIDE*SIDE];
+shared vec4 albedo_depth_tile[SIDE*SIDE];
+
+bool finite4(vec4 x) { return !any(isnan(x)) && !any(isinf(x)); }
+float peak(vec3 x) { return max(max(x.r,x.g),x.b); }
+
+// Even the widest pass checks every intervening pixel. A sparse kernel
+// checking only its endpoints would jump across one-pixel fences.
+bool compatible(int center, int i, float previous_z) {
+    vec4 a = albedo_depth_tile[i];
+    vec4 n = normal_tile[i];
+    vec4 ref = normal_tile[center];
+    return a.w > 0.0 && abs(a.w-previous_z) <= max(DEPTH_FLOOR,DEPTH_SCALE*previous_z)
+        && dot(n.xyz,ref.xyz) >= NORMAL_MIN && abs(n.w-ref.w) <= ROUGHNESS_LIMIT
+        && peak(abs(a.rgb-albedo_depth_tile[center].rgb)) <= ALBEDO_LIMIT;
+}
+
+bool connected(int center, ivec2 dir, int stride) {
+    int i = center;
+    for (int k=0; k<stride; ++k) {
+        float z = albedo_depth_tile[i].w;
+        // A diagonal must not pass between two disconnected corners.
+        if (dir.x != 0 && dir.y != 0 &&
+            (!compatible(center,i+dir.x,z) || !compatible(center,i+dir.y*SIDE,z))) return false;
+        i += dir.x + dir.y*SIDE;
+        if (!compatible(center,i,z)) return false;
+    }
+    return true;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(filtered);
+    int stride = int(clamp(pc.step_width,1u,4u));
+    ivec2 local = ivec2(gl_LocalInvocationID.xy);
+    ivec2 origin = p-local-ivec2(stride);
+    int span = 8+2*stride;
+    // Load only the required part of the 8 KiB tile. All lanes participate,
+    // including the out-of-bounds lanes of a partial workgroup.
+    for (int j=int(gl_LocalInvocationIndex); j<span*span; j+=64) {
+        ivec2 offset = ivec2(j%span,j/span);
+        ivec2 q = clamp(origin+offset,ivec2(0),size-1);
+        int i = offset.x + offset.y*SIDE;
+        vec4 n = texelFetch(normals,q,0);
+        vec4 albedo = texelFetch(diffuse,q,0);
+        vec4 a = vec4(albedo.rgb,texelFetch(depth,q,0).r);
+        if (albedo.a != 1.0 || !finite4(n) || !finite4(a) || abs(dot(n.xyz,n.xyz)-1.0) >= 0.01
+            || n.w < 0.0 || n.w > 1.0 || any(lessThan(a.rgb,vec3(0.0)))) a.w = -1.0;
+        normal_tile[i] = n;
+        albedo_depth_tile[i] = a;
+    }
+    barrier();
+    if (any(greaterThanEqual(p,size))) return;
+    int center = (local.y+stride)*SIDE + local.x+stride;
+    vec4 base = texelFetch(source_color,p,0);
+    if (!finite4(base)) base = vec4(0.0,0.0,0.0,1.0);
+    base.rgb = max(base.rgb,vec3(0.0));
+    float age = clamp(base.a,1.0,16.0);
+    float alpha = pc.last_pass != 0u ? 1.0 : age;
+    if (albedo_depth_tile[center].w <= 0.0) {
+        imageStore(filtered,p,vec4(base.rgb,alpha));
+        return;
+    }
+
+    // A separable [1 2 1] product with joint edge weights. Linear radiance
+    // stays in HDR throughout. Tighten the color gate as history converges.
+    vec3 sum = 4.0*base.rgb;
+    float total = 4.0;
+    vec3 a = albedo_depth_tile[center].rgb;
+    vec4 n = normal_tile[center];
+    for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x) {
+        ivec2 dir = ivec2(x,y);
+        ivec2 q = p+stride*dir;
+        if (q == p || any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size))) continue;
+        if (!connected(center,dir,stride)) continue;
+        vec3 c = texelFetch(source_color,q,0).rgb;
+        if (!finite4(vec4(c,0.0))) continue;
+        c = max(c,vec3(0.0));
+        int i = center + stride*(x+y*SIDE);
+        vec3 b = albedo_depth_tile[i].rgb;
+        vec4 m = normal_tile[i];
+        // Relative albedo protects dark patterns. No division by an albedo
+        // channel is needed to reconstruct glossy or emissive contributions.
+        float texture_edge = peak(abs(a-b)/(a+b+vec3(0.04)));
+        float color_edge = peak(abs(base.rgb-c))/(peak(base.rgb+c)+0.04);
+        vec3 dn = n.xyz-m.xyz;
+        float penalty = 64.0*texture_edge*texture_edge + 24.0*dot(dn,dn)
+                      + 0.5*age*color_edge*color_edge;
+        float weight = float((2-abs(x))*(2-abs(y)))*exp2(-penalty);
+        sum += weight*c;
+        total += weight;
+    }
+    // Primary guides cannot separate coincident surfaces with identical
+    // materials, or resolve geometry smaller than a single path sample.
+    imageStore(filtered,p,vec4(clamp(sum/total,vec3(0.0),vec3(MAX_HDR)),alpha));
+}

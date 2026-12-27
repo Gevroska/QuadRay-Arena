@@ -13,6 +13,7 @@ const POSE_BYTES := 48
 var motion: RID
 var validity: RID
 var device_depth: RID
+var previous_depth: RID
 var _source: Scene
 var _rd: RenderingDevice
 var _generation := 0
@@ -44,6 +45,7 @@ func close() -> void:
     motion = RID()
     validity = RID()
     device_depth = RID()
+    previous_depth = RID()
 
 func _target(format_id: RenderingDevice.DataFormat) -> RID:
     if not _rd.texture_is_format_supported_for_usage(format_id, USAGE): return RID()
@@ -80,9 +82,10 @@ func _setup() -> bool:
     motion = _target(RenderingDevice.DATA_FORMAT_R16G16_SFLOAT)
     validity = _target(RenderingDevice.DATA_FORMAT_R8_UNORM)
     device_depth = _target(RenderingDevice.DATA_FORMAT_R32_SFLOAT)
+    previous_depth = _target(RenderingDevice.DATA_FORMAT_R32_SFLOAT)
     var entries: Array[RDUniform] = []
     for rid: RID in [_primary, _source.world_vertices, _source.moving_vertices,
-            _poses, _params, motion, validity, device_depth]:
+            _poses, _params, motion, validity, device_depth, previous_depth]:
         if not rid.is_valid(): return false
         var item := RDUniform.new()
         item.binding = entries.size()
@@ -91,6 +94,15 @@ func _setup() -> bool:
         entries.append(item)
     _set = _own(_rd.uniform_set_create(entries, shader, 0))
     return _set.is_valid()
+
+func is_bound_to(scene: Scene) -> bool:
+    return (_rd != null and scene != null and scene == _source and scene.primary == _primary
+            and scene.generation() == _generation and _set.is_valid() and _rd.uniform_set_is_valid(_set))
+
+# Only the exact dispatched frame may lend guides for reconstruction.
+func is_current(scene: Scene, generation: int, frame: int) -> bool:
+    return (is_bound_to(scene) and frame > 0 and frame == _last and generation == _generation
+            and scene.frame_id() == frame)
 
 # Parameters and previous positions use latency::MotionParams and PreviousPose.
 # A gap, including an earlier failed evaluation, needs an explicit history reset.

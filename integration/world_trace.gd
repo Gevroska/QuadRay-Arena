@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+extends RefCounted
+
+# Diagnostic only. One offscreen sample per connected world generation.
+# The main thread borrows the transport, then hands immutable copies to
+# the render thread. No callback into the game or change to its clock.
+const Atlas := preload("res://world_atlas.gd")
+const Scene := preload("res://path_scene.gd")
+const SIZE := Vector2i(160, 90)
+var submitted := 0
+
+static func _fetch(id: int) -> Variant:
+    return ClassDB.class_call_static("ArenaTransport", "receive", PackedByteArray(), id)
+
+func submit(frame: PackedByteArray, pos: int) -> void:
+    var epoch := frame.decode_u32(56)
+    if epoch <= submitted or frame.decode_u32(60) != 0x51520402: return
+    var count := frame.decode_s32(pos+56)
+    if count < 0 or count > 36864 or count % 3 != 0: return
+    var tail := pos + 64 + count * 12
+    if tail == frame.size(): return
+    # Acquire even on a rejected actor extension. The transport acknowledges
+    # the static generation so the producer can retire all capture work.
+    var data: Variant = _fetch(-epoch)
+    if data == null: return
+    submitted = epoch
+    if not valid_frame(frame, tail, epoch):
+        print("QR_WORLD_FAIL frame")
+        return
+    var num_lights := light_count(frame.decode_u32(tail+24))
+    var first_actor := tail + 48 + num_lights * 32
+    var lights := frame.slice(tail+48, first_actor)
+    var actors := frame.slice(first_actor)
+    var pack := Atlas.new()
+    if not data is PackedByteArray or not pack.build_pair(data, actors, epoch, _fetch):
+        print("QR_WORLD_FAIL packet ", pack.last_error)
+        return
+    var planes := Vector2(frame.decode_float(tail+16), frame.decode_float(tail+20))
+    var stats := "generation=%d triangles=%d surfaces=%d omitted=%d approximate=%d" % [
+            epoch, data.decode_u32(12), data.decode_u32(20), data.decode_u32(24), data.decode_u32(28)]
+    stats += " moving=%d lights=%d skipped=%d actor_omitted=%d actor_approximate=%d" % [
+            pack.actors.size() / 120, num_lights, frame.decode_u32(tail+12),
+            frame.decode_u32(tail+36), frame.decode_u32(tail+40)]
+    RenderingServer.call_on_render_thread(_probe.bind(pack, epoch, frame.decode_u32(52),
+            frame.slice(pos, pos+56), planes, lights, stats))
+
+# Only call after validating the actor header. v3 sends the static records
+# immediately after all dynamic lights. Only dynamic lights have a mask.
+static func light_count(counts: int) -> int:
+    return (counts & 0xffff) + (counts >> 16)
+
+static func valid_frame(frame: PackedByteArray, tail: int, epoch: int) -> bool:
+    if tail < 0 or tail + 48 > frame.size() or epoch <= 0: return false
+    var version := frame.decode_u32(tail)
+    var continuity := frame.decode_u32(tail+44)
+    # The reserved zero in v1 is also the unknown view identity in v2.
+    if version == 0x51524601:
+        if continuity != 0: return false
+    elif version not in [0x51524602, 0x51524603] or continuity > 0x7fffffff:
+        return false
+    # The producer reserves this tag for a failed snapshot only.
+    if (frame.decode_u32(tail+36) & 0xffff0000) == 0x51520000: return false
+    var counts := frame.decode_u32(tail+24)
+    var moving := counts & 0xffff
+    var lamps := counts >> 16
+    if (version == 0x51524603) != (lamps > 0) or lamps > 4064: return false
+    var size := frame.decode_u32(tail+32)
+    return (frame.decode_u32(tail+4) == epoch and moving <= 32
+            and (frame.decode_u32(tail+28) >> moving) == 0
+            and tail + 48 + light_count(counts) * 32 + size == frame.size())
+
+static func _probe(pack: Atlas, epoch: int, sequence: int, camera: PackedByteArray,
+        planes: Vector2, lights: PackedByteArray, stats: String) -> void:
+    var rd := RenderingServer.get_rendering_device()
+    if not Scene.supported(rd):
+        print("QR_WORLD_FAIL unsupported")
+        return
+    var fmt := RDTextureFormat.new()
+    fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+    fmt.width = pack.atlas.get_width()
+    fmt.height = pack.atlas.get_height()
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    var image := rd.texture_create(fmt, RDTextureView.new(), [pack.atlas.get_data()])
+    if not image.is_valid():
+        print("QR_WORLD_FAIL texture")
+        return
+    var scene := Scene.new()
+    var result := ""
+    if scene.start(epoch, SIZE, pack.world, pack.actors.size() / 120, pack.materials, image):
+        # A controlled point source at the eye exposes geometry even in
+        # closed rooms. It is not intended to represent arena lighting.
+        lights.append_array(camera.slice(0, 12))
+        lights.append_array(PackedFloat32Array([0, 32768, 32768, 32768, 0]).to_byte_array())
+        if scene.cast_frame(epoch, sequence, camera, pack.actors, lights,
+                Vector3(0.1, 0.1, 0.1), Vector2.ZERO, planes):
+            result = _read(rd, scene, planes)
+    scene.close()
+    rd.free_rid(image)
+    if result.is_empty() or not scene.last_error.is_empty():
+        print("QR_WORLD_FAIL cast ", scene.last_error)
+    else:
+        print("QR_WORLD_CAST ", stats, " ", result)
+
+static func _read(rd: RenderingDevice, scene: Scene, planes: Vector2) -> String:
+    var z := rd.texture_get_data(scene.depth, 0)
+    var hdr := rd.texture_get_data(scene.radiance, 0)
+    var pixels := SIZE.x * SIZE.y
+    if z.size() != pixels * 4 or hdr.size() != pixels * 8: return ""
+    var hits := 0
+    var lit := 0
+    for i in pixels:
+        var depth := z.decode_float(i * 4)
+        if not is_finite(depth) or depth < 0.0: return ""
+        var energy := 0.0
+        for c in 3:
+            var sample := hdr.decode_half(i * 8 + c * 2)
+            if not is_finite(sample) or sample < 0.0: return ""
+            energy += sample
+        if depth == 0.0: continue
+        if depth < planes.x - 0.01 or depth > planes.y + 0.01: return ""
+        hits += 1
+        if energy > 0.0001: lit += 1
+    if hits < 100 or lit < 100: return ""
+    return "hits=%d lit=%d" % [hits, lit]

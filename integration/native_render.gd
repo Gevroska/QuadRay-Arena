@@ -7,6 +7,7 @@ var zbuffer: RID
 var distance_tex: RID
 var mask: RID
 var rt: RefCounted
+var path_view: Variant = null
 var fb: RID
 var shader: RID
 var mesh: RID
@@ -147,7 +148,7 @@ func register_image(id: int, b: PackedByteArray) -> bool:
     images[id] = [tex,a,bset]
     return a.is_valid() and bset.is_valid()
 
-func draw(data: PackedByteArray, new_images: Dictionary, mode: String) -> void:
+func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot: Dictionary = {}) -> void:
     if failed: return
     var start := Time.get_ticks_usec()
     if mode == "rt" and rt == null:
@@ -175,10 +176,25 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String) -> void:
             return
         states.append(rid)
         p += 144
+    var traced: bool = path_view != null and path_view.begin(rd, fb, extent, snapshot)
     var dl := rd.draw_list_begin(fb,RenderingDevice.DRAW_CLEAR_ALL,PackedColorArray([Color(0.015,0.024,0.033,1),Color(0,0,0,0)]),1.0,0)
+    if dl == RenderingDevice.INVALID_ID:
+        fail("draw list")
+        return
+    if traced: traced = path_view.draw(dl, snapshot)
     var last := RID()
     p = length+64
     for i in count:
+        # Retain HUD, depth-hacked view models and additive effects. Dynamic
+        # light projection is already handled by the scene lighting pass.
+        if traced:
+            var kind := data.decode_u32(p+92)
+            var far_depth := data.decode_float(p+68)
+            var weapon := far_depth > 0.0 and far_depth < 0.99
+            var overlay := data.decode_u32(p+136) != 0
+            if data.decode_u32(p+132) or (not overlay and kind != 2 and kind != 3 and not weapon):
+                p += 144
+                continue
         var first := data.decode_u32(p+96)
         var second := data.decode_u32(p+100)
         if not second: second = first
@@ -189,6 +205,10 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String) -> void:
         rd.draw_list_bind_uniform_set(dl,images[second][2],1)
         rd.draw_list_bind_uniform_set(dl,mesh_set,2)
         var pc := data.slice(p,p+112)
+        if traced and data.decode_u32(p+136) == 2:
+            # Reserve the nearest depth range for small 3D status subviews.
+            pc.encode_float(64, pc.decode_float(64) * 0.0001)
+            pc.encode_float(68, pc.decode_float(68) * 0.0001)
         pc.encode_u32(88,int(mode!="faithful"))
         for k in 4:
             pc.encode_float(96+k*4,float(data.decode_s32(p+116+k*4)))
@@ -196,6 +216,7 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String) -> void:
         rd.draw_list_draw(dl,false,1,data.decode_u32(p+112))
         p += 144
     rd.draw_list_end()
+    if traced: path_view.end_timing(snapshot)
     if mode=="rt" and data.decode_u32(48)>=64:
         var n := data.decode_s32(p+56)
         if n>0 and n<=36864 and n%3==0 and data.decode_s32(p+60)==0:
@@ -216,6 +237,7 @@ func report() -> void:
 func close() -> void:
     report()
     if not rd: return
+    if path_view != null: path_view.close()
     if rt: rt.close()
     pipelines.close()
     for id in images:

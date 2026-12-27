@@ -4,6 +4,7 @@
 #pragma once
 #include "desktop_inputs.hpp"
 #include "runtime_check.hpp"
+#include "peer_content.hpp"
 #include "demo_store.hpp"
 #include <array>
 #include <runtime_hashes.h>
@@ -27,6 +28,10 @@
 namespace desktop {
 namespace fs = std::filesystem;
 using qr::Fault;
+
+// An unconfirmed process exit poisons this player's ability to start a new
+// simulation. The owner must close the application before another attempt.
+inline std::atomic_bool exit_uncertain{false};
 
 struct Match {
     HANDLE mapping = nullptr, process = nullptr, job = nullptr;
@@ -84,6 +89,7 @@ struct Match {
             TerminateProcess(process, 1);
         if (job) CloseHandle(job);
         bool stopped = !process || WaitForSingleObject(process, 1000) == WAIT_OBJECT_0;
+        if (!stopped) exit_uncertain = true;
         if (process) CloseHandle(process);
         process = job = nullptr;
         demo_lock.reset();
@@ -244,6 +250,7 @@ struct ContentChoice {
     std::string verified;
 };
 inline std::future<ContentChoice> checking;
+inline std::future<qr::peer::Identity> checking_lan;
 inline ContentChoice candidate;
 inline std::array<ContentChoice, 4> selected_content;
 
@@ -251,6 +258,12 @@ inline ContentChoice source_for(int mode, const fs::path &folder) {
     if (mode < 1 || mode > 3 || (mode == 2 && !folder.empty())) throw Fault("INPUT_MODE");
     if (folder.empty() && selected_content[mode].mode == mode) return selected_content[mode];
     return {mode, folder, {}};
+}
+
+inline qr::peer::Identity check_lan(fs::path root, ContentChoice source, int rule, std::string map) {
+    CancellationScope cancel;
+    return qr::peer::local_identity(install(), runtime_hashes, root, source.mode, rule, std::move(map),
+                                    source.folder, source.verified);
 }
 
 inline ContentChoice check_content(fs::path root, ContentChoice source) {
