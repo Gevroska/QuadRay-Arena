@@ -123,6 +123,12 @@ After catalog completion the owner thread calls the desktop preview method with 
 
 The menu decodes the selected image on demand with a maximum of 1024 pixels per side. Support single-scan baseline color JPEG and uncompressed true-color TGA. The menu holds one selected texture and preserves aspect ratio when drawing it. Missing or unsupported previews leave the normal controls available. The automated Classic campaign and skirmish checks additionally require complete preview coverage, reject the wrong menu and check both index bounds. Keep all image data and captures private.
 
+## Input calibration v1
+
+The Godot owner thread checks the validated state directory on ordinary startup. Look only at direct entry names for supported modes and slots. Any player, campaign, setup or binding bank suppresses the welcome page, including damaged banks, retained backups and interrupted writes. Skip the welcome page on discovery failure or an automated launch. Skipping calibration does not save a player or change the selection.
+
+A calibration session copies the Setup draft and the selected player's binding map into a separate router. Start captures the mouse. Escape, focus loss, hiding the panel or leaving the scene drops held actions and releases capture. The exercise works in a flat 960 × 540 design space and counts individual attack presses. It sends no engine input, starts no match and records no input history. Returning from the panel can update sensitivity and inversion only. Apply in Setup performs the existing validated save.
+
 ## Desktop bindings v1
 
 The Godot owner thread opens a separate pair of private binding banks per mode and slot. The settings dictionary contains a single keys array with 46 integers. Pair zero maps to action one and each following pair advances one action. Each pair holds a primary and an alternate. Zero is unbound, positive values identify Godot physical keys and negative values identify mouse buttons. Use the supported set in `bindings.gd`. Reject duplicates except zero. A missing or unreadable map uses defaults for play. Preserve damaged files and offer recovery through Controls.

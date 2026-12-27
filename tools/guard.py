@@ -47,6 +47,7 @@ integration/players.gd integration/players_check.gd integration/slots.gd integra
 integration/arena_menu.gd integration/preview.gd integration/preview_check.gd
 integration/bindings.gd integration/bindings_check.gd integration/controls.gd integration/controls_check.gd
 integration/preferences.gd integration/preferences.hpp integration/setup.gd integration/setup_check.gd tests/test_preferences.py
+integration/calibration.gd integration/calibration_check.gd
 """.split())
 MAX_SIZE = 128 * 1024
 OWNER = re.compile(rb"Gevroska <(?:[0-9]+\+)?Gevroska@users\.noreply\.github\.com> [0-9]+ [+-][0-9]{4}")

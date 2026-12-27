@@ -8,6 +8,37 @@ const Profile := preload("res://profile.gd")
 const MODES := ["classic", "free", "live"]
 const COUNT := 8
 
+# First-run discovery v1. The host checks the root before calling. Inspect
+# only direct entry names, including hidden files, links and directories.
+# Any matching bank or interrupted save counts, even if it cannot be read.
+static func is_fresh(folder: String, supported: Array) -> bool:
+    if not Profile._valid_root(folder) or supported.is_empty() or supported.size() > MODES.size():
+        return false
+    for mode in supported:
+        if not mode is String or mode not in MODES or supported.count(mode) != 1:
+            return false
+    var bank := RegEx.new()
+    if bank.compile(r"^(profile|setup|bindings)-([a-z]+)-([0-9])(-[0-9a-f]{64})?" +
+            r"\.[ab]\.json(?:\.(?:tmp|damaged)-[0-9]+)?$") != OK:
+        return false
+    var directory := DirAccess.open(folder)
+    if directory == null:
+        return false
+    directory.include_hidden = true
+    if directory.list_dir_begin() != OK:
+        return false
+    var entry := directory.get_next()
+    while not entry.is_empty():
+        var found := bank.search(entry.to_lower())
+        if found != null and found.get_string(2) in supported and found.get_string(3).to_int() < COUNT:
+            # Only campaign profiles carry a version key.
+            if found.get_string(1) == "profile" or found.get_string(4).is_empty():
+                directory.list_dir_end()
+                return false
+        entry = directory.get_next()
+    directory.list_dir_end()
+    return true
+
 static func entries(folder: String, mode: String) -> Array:
     var result := []
     for slot in COUNT:

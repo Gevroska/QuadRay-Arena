@@ -9,6 +9,7 @@ var menu := Setup.new()
 var submissions: Array[Dictionary] = []
 var cancelled := 0
 var controls := 0
+var calibrations := 0
 var failed := false
 
 func _initialize() -> void:
@@ -65,6 +66,21 @@ func _keyboard() -> void:
     _key(KEY_ENTER)
     _check(controls == 1 and menu._draft == changed, "controls preserves draft")
     _key(KEY_DOWN)
+    _key(KEY_ENTER, false, true)
+    _key(KEY_ENTER)
+    _check(calibrations == 1 and menu._draft == changed, "calibration preserves draft")
+    var trial := menu.calibration_draft()
+    trial.sensitivity = 40
+    trial.invert = 0
+    trial.volume = 99
+    _check(menu._draft == changed, "trial is independent")
+    menu.accept_calibration({"sensitivity": 0})
+    _check(menu._draft == changed, "invalid trial")
+    menu.accept_calibration(trial)
+    changed.sensitivity = 40
+    changed.invert = 0
+    _check(menu._draft == changed, "only aim choices return")
+    _key(KEY_DOWN)
     _key(KEY_DOWN)
     _key(KEY_ENTER, false, true)
     _check(submissions.is_empty(), "echo cannot apply")
@@ -114,6 +130,8 @@ func _pointer() -> void:
     menu.show_setup("classic", "Other", Preferences.DEFAULTS)
     _mouse(820, 442, false)
     _check(menu._draft == Preferences.DEFAULTS and submissions.is_empty(), "stale release on entry")
+    _click(490, 442)
+    _check(calibrations == 2, "calibration button")
     _click(665, 442)
     _check(cancelled == 3, "cancel button")
     menu.show_setup("classic", "Other", {})
@@ -133,6 +151,7 @@ func _run() -> void:
     menu.apply.connect(func(values: Dictionary) -> void: submissions.append(values))
     menu.back.connect(func() -> void: cancelled += 1)
     menu.controls_requested.connect(func() -> void: controls += 1)
+    menu.calibration_requested.connect(func() -> void: calibrations += 1)
     menu.show_setup("classic", "Pilot", Preferences.DEFAULTS)
     await process_frame
     await process_frame

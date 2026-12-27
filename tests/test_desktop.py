@@ -32,8 +32,8 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 25)
-        self.assertTrue({"players.gd", "slots.gd", "setup.gd", "preferences.gd", "bindings.gd", "controls.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
+        self.assertEqual(len(files), 26)
+        self.assertTrue({"players.gd", "slots.gd", "setup.gd", "preferences.gd", "bindings.gd", "controls.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
         self.assertFalse(any(name.endswith("_check.gd") for name in files))
         self.assertIn("player.tscn", files)
         self.assertIn("match.gd", files)
@@ -59,7 +59,7 @@ class DesktopTests(unittest.TestCase):
             env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
                        TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp,
                        QR_SLOT_TEST=str(work / "saves"))
-            for check in ("players", "slots", "campaign", "ui", "skirmish", "setup", "bindings", "controls", "preview"):
+            for check in ("players", "slots", "campaign", "ui", "skirmish", "setup", "bindings", "controls", "calibration", "preview"):
                 script = check + "_check.gd"
                 shutil.copyfile(desktop.HERE / script, work / script)
                 result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
@@ -101,6 +101,8 @@ class Host:
         add_child(controls)
         controls.hide()
         setup.back.connect(home)
+        setup.apply.connect(apply_setup)
+        attach_calibration()
         setup.controls_requested.connect(show_controls)
         controls.apply.connect(apply_controls)
         controls.back.connect(return_to_setup)
@@ -142,8 +144,72 @@ class Host:
 func _initialize() -> void:
     run.call_deferred()
 
+# Send both clicks through the viewport. The frontmost page changes on
+# the first release, with another action under the same screen position.
+func double_click(page: Control, at: Vector2) -> void:
+    var point: Vector2 = page._origin() + at * page._zoom()
+    for double in [false, true]:
+        for down in [true, false]:
+            var click := InputEventMouseButton.new()
+            click.position = point
+            click.global_position = point
+            click.button_index = MOUSE_BUTTON_LEFT
+            click.button_mask = MOUSE_BUTTON_MASK_LEFT if down else 0
+            click.pressed = down
+            click.double_click = double and down
+            root.push_input(click, true)
+
 func run() -> void:
     var folder := ProjectSettings.globalize_path("res://").trim_suffix("/")
+    for mode in ["classic", "free"]:
+        var clean := folder.path_join("clean-" + mode)
+        if DirAccess.make_dir_absolute(clean) != OK:
+            quit(31)
+            return
+        var first := Host.new()
+        root.add_child(first)
+        first.connecting = false
+        first.ready_for_play = false
+        first.stage = -1
+        first.campaign.hide()
+        first.state = clean
+        first.save_folder = clean
+        if mode == "free":
+            first.supported = ["free"]
+            first.selected = "free"
+            first.menu.free_only = true
+        first.open_startup(PackedStringArray(["--menu-test"]))
+        if first.calibration.visible or not first.menu.visible:
+            quit(32)
+            return
+        first.open_startup(PackedStringArray())
+        if not first.welcoming or not first.calibration.visible or first.menu.visible or first.setup.visible or first.selected != mode:
+            quit(33)
+            return
+        first.calibration.back.emit()
+        if first.calibration.visible or first.welcoming or not first.menu.visible or not DirAccess.get_files_at(clean).is_empty():
+            quit(34)
+            return
+        first.open_startup(PackedStringArray())
+        await process_frame
+        double_click(first.calibration, Vector2(820, 443))
+        if first.calibration.visible or first.welcoming or not first.setup.visible or not first.last_setup.is_empty() or not first.Slots.is_fresh(clean, first.supported):
+            quit(35)
+            return
+        double_click(first.setup, Vector2(490, 443))
+        if not first.calibration.visible or first.calibration._running or first.setup.visible:
+            quit(41)
+            return
+        first.calibration._activate("cancel")
+        first.setup._activate("apply")
+        if not first.menu.visible or first.setup.visible or first.Slots.is_fresh(clean, first.supported) or first.last_setup.is_empty():
+            quit(36)
+            return
+        first.open_startup(PackedStringArray())
+        if first.calibration.visible or not first.menu.visible:
+            quit(37)
+            return
+        first.free()
     var slot := 0
     for action in ["leave", "restart", "shutdown", "exit"]:
         var host := Host.new()
@@ -253,7 +319,25 @@ func run() -> void:
     if not probe.setup.visible or probe.controls.visible or probe.setup._draft != draft:
         quit(26)
         return
-    probe.apply_setup(draft)
+    probe.setup._activate("calibrate")
+    if probe.setup.visible or not probe.calibration.visible or probe.welcoming or probe.bindings.settings["keys"] != custom:
+        quit(38)
+        return
+    probe.calibration.back.emit()
+    if probe.calibration.visible or not probe.setup.visible or probe.setup._draft != draft:
+        quit(39)
+        return
+    probe.setup._draft.sensitivity = 60
+    probe.setup._draft.invert = 0
+    probe.setup._activate("calibrate")
+    var trial := draft.duplicate()
+    trial.volume = 1
+    trial.fov = 90
+    probe.calibration.accept.emit(trial)
+    if probe.calibration.visible or not probe.setup.visible or probe.setup._draft != draft:
+        quit(40)
+        return
+    probe.setup._activate("apply")
     probe.last_setup = ""
     if probe.setup.visible or not probe.prepare_player() or probe.options.settings != draft or probe.last_setup != "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45":
         quit(13)

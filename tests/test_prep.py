@@ -165,6 +165,14 @@ class BoundaryTests(unittest.TestCase):
         for name in ("bindings-live-7.b.json", "controls.cfg", "controls.gd.uid", "bindings.gd.bak"):
             self.assertRaises(ValueError, guard.check, "integration/" + name, b"text")
 
+    def test_calibration_manifest(self):
+        for name in ("calibration.gd", "calibration_check.gd"):
+            guard.check("integration/" + name, b"source")
+            self.assertRaises(ValueError, guard.check, "integration/" + name, b"source", "120000")
+            self.assertRaises(ValueError, guard.check, "integration/" + name, b"MZfixture")
+        for path in ("calibration.json", "calibration.gd.uid", "calibration.png", "calibration_check.gd.bak"):
+            self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
+
     def test_setup_manifest(self):
         for name in ("integration/setup.gd", "integration/setup_check.gd", "integration/preferences.gd",
                      "integration/preferences.hpp", "tests/test_preferences.py"):

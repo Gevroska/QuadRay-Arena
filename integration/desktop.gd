@@ -9,6 +9,8 @@ var menu := preload("res://front.gd").new()
 const Slots := preload("res://slots.gd")
 const Preferences := preload("res://preferences.gd")
 var setup := preload("res://setup.gd").new()
+var calibration := preload("res://calibration.gd").new()
+var welcoming := false
 var options := preload("res://profile.gd").new()
 const Bindings := preload("res://bindings.gd")
 var controls := preload("res://controls.gd").new()
@@ -244,6 +246,8 @@ func home() -> void:
     drop_catalog()
     setup.hide()
     controls.hide()
+    calibration.hide()
+    welcoming = false
     players.hide()
     campaign.hide()
     skirmish.hide()
@@ -368,6 +372,7 @@ func _ready() -> void:
     setup.back.connect(home)
     setup.apply.connect(apply_setup)
     setup.controls_requested.connect(show_controls)
+    attach_calibration()
     add_child(controls)
     controls.hide()
     controls.back.connect(return_to_setup)
@@ -446,7 +451,7 @@ func _ready() -> void:
         request_catalog.call_deferred("faithful", "", test_skirmish)
         return
     if not testing:
-        restore_selection()
+        open_startup(args)
     if testing:
         for mode in args[1].split(","):
             if mode not in supported:
@@ -473,6 +478,12 @@ func initialize_storage() -> String:
         loaded = ClassDB.class_exists("ArenaTransport")
     if not loaded: return "EXTENSION"
     return control("ROOT " + state)
+
+func open_startup(args: PackedStringArray) -> void:
+    restore_selection()
+    if not args.is_empty() or testing or not Slots.is_fresh(state, supported): return
+    show_setup(selected, preset)
+    show_calibration(true)
 
 func restore_selection() -> void:
     for mode in supported:
@@ -545,6 +556,41 @@ func apply_setup(values: Dictionary) -> void:
         setup.show_error("Could not save your settings. Check the folder and free space, then retry.")
         return
     home()
+
+func attach_calibration() -> void:
+    add_child(calibration)
+    calibration.hide()
+    setup.calibration_requested.connect(show_calibration)
+    calibration.back.connect(cancel_calibration)
+    calibration.accept.connect(review_calibration)
+
+# Use the same physical bindings as play. Never replace a damaged bank during
+# the exercise. Setup and its unsaved draft stay alive underneath the panel.
+func show_calibration(welcome := false) -> void:
+    if not setup.visible or active or retiring or connecting or reading_catalog or testing: return
+    var draft := setup.calibration_draft()
+    if not Preferences.valid(draft): return
+    if (save_folder.is_empty() or save_folder != state or initialize_storage() != "READY"
+            or bindings.open_bindings(save_folder, selected, player_slots[selected]) != OK):
+        setup.show_error("Cannot read controls. Check the save folder or choose another slot.")
+        return
+    welcoming = welcome
+    setup.hide()
+    calibration.show()
+    calibration.show_calibration(selected, draft, bindings.settings["keys"].duplicate(), welcome)
+
+func cancel_calibration() -> void:
+    if not calibration.visible: return
+    calibration.hide()
+    if welcoming: home()
+    else: setup.show()
+
+func review_calibration(values: Dictionary) -> void:
+    if not calibration.visible: return
+    calibration.hide()
+    welcoming = false
+    setup.accept_calibration(values)
+    setup.show()
 
 func show_controls() -> void:
     if not setup.visible or active or retiring or connecting or reading_catalog or testing: return

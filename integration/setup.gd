@@ -5,6 +5,7 @@ extends "res://front.gd"
 # Replace the draft on entry. Give the host a separate snapshot on Apply.
 signal back()
 signal controls_requested()
+signal calibration_requested()
 signal apply(values: Dictionary)
 
 const Preferences := preload("res://preferences.gd")
@@ -17,7 +18,7 @@ const TITLES := {
     "reduce_bob": "Reduce bob (pitch and roll)", "crosshair": "Show crosshair",
     "crosshair_size": "Crosshair size", "simple_items": "Simple item icons",
     "marks": "Impact marks", "fps": "Show frame rate", "volume": "Effects volume",
-    "controls": "Controls", "defaults": "Restore defaults", "cancel": "Cancel", "apply": "Apply",
+    "controls": "Controls", "calibrate": "Calibrate", "defaults": "Restore defaults", "cancel": "Cancel", "apply": "Apply",
 }
 
 var _draft: Dictionary = {}
@@ -48,6 +49,7 @@ func show_setup(mode: String, player_name: String, values: Dictionary) -> void:
         _add(RIGHT[i], 494, 94 + row * 42, 414, 36)
     _add("defaults", 52, 420, 194, 46)
     _add("controls", 258, 420, 160, 46)
+    _add("calibrate", 430, 420, 136, 46)
     _add("cancel", 578, 420, 158, 46)
     _add("apply", 748, 420, 160, 46)
     _focus = LEFT[0]
@@ -57,6 +59,16 @@ func allow_controls() -> void:
     if _draft.is_empty() and _actions == ["cancel"]:
         _add("controls", 258, 420, 160, 46)
         queue_redraw()
+
+func calibration_draft() -> Dictionary:
+    return {} if _pending else _draft.duplicate()
+
+# Only the two aim fields belong to the exercise. Setup still owns Apply.
+func accept_calibration(values: Dictionary) -> void:
+    if _pending or not Preferences.valid(_draft) or not Preferences.valid(values): return
+    _draft.sensitivity = values.sensitivity
+    _draft.invert = values.invert
+    queue_redraw()
 
 func show_error(message: String) -> void:
     _pending = false
@@ -94,6 +106,8 @@ func _activate(action: String) -> void:
             back.emit()
         "controls":
             controls_requested.emit()
+        "calibrate":
+            calibration_requested.emit()
         "defaults":
             _draft = Preferences.DEFAULTS.duplicate()
             _error = ""

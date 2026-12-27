@@ -17,6 +17,7 @@ func _initialize() -> void:
         quit(2)
         return
     _initial()
+    _discovery()
     _switch()
     _damage()
     _exhaustion()
@@ -41,6 +42,11 @@ func _check(condition: bool, label: String) -> void:
         push_error("Slot check failed: " + label)
 
 func _initial() -> void:
+    _check(Slots.is_fresh(folder, ALL) and Slots.is_fresh(folder, ["free"]), "new installation")
+    for modes in [[], ["free", "../live"], ["free", "free"], [1], [""]]:
+        _check(not Slots.is_fresh(folder, modes), "invalid supported modes")
+    for path in ["", "relative", folder.path_join(".."), folder.path_join("missing")]:
+        _check(not Slots.is_fresh(path, ALL), "invalid or absent directory")
     _check(Slots.latest(folder, ALL) == {}, "no former selection")
     var rows := Slots.entries(folder, "classic")
     _check(rows.size() == 8, "eight slots")
@@ -55,11 +61,44 @@ func _initial() -> void:
     _check(Slots.choose(folder, "live", 0, "One", "broken") == ERR_INVALID_DATA, "preset")
     _check(_empty(), "read-only listing and rejected writes")
 
+func _discovery() -> void:
+    var root := folder.path_join("runtime")
+    _check(directory.make_dir("runtime") == OK, "runtime folder")
+    var profile := Profile.new()
+    _check(profile.open_setup(root, "live", 7) == OK, "discovery setup")
+    for name in ["session.log", "runtime.json", "profile-free-0.a.json.log", "profile-live-8.a.json"]:
+        _check(profile._write_new(name, "{}") == OK, "unrelated file")
+    _check(Slots.is_fresh(root, ALL), "ignore unrelated files")
+    _check(profile.save() == OK and not Slots.is_fresh(root, ALL), "setup alone in last slot")
+    _check(Slots.is_fresh(root, ["free", "classic"]), "ignore unsupported setup")
+    _check(profile.open_bindings(root, "free", 6) == OK and profile.save() == OK, "controls alone")
+    _check(not Slots.is_fresh(root, ["free"]) and Slots.is_fresh(root, ["classic"]), "controls by mode")
+    _check(Slots.choose(root, "classic", 5, "Player", "faithful") == OK
+            and not Slots.is_fresh(root, ["classic"]), "default identity alone")
+
+    root = folder.path_join("broken")
+    _check(directory.make_dir("broken") == OK and profile.open_profile(root, "free", 0) == OK, "damage folder")
+    _check(profile._write_new("profile-free-0.b.json", "{") == OK
+            and not Slots.is_fresh(root, ["free"]), "sole corrupt second bank")
+    _check(profile._write_new("SETUP-LIVE-7.A.JSON", "{}") == OK
+            and not Slots.is_fresh(root, ["live"]), "case-insensitive damaged setup")
+    _check(DirAccess.make_dir_absolute(root.path_join("bindings-classic-3.a.json")) == OK
+            and not Slots.is_fresh(root, ["classic"]), "obstructed controls")
+
+    root = folder.path_join("residue")
+    _check(directory.make_dir("residue") == OK and profile.open_profile(root, "live", 0) == OK, "residue folder")
+    _check(profile._write_new("setup-classic-0.a.json.damaged-1", "{") == OK
+            and not Slots.is_fresh(root, ["classic"]), "retained damage")
+    _check(profile._write_new("bindings-free-7.b.json.tmp-0", "{") == OK
+            and not Slots.is_fresh(root, ["free"]), "interrupted save")
+    _check(Slots.is_fresh(folder, ALL), "no recursive discovery")
+
 func _switch() -> void:
     var profile := Profile.new()
     var key := "a".repeat(64)
     _check(profile.open_profile(folder, "classic", 0, key) == OK, "campaign open")
     _check(profile.record(0, 3, 2, Profile.EMPTY) == OK, "campaign save")
+    _check(not Slots.is_fresh(folder, ALL) and Slots.is_fresh(folder, ["free"]), "campaign alone")
     _check(Slots.latest(folder, ALL) == {}, "ignore campaign banks")
     _check(profile.open_profile(folder, "classic", 0) == OK, "legacy open")
     profile.settings.name = "Original"
@@ -98,6 +137,7 @@ func _damage() -> void:
     _check(Slots.entries(folder, "live")[7] == {"available": true, "used": true,
             "name": "Seven", "recovered": true}, "validated fallback")
     _check(Slots.latest(folder, ["live"]).get("preset") == "rt", "recover preset")
+    _check(not Slots.is_fresh(folder, ["live"]), "recovered identity")
     _check(Slots.choose(folder, "live", 7, "Recovered", "rt") == OK, "save recovered")
     _check(not Slots.entries(folder, "live")[7].recovered, "repaired bank")
 
