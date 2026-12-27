@@ -8,7 +8,7 @@ func _initialize() -> void:
         quit(1)
         return
     for name in [".godot/global_script_class_cache.cfg", "project.godot", "desktop.gd",
-            "player.tscn", "front.gd", "profile.gd", "match.gd", "native.gdextension",
+            "player.tscn", "front.gd", "campaign.gd", "profile.gd", "match.gd", "native.gdextension",
             "native_render.gd", "native_pipeline.gd", "scene.vert", "scene.frag",
             "native_trace.gd", "native_trace.glsl", "lighting.gdshader"]:
         var path: String = "res://" + name

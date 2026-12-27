@@ -32,7 +32,7 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 15)
+        self.assertEqual(len(files), 16)
         self.assertIn("player.tscn", files)
         self.assertIn("match.gd", files)
         self.assertNotIn("play.gd", files)
@@ -45,6 +45,79 @@ class DesktopTests(unittest.TestCase):
         desktop.project(self.work, free_only=True)
         project = (self.work/"project.godot").read_text(encoding="utf-8")
         self.assertIn("free_only=true", project)
+
+    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
+                         "Needs the external Godot editor and lab")
+    def test_completed_campaign_transitions(self):
+        lab = desktop.external("QUADRAY_LAB")
+        with tempfile.TemporaryDirectory(dir=lab, prefix="transitions-") as tmp:
+            work = Path(tmp)
+            desktop.project(work)
+            (work / "transitions.gd").write_text("""# SPDX-License-Identifier: GPL-2.0-or-later
+extends SceneTree
+
+class Host:
+    extends "res://desktop.gd"
+    var finalized := 0
+    var simulated_close := false
+
+    func _ready() -> void:
+        set_process(false)
+        add_child(menu)
+        add_child(campaign)
+        stage = 0
+        ready_for_play = true
+        connecting = true
+
+    func control(request: String) -> String:
+        if request == "STATUS": return "ENGINE_EXIT"
+        if request == "FINALIZE":
+            finalized += 1
+            return 'RESULT {"index":0,"skill":1,"rank":2,"score":1,"awards":[0,0,0,0,1,0],"board":[{"slot":0,"place":1,"score":3,"player":false},{"slot":1,"place":2,"score":1,"player":true}]}'
+        return "UNEXPECTED"
+
+    func shutdown() -> void:
+        if not ready_for_play:
+            simulated_close = true
+        else:
+            super.shutdown()
+
+func _initialize() -> void:
+    run.call_deferred()
+
+func run() -> void:
+    var folder := ProjectSettings.globalize_path("res://").trim_suffix("/")
+    var slot := 0
+    for action in ["leave", "restart", "shutdown", "exit"]:
+        var host := Host.new()
+        root.add_child(host)
+        if host.profile.open_profile(folder, "classic", slot, "a".repeat(64)) != OK:
+            quit(2)
+            return
+        if action == "exit":
+            host._process(0.0)
+        else:
+            host.call(action)
+        await process_frame
+        var check := preload("res://profile.gd").new()
+        if host.finalized != 1 or host.simulated_close != (action == "shutdown") or host.saving or host.ready_for_play or check.open_profile(folder, "classic", slot, "a".repeat(64)) != OK or check.medal_totals()[4] != 1 or check.best_rank(0, 1) != 2 or check.is_unlocked(1):
+            push_error(action)
+            quit(3)
+            return
+        host.free()
+        slot += 1
+    print("QR_TRANSITIONS_OK")
+    quit(0)
+""", encoding="ascii", newline="\n")
+            env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
+                       TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp)
+            result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
+                                     "--path", ".", "--script", "transitions.gd", "--log-file", "test.log"],
+                                    cwd=work, env=env, capture_output=True, timeout=30)
+            log = (work / "test.log").read_text(encoding="utf-8")
+            self.assertEqual(result.returncode, 0, log)
+            self.assertNotIn("ERROR:", log)
+            self.assertIn("QR_TRANSITIONS_OK", log)
 
     def test_child_window_contract(self):
         text = (desktop.HERE/"native.gd").read_text(encoding="utf-8")
@@ -88,6 +161,12 @@ int main() {
         cancel = false;
         auto files = qr::inputs(state, 1, root/"source", &pin);
         if (pin.empty() || files.size() != 9) return 12;
+        auto key = qr::input_detail::campaign_key(pin);
+        auto moved = pin;
+        moved.insert(moved.find('\n') + 1, "other-");
+        if (key.size() != 64 || key != qr::input_detail::campaign_key(moved)) return 16;
+        moved[moved.rfind(' ') - 1] ^= 1;
+        if (key == qr::input_detail::campaign_key(moved)) return 17;
         cancel = true;
         try {
             qr::commit_pin(state, 1, pin);

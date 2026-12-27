@@ -30,6 +30,171 @@ var state := ""
 var queue: Array[String] = []
 var picker: FileDialog
 
+# Catalog indices are resolved by the native host. The menu never supplies an engine command.
+var campaign := preload("res://campaign.gd").new()
+var records := []
+var stage := -1
+var skill := 1
+var reading_catalog := false
+var result := {}
+var saving := false
+var test_campaign := false
+var quick_campaign := false
+var save_folder := ""
+var version_key := ""
+var close_after_save := false
+
+func request_catalog(graphics: String, folder := "") -> void:
+    if active or retiring or connecting or reading_catalog: return
+    selected = "classic"
+    preset = graphics
+    menu.show_home(selected, preset)
+    menu.show_loading("Reading the local campaign…")
+    menu.show()
+    campaign.hide()
+    stage = -1
+    records = []
+    reading_catalog = true
+    var reply := control("CATALOG " + folder)
+    if reply != "CHECKING":
+        fault(reply)
+        return
+    deadline = Time.get_ticks_msec() + 180000
+
+func poll_catalog() -> void:
+    if Time.get_ticks_msec() > deadline:
+        fault("TIMEOUT")
+        return
+    var reply := control("CATALOG_STATUS")
+    if reply == "CHECKING": return
+    if not reply.begins_with("CATALOG "):
+        fault(reply)
+        return
+    var items: Variant = JSON.parse_string(reply.substr(8))
+    if not items is Array or items.size() != 26:
+        fault("CATALOG_INVALID")
+        return
+    version_key = control("CATALOG_KEY")
+    if version_key.length() != 64 or profile.open_profile(save_folder, selected, 0, version_key) != OK:
+        fault("PROFILE_READ")
+        return
+    records = items
+    for entry in records:
+        for field in ["index", "timelimit", "fraglimit"]:
+            entry[field] = int(entry[field])
+        entry.opponents.make_read_only()
+        entry.make_read_only()
+    records.make_read_only()
+    reading_catalog = false
+    show_stages(profile.last_stage, profile.last_skill)
+    if test_campaign:
+        print("QR_CAMPAIGN_CATALOG ", records.size())
+        play_stage.call_deferred(0, 1 if quick_campaign else 5)
+
+func show_stages(index: int, difficulty: int) -> void:
+    menu.hide()
+    campaign.show_catalog(records, profile, index, difficulty)
+    campaign.show()
+
+func home() -> void:
+    if testing:
+        shutdown()
+        return
+    campaign.hide()
+    menu.show_home(selected, preset)
+    menu.show()
+    stage = -1
+
+func play_stage(index: int, difficulty: int) -> void:
+    if active or retiring or connecting or reading_catalog or saving: return
+    if index < 0 or index >= records.size() or not profile.is_unlocked(index) or difficulty not in range(1, 6):
+        fault("STAGE_INVALID")
+        return
+    stage = index
+    skill = difficulty
+    close_after_save = false
+    result.clear()
+    after_epoch = 0
+    epoch = 0
+    minimum_frame = 0
+    ended = false
+    campaign.hide()
+    menu.show_loading("Loading " + str(records[stage].title) + "…")
+    menu.show()
+    var reply := control("STAGE %d %d" % [stage, skill])
+    if reply != "CHECKING":
+        fault(reply)
+        return
+    connecting = true
+    deadline = Time.get_ticks_msec() + 180000
+
+func restart_stage() -> void:
+    menu.show_loading("Restarting the campaign stage…", false)
+    menu.show()
+    await release_match()
+    if not now_closing: play_stage(stage, skill)
+
+# FINALIZE atomically claims an unfinished session for abandonment. A previously
+# published result takes priority over Restart, Leave, shutdown and child exit.
+func result_pending(finish := false, closing := false) -> bool:
+    if saving: return true
+    if retiring or not ready_for_play or stage < 0: return false
+    var reply := control("FINALIZE" if finish else "RESULT")
+    if reply == "PLAYING": return false
+    close_after_save = closing
+    consume_result(reply)
+    return true
+
+func consume_result(reply: String) -> void:
+    if not reply.begins_with("RESULT "):
+        fault(reply)
+        return
+    var data: Variant = JSON.parse_string(reply.substr(7))
+    if not data is Dictionary or data.index != stage or data.skill != skill:
+        fault("RESULT_INVALID")
+        return
+    result = data
+    for field in ["index", "skill", "rank", "score"]:
+        result[field] = int(result[field])
+    for row in result.board:
+        for field in ["place", "score", "slot"]:
+            row[field] = int(row[field])
+    for i in result.awards.size():
+        result.awards[i] = int(result.awards[i])
+    saving = true
+    menu.show_loading("Saving the result…", false)
+    menu.show()
+    await release_match()
+    save_result()
+
+func save_result() -> void:
+    if not saving or result.is_empty(): return
+    var saved := profile.record(stage, skill, result.rank, result.awards) == OK
+    saving = not saved
+    menu.hide()
+    campaign.show_result(result, profile, saved)
+    campaign.show()
+    if close_after_save:
+        close_after_save = false
+        if saved:
+            shutdown()
+            return
+    if test_campaign:
+        if not saved or profile.open_profile(save_folder, selected, 0, version_key) != OK or profile.best_rank(stage, skill) != result.rank:
+            fault("SAVE_REPLAY")
+            return
+        if not result.get("activity", false):
+            fault("INPUT_DELIVERY")
+            return
+        if profile.medal_totals() != result.awards or profile.is_unlocked(1) != (result.rank == 1):
+            fault("SAVE_REPLAY")
+            return
+        print("QR_CAMPAIGN_RESULT stage=", stage, " skill=", skill, " rank=", result.rank,
+                " score=", result.score, " players=", result.board.size(), " saved=true",
+                " respawn=", result.respawn, " unlocked=", profile.is_unlocked(1))
+        passed += 1
+        next_test.call_deferred()
+
 func control(request: String) -> String:
     return ClassDB.class_call_static("ArenaTransport", "control", request)
 
@@ -41,16 +206,29 @@ func _ready() -> void:
         menu.free_only = true
         menu.show_home(selected, preset)
     add_child(menu)
+    add_child(campaign)
+    campaign.hide()
+    campaign.back.connect(home)
+    campaign.play.connect(play_stage)
+    campaign.retry_save.connect(save_result)
+    campaign.discard_and_quit.connect(func():
+        if saving and not retiring:
+            saving = false
+            shutdown())
+    menu.single_player.connect(request_catalog)
     menu.launch.connect(start)
     menu.cancel_loading.connect(leave)
-    menu.exit_game.connect(shutdown)
+    menu.exit_game.connect(func(): request_action("quit", true))
     menu.resume.connect(resume_match)
-    menu.restart.connect(restart)
-    menu.leave.connect(leave)
+    menu.restart.connect(func(): request_action("restart", true))
+    menu.leave.connect(func(): request_action("leave", true))
     menu.locate.connect(locate)
     var args := OS.get_cmdline_user_args()
     testing = args.size() == 2 and args[0] in ["--verify", "--match-test"]
     full_match = testing and args[0] == "--match-test"
+    test_campaign = args.size() == 1 and args[0] in ["--campaign-test", "--campaign-quick"]
+    quick_campaign = test_campaign and args[0] == "--campaign-quick"
+    testing = testing or test_campaign
     state = OS.get_environment("QUADRAY_STATE")
     var startup := initialize_storage()
     if not loaded or control("WINDOW") != "READY":
@@ -59,6 +237,15 @@ func _ready() -> void:
         return
     if startup != "READY":
         fault(startup)
+        return
+    save_folder = state
+    if test_campaign:
+        expected_passes = 1
+        save_folder = state.path_join("check-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()])
+        if "classic" not in supported or DirAccess.make_dir_absolute(save_folder) != OK:
+            get_tree().quit(2)
+            return
+        request_catalog.call_deferred("faithful")
         return
     if not testing:
         restore_selection()
@@ -78,7 +265,7 @@ func _ready() -> void:
 
 func _notification(what: int) -> void:
     if what == NOTIFICATION_WM_CLOSE_REQUEST:
-        shutdown()
+        request_action("quit")
 
 func initialize_storage() -> String:
     if state.is_empty(): return "ROOT_UNSAFE"
@@ -113,6 +300,7 @@ func next_test() -> void:
 
 func start(mode: String, graphics: String, folder := "") -> void:
     if active or retiring or connecting or mode not in supported: return
+    stage = -1
     selected = mode
     preset = graphics
     menu.show_loading("Checking the runtime and local files for " + mode.capitalize() + ".")
@@ -141,15 +329,21 @@ func open_match() -> void:
     active.selected = preset
     active.suspended = true
     active.menu_requested.connect(open_menu)
-    active.restart_requested.connect(restart)
+    active.restart_requested.connect(func(): request_action("restart"))
+    active.quit_requested.connect(func(): request_action("quit"))
     active.close_requested.connect(match_closed)
     add_child(active)
     move_child(active, 0)
     menu.show_loading("Entering the arena…")
 
 func _process(_delta: float) -> void:
-    if retiring or not connecting: return
+    if retiring: return
+    if reading_catalog:
+        poll_catalog()
+        return
+    if not connecting: return
     var status := control("STATUS")
+    if result_pending(status == "ENGINE_EXIT"): return
     if (testing or not ready_for_play) and Time.get_ticks_msec() > deadline:
         fault("TIMEOUT")
         return
@@ -173,19 +367,27 @@ func _process(_delta: float) -> void:
             fault(answer)
             return
         if not testing and after_epoch == 0:
-            profile.settings.preset = active.mode
-            if profile.save() != OK:
+            # Shared menu preferences stay separate from versioned career records.
+            var preferences := profile
+            if stage >= 0:
+                preferences = preload("res://profile.gd").new()
+                if preferences.open_profile(state, selected, 0) != OK:
+                    fault("PROFILE_READ")
+                    return
+            preferences.settings.preset = active.mode
+            if preferences.save() != OK:
                 fault("STATE_WRITE")
                 return
         ready_for_play = true
         menu.hide()
         active.suspended = false
         if testing:
+            active.training_test = test_campaign
             active.live_test = selected == "live"
             active.automated = true
             active.entered = false
             active.tick = 0
-            deadline = Time.get_ticks_msec() + (450000 if full_match else 45000)
+            deadline = Time.get_ticks_msec() + (900000 if test_campaign and not quick_campaign else (450000 if full_match else 45000))
         else:
             active.capture()
         print("QR_DESKTOP_READY ", selected)
@@ -193,6 +395,7 @@ func _process(_delta: float) -> void:
         if int(fields[9]) or int(fields[10]):
             fault("INPUT_DELIVERY")
         elif active.frames >= 100 and int(fields[3]) > 0 and int(fields[4]) > 0 and int(fields[5]) > 0:
+            if test_campaign and not quick_campaign: return
             if full_match and after_epoch == 0:
                 if int(fields[2]) == 0: return
                 ended = true
@@ -215,6 +418,19 @@ func open_menu() -> void:
     menu.show_pause()
     menu.show()
 
+func request_action(action: String, from_menu := false) -> void:
+    if ready_for_play and not testing and not (from_menu and menu.is_confirming()):
+        if result_pending(): return
+        active.release_cursor()
+        active.suspended = true
+        menu.show_confirmation(action)
+        menu.show()
+        return
+    match action:
+        "restart": restart()
+        "leave": leave()
+        "quit": shutdown()
+
 func resume_match() -> void:
     if retiring or not ready_for_play: return
     menu.hide()
@@ -225,6 +441,9 @@ func restart() -> void:
     if retiring or not ready_for_play: return
     if testing and not ended:
         fault("EARLY_RESTART")
+        return
+    if stage >= 0:
+        if not result_pending(true): restart_stage()
         return
     after_epoch = epoch
     minimum_frame = active.frames
@@ -245,7 +464,8 @@ func locate(mode: String) -> void:
     picker.title = "Select your trusted " + mode.capitalize() + " installation"
     picker.dir_selected.connect(func(folder: String):
         dismiss_picker()
-        start(mode, preset, folder))
+        if menu.retry_catalog: request_catalog(preset, folder)
+        else: start(mode, preset, folder))
     picker.canceled.connect(dismiss_picker)
     menu.hide()
     add_child(picker)
@@ -259,7 +479,7 @@ func dismiss_picker() -> void:
 func match_closed(code: int) -> void:
     if retiring: return
     if code == 0: shutdown()
-    else: fault("VIEW_" + str(code))
+    elif not result_pending(true): fault("VIEW_" + str(code))
 
 func fault(code: String) -> void:
     if retiring: return
@@ -268,20 +488,27 @@ func fault(code: String) -> void:
         message = "Select your trusted local installation. Check the original files before accepting a new selection."
     elif code in ["STATE_WRITE", "PROFILE_READ", "ROOT_UNSAFE"]:
         message = "Check your save directory, free space and write permissions. Preserve any damaged profiles for recovery."
+    elif code == "TIMEOUT" and (reading_catalog or not active):
+        message = "Checking the local files took too long. Check your storage and retry."
     elif code.begins_with("VIEW_") or code == "TIMEOUT":
         message = "Check Vulkan support and your graphics driver. Try the faithful preset."
-    var stage := "play" if ready_for_play else ("view" if active else "preflight")
-    print("QR_DESKTOP_FAIL ", code, " stage=", stage)
+    var location := "play" if ready_for_play else ("view" if active else "preflight")
+    var was_campaign := reading_catalog or stage >= 0
+    if code in ["CATALOG_INVALID", "STAGE_INVALID", "STAGE_RULES", "RESULT_INVALID", "RESULT_UNAVAILABLE"]:
+        message = "The local campaign or match result could not be verified. Check your installation before retrying."
+    print("QR_DESKTOP_FAIL ", code, " stage=", location)
     await release_match()
     if testing:
         get_tree().quit(1)
     else:
-        menu.show_fault(code, message)
+        campaign.hide()
+        menu.show_fault(code, message, was_campaign)
         menu.show()
 
 func release_match() -> void:
     retiring = true
     connecting = false
+    reading_catalog = false
     ready_for_play = false
     if active:
         active.suspended = true
@@ -299,17 +526,25 @@ func release_match() -> void:
     if now_closing: get_tree().quit(1 if testing and not verified else 0)
 
 func leave(success := false) -> void:
-    if retiring: return
+    if retiring or result_pending(true): return
     if testing and not success:
         shutdown()
         return
     menu.show_loading("Leaving the arena…", false)
     menu.show()
     await release_match()
-    menu.show_home(selected, preset)
+    if stage >= 0 and not testing:
+        show_stages(stage, skill)
+    else:
+        menu.show_home(selected, preset)
     if testing: next_test.call_deferred()
 
 func shutdown() -> void:
+    if saving:
+        if retiring: close_after_save = true
+        else: campaign.confirm_unsaved_exit()
+        return
+    if result_pending(true, true): return
     now_closing = true
     if retiring: return
     await release_match()

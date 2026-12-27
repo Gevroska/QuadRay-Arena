@@ -1,0 +1,307 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+extends "res://front.gd"
+
+# Main thread only. The host owns the immutable catalog, the loaded profile,
+# visibility and the pending write. It calls show_result after each save attempt.
+signal play(stage: int, skill: int)
+signal back()
+signal retry_save()
+signal discard_and_quit()
+
+const Profile := preload("res://profile.gd")
+const TIERS := [0, 1, 5, 9, 13, 17, 21, 25, 26]
+const AWARDS := ["Accuracy", "Impressive", "Excellent", "Gauntlet", "Frags", "Perfect"]
+
+var _records: Array = []
+var _progress: Profile
+var _stage := 0
+var _skill := 1
+var _tier := 0
+var _next_stage := -1
+var _result: Dictionary = {}
+var _pending := false
+
+func _init() -> void:
+    _begin(Page.HOME)
+
+func show_catalog(records: Array, progress: RefCounted, stage: int, skill: int) -> void:
+    if _pending:
+        return
+    _records = records
+    _progress = progress as Profile
+    _result = {}
+    _stage = clampi(stage, 0, Profile.STAGES - 1)
+    _skill = clampi(skill, 1, Profile.SKILLS)
+    _tier = TIERS.bsearch(_stage, false) - 1
+    _catalog()
+
+func _catalog() -> void:
+    _begin(Page.HOME)
+    if _progress == null or _records.size() != Profile.STAGES:
+        _add("back", 52, 420, 160, 46)
+        _focus = "back"
+        return
+    for i in TIERS.size() - 1:
+        _add("tier%d" % i, 52 + i * 108, 70, 100, 54)
+    for i in range(TIERS[_tier], TIERS[_tier + 1]):
+        _add("stage%d" % i, 52, 144 + (i - TIERS[_tier]) * 48, 372, 41)
+    for i in Profile.SKILLS:
+        _add("skill%d" % (i + 1), 52 + i * 76, 364, 68, 40)
+    _wrap(",  ".join(_records[_stage].opponents))
+    if _progress.is_unlocked(_stage):
+        _add("play", 52, 420, 204, 46)
+        _focus = "play"
+    else:
+        _focus = "tier%d" % _tier
+    _add("back", 264, 420, 160, 46)
+
+func show_result(result: Dictionary, progress: RefCounted, saved: bool) -> void:
+    _begin(Page.HOME)
+    _result = result.duplicate(true)
+    _progress = progress as Profile
+    _stage = _result.index
+    _skill = _result.skill
+    _next_stage = -1
+    _pending = not saved
+    if _pending:
+        _add("retry", 52, 420, 372, 46)
+        _focus = "retry"
+        return
+    if _progress.is_unlocked(_stage):
+        _add("play", 52, 420, 204, 46)
+    _add("back", 264, 420, 160, 46)
+    _focus = "play" if _result.rank != 1 and "play" in _actions else "back"
+    if _result.rank == 1 and _records.size() == Profile.STAGES:
+        # A replay can leave an earlier gap. Wins at any difficulty count.
+        for stage in Profile.STAGES:
+            if _progress.is_unlocked(stage) and not _won(stage):
+                _next_stage = stage
+                # This area has no catalog controls under a second click.
+                _add("next", 704, 420, 204, 46)
+                _focus = "next"
+                break
+
+func confirm_unsaved_exit() -> void:
+    if not _pending or "retry" not in _actions: return
+    _begin(Page.HOME)
+    _add("keep", 52, 420, 176, 46)
+    _add("discard", 236, 420, 188, 46)
+    _focus = "keep"
+
+func _activate(action: String) -> void:
+    if action not in _actions:
+        return
+    if _pending:
+        if action == "keep":
+            show_result(_result, _progress, false)
+        elif action == "discard":
+            _actions.clear()
+            _bounds.clear()
+            _release()
+            discard_and_quit.emit()
+        elif action == "retry":
+            # Hold until the host reports success or reopens the retry action.
+            _actions.clear()
+            _bounds.clear()
+            _focus = ""
+            _release()
+            retry_save.emit()
+        return
+    if action == "back":
+        if _result.is_empty() or _records.is_empty():
+            back.emit()
+        else:
+            show_catalog(_records, _progress, _stage, _skill)
+    elif action == "next":
+        show_catalog(_records, _progress, _next_stage, _skill)
+    elif action == "play":
+        if _progress.is_unlocked(_stage):
+            play.emit(_stage, _skill)
+    elif action.begins_with("tier"):
+        _tier = action.trim_prefix("tier").to_int()
+        _stage = TIERS[_tier]
+        _catalog()
+        _focus = action
+    elif action.begins_with("stage"):
+        _stage = action.trim_prefix("stage").to_int()
+        _catalog()
+        _focus = action
+    elif action.begins_with("skill"):
+        _skill = action.trim_prefix("skill").to_int()
+        queue_redraw()
+
+func _input(event: InputEvent) -> void:
+    if is_visible_in_tree() and event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
+        if event.alt_pressed or event.ctrl_pressed or event.meta_pressed:
+            return
+        get_viewport().set_input_as_handled()
+        _release()
+        if not event.echo:
+            _activate("keep" if "keep" in _actions else "back")
+        return
+    super._input(event)
+
+func _capacity() -> int:
+    return 2 if _result.is_empty() else 8
+
+func _count() -> int:
+    return _lines.size() if _result.is_empty() else _result.board.size()
+
+func _scroll_by(step: int) -> void:
+    _scroll = clampi(_scroll + step, 0, maxi(0, _count() - _capacity()))
+    queue_redraw()
+
+func _won(stage: int) -> bool:
+    for skill in range(1, Profile.SKILLS + 1):
+        if _progress.best_rank(stage, skill) == 1:
+            return true
+    return false
+
+func _button(action: String, title: String, chosen := false, detail := "") -> void:
+    var box := _bounds[action]
+    var primary := action == "next" or action == "retry" or (action == "play" and "next" not in _actions)
+    var high := FIRE if primary else Color("8c291e" if chosen else "35333a")
+    var low := Color("f25224") if primary else Color("47171b" if chosen else "18191e")
+    _gradient(box, low if _held == action else high, low)
+    var focused := action == _focus
+    draw_rect(box, BONE if focused else Color("585961"), false, 2 if focused else 1)
+    if chosen:
+        draw_line(box.position, box.position + Vector2(0, box.size.y), FIRE, 4)
+    var at := Vector2(box.position.x + 5, box.get_center().y + (6 if detail.is_empty() else -3))
+    _text(at, title, 18 if primary else 16, INK if primary else BONE, box.size.x - 10, true, true)
+    if not detail.is_empty():
+        _text(at + Vector2(0, 19), detail, 13, BONE if chosen else STEEL, box.size.x - 10, true)
+
+func _draw_catalog() -> void:
+    _text(Vector2(52, 50), "CAMPAIGN", 30, BONE, 372, false, true)
+    if _progress == null or _records.size() != Profile.STAGES:
+        _text(Vector2(52, 144), "Campaign unavailable.", 19, BONE, 600)
+        _button("back", "Back")
+        return
+    var wins := 0
+    for i in TIERS.size() - 1:
+        var count := 0
+        for stage in range(TIERS[i], TIERS[i + 1]):
+            if _won(stage):
+                count += 1
+        wins += count
+        var name_text := "Tier %d" % i
+        if i == 0 or i == 7:
+            name_text = "Training" if i == 0 else "Final"
+        var tag := "%d / %d won" % [count, TIERS[i + 1] - TIERS[i]]
+        if not _progress.is_unlocked(TIERS[i]):
+            tag = "Locked"
+        _button("tier%d" % i, name_text, i == _tier, tag)
+    var status := "Campaign complete" if _progress.is_complete() else "%d / 26 arenas won" % wins
+    _text(Vector2(458, 47), status, 19, FIRE, 450, false, true)
+    for i in range(TIERS[_tier], TIERS[_tier + 1]):
+        var action := "stage%d" % i
+        _button(action, "", i == _stage)
+        var at := _bounds[action].position + Vector2(14, 26)
+        _text(at, _records[i].title, 16, BONE, 268, false, true)
+        var tag := "Won" if _won(i) else "Open"
+        if not _progress.is_unlocked(i):
+            tag = "Locked"
+        _text(at + Vector2(276, 0), tag, 15, FIRE, 76, true)
+    _text(Vector2(52, 352), "DIFFICULTY     /     1   Easiest      5   Hardest", 14, FIRE, 372, false, true)
+    for i in range(1, Profile.SKILLS + 1):
+        _button("skill%d" % i, str(i), i == _skill)
+    if "play" in _actions:
+        _button("play", "PLAY")
+    else:
+        _text(Vector2(52, 449), "LOCKED", 18, STEEL, 204, true, true)
+    _button("back", "Back")
+    _draw_details()
+
+func _draw_details() -> void:
+    var record: Dictionary = _records[_stage]
+    _text(Vector2(458, 164), record.title, 21, BONE, 450, false, true)
+    _text(Vector2(458, 188), record.map, 15, STEEL, 450)
+    var frags := "%d frags" % record.fraglimit if record.fraglimit > 0 else "No frag limit"
+    var time := "%d min" % record.timelimit if record.timelimit > 0 else "No time limit"
+    _text(Vector2(458, 212), frags + "     /     " + time, 16, BONE, 450)
+    _text(Vector2(458, 238), "OPPONENTS     /     %d" % record.opponents.size(), 14, FIRE, 450, false, true)
+    for i in mini(_lines.size(), _capacity()):
+        _text(Vector2(458, 260 + 21 * i), _lines[_scroll + i], 16, BONE, 450)
+    var best := _progress.best_rank(_stage, _skill)
+    var rank_text := "Best rank   #%d" % best if best else "No result"
+    _text(Vector2(458, 311), "SKILL %d     /     %s" % [_skill, rank_text], 15, FIRE, 450, false, true)
+    var awards := _progress.best_awards(_stage, _skill)
+    for i in AWARDS.size():
+        var at := Vector2(458 + 230 * (i % 2), 338 + 26 * floori(i / 2.0))
+        _text(at, AWARDS[i], 15, STEEL, 108)
+        _text(at + Vector2(110, 0), str(awards[i]), 15, BONE, 110)
+    var tip := "Win every arena in a tier to advance."
+    if not _progress.is_unlocked(_stage):
+        tip = "Win training first." if _tier == 1 else "Win every arena in the previous tier."
+    elif _stage == 0:
+        tip = "Win training to unlock the first tier."
+    elif _stage == 25:
+        tip = "Win the final to complete the campaign."
+    _text(Vector2(458, 448), tip, 15, STEEL, 450)
+
+func _draw_result() -> void:
+    var heading := "VICTORY" if _result.rank == 1 else "MATCH RESULT"
+    _text(Vector2(52, 50), heading, 30, BONE, 372, false, true)
+    if _stage < _records.size():
+        _text(Vector2(458, 47), _records[_stage].title, 21, FIRE, 450, false, true)
+    var summary := "Rank #%d      /      Score %d      /      Skill %d" % [_result.rank, _result.score, _skill]
+    _text(Vector2(52, 92), summary, 18, BONE, 382, false, true)
+    _text(Vector2(52, 135), "PLACE", 14, FIRE, 80, false, true)
+    _text(Vector2(144, 135), "PLAYER", 14, FIRE, 160, false, true)
+    _text(Vector2(314, 135), "SCORE", 14, FIRE, 110, false, true)
+    for i in mini(_count(), _capacity()):
+        var row: Dictionary = _result.board[_scroll + i]
+        var y := 164 + i * 31
+        if row.player:
+            draw_rect(Rect2(48, y - 21, 376, 28), Color("62201b"))
+        var who := "You" if row.player else "Slot %d" % row.slot
+        _text(Vector2(52, y), "#%d" % row.place, 16, BONE, 80)
+        _text(Vector2(144, y), who, 16, BONE, 160)
+        _text(Vector2(314, y), str(row.score), 16, BONE, 110)
+    var totals := _progress.medal_totals()
+    _text(Vector2(458, 135), "AWARDS", 14, FIRE, 150, false, true)
+    _text(Vector2(628, 135), "MATCH", 14, FIRE, 110, false, true)
+    _text(Vector2(768, 135), "SAVED TOTAL", 14, FIRE, 140, false, true)
+    for i in AWARDS.size():
+        var y := 164 + i * 31
+        _text(Vector2(458, y), AWARDS[i], 16, STEEL, 150)
+        _text(Vector2(628, y), str(_result.awards[i]), 16, BONE, 110)
+        _text(Vector2(768, y), str(totals[i]), 16, BONE, 140)
+    if _pending:
+        if "keep" in _actions:
+            _button("keep", "Keep result")
+            _button("discard", "Discard and quit")
+            _text(Vector2(458, 380), "QUIT WITHOUT SAVING?", 18, FIRE, 450, false, true)
+            _text(Vector2(458, 410), "You will lose this result and its awards.", 16, BONE, 450)
+        elif "retry" in _actions:
+            _button("retry", "Retry save")
+            _text(Vector2(458, 380), "PROGRESS NOT SAVED", 18, FIRE, 450, false, true)
+            _text(Vector2(458, 410), "Check disk space and permissions, then retry.", 16, BONE, 450)
+    else:
+        if "play" in _actions:
+            _button("play", "Replay")
+        _button("back", "Campaign" if not _records.is_empty() else "Back")
+        if "next" in _actions:
+            _button("next", "Next arena")
+        var saved := "Campaign complete" if _progress.is_complete() else "Progress saved"
+        _text(Vector2(458, 449), saved, 18, FIRE, 238, false, true)
+
+func _draw() -> void:
+    _gradient(Rect2(Vector2.ZERO, size), Color("191920"), INK)
+    draw_set_transform(_origin(), 0, Vector2.ONE * _zoom())
+    if _actions.is_empty() and not _pending:
+        return
+    if _result.is_empty():
+        _draw_catalog()
+    else:
+        _draw_result()
+    draw_line(Vector2(52, 484), Vector2(908, 484), Color("4a3836"), 1)
+    draw_line(Vector2(52, 484), Vector2(133, 484), RED, 3)
+    var hint := "ENTER    Retry save" if _pending else "ESC    Back       TAB    Navigate       ENTER    Select"
+    if "keep" in _actions: hint = "ESC    Keep result      TAB    Navigate"
+    elif _pending: hint = "ENTER    Retry save      Alt+F4    Quit options"
+    _text(Vector2(52, 516), hint, 15, STEEL, 405)
+    if _count() > _capacity():
+        var span := "%d–%d of %d" % [_scroll + 1, _scroll + _capacity(), _count()]
+        _text(Vector2(458, 516), "Wheel or PgUp / PgDn      " + span, 15, STEEL, 450)

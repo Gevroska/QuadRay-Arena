@@ -7,6 +7,8 @@ const VERSION := 1
 const STAGES := 26
 const SKILLS := 5
 const LIMIT := 2147483647
+const FRAGS := 4
+const MIN_FRAGS := -LIMIT - 1
 const EMPTY := [0, 0, 0, 0, 0, 0]
 const DEFAULTS := {"name": "Player", "preset": "faithful"}
 
@@ -54,6 +56,9 @@ static func _valid_settings(value: Variant) -> bool:
 static func _integer(value: Variant, low: int, high: int) -> bool:
     # Godot parses JSON numbers as doubles. Convert only after bounding them.
     return (value is int or value is float) and value >= low and value <= high and int(value) == value
+
+static func _valid_award(index: int, value: Variant) -> bool:
+    return _integer(value, MIN_FRAGS if index == FRAGS else 0, LIMIT)
 
 static func _index(stage: int, skill: int) -> int:
     return stage * SKILLS + skill - 1
@@ -109,7 +114,7 @@ static func _valid_progress(data: Dictionary) -> bool:
     if not data.get("medals") is Array or data.medals.size() != EMPTY.size():
         return false
     for i in EMPTY.size():
-        if not _integer(data.medals[i], 0, LIMIT):
+        if not _valid_award(i, data.medals[i]):
             return false
         data.medals[i] = int(data.medals[i])
     if not data.get("rows") is Array or data.rows.size() != STAGES * SKILLS:
@@ -129,9 +134,12 @@ static func _valid_progress(data: Dictionary) -> bool:
             played = true
             row[0] = int(row[0])
             for i in EMPTY.size():
-                if not _integer(row[i + 1], 0, LIMIT):
+                if not _valid_award(i, row[i + 1]):
                     return false
                 row[i + 1] = int(row[i + 1])
+                # Negative replays can lower lifetime frags below the sum of bests.
+                if i == FRAGS:
+                    continue
                 minima[i] += row[i + 1]
                 if minima[i] > data.medals[i]:
                     return false
@@ -177,7 +185,8 @@ func _read(file_name: String, result: Dictionary) -> Error:
     result.merge(data)
     return OK
 
-func open_profile(folder: String, mode: String, slot: int) -> Error:
+# An empty key keeps the original v1 filenames and embedded profile identity.
+func open_profile(folder: String, mode: String, slot: int, version_key: String = "") -> Error:
     _dir = null
     _progress = {}
     settings = DEFAULTS.duplicate()
@@ -185,10 +194,17 @@ func open_profile(folder: String, mode: String, slot: int) -> Error:
     _damaged = ""
     if mode not in ["classic", "free", "live"] or slot < 0 or slot > 7 or not _valid_root(folder):
         return ERR_INVALID_PARAMETER
+    if version_key != "" and version_key.length() != 64:
+        return ERR_INVALID_PARAMETER
+    for ch in version_key:
+        if ch not in "0123456789abcdef":
+            return ERR_INVALID_PARAMETER
     _dir = DirAccess.open(folder)
     if _dir == null:
         return DirAccess.get_open_error()
     _prefix = "profile-%s-%d" % [mode, slot]
+    if version_key != "":
+        _prefix += "-" + version_key
     var status := _load_banks()
     if status != OK:
         _dir = null
@@ -306,15 +322,20 @@ func record(stage: int, skill: int, rank: int, awards: Array) -> Error:
         return ERR_INVALID_PARAMETER
     var next := _progress.duplicate(true)
     var row: Array = next.rows[_index(stage, skill)]
-    if row.is_empty():
+    var first := row.is_empty()
+    if first:
         row.append(rank)
         row.append_array(EMPTY)
     row[0] = mini(row[0], rank)
     for i in EMPTY.size():
-        if not awards[i] is int or not _integer(awards[i], 0, LIMIT - next.medals[i]):
+        if not awards[i] is int or not _valid_award(i, awards[i]):
             return ERR_INVALID_PARAMETER
-        row[i + 1] = maxi(row[i + 1], awards[i])
-        next.medals[i] += awards[i]
+        # Both operands fit in 32 bits. Check the 64-bit sum before saving.
+        var total: int = next.medals[i] + awards[i]
+        if not _valid_award(i, total):
+            return ERR_INVALID_PARAMETER
+        row[i + 1] = awards[i] if first else maxi(row[i + 1], awards[i])
+        next.medals[i] = total
     next.last_stage = stage
     next.last_skill = skill
     return _commit(next)
@@ -393,5 +414,64 @@ static func self_test(folder: String) -> Error:
     if trial.open_profile(folder, "free", 4) != OK or trial._write_new("profile-free-4.a.json", "{}") != OK:
         return FAILED
     if trial.open_profile(folder, "free", 4) != ERR_FILE_CORRUPT or trial.save() == OK:
+        return FAILED
+    if _test_signed_frags(folder) != OK:
+        return FAILED
+    return _test_version_keys(folder)
+
+static func _test_version_keys(folder: String) -> Error:
+    var trial = new()
+    var stem := "0123456789abcdef".repeat(4).left(63)
+    var keys := [stem + "0", stem + "f", ""]
+    for i in keys.size():
+        if trial.open_profile(folder, "live", 2, keys[i]) != OK or trial.best_rank(0, 1) != 0:
+            return FAILED
+        if trial.record(0, 1, i + 1, EMPTY) != OK:
+            return FAILED
+        var suffix: String = "" if keys[i] == "" else "-" + keys[i]
+        if trial._current != "profile-live-2" + suffix + ".a.json":
+            return FAILED
+    for invalid in [stem, stem + "00", stem + "F", stem + "g", "/" + stem, stem + " "]:
+        if trial.open_profile(folder, "live", 2, invalid) != ERR_INVALID_PARAMETER or trial.save() != ERR_UNCONFIGURED:
+            return FAILED
+    for i in keys.size():
+        if trial.open_profile(folder, "live", 2, keys[i]) != OK or trial.best_rank(0, 1) != i + 1:
+            return FAILED
+    if trial.open_profile(folder, "live", 2) != OK or trial.best_rank(0, 1) != 3:
+        return FAILED
+    return OK
+
+static func _test_signed_frags(folder: String) -> Error:
+    var trial = new()
+    if trial.open_profile(folder, "free", 1) != OK:
+        return FAILED
+    # Each entry gives the match result, expected best and expected lifetime sum.
+    for sample in [[-3, -3, -3], [-7, -3, -10], [-1, -1, -11], [12, 12, 1]]:
+        if trial.record(0, 2, 2, [0, 0, 0, 0, sample[0], 0]) != OK:
+            return FAILED
+        if trial.open_profile(folder, "free", 1) != OK or trial.recovered:
+            return FAILED
+        if trial.best_awards(0, 2)[FRAGS] != sample[1] or trial.medal_totals()[FRAGS] != sample[2]:
+            return FAILED
+    for i in EMPTY.size():
+        if i != FRAGS:
+            var negative := EMPTY.duplicate()
+            negative[i] = -1
+            if trial.record(0, 2, 1, negative) != ERR_INVALID_PARAMETER:
+                return FAILED
+    # A match must fit even when adding it would bring the total into range.
+    for value in [MIN_FRAGS - 1, LIMIT]:
+        if trial.record(0, 2, 1, [0, 0, 0, 0, value, 0]) != ERR_INVALID_PARAMETER:
+            return FAILED
+    if trial.record(0, 2, 2, [LIMIT, 0, 0, 0, MIN_FRAGS, 0]) != OK:
+        return FAILED
+    if trial.record(0, 2, 2, [0, 0, 0, 0, -1, 0]) != OK:
+        return FAILED
+    for invalid in [[1, 0, 0, 0, 0, 0], [0, 0, 0, 0, -1, 0], [0, 0, 0, 0, LIMIT + 1, 0]]:
+        if trial.record(0, 2, 1, invalid) != ERR_INVALID_PARAMETER:
+            return FAILED
+    if trial.open_profile(folder, "free", 1) != OK or trial.best_rank(0, 2) != 2:
+        return FAILED
+    if trial.medal_totals() != [LIMIT, 0, 0, 0, MIN_FRAGS, 0] or trial.best_awards(0, 2)[FRAGS] != 12:
         return FAILED
     return OK

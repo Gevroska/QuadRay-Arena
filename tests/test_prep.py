@@ -121,6 +121,16 @@ class BoundaryTests(unittest.TestCase):
                     "settings.cfg", "desktop.hpp.bak", "desktop.gd.uid"):
             self.assertRaises(ValueError, guard.check, "integration/" + key, b"text")
 
+    def test_campaign_manifest(self):
+        for name in ("integration/catalog.hpp", "integration/standings.h", "integration/campaign.gd",
+                     "integration/campaign.edits", "integration/campaign_check.gd", "tests/test_catalog.py", "tests/test_standings.py"):
+            guard.check(name, b"source")
+            self.assertRaises(ValueError, guard.check, name, b"text", "120000")
+            self.assertRaises(ValueError, guard.check, name, b"IBSP")
+        for path in ("arenas.txt", "real.arena", "campaign.gd.uid", "slot.json", "state.cfg",
+                     "catalog.json", "preview.jpg", "capture.dm_68", "results.csv"):
+            self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
+
     def test_disguised_content(self):
         guard.check("README.md", b"Asset-free instructions")
         for payload in (b"MZtext", b"PK\x03\x04", b"\x00", b"\xff", b"IDP3",

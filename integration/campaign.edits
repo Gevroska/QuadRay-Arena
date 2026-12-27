@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// QuadRay Arena changes to ioquake3, 2026-12-27. See NOTICE.md and COPYING.
+@@ server/sv_game.c 292 0
++#include "play_bus.h"
++// Observe the local game VM command before normal dispatch. Never rewrite it.
++static void QR_Postgame(const char *text) {
++    static QRCampaignBus *session;
++    if (!getenv("QR_CAMPAIGN") || !text || strncmp(text,"postgame ",9)) return;
++    if (!session) session=(QRCampaignBus *)qr_connect();
++    if (!session || session->result_ready || !session->base.connected) return;
++    size_t i=0;
++    while (i<sizeof(session->postgame)-1 && text[i]) {
++        session->postgame[i]=text[i];
++        ++i;
++    }
++    if (text[i]) { InterlockedCompareExchange(&session->result_ready,-1,0); return; }
++    session->postgame[i]=0;
++    session->result_epoch=session->base.epoch;
++    InterlockedCompareExchange(&session->result_ready,1,0);
++}
+@@ server/sv_game.c 322 0
++        QR_Postgame((const char *)VMA(2));
+@@ server/sv_main.c 1078 0
++    int local=0,opponent=1;
++    if (getenv("QR_CAMPAIGN")) {
++        local=opponent=-1;
++        for (int slot=0;slot<sv_maxclients->integer;slot++) {
++            const client_t *client=&svs.clients[slot];
++            if (client->state!=CS_ACTIVE) continue;
++            if (client->netchan.remoteAddress.type==NA_LOOPBACK) local=slot;
++            if (client->netchan.remoteAddress.type==NA_BOT && opponent<0) opponent=slot;
++        }
++        if (local<0 || opponent<0) return;
++        if (!bus->connected) {
++            QRCampaignBus *session=(QRCampaignBus *)bus;
++            session->player=local;
++            session->rules=Cvar_VariableIntegerValue("g_gametype");
++            session->skill=Cvar_VariableIntegerValue("g_spSkill");
++            session->frags=Cvar_VariableIntegerValue("fraglimit");
++            session->minutes=Cvar_VariableIntegerValue("timelimit");
++            Cvar_VariableStringBuffer("mapname",session->map,sizeof(session->map));
++            Com_Printf("QR_CAMPAIGN_SLOTS local=%d first_bot=%d\n",local,opponent);
++        }
++    } else {
+@@ server/sv_main.c 1084 1
++    }
++    playerState_t *a=SV_GameClientNum(local),*b=SV_GameClientNum(opponent);
+@@ sdl/sdl_input.c 1279 0
++            if (getenv("QR_CAMPAIGN")) continue;

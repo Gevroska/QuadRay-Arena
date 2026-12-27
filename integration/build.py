@@ -75,6 +75,8 @@ def prepare(src, dest, mode, target):
         changed |= apply_edits(code, mode)
     if target != "fx":
         changed |= apply_edits(code, "baseline" if target == "play" else "native")
+    if mode == "classic" and target == "native":
+        changed |= apply_edits(code, "campaign")
     for key in changed:
         path = code / key
         notice = "// Modified for QuadRay Arena, 2026-12-27. See COPYING.txt.\n"
@@ -141,6 +143,8 @@ def build(lab, editor, modes, renderers, jobs):
     run(editor, "--headless", "--dump-gdextension-interface", cwd=session, quiet=True)
     if "free" in modes:
         navigation(lab, session)
+    from integrity import campaign_recipe, publish_selector
+    recipe = campaign_recipe() if "classic" in modes and "native" in renderers else None
     built = set()
     for mode in modes:
         for renderer in renderers:
@@ -168,11 +172,10 @@ def build(lab, editor, modes, renderers, jobs):
                 folder = work / "out" / "RelWithDebInfo"
                 require(all((folder/k).is_file() for k in BINARIES), "Incomplete build.")
                 print("Linked", mode, target, flush=True)
-    from integrity import publish_selector
     # Update selectors only after every requested build succeeded.
     for mode in modes:
         for renderer in renderers:
-            publish_selector(lab, session, mode, renderer)
+            publish_selector(lab, session, mode, renderer, recipe=recipe)
 
 
 def main():

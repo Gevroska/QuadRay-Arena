@@ -4,6 +4,9 @@
 #pragma once
 #include "desktop_inputs.hpp"
 #include <runtime_hashes.h>
+#include "catalog.hpp"
+#include "standings.h"
+#include <iomanip>
 #include <chrono>
 #include <atomic>
 #include <fstream>
@@ -23,7 +26,7 @@ struct Match {
     QRBus *data = nullptr;
     fs::path work;
     std::string pin;
-    int mode = 0;
+    int mode = 0, stage = -1, skill = 0;
     bool live() const { return process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT; }
     ~Match() {
         if (data) InterlockedExchange(&data->shutdown, 1);
@@ -111,7 +114,108 @@ inline void checked_copy(const fs::path &src, const fs::path &dest, const std::s
     qr::verify_file(dest, hash);
 }
 
-inline Game start(int mode, const fs::path &root, const fs::path &selection) {
+struct Campaign {
+    fs::path selection;
+    std::string verified;
+    std::vector<qr::Stage> stages;
+};
+inline Campaign campaign;
+inline std::future<Campaign> scanning;
+
+struct CancellationScope {
+    CancellationScope() { qr::cancel_flag = &cancelled; }
+    ~CancellationScope() { qr::cancel_flag = nullptr; }
+};
+
+inline Campaign load_catalog(fs::path state, fs::path selection) {
+    CancellationScope cancel;
+    Campaign book;
+    book.selection = selection;
+    std::string pending;
+    auto files = qr::inputs(state, 1, selection, &pending, &book.verified);
+    qr::input_detail::pk3::Scripts scripts;
+    qr::input_detail::pk3::Selection limits{false};
+    for (auto it = files.rbegin(); it != files.rend(); ++it) {
+        qr::input_detail::Reader reader(*it);
+        qr::input_detail::pk3::validate(reader, limits, &scripts);
+    }
+    std::vector<std::string> texts;
+    for (const auto &entry : scripts)
+        if (entry.first == "scripts/arenas.txt") texts.push_back(entry.second);
+    for (const auto &entry : scripts)
+        if (entry.first != "scripts/arenas.txt") texts.push_back(entry.second);
+    try { book.stages = qr::catalog(texts); }
+    catch (const std::invalid_argument &) { throw Fault("CATALOG_INVALID"); }
+    return book;
+}
+
+inline std::string catalog_reply() {
+    // All strings were limited to printable ASCII by the descriptor parser.
+    std::ostringstream s;
+    s << "CATALOG [";
+    for (size_t i = 0; i < campaign.stages.size(); ++i) {
+        auto &v = campaign.stages[i];
+        if (i) s << ',';
+        s << "{\"index\":" << i << ",\"map\":" << std::quoted(v.map)
+          << ",\"title\":" << std::quoted(v.title) << ",\"fraglimit\":" << v.fraglimit
+          << ",\"timelimit\":" << v.timelimit << ",\"opponents\":[";
+        for (size_t j = 0; j < v.opponents.size(); ++j) {
+            if (j) s << ',';
+            s << std::quoted(v.opponents[j]);
+        }
+        s << "]}";
+    }
+    return s.str() + "]";
+}
+
+inline bool campaign_rules() {
+    if (!game || game->stage < 0) return true;
+    if (static_cast<size_t>(game->stage) >= campaign.stages.size()) return false;
+    const auto &expected = campaign.stages[game->stage];
+    const auto *session = reinterpret_cast<const QRCampaignBus *>(game->data);
+    return session->rules == 2 && session->skill == game->skill &&
+           session->frags == expected.fraglimit && session->minutes == expected.timelimit &&
+           session->map[sizeof(session->map) - 1] == 0 &&
+           qr::catalog_detail::lower(session->map) == qr::catalog_detail::lower(expected.map);
+}
+
+inline std::string standings(bool finish) {
+    if (!game || game->stage < 0) return "RESULT_UNAVAILABLE";
+    auto *session = reinterpret_cast<QRCampaignBus *>(game->data);
+    // Linearize abandonment against result publication. The mapping stays
+    // valid until STOP, including when a child exits after publishing.
+    LONG ready = InterlockedCompareExchange(&session->result_ready, finish ? -2 : 0, 0);
+    if (!ready || ready == -2) return "PLAYING";
+    QRStandings board{};
+    if (ready != 1 || session->result_epoch != game->data->epoch ||
+        !campaign_rules() || !qr_standings_parse(session->postgame, &board) ||
+        !qr_standings_match(&board, session->player, static_cast<int>(
+            campaign.stages[game->stage].opponents.size()))) return "RESULT_INVALID";
+    std::ostringstream s;
+    s << "RESULT {\"index\":" << game->stage << ",\"skill\":" << game->skill
+      << ",\"activity\":" << (session->base.shots && session->base.human_moved &&
+           session->base.bot_moved && !session->base.wrong && !session->base.overflow ? "true" : "false")
+      << ",\"respawn\":" << (session->base.respawn_player ? "true" : "false")
+      << ",\"rank\":" << board.rank << ",\"score\":" << board.score << ",\"awards\":[";
+    for (int i = 0; i < 6; ++i) {
+        if (i) s << ',';
+        s << board.awards[i];
+    }
+    s << "],\"board\":[";
+    for (int i = 0; i < board.count; ++i) {
+        if (i) s << ',';
+        s << "{\"place\":" << board.places[i] << ",\"score\":" << board.scores[i]
+          << ",\"slot\":" << board.slots[i] << ",\"player\":" << (board.slots[i] == board.player ? "true" : "false") << '}';
+    }
+    return s.str() + "]}";
+}
+
+struct StageRequest {
+    int index = -1, skill = 0;
+    std::string map, verified;
+};
+
+inline Game start(int mode, const fs::path &root, const fs::path &selection, const StageRequest &stage) {
     if (mode < 1 || mode > 3) throw Fault("INPUT_MODE");
     const wchar_t *names[] = {L"", L"classic", L"free", L"live"};
     const wchar_t *games[] = {L"", L"baseq3", L"relay", L"local47"};
@@ -132,7 +236,14 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection) {
     auto session = std::make_unique<Match>();
     session->mode = mode;
     std::vector<fs::path> media;
-    if (mode != 2) media = qr::inputs(root, mode, selection, &session->pin);
+    const bool single = stage.index >= 0;
+    std::string verified;
+    if (mode != 2) media = qr::inputs(root, mode, selection, &session->pin, &verified);
+    if (single) {
+        if (mode != 1 || stage.verified != verified) throw Fault("INPUT_CHANGED");
+        session->stage = stage.index;
+        session->skill = stage.skill;
+    }
     qr::check_cancel();
     const auto id = random_id();
     auto work = root / names[mode] / (L"arena-"+id);
@@ -157,11 +268,12 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection) {
     }
     qr::check_cancel();
     auto name = L"Local\\QRArena"+id;
+    const DWORD size = single ? sizeof(QRCampaignBus) : sizeof(QRBus);
     session->mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-                                          sizeof(QRBus), name.c_str());
+                                          size, name.c_str());
     if (!session->mapping || GetLastError() == ERROR_ALREADY_EXISTS) throw Fault("SESSION_ID");
     session->data = static_cast<QRBus *>(MapViewOfFile(session->mapping, FILE_MAP_ALL_ACCESS,
-                                                      0, 0, sizeof(QRBus)));
+                                                      0, 0, size));
     if (!session->data) throw Fault("MEMORY");
     session->data->magic = QR_MAGIC;
     wchar_t win[32768];
@@ -177,6 +289,7 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection) {
         vars[L"QR_MEDIA_0"] = legacy(media[0]);
         vars[L"QR_MEDIA_1"] = legacy(media[1]);
     }
+    if (single) vars[L"QR_CAMPAIGN"] = L"1";
     std::wstring env;
     for (const auto &item : vars) {
         env += item.first + L"=" + item.second;
@@ -191,7 +304,12 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection) {
         L" +set vm_game 2 +set vm_cgame 2 +set vm_ui 2 +set com_maxfps 85"
         L" +set com_maxfpsUnfocused 85 +set com_maxfpsMinimized 85 +set cl_maxpackets 30"
         L" +set sv_fps 20 +set g_gametype 0 +set fraglimit 3 +set sv_maxclients 4 +set bot_enable 1"
-        L" +exec local.cfg +map " + maps[mode];
+        L" +exec local.cfg";
+    if (single) {
+        // Only a validated catalog identifier reaches the engine console.
+        cmd += L" +set g_spSkill " + std::to_wstring(stage.skill) + L" +spmap " +
+               std::wstring(stage.map.begin(), stage.map.end());
+    } else cmd += std::wstring(L" +map ") + maps[mode];
     session->job = CreateJobObjectW(nullptr, nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION policy{};
     policy.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -218,11 +336,8 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection) {
     return session;
 }
 
-inline Game prepare(int mode, fs::path root, fs::path selection) {
-    struct CancellationScope {
-        CancellationScope() { qr::cancel_flag = &cancelled; }
-        ~CancellationScope() { qr::cancel_flag = nullptr; }
-    } cancel;
-    return start(mode, root, selection);
+inline Game prepare(int mode, fs::path root, fs::path selection, StageRequest stage) {
+    CancellationScope cancel;
+    return start(mode, root, selection, stage);
 }
 } // namespace desktop

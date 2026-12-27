@@ -72,6 +72,8 @@ var selected := "faithful"
 signal close_requested(code: int)
 signal menu_requested()
 signal restart_requested()
+signal quit_requested()
+var training_test := false
 var live_test := false
 var camera_epoch := 0
 var submitted_epoch := 0
@@ -93,6 +95,8 @@ func quit(code: int) -> void:
         suspended = true
         call_deferred("emit_signal", "menu_requested")
         return''')
+    edit("        quit(0)\n        return\n    if validating:",
+         '        call_deferred("emit_signal", "quit_requested")\n        return\n    if validating:')
     edit("    if validating:\n        exercise()", "    if automated and not suspended:\n        exercise()")
     edit('if FileAccess.file_exists(OS.get_environment("QR_FINISH")):', 'if validating and FileAccess.file_exists(OS.get_environment("QR_FINISH")):')
     edit('func _process(_delta: float) -> bool:', 'func _process(_delta: float) -> void:\n    step()\n\nfunc step() -> bool:')
@@ -115,6 +119,20 @@ func quit(code: int) -> void:
         last = text.index(end, first)
         text = (text[:first] + entry + "\n" + body + "    if not entered:\n"
                 "        entered = true\n        origin = Time.get_ticks_usec()\n" + text[last:])
+    edit("    if tick <= due:\n        var phase := tick % 60\n        if phase == 0:\n            emit_packet(1, 1, 1)",
+         """    # Give a training run a straight approach before the turning exercise.
+    if training_test and tick < 80:
+        if tick > due: return
+        if tick == 0:
+            emit_packet(1, 1, 1)
+            emit_packet(1, 8, 1)
+        if tick == 79: emit_packet(3, 0, 0)
+        tick += 1
+        return
+    if tick <= due:
+        var phase := (tick - (80 if training_test else 0)) % 60
+        if phase == 0:
+            emit_packet(1, 1, 1)""")
     return text
 
 
@@ -122,7 +140,7 @@ def project(work, free_only=False):
     for name in project_files("native", "native.gd"):
         if name not in ("project.godot", "native.gd"):
             shutil.copyfile(HERE / name, work / name)
-    for name in ("front.gd", "desktop.gd", "profile.gd", "player.tscn"):
+    for name in ("front.gd", "desktop.gd", "campaign.gd", "profile.gd", "player.tscn"):
         shutil.copyfile(HERE / name, work / name)
     shutil.copyfile(ROOT/"tests"/"lighting.gdshader", work/"lighting.gdshader")
     match_source = match_adapter((HERE/"native.gd").read_text(encoding="utf-8"))

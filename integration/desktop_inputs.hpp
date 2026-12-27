@@ -279,7 +279,26 @@ struct Member {
     Offset offset, data, stop;
     DWORD method, packed, raw, crc;
     Kind kind;
+    int descriptor;
 };
+
+using Scripts = std::vector<std::pair<std::string, std::string>>;
+
+// Collect bounded arena descriptors in central directory order. Mount order
+// is supplied by the caller. Never treat a virtual name as a disk path.
+inline int script(Scripts *scripts, std::string_view name, DWORD length) {
+    if (!scripts || name.size() < 15 || !matches(name.substr(0, 8), "scripts/")) return -1;
+    if (!matches(name, "scripts/arenas.txt") && !matches(name.substr(name.size()-6), ".arena")) return -1;
+    require(length < 8192 && name.size() < 128 && scripts->size() < 256);
+    std::string key(name);
+    for (char &c : key) {
+        if (c >= 'A' && c <= 'Z') c += 'a'-'A';
+        if (c == '\\') c = '/';
+    }
+    for (const auto &entry : *scripts) if (entry.first == key) return -1;
+    scripts->emplace_back(key, "");
+    return static_cast<int>(scripts->size()-1);
+}
 
 struct Inflater {
     z_stream stream{};
@@ -291,7 +310,7 @@ struct Inflater {
 
 constexpr DWORD block_bytes = 64 * 1024;
 
-inline void verify_member(Window &input, const Member &m, UCHAR *output) {
+inline void verify_member(Window &input, const Member &m, UCHAR *output, std::string *text = nullptr) {
     DWORD remaining = m.packed, written = 0;
     uLong crc = crc32(0, Z_NULL, 0);
     UCHAR prefix[world_header]{};
@@ -300,6 +319,7 @@ inline void verify_member(Window &input, const Member &m, UCHAR *output) {
         require(count <= m.raw - written);
         if (written < keep)
             std::copy_n(bytes, std::min<DWORD>(count, keep - written), prefix + written);
+        if (text) text->append(reinterpret_cast<const char *>(bytes), count);
         crc = crc32(crc, bytes, count);
         written += count;
     };
@@ -341,7 +361,7 @@ inline void verify_member(Window &input, const Member &m, UCHAR *output) {
 
 // Standard single-disk ZIP. Establish disjoint member ranges and expansion
 // bounds before reading stored bytes or inflating raw DEFLATE streams.
-inline void validate(const Reader &reader, Selection &selection) {
+inline void validate(const Reader &reader, Selection &selection, Scripts *scripts = nullptr) {
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(reader.value, &size)) throw Fault("FILE_READ");
     require(size.QuadPart >= 22 && size.QuadPart <= 0xffffffffLL);
@@ -400,7 +420,8 @@ inline void validate(const Reader &reader, Selection &selection) {
             stop += 12;
         }
         require(stop <= directory);
-        members.push_back({offset, data, stop, method, packed, raw, crc, selection.include(name, packed, raw)});
+        members.push_back({offset, data, stop, method, packed, raw, crc, selection.include(name, packed, raw),
+                           script(scripts, name, raw)});
     }
     require(content && pos == directory_end);
     require(selection.expanded <= 16 * 1024 * 1024 || selection.expanded <= selection.compressed * 512);
@@ -415,7 +436,11 @@ inline void validate(const Reader &reader, Selection &selection) {
     require(next == directory);
     Window input{reader, directory, block_bytes};
     std::vector<UCHAR> output(block_bytes);
-    for (const auto &member : members) verify_member(input, member, output.data());
+    for (const auto &member : members) {
+        if (!scripts) verify_member(input, member, output.data());
+        else if (member.descriptor >= 0)
+            verify_member(input, member, output.data(), &scripts->at(member.descriptor).second);
+    }
     reader.seek(0);
 }
 } // namespace pk3
@@ -432,22 +457,13 @@ struct Sha256 {
     }
 };
 
-inline std::string digest(const Path &file, bool archive, pk3::Selection *selecting = nullptr) {
-    check_cancel();
-    Reader reader(file);
-    if (selecting) pk3::validate(reader, *selecting);
-    Sha256 sha;
+inline void start_hash(Sha256 &sha) {
     if (BCryptOpenAlgorithmProvider(&sha.provider, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0 ||
         BCryptCreateHash(sha.provider, &sha.hash, nullptr, 0, nullptr, 0, 0) < 0)
         throw Fault("HASH_FAILED");
-    constexpr DWORD chunk = 256 * 1024;
-    std::vector<UCHAR> buffer(chunk);
-    bool empty = true;
-    while (const DWORD count = reader.read(buffer.data(), chunk)) {
-        empty = false;
-        if (BCryptHashData(sha.hash, buffer.data(), count, 0) < 0) throw Fault("HASH_FAILED");
-    }
-    if (archive && empty) throw Fault("INPUT_LAYOUT");
+}
+
+inline std::string finish_hash(Sha256 &sha) {
     UCHAR bytes[32];
     if (BCryptFinishHash(sha.hash, bytes, sizeof(bytes), 0) < 0) throw Fault("HASH_FAILED");
     constexpr char digits[] = "0123456789abcdef";
@@ -457,6 +473,38 @@ inline std::string digest(const Path &file, bool archive, pk3::Selection *select
         result += digits[byte & 15];
     }
     return result;
+}
+
+inline std::string digest(const Path &file, bool archive, pk3::Selection *selecting = nullptr) {
+    check_cancel();
+    Reader reader(file);
+    if (selecting) pk3::validate(reader, *selecting);
+    Sha256 sha;
+    start_hash(sha);
+    constexpr DWORD chunk = 256 * 1024;
+    std::vector<UCHAR> buffer(chunk);
+    bool empty = true;
+    while (const DWORD count = reader.read(buffer.data(), chunk)) {
+        empty = false;
+        if (BCryptHashData(sha.hash, buffer.data(), count, 0) < 0) throw Fault("HASH_FAILED");
+    }
+    if (archive && empty) throw Fault("INPUT_LAYOUT");
+    return finish_hash(sha);
+}
+
+// The input validator supplies canonical lines. Exclude the installation path
+// so moving an unchanged installation preserves its campaign progress.
+inline std::string campaign_key(const std::string &verified) {
+    const auto first = verified.find('\n');
+    const auto second = verified.find('\n', first + 1);
+    if (first == std::string::npos || second == std::string::npos ||
+        verified.size() > 16384 || second + 1 >= verified.size()) throw Fault("INPUT_RECORD");
+    std::string material = verified.substr(0, first + 1) + verified.substr(second + 1);
+    Sha256 sha;
+    start_hash(sha);
+    if (BCryptHashData(sha.hash, reinterpret_cast<PUCHAR>(material.data()),
+                       static_cast<ULONG>(material.size()), 0) < 0) throw Fault("HASH_FAILED");
+    return finish_hash(sha);
 }
 
 inline std::vector<Path> packages(const Path &root, int mode) {
@@ -641,7 +689,8 @@ inline void commit_pin(const std::filesystem::path &state, int mode, const std::
 // A pending output defers writing until commit_pin after successful startup.
 inline std::vector<std::filesystem::path> inputs(const std::filesystem::path &state, int mode,
                                                const std::filesystem::path &selection = {},
-                                               std::string *pending = nullptr) {
+                                               std::string *pending = nullptr,
+                                               std::string *verified_text = nullptr) {
     using namespace input_detail;
     if (pending) pending->clear();
     check_cancel();
@@ -662,9 +711,10 @@ inline std::vector<std::filesystem::path> inputs(const std::filesystem::path &st
         if (current != previous) throw Fault("INPUT_CHANGED");
     } else {
         if (inspection.live) pk3::require(inspection.world && inspection.navigation);
-        if (pending) *pending = std::move(current);
+        if (pending) *pending = current;
         else save(file, current);
     }
+    if (verified_text) *verified_text = current;
     return files;
 }
 

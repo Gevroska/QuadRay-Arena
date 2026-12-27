@@ -158,6 +158,26 @@ class IntegrationTests(unittest.TestCase):
             package.write_bytes(b"change")
             self.assertRaisesRegex(ValueError, "changed", inputs.verified, "live", self.root, self.root)
 
+    def test_classic_campaign_requires_paired_engine(self):
+        session = self.root / "quadray" / "build-sample"
+        release = session / "classic-native/out/RelWithDebInfo"
+        release.mkdir(parents=True)
+        for path in [release / name for name in build.BINARIES] + [session / "native.dll"]:
+            path.write_bytes(b"sample")
+        args = (self.root, session, "classic", "native")
+        self.assertRaisesRegex(ValueError, "during build", integrity.publish_selector, *args, recipe={})
+        self.assertFalse((session / "classic-native.json").exists())
+        integrity.publish_selector(*args, recipe=integrity.campaign_recipe())
+        integrity.check_build(*args)
+        manifest = session / "classic-native.json"
+        current = json.loads(manifest.read_text(encoding="utf-8"))
+        current["campaign"]["campaign.edits"] = "0" * 64
+        manifest.write_text(json.dumps(current), encoding="utf-8")
+        self.assertRaisesRegex(ValueError, "Rebuild", integrity.check_build, *args)
+        del current["campaign"]
+        manifest.write_text(json.dumps(current), encoding="utf-8")
+        self.assertRaisesRegex(ValueError, "Rebuild", integrity.check_build, *args)
+
     def test_build_selector_and_changed_files(self):
         base = self.root / "quadray"
         session = base / "build-sample"

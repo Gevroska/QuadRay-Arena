@@ -96,6 +96,11 @@
 !/integration/player.tscn
 !/integration/ui_check.gd
 !/integration/desktop_pack.gd
+!/integration/catalog.hpp
+!/integration/standings.h
+!/integration/campaign.gd
+!/integration/campaign.edits
+!/integration/campaign_check.gd
 
 # Keep these exclusions when expanding the source tree.
 **/.godot/

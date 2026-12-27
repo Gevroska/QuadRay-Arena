@@ -61,7 +61,8 @@ std::wstring checks() {
     std::wstring modes = count > 2 ? args[2] : L"";
     LocalFree(args);
     if (count == 1) return L"";
-    if (count == 2 && option == L"--menu-test") return option;
+    if (count == 2 && (option == L"--menu-test" || option == L"--campaign-quick" ||
+                       option == L"--campaign-test")) return option;
     if (count != 3 || (option != L"--verify" && option != L"--match-test") ||
         modes.empty() || modes.size() > 256 || modes.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz,") != std::wstring::npos)
         throw Fault("ARGUMENT");
@@ -70,6 +71,13 @@ std::wstring checks() {
 
 int launch(const fs::path &app, const fs::path &root, const std::wstring &test, HANDLE log) {
     diagnostic(log, "PREFLIGHT");
+    // All profile banks and pins in this state directory have a single writer.
+    const auto lockfile = root / L"player.lock";
+    Handle writer(CreateFileW(lockfile.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                              OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (writer.value == INVALID_HANDLE_VALUE)
+        throw Fault(GetLastError() == ERROR_SHARING_VIOLATION ? "STATE_BUSY" : "STATE_WRITE");
+    qr::input_detail::check_handle(writer.value, lockfile, false);
     qr::verify_file(app / "window.exe", player_exe);
     qr::verify_file(app / "window.pck", player_pck);
     qr::verify_file(app / "native.dll", player_dll);
@@ -103,7 +111,11 @@ int launch(const fs::path &app, const fs::path &root, const std::wstring &test, 
         Handle process(pi.hProcess), thread(pi.hThread);
         std::wstring name = L"Local\\QuadRayWindow" + std::to_wstring(pi.dwProcessId);
         Handle ready(CreateEventW(nullptr, TRUE, FALSE, name.c_str()));
+        // The window retains its copy until process exit, even if the launcher dies.
+        HANDLE child_writer = nullptr;
         if (!ready.value || GetLastError() == ERROR_ALREADY_EXISTS ||
+            !DuplicateHandle(GetCurrentProcess(), writer.value, pi.hProcess, &child_writer,
+                             0, FALSE, DUPLICATE_SAME_ACCESS) ||
             ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
             TerminateProcess(pi.hProcess, 1);
             throw Fault("WINDOW_SIGNAL");
@@ -152,6 +164,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (std::string(error.what()) == "CANCELLED") return testing ? 2 : 0;
         auto message = std::string("Startup stopped (") + error.what() +
             "). Check the player files and private folder permissions, then try again.";
+        if (std::string(error.what()) == "STATE_BUSY")
+            message = "Another window is using this save folder. Close it before starting again.";
         if (!testing) MessageBoxA(nullptr, message.c_str(), "QuadRay Arena", MB_OK | MB_ICONERROR);
     } catch (...) {
         if (!testing) MessageBoxW(nullptr, L"Select a writable private folder and try again.",

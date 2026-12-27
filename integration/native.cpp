@@ -129,6 +129,10 @@ std::string session_control(const std::string &request) {
     }
     if (request == "STOP") {
         cancelled = true;
+        if (scanning.valid()) {
+            if (scanning.wait_for(0s) != std::future_status::ready) return "STOPPING";
+            try { scanning.get(); } catch (...) {}
+        }
         if (preparing.valid()) {
             if (preparing.wait_for(0s) != std::future_status::ready) return "STOPPING";
             try { game = preparing.get(); } catch (...) {}
@@ -145,12 +149,21 @@ std::string session_control(const std::string &request) {
         return "IDLE";
     }
     if (stopping.valid()) return "STOPPING";
+    if (request == "RESULT" || request == "FINALIZE") return standings(request == "FINALIZE");
+    if (scanning.valid()) {
+        if (request != "CATALOG_STATUS") return "BUSY";
+        if (scanning.wait_for(0s) != std::future_status::ready) return "CHECKING";
+        campaign = scanning.get();
+        return catalog_reply();
+    }
     if (request == "ACCEPT") {
         if (!game || !game->live() || !bus || !bus->connected || !bus->displayed)
             return "ENGINE_EXIT";
+        if (!campaign_rules()) return "STAGE_RULES";
         if (!game->pin.empty()) {
             qr::commit_pin(state, game->mode, game->pin);
             game->pin.clear();
+            if (game->stage >= 0) campaign.selection.clear();
         }
         return "READY";
     }
@@ -175,14 +188,35 @@ std::string session_control(const std::string &request) {
         auto path = fs::u8path(request.substr(5));
         path.make_preferred();
         qr::safe_root(path);
+        if (state != path) campaign = {};
         state = path;
         return "READY";
     }
     if (state.empty()) return "ROOT_UNSAFE";
+    if (request.compare(0, 8, "CATALOG ") == 0) {
+        campaign = {};
+        cancelled = false;
+        scanning = std::async(std::launch::async, load_catalog, state, fs::u8path(request.substr(8)));
+        return "CHECKING";
+    }
+    if (request == "CATALOG_KEY" && !campaign.stages.empty())
+        return qr::input_detail::campaign_key(campaign.verified);
+    if (request.compare(0, 6, "STAGE ") == 0) {
+        std::istringstream input(request.substr(6));
+        StageRequest stage;
+        std::string more;
+        if (!(input >> stage.index >> stage.skill) || input >> more || stage.skill < 1 || stage.skill > 5 ||
+            stage.index < 0 || static_cast<size_t>(stage.index) >= campaign.stages.size()) return "STAGE_INVALID";
+        stage.map = campaign.stages[stage.index].map;
+        stage.verified = campaign.verified;
+        cancelled = false;
+        preparing = std::async(std::launch::async, desktop::prepare, 1, state, campaign.selection, stage);
+        return "CHECKING";
+    }
     if (request.size() >= 8 && request.compare(0, 6, "START ") == 0 && request[7] == ' ') {
         cancelled = false;
         preparing = std::async(std::launch::async, desktop::prepare, request[6]-'0', state,
-                               fs::u8path(request.substr(8)));
+                               fs::u8path(request.substr(8)), StageRequest{});
         return "CHECKING";
     }
     return "UNKNOWN";

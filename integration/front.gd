@@ -4,6 +4,7 @@ extends Control
 # Main thread only. The host owns visibility, pointer capture and the simulation.
 # Pass player-facing messages here, never paths, logs or raw exception strings.
 signal launch(profile: String, preset: String)
+signal single_player(preset: String)
 signal cancel_loading()
 signal exit_game()
 signal resume()
@@ -11,7 +12,7 @@ signal restart()
 signal leave()
 signal locate(profile: String)
 
-enum Page { HOME, LOADING, FAULT, PAUSE }
+enum Page { HOME, LOADING, FAULT, PAUSE, CONFIRM }
 
 const DESIGN := Vector2(960, 540)
 const PROFILES := ["classic", "free", "live"]
@@ -19,7 +20,7 @@ const PRESETS := ["faithful", "enhanced", "rt"]
 const LABEL := {
     "classic": "Classic", "free": "Free", "live": "Live",
     "faithful": "Faithful", "enhanced": "Enhanced", "rt": "Hardware RT",
-    "play": "PLAY", "quit": "Quit", "retry": "Retry", "locate": "Locate content",
+    "play": "PLAY", "campaign": "Campaign", "quit": "Quit", "retry": "Retry", "locate": "Locate content",
     "safe": "Try Faithful", "back": "Back", "resume": "Resume",
     "restart": "Restart match", "leave": "Return to menu", "cancel": "Cancel loading",
 }
@@ -31,12 +32,14 @@ const INK := Color("0d0e13")
 
 var _page := Page.HOME
 var free_only := false
+var retry_catalog := false
 var _profile := "classic"
 var _preset := "faithful"
 var _actions: Array[String] = []
 var _bounds: Dictionary[String, Rect2] = {}
 var _focus := ""
 var _held := ""
+var _confirmation := ""
 var _code := ""
 var _lines: Array[String] = []
 var _scroll := 0
@@ -51,8 +54,13 @@ func _init() -> void:
 
 func _ready() -> void:
     set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-    visibility_changed.connect(_release)
-    get_window().focus_exited.connect(_release)
+    visibility_changed.connect(_reset_input)
+    get_window().focus_exited.connect(_reset_input)
+
+func _reset_input() -> void:
+    if is_confirming() and "resume" in _actions:
+        _focus = "resume"
+    _release()
 
 func _release() -> void:
     _held = ""
@@ -60,6 +68,7 @@ func _release() -> void:
 
 func _begin(page: Page) -> void:
     _page = page
+    _confirmation = ""
     _actions.clear()
     _bounds.clear()
     _lines.clear()
@@ -73,6 +82,7 @@ func _add(action: String, x: int, y: int, w: int, h: int) -> void:
 
 func show_home(profile: String, preset: String) -> void:
     _begin(Page.HOME)
+    retry_catalog = false
     _profile = profile if profile in PROFILES else "classic"
     _preset = preset if preset in PRESETS else "faithful"
     if free_only:
@@ -83,7 +93,11 @@ func show_home(profile: String, preset: String) -> void:
             _add(PROFILES[i], 52 + i * 144, 196, 136, 49)
     for i in 3:
         _add(PRESETS[i], 52 + i * 144, 292, 136, 49)
-    _add("play", 52, 382, 280, 62)
+    if _profile == "classic":
+        _add("play", 52, 382, 144, 62)
+        _add("campaign", 204, 382, 128, 62)
+    else:
+        _add("play", 52, 382, 280, 62)
     _add("quit", 340, 382, 136, 62)
     _focus = "play"
 
@@ -94,7 +108,8 @@ func show_loading(message: String, cancellable: bool = true) -> void:
         _add("cancel", 268, 394, 208, 49)
         _focus = "cancel"
 
-func show_fault(code: String, message: String) -> void:
+func show_fault(code: String, message: String, catalog := false) -> void:
+    retry_catalog = catalog
     _begin(Page.FAULT)
     _code = code.left(24).replace("\n", " ")
     _wrap(message)
@@ -113,6 +128,20 @@ func show_pause() -> void:
     _add("restart", 52, 287, 424, 49)
     _add("leave", 52, 347, 280, 49)
     _add("quit", 340, 347, 136, 49)
+    _focus = "resume"
+
+func is_confirming() -> bool:
+    return _page == Page.CONFIRM
+
+func show_confirmation(action: String) -> void:
+    if action not in ["restart", "leave", "quit"]:
+        show_pause()
+        return
+    _begin(Page.CONFIRM)
+    _confirmation = action
+    # A double click on any pause action must miss both new buttons.
+    _add("resume", 52, 405, 244, 49)
+    _add(action, 304, 405, 172, 49)
     _focus = "resume"
 
 func _wrap(message: String) -> void:
@@ -142,8 +171,19 @@ func _scroll_by(step: int) -> void:
     queue_redraw()
 
 func _activate(action: String) -> void:
+    if is_confirming():
+        if action not in _actions:
+            return
+        # Consume this decision once. Signal handlers still need the page identity.
+        _actions.clear()
+        _bounds.clear()
+        _focus = ""
+        _release()
     if action in PROFILES:
-        _profile = action
+        show_home(action, _preset)
+        _focus = action
+    elif action == "campaign":
+        single_player.emit(_preset)
     elif action in PRESETS:
         _preset = action
     elif action == "back":
@@ -158,7 +198,8 @@ func _activate(action: String) -> void:
     elif action in ["play", "retry", "safe"]:
         if action == "safe":
             _preset = "faithful"
-        launch.emit(_profile, _preset)
+        if retry_catalog: single_player.emit(_preset)
+        else: launch.emit(_profile, _preset)
     elif action == "locate":
         locate.emit(_profile)
     elif action == "resume":
@@ -202,6 +243,8 @@ func _input(event: InputEvent) -> void:
         KEY_ESCAPE:
             if not event.echo and _page == Page.PAUSE:
                 resume.emit()
+            elif not event.echo and is_confirming():
+                _activate("resume")
             elif not event.echo and _page == Page.LOADING:
                 _activate("cancel")
             elif not event.echo and _page == Page.FAULT:
@@ -293,7 +336,8 @@ func _plate(action: String) -> void:
         draw_line(mark - Vector2(14, 0), mark + Vector2(14, 0), FIRE, 3)
     var pixels := 24 if action == "play" else (19 if primary else 16)
     var pos := Vector2(p.x, box.get_center().y + pixels * 0.35)
-    _text(pos, LABEL[action], pixels, INK if primary else BONE, box.size.x, true, true)
+    var title: String = "Keep playing" if is_confirming() and action == "resume" else LABEL[action]
+    _text(pos, title, pixels, INK if primary else BONE, box.size.x, true, true)
     if primary:
         for i in 3:
             var tip := Vector2(e.x - 40 + i * 8, box.get_center().y)
@@ -431,6 +475,11 @@ func _draw() -> void:
             _text(Vector2(52, 171), "MATCH MENU", 18, FIRE, 424, false, true)
             _text(Vector2(52, 197), "Gameplay continues while this menu is open.", 16, BONE, 424)
             hint = "ESC    Resume         TAB    Navigate         ENTER    Select"
+        Page.CONFIRM:
+            _text(Vector2(52, 242), LABEL[_confirmation].to_upper() + "?", 20, FIRE, 424, false, true)
+            _text(Vector2(52, 280), "You will lose your progress in this match.", 16, BONE, 424)
+            _text(Vector2(52, 305), "Play continues while this menu is open.", 16, BONE, 424)
+            hint = "ESC    Keep playing         TAB    Navigate         ENTER    Select"
         Page.FAULT, Page.LOADING:
             var fault := _page == Page.FAULT
             var heading := "LAUNCH FAILED    /    " + _code if fault else "LOADING"

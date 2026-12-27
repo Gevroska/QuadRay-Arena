@@ -43,12 +43,22 @@ typedef struct {
     struct QRTexture { unsigned start; volatile LONG size; } textures[QR_TEXTURES];
     unsigned char pool[QR_POOL];
 } QRBus;
+// Single producer and a single read-only consumer. Only Classic campaign
+// sessions allocate this suffix. Publish one immutable VM result per child.
+typedef struct {
+    QRBus base;
+    volatile LONG result_ready;
+    LONG result_epoch, player, rules, skill, frags, minutes;
+    char map[64];
+    char postgame[1024];
+} QRCampaignBus;
 static inline QRBus *qr_connect(void) {
     const char *name = getenv("QR_SESSION");
     if (!name || strncmp(name, "Local\\QRArena", 13) || strlen(name)!=45) return NULL;
     HANDLE h = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);
     if (!h) return NULL;
-    QRBus *bus = (QRBus *)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(QRBus));
+    SIZE_T size = getenv("QR_CAMPAIGN") ? sizeof(QRCampaignBus) : sizeof(QRBus);
+    QRBus *bus = (QRBus *)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
     CloseHandle(h);
     if (bus && bus->magic!=QR_MAGIC) { UnmapViewOfFile(bus); return NULL; }
     return bus;

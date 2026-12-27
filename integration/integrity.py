@@ -3,13 +3,19 @@
 import hashlib
 import json
 
-from build import BINARIES, MODULES, PINS, targets
+from build import BINARIES, HERE, MODULES, PINS, targets
 from prep import child, require
 
 
 def media_sources(build, target):
     code = build / ("free-"+target) / "engine" / "code"
     return [code/"game"/"bg_misc.c", *sorted((code/"cgame").glob("cg_*.c"))]
+
+
+def campaign_recipe():
+    return {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest()
+            for name in ("common.edits", "native.edits", "campaign.edits",
+                         "native_bus.h", "fx.h", "qr_bus.h")}
 
 
 def fingerprint(lab, build, mode, renderer):
@@ -28,12 +34,18 @@ def fingerprint(lab, build, mode, renderer):
                 "Unexpected external build file.")
         with path.open("rb") as stream:
             hashes[path.relative_to(lab).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
-    return {"revision": PINS["ioq3"][1], "mode": mode, "renderer": renderer, "files": hashes}
+    result = {"revision": PINS["ioq3"][1], "mode": mode, "renderer": renderer, "files": hashes}
+    if (mode, renderer) == ("classic", "native"):
+        # A previously valid pre-campaign engine cannot supply standings.
+        result["campaign"] = campaign_recipe()
+    return result
 
 
-def publish_selector(lab, session, mode, renderer):
+def publish_selector(lab, session, mode, renderer, *, recipe=None):
     key = mode+"-"+renderer
     contents = fingerprint(lab, session, mode, renderer)
+    if "campaign" in contents:
+        require(recipe == contents["campaign"], "Campaign sources changed during build. Rebuild before play.")
     with (session/(key+".json")).open("x", encoding="utf-8", newline="\n") as f:
         json.dump(contents, f, sort_keys=True, indent=2)
     temp = session / (key+".txt")
