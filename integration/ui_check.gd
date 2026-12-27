@@ -3,6 +3,7 @@ extends SceneTree
 
 # Standalone synthetic project. No gameplay, extensions, files or content.
 const Front := preload("res://front.gd")
+const RUNNING := "Gameplay continues while this menu is open."
 var stage := SubViewport.new()
 var menu: Front
 var events: Array[String] = []
@@ -165,6 +166,7 @@ func _run() -> void:
     menu.show_home("classic", "enhanced")
     _mouse(Vector2(410, 390), true)
     menu.show_pause()
+    _check(menu._pause_status() == RUNNING, "opening the menu does not imply a pause")
     _mouse(Vector2(410, 390), false)
     _check(events.is_empty() and menu._focus == "resume", "overlapping quit buttons")
     menu.hide()
@@ -178,8 +180,28 @@ func _run() -> void:
     _key(KEY_ESCAPE)
     _expect("resume")
     _key(KEY_DOWN)
+    menu.set_paused(true)
+    await process_frame
+    _check(menu._pause_status() == "Match paused." and menu._focus == "restart",
+            "pause acknowledgement preserves selection")
     _key(KEY_ENTER)
     _expect("restart")
+    menu.show_confirmation("restart")
+    await process_frame
+    _check(menu._pause_status() == "Match paused." and menu._focus == "resume",
+            "confirmation keeps the applied pause")
+    _key(KEY_RIGHT)
+    menu.set_paused(false)
+    await process_frame
+    _check(menu._pause_status() == RUNNING and menu._focus == "restart" and menu.is_confirming(),
+            "pause withdrawal preserves the pending decision")
+    _key(KEY_ENTER)
+    _expect("restart")
+    menu.set_paused(true)
+    menu.show_pause()
+    _check(menu._pause_status() == "Match paused.", "pause applied before opening")
+    menu.set_paused(false)
+    _key(KEY_DOWN)
     _key(KEY_TAB)
     _key(KEY_ENTER)
     _expect("leave")
@@ -191,6 +213,7 @@ func _run() -> void:
         menu.show_confirmation(action)
         await process_frame
         _check(menu.is_confirming() and menu._focus == "resume", "safe default")
+        _check(menu._pause_status() == RUNNING, "unpaused confirmation")
         _click(150, 310)
         _click(150, 370)
         _click(410, 370)

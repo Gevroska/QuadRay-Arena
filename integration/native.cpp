@@ -149,6 +149,18 @@ std::string session_control(const std::string &request) {
         return "IDLE";
     }
     if (stopping.valid()) return "STOPPING";
+    if (request == "PAUSE 1" || request == "PAUSE 0" || request == "PAUSE_STATUS") {
+        if (!game || !bus || !game->live()) return "ENGINE_EXIT";
+        auto *controls = reinterpret_cast<QRDesktopBus *>(bus);
+        if (controls->version != QR_DESKTOP_CONTROLS) return "BUILD_VERSION";
+        if (request != "PAUSE_STATUS") {
+            if (request.back() == '1' && !bus->connected) return "CONNECTING";
+            InterlockedExchange(&controls->pause_request, request.back() == '1' ? 1 : 0);
+            return "READY";
+        }
+        const LONG applied = InterlockedCompareExchange(&controls->pause_applied, 0, 0);
+        return std::string(applied ? "PAUSED " : "RUNNING ") + std::to_string(bus->clock_ms);
+    }
     if (request == "TRAINING_LIFE" && game && game->stage == 0 && bus && bus->connected)
         return bus->human_health > 0 ? "ALIVE" : "DEAD";
     if (request == "RESULT" || request == "FINALIZE") return standings(request == "FINALIZE");

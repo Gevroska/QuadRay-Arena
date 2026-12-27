@@ -1,35 +1,27 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 extends SceneTree
 
-# Disposable synthetic catalog and progress. No disk, game or extension access.
+# Synthetic catalog and versioned saves. The runner disposes of QR_SLOT_TEST.
 const Campaign := preload("res://campaign.gd")
-
-class Fixture:
-    extends "res://profile.gd"
-
-    func _init() -> void:
-        _progress = {"rows": [], "medals": EMPTY.duplicate()}
-        for i in STAGES * SKILLS:
-            _progress.rows.append([])
-
-    # Keep the real tier rules and statistics without opening a save directory.
-    func is_unlocked(stage: int) -> bool:
-        return stage >= 0 and stage < STAGES and _unlocked(_progress.rows, stage)
-
-    func is_complete() -> bool:
-        return _won(_progress.rows, STAGES - 1)
-
-    func win(stage: int, skill: int) -> void:
-        _progress.rows[_index(stage, skill)] = [1, 0, 0, 0, 0, 0, 0]
+const Profile := preload("res://profile.gd")
 
 var viewport := SubViewport.new()
 var menu := Campaign.new()
-var progress := Fixture.new()
+var folder := ""
+var progress := Profile.new()
 var records: Array = []
 var events: Array[String] = []
 var failed := false
 
 func _initialize() -> void:
+    var parent := OS.get_environment("QR_SLOT_TEST")
+    folder = parent.path_join("campaign")
+    if not Profile._valid_root(parent) or DirAccess.make_dir_absolute(folder) != OK:
+        push_error("Provide a disposable QR_SLOT_TEST directory with no campaign folder.")
+        menu.free()
+        viewport.free()
+        quit(2)
+        return
     _run.call_deferred()
 
 func _check(condition: bool, label: String) -> void:
@@ -40,6 +32,16 @@ func _check(condition: bool, label: String) -> void:
 func _expect(value: String) -> void:
     _check(events.size() == 1 and events[0] == value, value)
     events.clear()
+
+func _win(stage: int, skill: int) -> void:
+    _check(progress.record(stage, skill, 1, [0, 0, 0, 0, 1, 0]) == OK, "save victory")
+
+func _reopen(stage: int, skill: int, label: String) -> void:
+    progress = Profile.new()
+    _check(progress.open_profile(folder, "classic", 0, "a".repeat(64)) == OK, "open career")
+    menu.resume_catalog(records, progress)
+    _check(menu._result.is_empty() and menu._stage == stage and menu._skill == skill
+            and menu._focus == "play" and events.is_empty(), label)
 
 func _key(code: Key, echo := false) -> void:
     for down in [true, false]:
@@ -82,7 +84,8 @@ func _run() -> void:
         record.make_read_only()
         records.append(record)
     records.make_read_only()
-    menu.show_catalog(records, progress, 0, 1)
+    _reopen(0, 1, "fresh career begins with training")
+    progress.settings.name = "Test Pilot"
     await process_frame
     await process_frame
     _check(menu.size == Vector2(960, 540), "fill host")
@@ -110,6 +113,7 @@ func _run() -> void:
     _mouse(145, 445, false)
     await process_frame
     menu.show_catalog(records, progress, 0, 1)
+    menu.resume_catalog(records, progress)
     _key(KEY_ESCAPE)
     _key(KEY_SPACE, true)
     _check(events.is_empty() and menu._actions == ["retry"], "unsaved result cannot be discarded")
@@ -138,6 +142,7 @@ func _run() -> void:
     menu.show_result(result, progress, false)
     _click(320, 445)
     _expect("retry")
+    _check(progress.record(0, 5, result.rank, result.awards) == OK, "save loss")
     menu.show_result(result, progress, true)
     await process_frame
     _check("next" not in menu._actions, "no next arena after a loss")
@@ -148,23 +153,33 @@ func _run() -> void:
             "saved loss returns to catalog without unlocking")
     _key(KEY_ESCAPE)
     _expect("back")
+    _reopen(0, 5, "loss retains training and difficulty")
+    _check(progress.settings.name == "Test Pilot" and progress.best_rank(0, 5) == 2
+            and progress.best_awards(0, 5) == result.awards, "reopen player and signed bests")
 
     result.rank = 1
     result.score = 1
     result.awards = [0, 0, 0, 0, 1, 0]
     result.board = [{"place": 1, "score": 1, "player": true, "slot": 0}]
+    result.new_tier = 1
     menu.show_result(result, progress, false)
-    _check(menu._actions == ["retry"], "unsaved victory cannot advance")
-    progress.win(0, 5)
+    _check(menu._actions == ["retry"] and menu._unlock_notice().is_empty(), "unsaved victory cannot advance")
+    _win(0, 5)
     menu.show_result(result, progress, true)
     await process_frame
-    _check(menu._focus == "next", "saved training win offers next arena")
+    _check(menu._focus == "next" and menu._unlock_notice() == "Tier 1 unlocked",
+            "saved training win unlocks the first tier")
     _key(KEY_ENTER)
     _check(menu._result.is_empty() and events.is_empty() and menu._stage == 1
             and menu._tier == 1 and menu._skill == 5, "training leads to first arena before play")
     _key(KEY_ENTER)
     _expect("1/5")
+    _reopen(1, 5, "training victory resumes in the first tier")
+    _check(progress.best_awards(0, 5) == [1, 0, 2, 0, 1, 0], "independent personal bests")
+    _win(0, 5)
+    result.erase("new_tier")
     menu.show_result(result, progress, true)
+    _check(menu._unlock_notice().is_empty(), "replaying training cannot unlock a tier again")
     _click(145, 445)
     _expect("0/5")
     _key(KEY_ESCAPE)
@@ -179,7 +194,7 @@ func _run() -> void:
     _key(KEY_SPACE)
     _click(145, 445)
     _expect("2/3")
-    progress.win(2, 3)
+    _win(2, 3)
     result.index = 2
     result.skill = 3
     menu.show_result(result, progress, true)
@@ -187,37 +202,54 @@ func _run() -> void:
     _click(800, 445)
     _check(events.is_empty() and menu._stage == 1 and menu._skill == 3,
             "out-of-order win finds earlier gap and double click does not play")
-    progress.win(1, 1)
-    progress.win(4, 5)
-    progress.win(2, 4)
+    _reopen(1, 3, "out-of-order win resumes at first gap")
+    _check(progress.record(4, 2, 2, Profile.EMPTY) == OK, "save loss after skipping arenas")
+    _reopen(4, 2, "unfinished last arena takes priority over earlier gaps")
+    _key(KEY_ENTER)
+    _expect("4/2")
+    _win(1, 1)
+    _win(4, 5)
+    _win(2, 4)
     result.skill = 4
+    result.new_tier = 0
     menu.show_result(result, progress, true)
+    _check(menu._unlock_notice().is_empty(), "no unlock for replaying a won arena")
     _key(KEY_ENTER)
     _check(menu._stage == 3 and menu._skill == 4, "replay skips wins at other difficulties")
-    progress.win(3, 4)
+    _reopen(3, 4, "reopen skips wins at other difficulties")
+    _win(3, 4)
     result.index = 3
+    result.new_tier = 2
     menu.show_result(result, progress, true)
+    _check(menu._unlock_notice() == "Tier 2 unlocked", "last missing win unlocks second tier")
     _click(800, 445)
     _check(events.is_empty() and menu._tier == 2 and menu._stage == 5, "first tier to second")
     _key(KEY_ENTER)
     _expect("5/4")
+    _reopen(5, 4, "second tier persists")
     for i in range(5, 24):
-        progress.win(i, 1 + i % 5)
+        _win(i, 1 + i % 5)
     menu.show_catalog(records, progress, 25, 4)
     _check("play" not in menu._actions, "final still locked")
-    progress.win(24, 4)
-    menu.show_catalog(records, progress, 25, 4)
+    _win(24, 4)
+    result.index = 24
+    result.new_tier = 7
+    menu.show_result(result, progress, true)
+    _check(menu._unlock_notice() == "Final unlocked", "final unlock notice")
+    _reopen(25, 4, "resume at the final")
     _check(not progress.is_complete(), "unlocking the final is not a victory")
     _key(KEY_ENTER)
     _expect("25/4")
-    progress.win(25, 4)
+    _win(25, 4)
     result.index = 25
     result.skill = 4
+    result.new_tier = 0
     menu.show_result(result, progress, true)
     _check("next" not in menu._actions and menu._focus == "back", "no next arena after completion")
     _click(320, 445)
     _check(progress.is_complete(), "final victory")
     _check(menu._result.is_empty() and menu._tier == 7, "final victory returns to final tier")
+    _reopen(25, 4, "completed career keeps last arena")
     menu.hide()
     _key(KEY_ESCAPE)
     _click(145, 445)
@@ -228,6 +260,8 @@ func _run() -> void:
     _click(60, 593)
     _click(352, 593)
     _expect("25/4")
+    _win(3, 2)
+    _reopen(3, 2, "completed career keeps last replay and skill")
     viewport.queue_free()
     await process_frame
     if not failed:

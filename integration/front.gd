@@ -45,6 +45,7 @@ var _bounds: Dictionary[String, Rect2] = {}
 var _focus := ""
 var _held := ""
 var _confirmation := ""
+var _paused := false
 var _code := ""
 var _lines: Array[String] = []
 var _scroll := 0
@@ -131,6 +132,15 @@ func show_fault(code: String, message: String, catalog := false, roster := false
     _add("safe", 52, 394, 208, 49)
     _add("back", 268, 394, 208, 49)
     _focus = "retry"
+
+# Only the host can report an applied pause. Changing pages never implies one.
+func set_paused(applied: bool) -> void:
+    if _paused != applied:
+        _paused = applied
+        queue_redraw()
+
+func _pause_status() -> String:
+    return "Match paused." if _paused else "Gameplay continues while this menu is open."
 
 func show_pause() -> void:
     _begin(Page.PAUSE)
@@ -491,12 +501,12 @@ func _draw() -> void:
             _text(Vector2(52, 279), "GRAPHICS", 15, FIRE, 424, false, true)
         Page.PAUSE:
             _text(Vector2(52, 171), "MATCH MENU", 18, FIRE, 424, false, true)
-            _text(Vector2(52, 197), "Gameplay continues while this menu is open.", 16, BONE, 424)
+            _text(Vector2(52, 197), _pause_status(), 16, BONE, 424)
             hint = "ESC    Resume         TAB    Navigate         ENTER    Select"
         Page.CONFIRM:
             _text(Vector2(52, 242), LABEL[_confirmation].to_upper() + "?", 20, FIRE, 424, false, true)
             _text(Vector2(52, 280), "You will lose your progress in this match.", 16, BONE, 424)
-            _text(Vector2(52, 305), "Play continues while this menu is open.", 16, BONE, 424)
+            _text(Vector2(52, 305), _pause_status(), 16, BONE, 424)
             hint = "ESC    Keep playing         TAB    Navigate         ENTER    Select"
         Page.FAULT, Page.LOADING:
             var fault := _page == Page.FAULT

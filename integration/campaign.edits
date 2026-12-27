@@ -96,7 +96,11 @@
 +            if (!bots && !QR_QueueRoster(session)) InterlockedExchange(&session->rejected,1);
 +            return;
 +        }
-+        if (opponent<0 || (custom && bots!=session->count)) return;
++        if (opponent<0 || (custom && bots!=session->count)) {
++            if (custom && !bus->connected && (DWORD)(GetTickCount()-joinStarted)>=5000u)
++                InterlockedExchange(&session->rejected,1);
++            return;
++        }
 +        if (!bus->connected) {
 +            session->bot_count=bots;
 +            session->player_team=SV_GameClientNum(local)->persistant[3];

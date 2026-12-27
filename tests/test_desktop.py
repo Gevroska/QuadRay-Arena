@@ -50,7 +50,7 @@ class DesktopTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
                          "Needs the external Godot editor and lab")
-    def test_player_slots_and_selector(self):
+    def test_desktop_menus_and_saves(self):
         lab = desktop.external("QUADRAY_LAB")
         with tempfile.TemporaryDirectory(dir=lab, prefix="slots-") as tmp:
             work = Path(tmp)
@@ -59,7 +59,7 @@ class DesktopTests(unittest.TestCase):
             env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
                        TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp,
                        QR_SLOT_TEST=str(work / "saves"))
-            for check in ("players", "slots"):
+            for check in ("players", "slots", "campaign", "ui", "skirmish"):
                 script = check + "_check.gd"
                 shutil.copyfile(desktop.HERE / script, work / script)
                 result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
@@ -146,6 +146,26 @@ func run() -> void:
             return
         host.free()
         slot += 1
+    # Drive real result processing and reopen the same slot after every save.
+    # This synthetic fixture never launches or awards an engine match.
+    for index in [0, 3, 1, 4, 2, 2, 5]:
+        var career := Host.new()
+        root.add_child(career)
+        if career.profile.open_profile(folder, "classic", 6, "b".repeat(64)) != OK:
+            quit(11)
+            return
+        var opened := career.profile.is_unlocked(5)
+        career.stage = index
+        career.skill = 2
+        var expected_tier := 1 if index == 0 else (2 if index == 2 and not opened else 0)
+        var record := {"index": index, "skill": 2, "rank": 1, "score": 1, "awards": [0,0,0,0,1,0],
+                "board": [{"slot": 0, "place": 1, "score": 1, "player": true}]}
+        career.consume_result("RESULT " + JSON.stringify(record))
+        await process_frame
+        if career.saving or career.result.new_tier != expected_tier or career.profile.best_rank(index, 2) != 1:
+            quit(12)
+            return
+        career.free()
     var probe := Host.new()
     root.add_child(probe)
     probe.connecting = false

@@ -2,6 +2,9 @@
 """Synthetic checks of the offline build and launch contracts."""
 from pathlib import Path
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -167,14 +170,14 @@ class IntegrationTests(unittest.TestCase):
         args = (self.root, session, "classic", "native")
         self.assertRaisesRegex(ValueError, "during build", integrity.publish_selector, *args, recipe={})
         self.assertFalse((session / "classic-native.json").exists())
-        integrity.publish_selector(*args, recipe=integrity.campaign_recipe())
+        integrity.publish_selector(*args, recipe=integrity.native_recipe("classic"))
         integrity.check_build(*args)
         manifest = session / "classic-native.json"
         current = json.loads(manifest.read_text(encoding="utf-8"))
-        current["campaign"]["campaign.edits"] = "0" * 64
+        current["native"]["campaign.edits"] = "0" * 64
         manifest.write_text(json.dumps(current), encoding="utf-8")
         self.assertRaisesRegex(ValueError, "Rebuild", integrity.check_build, *args)
-        del current["campaign"]
+        del current["native"]
         manifest.write_text(json.dumps(current), encoding="utf-8")
         self.assertRaisesRegex(ValueError, "Rebuild", integrity.check_build, *args)
 
@@ -192,7 +195,9 @@ class IntegrationTests(unittest.TestCase):
         for path in files:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"sample")
-        integrity.publish_selector(self.root, session, *profile)
+        self.assertRaisesRegex(ValueError, "during build", integrity.publish_selector, self.root, session,
+                               *profile, recipe=integrity.native_recipe("live"))
+        integrity.publish_selector(self.root, session, *profile, recipe=integrity.native_recipe("free"))
         self.assertEqual(play.select_build(self.root, *profile), session)
         integrity.check_build(self.root, session, *profile)
         for path in files:
@@ -202,3 +207,118 @@ class IntegrationTests(unittest.TestCase):
                 path.write_bytes(b"sample")
         (base / "free-native.txt").write_text("../build-other", encoding="ascii")
         self.assertRaisesRegex(ValueError, "selector", play.select_build, self.root, *profile)
+
+
+PAUSE = r"""// SPDX-License-Identifier: GPL-2.0-or-later
+#include <assert.h>
+#include <string.h>
+
+typedef int qboolean;
+typedef struct { int pause_request, pause_applied; } QRDesktopBus;
+typedef struct {
+    int state;
+    struct { struct { int type; } remoteAddress; } netchan;
+} client_t;
+enum { CS_CONNECTED = 1, CS_ACTIVE, NA_LOOPBACK, NA_BOT, NA_REMOTE };
+struct { client_t clients[3]; } svs;
+struct { int integer, modificationCount; } limit = {3, 0}, pause_var, *sv_maxclients = &limit, *cl_paused = &pause_var;
+QRDesktopBus bus;
+int desktop, network, engine_allows;
+
+#define getenv(key) (desktop && !strcmp(key, "QR_DESKTOP") ? "1" : NULL)
+static void *qr_connect(void) {
+    assert(desktop);
+    return &bus;
+}
+static int InterlockedCompareExchange(int *field, int value, int expected) {
+    int old = *field;
+    if (old == expected) *field = value;
+    return old;
+}
+static void InterlockedExchange(int *field, int value) { *field = value; }
+static int Cvar_VariableIntegerValue(const char *key) {
+    assert(!strcmp(key, "net_enabled"));
+    return network;
+}
+static void Cvar_Set(const char *key, const char *value) {
+    assert(!strcmp(key, "cl_paused"));
+    assert(!strcmp(value, "0") || !strcmp(value, "1"));
+    pause_var.integer = value[0] - '0';
+    pause_var.modificationCount++;
+}
+static qboolean SV_CheckPaused(void) { return engine_allows && pause_var.integer; }
+static qboolean frame(void) {
+// DECISION
+    return paused;
+}
+
+int main(void) {
+    const client_t local = {CS_ACTIVE, {{NA_LOOPBACK}}}, bot = {CS_ACTIVE, {{NA_BOT}}};
+    svs.clients[0] = svs.clients[1] = bot;
+    svs.clients[2] = local;
+    bus.pause_request = engine_allows = 1;
+    assert(!frame() && !pause_var.integer); // Developer session without desktop controls.
+    pause_var.integer = 1;
+    assert(frame() && !bus.pause_applied);
+    pause_var.integer = 0;
+
+    desktop = 1;
+    engine_allows = 0;
+    assert(!frame() && pause_var.integer && !bus.pause_applied);
+    engine_allows = 1;
+    assert(frame() && bus.pause_applied == 1);
+    bus.pause_request = 0;
+    assert(!frame() && !pause_var.integer && !bus.pause_applied);
+    pause_var.integer = 1;
+    assert(frame() && !bus.pause_applied); // An independent engine pause.
+    bus.pause_request = 1;
+    assert(frame() && bus.pause_applied);
+    bus.pause_request = 0;
+    assert(frame() && !bus.pause_applied && pause_var.integer);
+    pause_var.integer = 0;
+    bus.pause_request = 1;
+    assert(frame() && bus.pause_applied);
+    Cvar_Set("cl_paused", "0");
+    Cvar_Set("cl_paused", "1");
+    bus.pause_request = 0;
+    assert(frame() && !bus.pause_applied && pause_var.integer);
+    pause_var.integer = 0;
+
+    bus.pause_request = 1;
+    assert(frame() && bus.pause_applied);
+    network = 1;
+    assert(!frame() && !pause_var.integer && !bus.pause_applied);
+    network = 0;
+    svs.clients[0] = (client_t){CS_CONNECTED, {{NA_REMOTE}}};
+    assert(!frame() && !pause_var.integer && !bus.pause_applied);
+    svs.clients[0].state = CS_ACTIVE;
+    assert(!frame() && !pause_var.integer && !bus.pause_applied);
+    svs.clients[0] = local;
+    assert(!frame() && !pause_var.integer && !bus.pause_applied);
+    svs.clients[0] = bot;
+    svs.clients[2].state = CS_CONNECTED;
+    assert(!frame() && !pause_var.integer && !bus.pause_applied);
+    svs.clients[2] = bot;
+    assert(!frame() && !pause_var.integer && !bus.pause_applied);
+    svs.clients[2] = local;
+    assert(frame() && bus.pause_applied);
+}
+"""
+
+
+class PauseTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("QUADRAY_LAB") and shutil.which("gcc"),
+                         "Needs gcc and an external lab")
+    def test_offline_server_pause(self):
+        source = (build.HERE / "native.edits").read_text(encoding="utf-8")
+        hunk = source.split("@@ server/sv_main.c 1140 1\n", 1)[1].split("\n@@", 1)[0]
+        start = hunk.index("+    // Desktop v1.")
+        lines = hunk[start:hunk.index("+    if (paused) {", start)].splitlines()
+        decision = "\n".join(line.removeprefix("+") for line in lines)
+        with tempfile.TemporaryDirectory(dir=build.external("QUADRAY_LAB"), prefix="pause-") as temp:
+            work = Path(temp)
+            env = dict(os.environ, TEMP=temp, TMP=temp, TMPDIR=temp)
+            (work / "pause.c").write_text(PAUSE.replace("// DECISION", decision), encoding="ascii", newline="\n")
+            subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "pause.c", "-o", "pause.exe"],
+                           cwd=work, env=env, check=True, timeout=90)
+            subprocess.run([work / "pause.exe"], cwd=work, env=env, check=True, timeout=10)

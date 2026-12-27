@@ -58,14 +58,27 @@ typedef struct {
     volatile LONG rejected;
     LONG captures, warmup, friendly, slots, player_team, bot_count;
 } QRCampaignBus;
+// Desktop v1 controls follow the existing campaign region in every desktop
+// mapping. Developer sessions retain the unextended scene mapping.
+#define QR_DESKTOP_CONTROLS 0x51524401
+typedef struct {
+    QRCampaignBus campaign;
+    uint32_t version;
+    volatile LONG pause_request, pause_applied;
+} QRDesktopBus;
 static inline QRBus *qr_connect(void) {
     const char *name = getenv("QR_SESSION");
     if (!name || strncmp(name, "Local\\QRArena", 13) || strlen(name)!=45) return NULL;
     HANDLE h = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);
     if (!h) return NULL;
     SIZE_T size = (getenv("QR_CAMPAIGN") || getenv("QR_SKIRMISH")) ? sizeof(QRCampaignBus) : sizeof(QRBus);
+    if (getenv("QR_DESKTOP")) size=sizeof(QRDesktopBus);
     QRBus *bus = (QRBus *)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
     CloseHandle(h);
     if (bus && bus->magic!=QR_MAGIC) { UnmapViewOfFile(bus); return NULL; }
+    if (bus && size==sizeof(QRDesktopBus) && ((QRDesktopBus *)bus)->version!=QR_DESKTOP_CONTROLS) {
+        UnmapViewOfFile(bus);
+        return NULL;
+    }
     return bus;
 }

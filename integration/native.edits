@@ -182,3 +182,34 @@
 +            bus->human_moved=bus->bot_moved=bus->shots=0;
 +            bus->respawn_player=bus->respawn_bot=0;
 +        }
+@@ server/sv_main.c 1140 1
++    // Desktop v1. Only a loopback match may request the normal server pause.
++    // The pinned server still decides whether the match can actually pause.
++    static QRDesktopBus *controls;
++    static int owned,revision;
++    int requested=0;
++    if (!controls && getenv("QR_DESKTOP")) controls=(QRDesktopBus *)qr_connect();
++    if (controls) {
++        int local=0, remote=0;
++        for (int i=0;i<sv_maxclients->integer;i++) {
++            const client_t *client=&svs.clients[i];
++            if (client->state<CS_CONNECTED || client->netchan.remoteAddress.type==NA_BOT) continue;
++            if (client->netchan.remoteAddress.type==NA_LOOPBACK && client->state==CS_ACTIVE) ++local;
++            else ++remote;
++        }
++        requested=InterlockedCompareExchange(&controls->pause_request,0,0)==1 &&
++            local==1 && !remote && !Cvar_VariableIntegerValue("net_enabled");
++        // Release only an unchanged pause asserted by this desktop session.
++        if (owned && revision!=cl_paused->modificationCount) owned=0;
++        if (requested && !cl_paused->integer) {
++            Cvar_Set("cl_paused","1");
++            revision=cl_paused->modificationCount;
++            owned=1;
++        } else if (!requested && owned) {
++            Cvar_Set("cl_paused","0");
++            owned=0;
++        }
++    }
++    const qboolean paused=SV_CheckPaused();
++    if (controls) InterlockedExchange(&controls->pause_applied,paused && requested);
++    if (paused) {

@@ -339,7 +339,7 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     }
     qr::check_cancel();
     auto name = L"Local\\QRArena"+id;
-    const DWORD size = (single || custom) ? sizeof(QRCampaignBus) : sizeof(QRBus);
+    const DWORD size = sizeof(QRDesktopBus);
     session->mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
                                           size, name.c_str());
     if (!session->mapping || GetLastError() == ERROR_ALREADY_EXISTS) throw Fault("SESSION_ID");
@@ -347,6 +347,7 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
                                                       0, 0, size));
     if (!session->data) throw Fault("MEMORY");
     session->data->magic = QR_MAGIC;
+    reinterpret_cast<QRDesktopBus *>(session->data)->version = QR_DESKTOP_CONTROLS;
     if (custom) {
         auto &info = *reinterpret_cast<QRCampaignBus *>(session->data);
         info.count = static_cast<LONG>(stage.rules.bots.size());

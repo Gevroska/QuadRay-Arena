@@ -24,6 +24,22 @@ var _pending := false
 func _init() -> void:
     _begin(Page.HOME)
 
+# Only automatic entry follows progress. Explicit selections include replays
+# and locked previews, and Escape from results keeps the arena just played.
+func resume_catalog(records: Array, progress: RefCounted) -> void:
+    if _pending:
+        return
+    var career := progress as Profile
+    if career == null:
+        show_catalog(records, null, 0, 1)
+        return
+    var stage := career.last_stage
+    if _won(career, stage):
+        var upcoming := _first_unwon(career)
+        if upcoming >= 0:
+            stage = upcoming
+    show_catalog(records, career, stage, career.last_skill)
+
 func show_catalog(records: Array, progress: RefCounted, stage: int, skill: int) -> void:
     if _pending:
         return
@@ -72,14 +88,11 @@ func show_result(result: Dictionary, progress: RefCounted, saved: bool) -> void:
     _add("back", 264, 420, 160, 46)
     _focus = "play" if _result.rank != 1 and "play" in _actions else "back"
     if _result.rank == 1 and _records.size() == Profile.STAGES:
-        # A replay can leave an earlier gap. Wins at any difficulty count.
-        for stage in Profile.STAGES:
-            if _progress.is_unlocked(stage) and not _won(stage):
-                _next_stage = stage
-                # This area has no catalog controls under a second click.
-                _add("next", 704, 420, 204, 46)
-                _focus = "next"
-                break
+        _next_stage = _first_unwon(_progress)
+        if _next_stage >= 0:
+            # This area has no catalog controls under a second click.
+            _add("next", 704, 420, 204, 46)
+            _focus = "next"
 
 func confirm_unsaved_exit() -> void:
     if not _pending or "retry" not in _actions: return
@@ -151,11 +164,27 @@ func _scroll_by(step: int) -> void:
     _scroll = clampi(_scroll + step, 0, maxi(0, _count() - _capacity()))
     queue_redraw()
 
-func _won(stage: int) -> bool:
+static func _won(career: Profile, stage: int) -> bool:
     for skill in range(1, Profile.SKILLS + 1):
-        if _progress.best_rank(stage, skill) == 1:
+        if career.best_rank(stage, skill) == 1:
             return true
     return false
+
+# A replay or out-of-order victory can leave earlier arenas unfinished.
+static func _first_unwon(career: Profile) -> int:
+    for stage in Profile.STAGES:
+        if career.is_unlocked(stage) and not _won(career, stage):
+            return stage
+    return -1
+
+func _unlock_notice() -> String:
+    if _pending or _result.is_empty() or _result.rank != 1:
+        return ""
+    # Only the host sees the before-save state. An open tier alone is not new.
+    var tier := int(_result.get("new_tier", 0))
+    if tier < 1 or tier >= TIERS.size() - 1 or not _progress.is_unlocked(TIERS[tier]):
+        return ""
+    return "Final unlocked" if tier == 7 else "Tier %d unlocked" % tier
 
 func _button(action: String, title: String, chosen := false, detail := "") -> void:
     var box := _bounds[action]
@@ -182,7 +211,7 @@ func _draw_catalog() -> void:
     for i in TIERS.size() - 1:
         var count := 0
         for stage in range(TIERS[i], TIERS[i + 1]):
-            if _won(stage):
+            if _won(_progress, stage):
                 count += 1
         wins += count
         var name_text := "Tier %d" % i
@@ -193,13 +222,14 @@ func _draw_catalog() -> void:
             tag = "Locked"
         _button("tier%d" % i, name_text, i == _tier, tag)
     var status := "Campaign complete" if _progress.is_complete() else "%d / 26 arenas won" % wins
-    _text(Vector2(458, 47), status, 19, FIRE, 450, false, true)
+    _text(Vector2(458, 25), _progress.settings.name, 14, BONE, 450)
+    _text(Vector2(458, 51), status, 19, FIRE, 450, false, true)
     for i in range(TIERS[_tier], TIERS[_tier + 1]):
         var action := "stage%d" % i
         _button(action, "", i == _stage)
         var at := _bounds[action].position + Vector2(14, 26)
         _text(at, _records[i].title, 16, BONE, 268, false, true)
-        var tag := "Won" if _won(i) else "Open"
+        var tag := "Won" if _won(_progress, i) else "Available"
         if not _progress.is_unlocked(i):
             tag = "Locked"
         _text(at + Vector2(276, 0), tag, 15, FIRE, 76, true)
@@ -224,16 +254,18 @@ func _draw_details() -> void:
     for i in mini(_lines.size(), _capacity()):
         _text(Vector2(458, 260 + 21 * i), _lines[_scroll + i], 16, BONE, 450)
     var best := _progress.best_rank(_stage, _skill)
-    var rank_text := "Best rank   #%d" % best if best else "No result"
+    var rank_text := "PERSONAL BESTS     /     Rank #%d" % best if best else "No result"
     _text(Vector2(458, 311), "SKILL %d     /     %s" % [_skill, rank_text], 15, FIRE, 450, false, true)
     var awards := _progress.best_awards(_stage, _skill)
     for i in AWARDS.size():
         var at := Vector2(458 + 230 * (i % 2), 338 + 26 * floori(i / 2.0))
         _text(at, AWARDS[i], 15, STEEL, 108)
-        _text(at + Vector2(110, 0), str(awards[i]), 15, BONE, 110)
+        _text(at + Vector2(110, 0), str(awards[i]) if best else "—", 15, BONE, 110)
     var tip := "Win every arena in a tier to advance."
     if not _progress.is_unlocked(_stage):
         tip = "Win training first." if _tier == 1 else "Win every arena in the previous tier."
+    elif _won(_progress, _stage):
+        tip = "Arena won. Replay at any difficulty to improve your bests."
     elif _stage == 0:
         tip = "Win training to unlock the first tier."
     elif _stage == 25:
@@ -241,12 +273,13 @@ func _draw_details() -> void:
     _text(Vector2(458, 448), tip, 15, STEEL, 450)
 
 func _draw_result() -> void:
-    var heading := "VICTORY" if _result.rank == 1 else "MATCH RESULT"
+    var heading := "VICTORY" if _result.rank == 1 else "DEFEAT"
     _text(Vector2(52, 50), heading, 30, BONE, 372, false, true)
     if _stage < _records.size():
         _text(Vector2(458, 47), _records[_stage].title, 21, FIRE, 450, false, true)
     var summary := "Rank #%d      /      Score %d      /      Skill %d" % [_result.rank, _result.score, _skill]
     _text(Vector2(52, 92), summary, 18, BONE, 382, false, true)
+    _text(Vector2(458, 92), _progress.settings.name, 14, BONE, 450)
     _text(Vector2(52, 135), "PLACE", 14, FIRE, 80, false, true)
     _text(Vector2(144, 135), "PLAYER", 14, FIRE, 160, false, true)
     _text(Vector2(314, 135), "SCORE", 14, FIRE, 110, false, true)
@@ -280,10 +313,14 @@ func _draw_result() -> void:
             _text(Vector2(458, 410), "Check disk space and permissions, then retry.", 16, BONE, 450)
     else:
         if "play" in _actions:
-            _button("play", "Replay")
+            _button("play", "Replay" if _result.rank == 1 else "Retry arena")
         _button("back", "Campaign" if not _records.is_empty() else "Back")
         if "next" in _actions:
+            _text(Vector2(458, 361), _unlock_notice(), 19, FIRE, 450, false, true)
+            _text(Vector2(458, 390), "Next     /     " + _records[_next_stage].title, 16, BONE, 450)
             _button("next", "Next arena")
+        elif _result.rank != 1 and "play" in _actions:
+            _text(Vector2(458, 380), "Retry at skill %d or change difficulty in Campaign." % _skill, 16, BONE, 450)
         var saved := "Campaign complete" if _progress.is_complete() else "Progress saved"
         _text(Vector2(458, 449), saved, 18, FIRE, 238, false, true)
 

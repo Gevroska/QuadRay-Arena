@@ -143,8 +143,8 @@ def build(lab, editor, modes, renderers, jobs):
     run(editor, "--headless", "--dump-gdextension-interface", cwd=session, quiet=True)
     if "free" in modes:
         navigation(lab, session)
-    from integrity import campaign_recipe, publish_selector
-    recipe = campaign_recipe() if "classic" in modes and "native" in renderers else None
+    from integrity import native_recipe, publish_selector
+    recipes = {mode: native_recipe(mode) for mode in modes} if "native" in renderers else {}
     built = set()
     for mode in modes:
         for renderer in renderers:
@@ -175,7 +175,7 @@ def build(lab, editor, modes, renderers, jobs):
     # Update selectors only after every requested build succeeded.
     for mode in modes:
         for renderer in renderers:
-            publish_selector(lab, session, mode, renderer, recipe=recipe)
+            publish_selector(lab, session, mode, renderer, recipe=recipes.get(mode))
 
 
 def main():

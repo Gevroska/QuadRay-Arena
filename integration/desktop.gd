@@ -56,6 +56,12 @@ var match_request := ""
 var arenas := []
 var bots := []
 var test_skirmish := false
+var pause_requested := false
+enum PauseCheck { START, REQUESTED, HELD, RESUMING, DONE }
+var pause_check := PauseCheck.START
+var pause_clock := 0
+var pause_until := 0
+var pause_epoch := 0
 
 func show_skirmish() -> void:
     menu.hide()
@@ -169,7 +175,9 @@ func poll_catalog() -> void:
         entry.make_read_only()
     records.make_read_only()
     reading_catalog = false
-    show_stages(profile.last_stage, profile.last_skill)
+    menu.hide()
+    campaign.resume_catalog(records, profile)
+    campaign.show()
     if test_campaign:
         print("QR_CAMPAIGN_CATALOG ", records.size())
         play_stage.call_deferred(0, 1 if quick_campaign else 5)
@@ -257,7 +265,12 @@ func consume_result(reply: String) -> void:
 
 func save_result() -> void:
     if not saving or result.is_empty(): return
+    var following := 1 if stage == 0 else 5 + 4 * floori((stage - 1) / 4.0)
+    var was_open := profile.is_unlocked(following)
     var saved := profile.record(stage, skill, result.rank, result.awards) == OK
+    result.new_tier = 0
+    if saved and not was_open and profile.is_unlocked(following):
+        result.new_tier = 1 + floori((following - 1) / 4.0)
     saving = not saved
     menu.hide()
     campaign.show_result(result, profile, saved)
@@ -267,6 +280,10 @@ func save_result() -> void:
         if saved:
             shutdown()
             return
+    if quick_campaign:
+        # A real result cannot stand in for the short menu and input exercise.
+        fault("EARLY_RESULT")
+        return
     if test_campaign:
         if not saved or profile.open_profile(save_folder, selected, player_slots[selected], version_key) != OK or profile.best_rank(stage, skill) != result.rank:
             fault("SAVE_REPLAY")
@@ -500,6 +517,8 @@ func _process(_delta: float) -> void:
         poll_catalog()
         return
     if not connecting: return
+    if pause_requested:
+        menu.set_paused(control("PAUSE_STATUS").begins_with("PAUSED "))
     var status := control("STATUS")
     if result_pending(status == "ENGINE_EXIT"): return
     if (testing or not ready_for_play) and Time.get_ticks_msec() > deadline:
@@ -547,6 +566,7 @@ func _process(_delta: float) -> void:
             fault("INPUT_DELIVERY")
         elif active.frames >= 100 and int(fields[3]) > 0 and int(fields[4]) > 0 and int(fields[5]) > 0:
             if test_campaign and not quick_campaign: return
+            if not full_match and not verify_pause(): return
             if full_match and after_epoch == 0:
                 if int(fields[2]) == 0: return
                 ended = true
@@ -561,11 +581,56 @@ func _process(_delta: float) -> void:
             passed += 1
             leave(true)
 
+# The server owns the decision. Keep polling while the desktop menu is open,
+# including confirmations. Never pause or scale the Godot scene tree.
+func request_pause() -> void:
+    pause_requested = control("PAUSE 1") == "READY"
+    menu.set_paused(pause_requested and control("PAUSE_STATUS").begins_with("PAUSED "))
+
+func clear_pause() -> void:
+    if pause_requested: control("PAUSE 0")
+    pause_requested = false
+    menu.set_paused(false)
+
+# Automated offline launch checks use the same path as the player's menu.
+# Require an acknowledged hold and at least two fresh server ticks on resume.
+func verify_pause() -> bool:
+    if pause_check == PauseCheck.DONE: return true
+    if pause_check == PauseCheck.START:
+        pause_check = PauseCheck.REQUESTED
+        pause_epoch = epoch
+        active.suspended = true
+        active.emit_packet(3, 0, 0)
+        open_menu()
+        return false
+    var report := control("PAUSE_STATUS").split(" ")
+    if report.size() != 2 or not report[1].is_valid_int() or epoch != pause_epoch:
+        fault("PAUSE_STATE")
+        return false
+    var clock := int(report[1])
+    var paused := report[0] == "PAUSED"
+    if pause_check == PauseCheck.REQUESTED and paused:
+        pause_clock = clock
+        pause_until = Time.get_ticks_msec() + 750
+        pause_check = PauseCheck.HELD
+    elif pause_check == PauseCheck.HELD:
+        if not paused or clock != pause_clock or not menu.visible:
+            fault("PAUSE_DRIFT")
+        elif Time.get_ticks_msec() >= pause_until:
+            resume_match()
+            pause_check = PauseCheck.RESUMING
+    elif pause_check == PauseCheck.RESUMING and not paused and clock >= pause_clock + 100:
+        pause_check = PauseCheck.DONE
+        print("QR_PAUSE_OK ", selected)
+        return true
+    return false
+
 func open_menu() -> void:
     if retiring or not ready_for_play: return
-    if testing and not ended:
+    if testing and not ended and pause_check != PauseCheck.REQUESTED:
         shutdown()
         return
+    request_pause()
     menu.show_pause()
     menu.show()
 
@@ -574,6 +639,7 @@ func request_action(action: String, from_menu := false) -> void:
         if result_pending(): return
         active.release_cursor()
         active.suspended = true
+        request_pause()
         menu.show_confirmation(action)
         menu.show()
         return
@@ -584,9 +650,10 @@ func request_action(action: String, from_menu := false) -> void:
 
 func resume_match() -> void:
     if retiring or not ready_for_play: return
+    clear_pause()
     menu.hide()
     active.suspended = false
-    active.capture()
+    if not testing: active.capture()
 
 func restart() -> void:
     if retiring or not ready_for_play: return
@@ -596,6 +663,7 @@ func restart() -> void:
     if stage >= 0 or selecting_roster:
         if not result_pending(true): restart_stage()
         return
+    clear_pause()
     after_epoch = epoch
     minimum_frame = active.frames
     ready_for_play = false
@@ -662,6 +730,8 @@ func fault(code: String) -> void:
 
 func release_match() -> void:
     retiring = true
+    clear_pause()
+    pause_check = PauseCheck.START
     connecting = false
     reading_catalog = false
     ready_for_play = false
