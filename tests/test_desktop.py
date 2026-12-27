@@ -32,8 +32,8 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 19)
-        self.assertTrue({"players.gd", "slots.gd"}.issubset(files))
+        self.assertEqual(len(files), 21)
+        self.assertTrue({"players.gd", "slots.gd", "setup.gd", "preferences.gd"}.issubset(files))
         self.assertFalse(any(name.endswith("_check.gd") for name in files))
         self.assertIn("player.tscn", files)
         self.assertIn("match.gd", files)
@@ -59,7 +59,7 @@ class DesktopTests(unittest.TestCase):
             env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
                        TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp,
                        QR_SLOT_TEST=str(work / "saves"))
-            for check in ("players", "slots", "campaign", "ui", "skirmish"):
+            for check in ("players", "slots", "campaign", "ui", "skirmish", "setup"):
                 script = check + "_check.gd"
                 shutil.copyfile(desktop.HERE / script, work / script)
                 result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
@@ -87,6 +87,7 @@ class TrainingPlayer:
 
 class Host:
     extends "res://desktop.gd"
+    var last_setup := ""
     var life := "ALIVE"
     var finalized := 0
     var simulated_close := false
@@ -94,6 +95,8 @@ class Host:
     func _ready() -> void:
         set_process(false)
         add_child(menu)
+        add_child(setup)
+        setup.hide()
         add_child(players)
         players.hide()
         add_child(skirmish)
@@ -107,8 +110,11 @@ class Host:
         return "READY"
 
     func control(request: String) -> String:
+        if request.begins_with("SETUP "): last_setup = request
         if request == "PLAYER Test Pilot" and selected == "classic": return "READY"
         if request == "PLAYER Pilot Two" and selected == "live": return "READY"
+        if request == "SETUP 30 0 90 225 1 1 0 1 24 0 1 0 18": return "READY"
+        if request == "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45" and selected == "classic": return "READY"
         if request == "TRAINING_LIFE": return life
         if request == "STATUS": return "ENGINE_EXIT"
         if request == "FINALIZE":
@@ -192,6 +198,38 @@ func run() -> void:
     if not probe.prepare_player():
         quit(10)
         return
+    probe.show_setup("classic", "faithful")
+    var draft := probe.Preferences.DEFAULTS.duplicate()
+    draft.sensitivity = 16
+    draft.invert = 1
+    draft.fov = 103
+    draft.volume = 45
+    probe.apply_setup(draft)
+    probe.last_setup = ""
+    if probe.setup.visible or not probe.prepare_player() or probe.options.settings != draft or probe.last_setup != "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45":
+        quit(13)
+        return
+    probe.selected = "live"
+    if not probe.prepare_player() or probe.options.settings != probe.Preferences.DEFAULTS or probe.last_setup != "SETUP 30 0 90 225 1 1 0 1 24 0 1 0 18":
+        quit(14)
+        return
+    if probe.options._write_new("setup-live-5.a.json", "{") != OK:
+        quit(15)
+        return
+    probe.show_setup("live", "faithful")
+    if probe.menu.visible or not probe.setup.visible or probe.setup._actions != ["cancel"]:
+        quit(16)
+        return
+    probe.home()
+    if not probe.prepare_player() or FileAccess.get_file_as_string(folder.path_join("setup-live-5.a.json")) != "{":
+        quit(17)
+        return
+    probe.save_folder = ""
+    probe.show_setup("classic", "faithful")
+    if probe.menu.visible or not probe.setup.visible or probe.setup._actions != ["cancel"]:
+        quit(18)
+        return
+    probe.home()
     var player := TrainingPlayer.new()
     probe.active = player
     player.entered = true

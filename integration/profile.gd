@@ -3,6 +3,7 @@ extends RefCounted
 
 # Main thread, one writer per slot. The host owns the trusted, local, versioned
 # content directory. No path or command is ever constructed from saved values.
+const Preferences := preload("res://preferences.gd")
 const VERSION := 1
 const STAGES := 26
 const SKILLS := 5
@@ -20,6 +21,7 @@ var last_skill: int:
 var recovered: bool:
     get: return _damaged != ""
 
+var _setup := false
 var _dir: DirAccess
 var _prefix := ""
 var _progress := {}
@@ -82,10 +84,10 @@ static func _unlocked(rows: Array, stage: int) -> bool:
     return true
 
 func is_unlocked(stage: int) -> bool:
-    return _dir != null and stage >= 0 and stage < STAGES and _unlocked(_progress.rows, stage)
+    return not _setup and _dir != null and stage >= 0 and stage < STAGES and _unlocked(_progress.rows, stage)
 
 func is_complete() -> bool:
-    return _dir != null and _won(_progress.rows, STAGES - 1)
+    return not _setup and _dir != null and _won(_progress.rows, STAGES - 1)
 
 # A missing result has rank zero. Awards are independent personal bests.
 func best_rank(stage: int, skill: int) -> int:
@@ -147,6 +149,19 @@ static func _valid_progress(data: Dictionary) -> bool:
         return data.last_stage == 0 and data.last_skill == 1 and data.medals == EMPTY
     return not data.rows[_index(data.last_stage, data.last_skill)].is_empty()
 
+# JSON numbers arrive as floats. Canonicalize only integral, bounded values
+# before checking the digest. A setup bank never carries campaign rows.
+static func _valid_setup(data: Dictionary) -> bool:
+    if not _integer(data.get("generation"), 1, LIMIT) or not data.get("settings") is Dictionary:
+        return false
+    data.generation = int(data.generation)
+    var values: Dictionary = data.settings
+    for key in Preferences.DEFAULTS:
+        var limits: Array = Preferences.LIMITS[key]
+        if not _integer(values.get(key), limits[0], limits[1]): return false
+        values[key] = int(values[key])
+    return Preferences.valid(values)
+
 func _encode(progress: Dictionary) -> String:
     var data := progress.duplicate()
     data["version"] = VERSION
@@ -176,20 +191,29 @@ func _read(file_name: String, result: Dictionary) -> Error:
     var data: Dictionary = parser.data
     if data.has("version") and not _integer(data.version, VERSION, VERSION):
         return ERR_FILE_UNRECOGNIZED
-    if data.size() != 9 or not data.has_all(["version", "profile", "digest"]):
+    if data.size() != (5 if _setup else 9) or not data.has_all(["version", "profile", "digest"]):
         return ERR_FILE_CORRUPT
     for key in ["version", "profile", "digest"]:
         data.erase(key)
-    if not _valid_progress(data) or _encode(data) != raw:
+    var valid := _valid_setup(data) if _setup else _valid_progress(data)
+    if not valid or _encode(data) != raw:
         return ERR_FILE_CORRUPT
     result.merge(data)
     return OK
 
 # An empty key keeps the original v1 filenames and embedded profile identity.
 func open_profile(folder: String, mode: String, slot: int, version_key: String = "") -> Error:
+    return _open(folder, mode, slot, version_key, false)
+
+# Setup uses its own pair of banks so that older players can read careers.
+func open_setup(folder: String, mode: String, slot: int) -> Error:
+    return _open(folder, mode, slot, "", true)
+
+func _open(folder: String, mode: String, slot: int, version_key: String, setup: bool) -> Error:
+    _setup = setup
     _dir = null
     _progress = {}
-    settings = DEFAULTS.duplicate()
+    settings = Preferences.DEFAULTS.duplicate() if _setup else DEFAULTS.duplicate()
     _current = ""
     _damaged = ""
     if mode not in ["classic", "free", "live"] or slot < 0 or slot > 7 or not _valid_root(folder):
@@ -202,7 +226,7 @@ func open_profile(folder: String, mode: String, slot: int, version_key: String =
     _dir = DirAccess.open(folder)
     if _dir == null:
         return DirAccess.get_open_error()
-    _prefix = "profile-%s-%d" % [mode, slot]
+    _prefix = ("setup-%s-%d" if _setup else "profile-%s-%d") % [mode, slot]
     if version_key != "":
         _prefix += "-" + version_key
     var status := _load_banks()
@@ -232,6 +256,9 @@ func _load_banks() -> Error:
     if _progress.is_empty():
         if _damaged != "":
             return ERR_FILE_CORRUPT
+        if _setup:
+            _progress = {"generation": 0, "settings": Preferences.DEFAULTS.duplicate()}
+            return OK
         var rows := []
         for i in STAGES * SKILLS:
             rows.append([])
@@ -277,7 +304,8 @@ func _check_banks(target: String) -> Error:
 # Only publish validated bytes. A same-directory rename replaces the inactive
 # bank. Interruption leaves the active bank intact. Preserve corrupt files.
 func _commit(next: Dictionary) -> Error:
-    if not _valid_settings(settings) or next.generation >= LIMIT:
+    var valid := Preferences.valid(settings) if _setup else _valid_settings(settings)
+    if not valid or next.generation >= LIMIT:
         return ERR_INVALID_DATA
     next.settings = settings.duplicate()
     next.generation += 1

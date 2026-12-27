@@ -13,9 +13,12 @@ static func entries(folder: String, mode: String) -> Array:
     for slot in COUNT:
         var profile := Profile.new()
         var available := profile.open_profile(folder, mode, slot) == OK
+        var used := available and profile._current != ""
+        if available and not used:
+            var options := Profile.new()
+            used = options.open_setup(folder, mode, slot) == OK and options._current != ""
         result.append({"name": profile.settings.name if available else "",
-                "available": available, "recovered": profile.recovered,
-                "used": available and profile._current != ""})
+                "available": available, "recovered": profile.recovered, "used": used})
     return result
 
 # Only profile.gd constructs bank names and validates their contents. Ignore

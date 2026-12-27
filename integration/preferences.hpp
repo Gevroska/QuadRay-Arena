@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
+#include <charconv>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace qr {
+
+// Setup v1. Any thread may borrow a stable request for this call. The caller
+// owns the result and appends it after the defaults in a fresh match config.
+// Malformed requests fail as a whole without disclosing any input.
+inline std::string preference_config(std::string_view request) {
+    const auto require = [](bool valid) {
+        if (!valid) throw std::invalid_argument("SETUP_INVALID");
+    };
+    require(!request.empty() && request.size() <= 128);
+    const char *cursor = request.data();
+    const char *end = cursor + request.size();
+    const auto number = [&](unsigned low, unsigned high) {
+        if (cursor != request.data()) {
+            require(cursor != end && *cursor == ' ');
+            ++cursor;
+        }
+        unsigned value = 0;
+        const auto parsed = std::from_chars(cursor, end, value, 10);
+        require(parsed.ec == std::errc{} && low <= value && value <= high);
+        cursor = parsed.ptr;
+        return value;
+    };
+
+    std::string config;
+    const auto set = [&](const char *name, unsigned value, unsigned places = 0) {
+        char digits[std::numeric_limits<unsigned>::digits10 + 1];
+        const auto result = std::to_chars(digits, digits + sizeof digits, value);
+        std::string text(digits, result.ptr);
+        if (places) {
+            if (text.size() <= places) text.insert(0, places + 1 - text.size(), '0');
+            text.insert(text.size() - places, 1, '.');
+        }
+        config += "set ";
+        config += name;
+        config += ' ';
+        config += text;
+        config += '\n';
+    };
+
+    set("sensitivity", number(1, 300), 1);
+    config += number(0, 1) ? "set m_pitch -0.022\n" : "set m_pitch 0.022\n";
+    set("cg_fov", number(75, 130));
+    set("cg_zoomFov", number(100, 750), 1);
+    set("cg_autoswitch", number(0, 1));
+    set("cg_drawGun", number(0, 1));
+    set("cg_simpleItems", number(0, 1));
+    if (!number(0, 1)) set("cg_drawCrosshair", 0); // Keep the profile style when enabled.
+    set("cg_crosshairSize", number(8, 64));
+    if (number(0, 1)) {
+        set("cg_bobpitch", 0);
+        set("cg_bobroll", 0);
+    }
+    set("cg_marks", number(0, 1));
+    set("cg_drawFPS", number(0, 1));
+    set("s_volume", number(0, 100), 2);
+    require(cursor == end);
+    return config;
+}
+
+} // namespace qr

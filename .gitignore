@@ -108,6 +108,10 @@
 !/integration/players_check.gd
 !/integration/slots.gd
 !/integration/slots_check.gd
+!/integration/preferences.gd
+!/integration/preferences.hpp
+!/integration/setup.gd
+!/integration/setup_check.gd
 
 # Keep these exclusions when expanding the source tree.
 **/.godot/

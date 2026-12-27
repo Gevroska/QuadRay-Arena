@@ -93,6 +93,28 @@ The owner thread selects a slot from zero through seven per content mode. Unvers
 
 After root validation and before starting a match, send PLAYER followed by a space and a label of 1 through 31 ASCII characters. Allow letters, digits, internal spaces, periods, underscores and hyphens. The native host repeats validation and copies the label by value into the worker request. Only that bounded value can become the quoted name in the disposable local configuration. Reject controls, delimiters, invalid characters and attempts to change the player during a match. Keep labels out of host status messages and source control. The local game module can include names in its private engine and match logs. Keep all logs in the private state directory.
 
+## Player setup v1
+
+The owner thread sends PLAYER and then SETUP before a direct launch or when opening a roster or campaign. Subsequent matches and restarts in that selection reuse the same snapshot. A new player or state root clears the previous selection of settings. SETUP takes 13 unsigned ASCII decimal integers separated by single spaces. The payload after the first space is at most 128 bytes. Reject missing, extra or invalid fields as a unit with SETUP_INVALID. The host copies validated settings into the match request by value and checks them again when writing the disposable local configuration. No saved string becomes a command.
+
+| Field in wire order | Allowed values | Default |
+| --- | --- | --- |
+| Mouse sensitivity in tenths | 1–300 | 30 |
+| Invert vertical mouse movement | 0 or 1 | 0 |
+| Field of view in degrees | 75–130 | 90 |
+| Zoom field of view in tenths of a degree | 100–750 | 225 |
+| Automatic weapon switch | 0 or 1 | 1 |
+| Weapon display | 0 or 1 | 1 |
+| Simple item icons | 0 or 1 | 0 |
+| Crosshair display | 0 or 1 | 1 |
+| Crosshair size in game units | 8–64 | 24 |
+| Reduce pitch and roll bob | 0 or 1 | 0 |
+| Impact marks | 0 or 1 | 1 |
+| Frame rate display | 0 or 1 | 0 |
+| Effects volume in percent | 0–100 | 18 |
+
+Store the draft only on Apply. Use a separate pair of versioned setup banks for each mode and slot under the private state root. Each bank carries its own generation, settings, version, profile identity and digest. Use the same validation, stale writer checks and recovery procedure as player saves. Setup does not change career generations or the selected player. New matches read the saved values. A fresh slot starts with the defaults above. When setup cannot be read, use defaults for play and keep the settings editor read-only. Report recovery or unreadable settings on the Setup screen.
+
 ## Classic skirmish request v1
 
 The Godot owner thread uses ROSTER followed by an optional installation selection. Poll ROSTER_STATUS until ready or failed. The worker loads only verified local descriptors. It returns an immutable roster of arenas with map, title and modes and an ordered array of bot labels. Bit values 1, 2, 4 and 8 mean Free For All, Tournament, Team Deathmatch and Capture the Flag respectively. Single-player arenas also belong to Free For All. Preserve descriptor ordering within ordinary singles, special singles and other arenas.

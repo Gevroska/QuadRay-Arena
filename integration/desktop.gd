@@ -7,6 +7,9 @@ const MODES := ["classic", "free", "live"]
 const Play := preload("res://match.gd")
 var menu := preload("res://front.gd").new()
 const Slots := preload("res://slots.gd")
+const Preferences := preload("res://preferences.gd")
+var setup := preload("res://setup.gd").new()
+var options := preload("res://profile.gd").new()
 var players := preload("res://players.gd").new()
 var player_slots := {"classic": 0, "live": 0, "free": 0}
 var player_name := "Player"
@@ -97,13 +100,13 @@ func next_skirmish_check() -> void:
     var rule: int = [0, 1, 3, 4][passed]
     for i in arenas.size():
         if int(arenas[i].modes) & (1 << passed):
-            var setup: String = [
+            var rules: String = [
                 "0 10 5 0 0 0 0 2 2 0 3 0 1 2 0",
                 "1 10 5 0 0 0 0 0 1 0 3 0",
                 "3 10 5 0 0 1 2 0 3 0 3 1 1 2 2 2 4 1",
                 "4 0 5 3 0 0 1 0 3 0 3 2 1 2 1 2 4 2"
             ][passed]
-            play_skirmish("%d %s" % [i, setup])
+            play_skirmish("%d %s" % [i, rules])
             return
     fault("ROSTER_INVALID")
 
@@ -191,6 +194,7 @@ func home() -> void:
     if testing:
         shutdown()
         return
+    setup.hide()
     players.hide()
     campaign.hide()
     skirmish.hide()
@@ -311,6 +315,11 @@ func _ready() -> void:
         menu.free_only = true
         menu.show_home(selected, preset)
     add_child(menu)
+    add_child(setup)
+    setup.hide()
+    setup.back.connect(home)
+    setup.apply.connect(apply_setup)
+    menu.setup_requested.connect(show_setup)
     add_child(players)
     players.hide()
     players.back.connect(home)
@@ -365,6 +374,15 @@ func _ready() -> void:
         if Slots.choose(save_folder, "classic", 3, "Test Pilot", "faithful", supported) != OK:
             fault("STATE_WRITE")
             return
+        if test_skirmish:
+            if options.open_setup(save_folder, "classic", 3) != OK:
+                fault("PROFILE_READ")
+                return
+            options.settings.fov = 103
+            options.settings.volume = 7
+            if options.save() != OK:
+                fault("STATE_WRITE")
+                return
         request_catalog.call_deferred("faithful", "", test_skirmish)
         return
     if not testing:
@@ -431,6 +449,42 @@ func choose_player(slot: int, label: String) -> void:
     menu.player_labels[selected] = label
     home()
 
+func show_setup(mode: String, graphics: String) -> void:
+    if active or retiring or connecting or reading_catalog or saving or testing or mode not in supported: return
+    selected = mode
+    preset = graphics
+    menu.hide()
+    setup.show()
+    setup.show_setup(mode, "", {})
+    if save_folder.is_empty() or save_folder != state or initialize_storage() != "READY":
+        setup.show_error("This save folder is unavailable. Reopen the game with a private folder.")
+        return
+    var slot: int = player_slots[mode]
+    var prefs := preload("res://profile.gd").new()
+    if prefs.open_profile(save_folder, mode, slot) != OK:
+        setup.show_error("Could not read this player. Choose another slot or restore your backup.")
+        return
+    if options.open_setup(save_folder, mode, slot) != OK:
+        setup.show_error("Unreadable settings. Matches use defaults. Restore a backup or choose another slot.")
+        return
+    setup.show_setup(mode, prefs.settings.name, options.settings)
+    if options.recovered:
+        setup.show_error("Recovered earlier settings. Apply to save a new copy.")
+
+func apply_setup(values: Dictionary) -> void:
+    if not setup.visible or active or retiring or connecting or reading_catalog or testing: return
+    if save_folder.is_empty() or save_folder != state or initialize_storage() != "READY":
+        setup.show_error("This save folder is no longer available. Reopen the game with a private folder.")
+        return
+    if not Preferences.valid(values) or control(Preferences.request(values)) != "READY":
+        setup.show_error("Check the setting values and try again.")
+        return
+    options.settings = values.duplicate()
+    if options.save() != OK:
+        setup.show_error("Could not save your settings. Check the folder and free space, then retry.")
+        return
+    home()
+
 func prepare_player() -> bool:
     var prefs := preload("res://profile.gd").new()
     if prefs.open_profile(save_folder, selected, player_slots[selected]) != OK:
@@ -442,6 +496,17 @@ func prepare_player() -> bool:
         return false
     if control("PLAYER " + player_name) != "READY":
         fault("PLAYER_INVALID")
+        return false
+    var values := Preferences.DEFAULTS.duplicate()
+    if not testing or test_skirmish:
+        # Keep unreadable setup files intact. Careers remain playable with defaults.
+        if options.open_setup(save_folder, selected, player_slots[selected]) == OK:
+            values = options.settings
+        if test_skirmish and (values.fov != 103 or values.volume != 7):
+            fault("SETUP_INVALID")
+            return false
+    if control(Preferences.request(values)) != "READY":
+        fault("SETUP_INVALID")
         return false
     return true
 

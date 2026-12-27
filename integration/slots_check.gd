@@ -21,6 +21,7 @@ func _initialize() -> void:
     _damage()
     _exhaustion()
     _free_only()
+    _setup_banks()
     if not failed:
         print("QR_SLOTS_OK")
     quit(1 if failed else 0)
@@ -120,6 +121,40 @@ func _free_only() -> void:
     _check(Slots.choose(folder, "free", 4, "Pilot", "faithful", free) == OK, "standalone")
     _check(profile.open_profile(folder, "free", 4) == OK and profile._progress.generation < 10000,
             "Free selection ignores other counters")
+
+func _setup_banks() -> void:
+    var profile := Profile.new()
+    var latest := Slots.latest(folder, ALL)
+    var defaults := Profile.Preferences.DEFAULTS
+    _check(profile.open_setup(folder, "free", 7) == OK and profile.save() == OK, "setup before player")
+    _check(Slots.entries(folder, "free")[7].used, "settings alone count as saved")
+    _check(profile.open_setup(folder, "classic", 0) == OK and profile.settings == defaults, "setup defaults")
+    _check(not profile.is_unlocked(0) and profile.record(0, 1, 1, Profile.EMPTY) != OK, "separate career")
+    for value in [true, -1, 101, 2.5, "12"]:
+        profile.settings.volume = value
+        _check(profile.save() == ERR_INVALID_DATA, "reject bad volume")
+    profile.settings.volume = 12
+    profile.settings.extra = 0
+    _check(profile.save() == ERR_INVALID_DATA, "unknown setting")
+    profile.settings.erase("extra")
+    _check(profile.save() == OK, "save setup")
+    var stale := Profile.new()
+    _check(stale.open_setup(folder, "classic", 0) == OK, "second reader")
+    profile.settings.fov = 103
+    _check(profile.save() == OK and stale.save() == ERR_BUSY, "prevent stale updates")
+    for sample in [["live", 0], ["free", 0], ["classic", 1]]:
+        _check(profile.open_setup(folder, sample[0], sample[1]) == OK and profile.settings == defaults,
+                "mode and slot isolation")
+    _check(profile.open_setup(folder, "classic", 0) == OK and profile.settings.fov == 103, "restore setup")
+    var bank := profile._current
+    _check(directory.rename(bank, bank + ".original") == OK, "retain setup")
+    _check(profile._write_new(bank, "{") == OK, "truncate setup")
+    _check(profile.open_setup(folder, "classic", 0) == OK and profile.recovered
+            and profile.settings.volume == 12 and profile.settings.fov == 90, "restore earlier setup")
+    _check(profile.save() == OK and not profile.recovered, "repair setup")
+    _check(Slots.latest(folder, ALL) == latest, "setup does not select a player")
+    _check(profile.open_profile(folder, "classic", 0) == OK and profile.settings.name == "Renamed"
+            and profile.best_rank(0, 5) == 1, "setup leaves identity and results intact")
 
 func _exhaustion() -> void:
     var profile := Profile.new()

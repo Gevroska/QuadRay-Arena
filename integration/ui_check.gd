@@ -55,6 +55,8 @@ func _run() -> void:
     host.add_child(menu)
     menu.launch.connect(func(profile: String, preset: String) -> void:
         events.append(profile + "/" + preset))
+    menu.setup_requested.connect(func(profile: String, preset: String) -> void:
+        events.append("setup/" + profile + "/" + preset))
     menu.players_requested.connect(func(profile: String, preset: String) -> void:
         events.append("players/" + profile + "/" + preset))
     menu.single_player.connect(func(preset: String) -> void: events.append("campaign/" + preset))
@@ -95,6 +97,8 @@ func _run() -> void:
         for j in 3:
             _click(120 + i * 144, 220)
             _click(120 + j * 144, 316)
+            _click(850, 380)
+            _expect("setup/" + ["classic", "free", "live"][i] + "/" + ["faithful", "enhanced", "rt"][j])
             _click(640, 380)
             _expect("players/" + ["classic", "free", "live"][i] + "/" + ["faithful", "enhanced", "rt"][j])
             _click(112, 413)

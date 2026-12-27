@@ -4,6 +4,7 @@ extends Control
 # Main thread only. The host owns visibility, pointer capture and the simulation.
 # Pass player-facing messages here, never paths, logs or raw exception strings.
 signal launch(profile: String, preset: String)
+signal setup_requested(profile: String, preset: String)
 signal players_requested(profile: String, preset: String)
 signal single_player(preset: String)
 signal skirmish_requested(preset: String)
@@ -22,7 +23,7 @@ const PRESETS := ["faithful", "enhanced", "rt"]
 const LABEL := {
     "classic": "Classic", "free": "Free", "live": "Live",
     "faithful": "Faithful", "enhanced": "Enhanced", "rt": "Hardware RT",
-    "players": "Players",
+    "players": "Players", "setup": "Setup",
     "play": "PLAY", "campaign": "Campaign", "skirmish": "Skirmish", "quit": "Quit", "retry": "Retry", "locate": "Locate content",
     "safe": "Try Faithful", "back": "Back", "resume": "Resume",
     "restart": "Restart match", "leave": "Return to menu", "cancel": "Cancel loading",
@@ -108,7 +109,8 @@ func show_home(profile: String, preset: String) -> void:
     else:
         _add("play", 52, 382, 280, 62)
         _add("quit", 340, 382, 136, 62)
-    _add("players", 530, 354, 372, 44)
+    _add("players", 510, 354, 290, 44)
+    _add("setup", 808, 354, 110, 44)
     _focus = "play"
 
 func show_loading(message: String, cancellable: bool = true) -> void:
@@ -202,6 +204,8 @@ func _activate(action: String) -> void:
     if action in PROFILES:
         show_home(action, _preset)
         _focus = action
+    elif action == "setup":
+        setup_requested.emit(_profile, _preset)
     elif action == "players":
         players_requested.emit(_profile, _preset)
     elif action == "skirmish":
@@ -364,7 +368,7 @@ func _plate(action: String) -> void:
     var title: String = "Keep playing" if is_confirming() and action == "resume" else LABEL[action]
     if action == "players":
         var label: String = player_labels.get(_profile, "Player")
-        title = "Players    /    " + (label if label.length() <= 18 else label.left(17) + "…")
+        title = "Players    /    " + (label if label.length() <= 12 else label.left(11) + "…")
     _text(pos, title, pixels, INK if primary else BONE, box.size.x, true, true)
     if primary and box.size.x >= 140:
         for i in 3:

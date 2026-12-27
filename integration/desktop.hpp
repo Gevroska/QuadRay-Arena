@@ -5,6 +5,7 @@
 #include "desktop_inputs.hpp"
 #include <runtime_hashes.h>
 #include "skirmish.hpp"
+#include "preferences.hpp"
 #include "standings.h"
 #include <iomanip>
 #include <chrono>
@@ -58,6 +59,7 @@ inline std::future<Game> preparing;
 inline fs::path state;
 // Owner-thread selection. Copy the validated label into each launch request.
 inline std::string player_name = "Player";
+inline std::string setup_request;
 inline std::atomic_bool cancelled{false};
 inline std::future<void> stopping;
 
@@ -102,10 +104,14 @@ inline bool valid_player(const std::string &name) {
                std::string::npos;
 }
 
-inline void settings(const fs::path &file, int mode, const qr::Skirmish &rules, const std::string &player) {
+inline void settings(const fs::path &file, int mode, const qr::Skirmish &rules,
+                     const std::string &player, const std::string &setup) {
     if (!valid_player(player)) throw Fault("PLAYER_INVALID");
+    std::string options;
+    try { options = qr::preference_config(setup); }
+    catch (const std::invalid_argument &) { throw Fault("SETUP_INVALID"); }
     std::ofstream out(file);
-    out << "set s_musicvolume 0\nset s_volume 0.18\nset cg_autoswitch 1\nset sensitivity 3\n"
+    out << "set s_musicvolume 0\n"
            "set s_muteWhenUnfocused 0\nset s_muteWhenMinimized 0\nset timelimit 0\nset fraglimit 3\n"
            "set g_doWarmup 0\nset g_gravity 800\nset g_speed 320\nset pmove_fixed 0\nset pmove_msec 8\n"
            "set name \"" << player << "\"\nbind w +forward\nbind a +moveleft\nbind s +back\nbind d +moveright\n"
@@ -115,6 +121,7 @@ inline void settings(const fs::path &file, int mode, const qr::Skirmish &rules, 
     for (int i = 1; i <= 9; i++) out << "bind " << i << " \"weapon " << i << "\"\n";
     if (mode == 2) out << "set model relay/default\nset headmodel relay/default\nset bot_nochat 1\n";
     if (mode == 3) out << "set com_blood 0\nset model sarge/default\nset headmodel sarge/default\nset bot_nochat 1\n";
+    out << options;
     if (!rules.bots.empty()) {
         out << "set g_gametype " << rules.rule << "\nset fraglimit " << rules.frags
             << "\nset timelimit " << rules.minutes << "\nset capturelimit " << rules.captures
@@ -279,7 +286,7 @@ inline std::string standings(bool finish) {
 
 struct StageRequest {
     int index = -1, skill = 0;
-    std::string map, verified, player;
+    std::string map, verified, player, setup;
     qr::Skirmish rules{};
     std::vector<std::string> names, characters;
 };
@@ -325,7 +332,7 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     session->work = work;
     auto home = work / "home" / games[mode];
     fs::create_directories(home);
-    settings(home / "local.cfg", mode, stage.rules, stage.player);
+    settings(home / "local.cfg", mode, stage.rules, stage.player, stage.setup);
     const wchar_t *files[] = {L"ioquake3.exe", L"renderer_opengl1.dll", L"SDL2.dll"};
     for (int i = 0; i < 3; i++) checked_copy(source/files[i], work/files[i], hashes[i]);
     std::wstring base = L"inputs";

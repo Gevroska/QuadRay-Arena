@@ -149,6 +149,15 @@ class BoundaryTests(unittest.TestCase):
         for path in ("players.json", "profile-free-0.a.json", "slots.gd.uid", "name.cfg", "players.gd.bak"):
             self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
 
+    def test_setup_manifest(self):
+        for name in ("integration/setup.gd", "integration/setup_check.gd", "integration/preferences.gd",
+                     "integration/preferences.hpp", "tests/test_preferences.py"):
+            guard.check(name, b"source")
+            self.assertRaises(ValueError, guard.check, name, b"text", "120000")
+            self.assertRaises(ValueError, guard.check, name, b"MZfixture")
+        for path in ("setup-classic-0.a.json", "setup.gd.uid", "setup.cfg", "preferences.hpp.bak"):
+            self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
+
     def test_disguised_content(self):
         guard.check("README.md", b"Asset-free instructions")
         for payload in (b"MZtext", b"PK\x03\x04", b"\x00", b"\xff", b"IDP3",

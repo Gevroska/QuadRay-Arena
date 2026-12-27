@@ -205,7 +205,7 @@ std::string session_control(const std::string &request) {
         auto path = fs::u8path(request.substr(5));
         path.make_preferred();
         qr::safe_root(path);
-        if (state != path) { campaign = {}; player_name = "Player"; }
+        if (state != path) { campaign = {}; player_name = "Player"; setup_request.clear(); }
         state = path;
         return "READY";
     }
@@ -214,6 +214,16 @@ std::string session_control(const std::string &request) {
         auto label = request.substr(7);
         if (!valid_player(label)) return "PLAYER_INVALID";
         player_name = label;
+        setup_request.clear();
+        return "READY";
+    }
+    if (request.compare(0, 5, "SETUP") == 0) {
+        setup_request.clear();
+        if (request.size() < 7 || request[5] != ' ') return "SETUP_INVALID";
+        auto options = request.substr(6);
+        try { qr::preference_config(options); }
+        catch (const std::invalid_argument &) { return "SETUP_INVALID"; }
+        setup_request = options;
         return "READY";
     }
     if (request.compare(0, 8, "CATALOG ") == 0 || request.compare(0, 7, "ROSTER ") == 0) {
@@ -229,6 +239,7 @@ std::string session_control(const std::string &request) {
     if (request.compare(0, 6, "MATCH ") == 0) {
         StageRequest stage;
         stage.player = player_name;
+        stage.setup = setup_request;
         const auto &list = campaign.roster;
         try { stage.rules = qr::skirmish(list, request.substr(6)); }
         catch (const std::invalid_argument &) { return "SKIRMISH_INVALID"; }
@@ -246,6 +257,7 @@ std::string session_control(const std::string &request) {
         std::istringstream input(request.substr(6));
         StageRequest stage;
         stage.player = player_name;
+        stage.setup = setup_request;
         std::string more;
         if (!(input >> stage.index >> stage.skill) || input >> more || stage.skill < 1 || stage.skill > 5 ||
             stage.index < 0 || static_cast<size_t>(stage.index) >= campaign.stages.size()) return "STAGE_INVALID";
@@ -259,6 +271,7 @@ std::string session_control(const std::string &request) {
         cancelled = false;
         StageRequest stage;
         stage.player = player_name;
+        stage.setup = setup_request;
         preparing = std::async(std::launch::async, desktop::prepare, request[6]-'0', state,
                                fs::u8path(request.substr(8)), stage);
         return "CHECKING";
