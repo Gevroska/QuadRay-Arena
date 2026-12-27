@@ -42,7 +42,7 @@ func submit(frame: PackedByteArray, pos: int) -> void:
             pack.actors.size() / 120, num_lights, frame.decode_u32(tail+12),
             frame.decode_u32(tail+36), frame.decode_u32(tail+40)]
     RenderingServer.call_on_render_thread(_probe.bind(pack, epoch, frame.decode_u32(52),
-            frame.slice(pos, pos+56), planes, lights, stats))
+            frame.slice(pos, pos+56), planes, lights, stats, frame.decode_u32(tail+8)))
 
 # Only call after validating the actor header. v3 sends the static records
 # immediately after all dynamic lights. Only dynamic lights have a mask.
@@ -85,7 +85,7 @@ static func with_eye_light(camera: PackedByteArray, lights: PackedByteArray) -> 
     return result
 
 static func _probe(pack: Atlas, epoch: int, sequence: int, camera: PackedByteArray,
-        planes: Vector2, lights: PackedByteArray, stats: String) -> void:
+        planes: Vector2, lights: PackedByteArray, stats: String, time_ms: int) -> void:
     var rd := RenderingServer.get_rendering_device()
     if not Scene.supported(rd):
         print("QR_WORLD_FAIL unsupported")
@@ -101,12 +101,12 @@ static func _probe(pack: Atlas, epoch: int, sequence: int, camera: PackedByteArr
         return
     var scene := Scene.new()
     var result := ""
-    if scene.start(epoch, SIZE, pack.world, pack.actors.size() / 120, pack.materials, image):
+    if scene.start(epoch, SIZE, pack.world, pack.actors.size() / 120, pack.materials, image, pack.uv):
         # A controlled point source at the eye exposes geometry even in
         # closed rooms. It is not intended to represent arena lighting.
         var exposed := with_eye_light(camera, lights)
         if scene.cast_frame(epoch, sequence, camera, pack.actors, exposed,
-                Vector3(0.1, 0.1, 0.1), Vector2.ZERO, planes):
+                Vector3(0.1, 0.1, 0.1), Vector2.ZERO, planes, time_ms):
             result = _read(rd, scene, planes)
     scene.close()
     rd.free_rid(image)

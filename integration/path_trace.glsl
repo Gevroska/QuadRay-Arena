@@ -29,6 +29,11 @@ layout(set=0, binding=11, r32f) uniform writeonly image2D hit_distance;
 layout(set=0, binding=12, rgba32ui) uniform writeonly uimage2D primary;
 // Immutable static count and IDs, then current moving IDs in world numbering.
 layout(set=0, binding=13, std430) readonly buffer Emitters { uint emitter_words[]; };
+struct LayerUV {
+    vec4 scroll_scale; // wrapped scroll, then final scale
+    vec4 wave; // amplitude, whole and fractional phase slots, active flag
+};
+layout(set=0, binding=14, std430) readonly buffer Transforms { LayerUV transforms[]; };
 layout(push_constant, std430) uniform View {
     vec4 eye_tan_x;
     vec4 forward_tan_y;
@@ -115,10 +120,39 @@ vec4 atlas_layer(vec2 st, uvec4 packed_rect, bool edge) {
                mix(texel(p+ivec2(0,1),r,edge), texel(p+ivec2(1,1),r,edge), f.x), f.y);
 }
 
+vec2 background_uv(Vertex v, LayerUV uv, vec2 scroll, float phase) {
+    vec2 st = v.uv + scroll;
+    if (uv.wave.x != 0.0) {
+        // The 1024 samples include both ends of a cycle. Truncate before
+        // wrapping so negative fractional indices follow the same table.
+        vec2 spatial = vec2(v.position.x + v.position.z, v.position.y);
+        vec2 whole = floor(spatial) + phase;
+        vec2 fraction = fract(spatial) + uv.wave.z;
+        whole += floor(fraction);
+        // Truncate toward zero after adding the two fractional parts.
+        vec2 slot = mod(whole + mix(vec2(0), ceil(fract(fraction)), lessThan(whole,vec2(0))), 1024.0);
+        st += uv.wave.x * sin(slot * (2.0 * PI / 1023.0));
+    }
+    return st * uv.scroll_scale.zw;
+}
+
 vec4 surface_color(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
     vec2 st = w.x*a.uv + w.y*b.uv + w.z*c.uv;
-    vec4 color = atlas_layer(st,m.rect,(m.rect.z & 0x80000000u) != 0u);
-    if ((m.rect.z & 0x40000000u) != 0u) {
+    vec2 base = st;
+    bool layered = (m.rect.z & 0x40000000u) != 0u;
+    if (layered) {
+        LayerUV uv = transforms[a.material];
+        if (uv.wave.w != 0.0) {
+            vec2 scroll = uv.scroll_scale.xy;
+            float phase = uv.wave.y;
+            // Turbulence is nonlinear. Interpolate the three modified UVs.
+            base = w.x * background_uv(a,uv,scroll,phase)
+                 + w.y * background_uv(b,uv,scroll,phase)
+                 + w.z * background_uv(c,uv,scroll,phase);
+        }
+    }
+    vec4 color = atlas_layer(base,m.rect,(m.rect.z & 0x80000000u) != 0u);
+    if (layered) {
         // Blend straight coverage in linear space before any lighting, for
         // camera, reflection and indirect hits alike. The base is opaque.
         vec4 cover = atlas_layer(st,m.rect >> 16u,(m.rect.w & 0x40000000u) != 0u);

@@ -29,6 +29,8 @@ SOURCE = r"""// SPDX-License-Identifier: GPL-2.0-or-later
 #define QR_WORLD_MATERIALS 2u
 #undef QR_WORLD_PREFIX
 #define QR_WORLD_PREFIX offsetof(QRWorld, vertices)
+#undef QR_ACTOR_PREFIX
+#define QR_ACTOR_PREFIX offsetof(QRWorld, uv)
 #define QR_TEXTURES 64
 
 // Minimal renderer inputs for the real material lookup and vertex writer.
@@ -39,9 +41,16 @@ enum { GLS_ATEST_GT_0 = 0x10000000, GLS_ATEST_LT_80 = 0x20000000, GLS_ATEST_GE_8
        GLS_ATEST_BITS = 0x70000000, GLS_SRCBLEND_BITS = 0x0f, GLS_DSTBLEND_BITS = 0xf0,
        GLS_SRCBLEND_SRC_ALPHA = 0x05, GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA = 0x60 };
 typedef struct { unsigned texnum; } image_t;
+enum { TMOD_SCROLL = 1, TMOD_TURBULENT, TMOD_SCALE, TMOD_ROTATE };
+typedef struct {
+    int type;
+    float scroll[2], scale[2];
+    struct { float amplitude, phase, frequency; } wave;
+} texModInfo_t;
 typedef struct {
     image_t *image[1];
     int isLightmap, isVideoMap, numTexMods, tcGen, numImageAnimations;
+    texModInfo_t *texMods;
 } textureBundle_t;
 enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, AGEN_IDENTITY = 0, AGEN_SKIP = 1, AGEN_VERTEX = 2 };
 typedef struct {
@@ -57,6 +66,7 @@ typedef struct shader {
     float qr_sun_direction[3], qr_sun_irradiance[3];
     int qr_sun_state;
     int isSky, numUnfoggedPasses, numDeforms, defaultShader;
+    double timeOffset, clampTime;
 } shader_t;
 typedef enum { SF_FACE, SF_TRIANGLES, SF_GRID, SF_MD3 } surfaceType_t;
 typedef struct { surfaceType_t *data; shader_t *shader; } msurface_t;
@@ -333,7 +343,7 @@ static void frame_packet(void) {
     dlight_t point = {{-3, 5, 6}, {1, 0.5f, 0}, 16, 1};
     backEnd.refdef = (trRefdef_t){1234, 3, 1, entries, &point};
     QR_CaptureActors(2, 1024);
-    unsigned char bytes[48 + 32 + QR_WORLD_PREFIX + 240];
+    unsigned char bytes[48 + 32 + QR_ACTOR_PREFIX + 240];
     assert(qr_frame_size(32) == 0 && qr_frame_size(47) == 0 && !qr_frame.failed);
     assert(qr_frame_size(sizeof(bytes)) == sizeof(bytes));
     qr_write_frame(bytes);
@@ -347,7 +357,9 @@ static void frame_packet(void) {
     vector(light.xyz, -3, 5, 6);
     vector(light.rgb, 64, 32, 0);
     assert(qr_actors->state == 3 && qr_actors->triangles == 2 && qr_actors->materials == 1);
-    assert(!memcmp(bytes+80, qr_actors, header.bytes));
+    assert(qr_actors->version == 0x51525701u && header.bytes == QR_ACTOR_PREFIX + 240);
+    assert(!memcmp(bytes+80, qr_actors, QR_ACTOR_PREFIX));
+    assert(!memcmp(bytes+80+QR_ACTOR_PREFIX, qr_actors->vertices, 240));
     assert(qr_frame_size(sizeof(bytes)-1) == 48 && qr_frame.failed && !qr_frame.bytes);
     assert(qr_frame_size(48) == 48 && qr_frame_size(47) == 0);
     section->generation = (unsigned)shared->epoch;
@@ -408,7 +420,7 @@ static void frame_packet(void) {
     memcpy(&light, bytes + 80, 32);
     vector(light.xyz, 1, 2, 3);
     vector(light.rgb, 25, 25, 25);
-    unsigned char mixed[112 + QR_WORLD_PREFIX + 120];
+    unsigned char mixed[112 + QR_ACTOR_PREFIX + 120];
     backEnd.refdef.num_entities = 1;
     qr_view_stamp = &stamp;
     QR_CaptureActors(4, 2048);
@@ -416,7 +428,8 @@ static void frame_packet(void) {
     qr_write_frame(mixed);
     memcpy(&header, mixed, 48);
     assert(header.version == 0x51524603u && header.failed == 7 && header.count == 65537);
-    assert(header.bytes == QR_WORLD_PREFIX + 120 && !memcmp(mixed + 112, qr_actors, header.bytes));
+    assert(header.bytes == QR_ACTOR_PREFIX + 120 && !memcmp(mixed + 112, qr_actors, QR_ACTOR_PREFIX));
+    assert(!memcmp(mixed + 112 + QR_ACTOR_PREFIX, qr_actors->vertices, 120));
     backEnd.refdef.num_entities = 0;
     qr_view_stamp = NULL;
     map.entityString = "{";

@@ -4,12 +4,14 @@
 #include <string.h>
 
 // One optional named section per native session. Header + fixed
-// material table + exactly triangles*120 bytes are copied into a Godot value.
+// material and static UV tables + triangles*120 bytes are copied into a Godot value.
 // All fields are little-endian. No names, paths, pointers or file handles.
-#define QR_WORLD_VERSION 0x51525701u
+#define QR_WORLD_VERSION 0x51525702u
+#define QR_ACTOR_VERSION 0x51525701u
 #define QR_WORLD_TRIANGLES 1048576u
 #define QR_WORLD_MATERIALS 8192u
-#define QR_WORLD_PREFIX (32u + QR_WORLD_MATERIALS * 16u)
+#define QR_ACTOR_PREFIX (32u + QR_WORLD_MATERIALS * 16u)
+#define QR_WORLD_PREFIX (QR_ACTOR_PREFIX + QR_WORLD_MATERIALS * 32u)
 #define QR_WORLD_BYTES (QR_WORLD_PREFIX + QR_WORLD_TRIANGLES * 120u)
 typedef struct {
     float xyz[3], uv[2];
@@ -22,10 +24,17 @@ typedef struct {
     uint32_t texture, flags;
     float cutoff, roughness;
 } QRWorldMaterial;
+// Static layered backgrounds only. All zero disables the transform.
+// Apply scroll, turbulence and scale in order at each vertex. The offset
+// is subtracted from the engine's frame time in seconds.
+typedef struct {
+    float scroll[2], scale[2], amplitude, phase, frequency, offset;
+} QRWorldUV;
 typedef struct {
     volatile int32_t state; // 0 empty, 1 writing, 2 ready, 3 reading, 4 copied, -1 rejected
     uint32_t version, generation, triangles, materials, surfaces, omitted, approximate;
     QRWorldMaterial table[QR_WORLD_MATERIALS];
+    QRWorldUV uv[QR_WORLD_MATERIALS];
     QRWorldVertex vertices[3 * QR_WORLD_TRIANGLES];
 } QRWorld;
 typedef char QRWorldSizeCheck[sizeof(QRWorld)==QR_WORLD_BYTES ? 1 : -1];
@@ -54,7 +63,7 @@ static inline QRWorld *qr_world_section(const char *session, HANDLE *owner_handl
         strncmp(session, "Local\\QRArena", 13) ||
         strspn(session + 13, "0123456789abcdefABCDEF") != 32) return NULL;
     memcpy(name, session, 45);
-    memcpy(name + 45, "-world-v1", sizeof("-world-v1"));
+    memcpy(name + 45, "-world-v2", sizeof("-world-v2"));
     HANDLE mapping = create ? CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
                                             0, QR_WORLD_BYTES, name)
                       : OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);

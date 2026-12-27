@@ -5,9 +5,12 @@ extends RefCounted
 # only during build() or build_pair(). Retain the successful outputs as
 # immutable values through upload. Failure discards all previous outputs.
 const VERSION := 0x51525701
+const STATIC_VERSION := 0x51525702
+const UV_BYTES := 32
 const MAX_TRIANGLES := 1048576
 const MAX_MATERIALS := 8192
 const PREFIX := 32 + MAX_MATERIALS * 16
+const STATIC_PREFIX := PREFIX + MAX_MATERIALS * UV_BYTES
 const TEXTURE_SLOTS := 8192
 const OVERLAY_MASK := 0x7ffc # Static material bits 2..14 hold a second texture ID.
 const POOL_BYTES := 256 * 1024 * 1024
@@ -16,6 +19,7 @@ const MAX_SIDE := 8192
 var world := PackedByteArray()
 var actors := PackedByteArray()
 var materials := PackedByteArray()
+var uv := PackedByteArray()
 var atlas: Image
 var last_error := ""
 
@@ -30,6 +34,7 @@ func _fail(reason: String) -> bool:
     world = PackedByteArray()
     actors = PackedByteArray()
     materials = PackedByteArray()
+    uv = PackedByteArray()
     atlas = null
     last_error = reason
     return false
@@ -84,22 +89,39 @@ static func _layout(tiles: Array[Tile], width: int) -> Vector2i:
         extent.y = maxi(extent.y, y + tile.size.y)
     return extent
 
+# Only call on a complete header. Actors and legacy snapshots use v1.
+static func prefix(packet: PackedByteArray) -> int:
+    return STATIC_PREFIX if packet.decode_u32(4) == STATIC_VERSION else PREFIX
+
+static func _valid_uv(packet: PackedByteArray, index: int) -> bool:
+    var start := PREFIX + index * UV_BYTES
+    var layered := packet.decode_u32(36 + index * 16) & OVERLAY_MASK
+    for p in range(start, start + UV_BYTES, 4):
+        var value := packet.decode_float(p)
+        if not is_finite(value) or absf(value) > 4096.0 or (not layered and value != 0.0):
+            return false
+    return true
+
 func _validate(packet: PackedByteArray, generation: int, moving := false) -> bool:
-    if (packet.size() < PREFIX or packet.decode_u32(0) != 3 or packet.decode_u32(4) != VERSION
+    if packet.size() < PREFIX: return _fail("world_header")
+    var start := prefix(packet)
+    if (packet.decode_u32(0) != 3 or (packet.decode_u32(4) != VERSION and (moving or start != STATIC_PREFIX))
             or generation <= 0 or packet.decode_u32(8) != generation):
         return _fail("world_header")
     var triangles := packet.decode_u32(12)
     var count := packet.decode_u32(16)
     var surfaces := packet.decode_u32(20)
-    if (triangles < 1 or triangles > MAX_TRIANGLES or packet.size() != PREFIX + triangles * 120
+    if (triangles < 1 or triangles > MAX_TRIANGLES or packet.size() != start + triangles * 120
             or count < 1 or count > MAX_MATERIALS or surfaces < 1
             or packet.decode_u32(24) + packet.decode_u32(28) > surfaces):
         return _fail("world_counts")
     for i in count:
+        if start == STATIC_PREFIX and not _valid_uv(packet, i):
+            return _fail("world_uv")
         if not _valid_material(packet, 32 + i * 16, moving):
             return _fail("world_material")
     # Validate local indices before rebasing. PathScene checks numeric ranges before upload.
-    for p in range(PREFIX + 20, packet.size(), 120):
+    for p in range(start + 20, packet.size(), 120):
         var index := packet.decode_u32(p)
         if index >= count or packet.decode_u32(p + 40) != index or packet.decode_u32(p + 80) != index:
             return _fail("world_index")
@@ -128,8 +150,14 @@ func build_pair(packet: PackedByteArray, moving: PackedByteArray, generation: in
     if not _build_atlas(table, count, fetch):
         return false
 
-    world = packet.slice(PREFIX)
-    if world.size() != packet.size() - PREFIX:
+    var start := prefix(packet)
+    uv = packet.slice(PREFIX, PREFIX + base * UV_BYTES) if start == STATIC_PREFIX else PackedByteArray()
+    if uv.resize(count * UV_BYTES) != OK: return _fail("world_uv_size")
+    # Newly allocated bytes must not animate actors or legacy materials.
+    for p in range(base * UV_BYTES if start == STATIC_PREFIX else 0, uv.size(), 4):
+        uv.encode_u32(p, 0)
+    world = packet.slice(start)
+    if world.size() != packet.size() - start:
         return _fail("world_size")
     actors = PackedByteArray()
     if not moving.is_empty():

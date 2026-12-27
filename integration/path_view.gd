@@ -261,7 +261,7 @@ func _start(rd: RenderingDevice, extent: Vector2i, packet: Dictionary, moving: i
     _image = rd.texture_create(fmt, RDTextureView.new(), [pack.atlas.get_data()])
     if not _image.is_valid(): return _fallback("atlas", packet.epoch)
     _capacity = maxi(_capacity, nearest_po2(maxi(1024, moving)))
-    if not _scene.start(packet.epoch, extent, pack.world, _capacity, pack.materials, _image):
+    if not _scene.start(packet.epoch, extent, pack.world, _capacity, pack.materials, _image, pack.uv):
         return _fallback("scene_" + _scene.last_error, packet.epoch)
     if not _motion.start(_scene): return _fallback("motion_start", packet.epoch)
     if not _resolve.start(_scene, _motion): return _fallback("resolve_start", packet.epoch)
@@ -352,7 +352,7 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary) -
         _timing_key = _time_key(epoch, seq)
         rd.capture_timestamp(_timing_key + "/start")
     if not _scene.cast_frame(epoch, seq, packet.camera, packet.actors, lights,
-            Vector3(0.1, 0.1, 0.1), _camera.jitter, packet.planes):
+            Vector3(0.1, 0.1, 0.1), _camera.jitter, packet.planes, packet.time_ms):
         return _fallback("trace_" + _scene.last_error, epoch)
     if not _timing_key.is_empty(): rd.capture_timestamp(_timing_key + "/cast")
     if not _motion.dispatch(epoch, seq, _camera.params, _camera.poses):

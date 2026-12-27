@@ -639,4 +639,64 @@ func _layered_sample() -> void:
             _finish("layered_alpha")
             return
     print("QR_PATH_LAYERED samples=", columns.size())
+    _animated_sample(camera)
+
+# A 2x2 red/green ramp repeats under a fixed three-texel blue alpha strip.
+# Widen the quad so the two endpoints have different turbulence phases.
+func _animated_sample(camera: PackedByteArray) -> void:
+    scene.close()
+    rd.free_rid(atlas)
+    var texels := PackedByteArray([
+        0,0,0,255, 255,0,0,255, 0,0,255,0, 0,0,255,128, 0,0,255,255,
+        0,255,0,255, 255,255,0,255, 0,0,0,0, 0,0,0,0, 0,0,0,0])
+    var fmt := RDTextureFormat.new()
+    fmt.width = 5
+    fmt.height = 2
+    fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    atlas = rd.texture_create(fmt, RDTextureView.new(), [texels])
+    if not atlas.is_valid():
+        _finish("animated_atlas")
+        return
+    var layer := PackedFloat32Array([1,1,1,0, 0,0,0,0.7, 0,0,0,0]).to_byte_array()
+    layer.encode_u32(32, 2 << 16)
+    layer.encode_u32(40, 2 | (3 << 16) | 0x40000000)
+    layer.encode_u32(44, 2 | (1 << 16) | 0x40000000)
+    var world := _quad(2048, 0, 192)
+    var uv := PackedFloat32Array([-0.1,-0.25,0.5,1.5, 0.25,1279.0/2048,0.5,2]).to_byte_array()
+    if not scene.start(10, SIZE, world, 0, layer, atlas, uv):
+        _finish("animated_" + scene.last_error)
+        return
+    # After the two-second offset the last frame lands just below
+    # minus one repeat. Wrapping a float product instead loses a tile.
+    var times := [750, 750, 1250, 2750, 12000]
+    var columns := [48, 32, 16]
+    for i in times.size():
+        if not scene.cast_frame(10, i+1, camera, PackedByteArray(), PackedByteArray(),
+                Vector3.ZERO, Vector2(0.5,0.5), Vector2(1,4096), times[i]):
+            _finish("animated_" + scene.last_error)
+            return
+        var diffuse := rd.texture_get_data(scene.diffuse, 0)
+        if diffuse.size() != SIZE.x * SIZE.y * 8:
+            _finish("animated_readback")
+            return
+        var seconds: float = times[i] * 0.001 - 2.0
+        var phase := 639.5 + 512.0 * seconds
+        var left := sin(float(int(phase-192.0) & 1023) * TAU / 1023.0)
+        var right := sin(float(int(phase+192.0) & 1023) * TAU / 1023.0)
+        var low := sin(float(int(phase+2048.0-192.0) & 1023) * TAU / 1023.0)
+        var high := sin(float(int(phase+2048.0+192.0) & 1023) * TAU / 1023.0)
+        for k in columns.size():
+            var u: float = (56.0 - columns[k]) / 48.0
+            var s := (u + fposmod(uv.decode_float(0)*seconds,1.0) + 0.125*(low+high))*0.5
+            var t := (0.5 + fposmod(-0.25*seconds,1.0) + 0.25*lerpf(left,right,u))*1.5
+            var ramp := Vector3(1-absf(fposmod(s*2-0.5,2)-1),1-absf(fposmod(t*2-0.5,2)-1),0)
+            var color := 0.96 * ramp.lerp(Vector3(0,0,1), [0.0,128.0/255,1.0][k])
+            var pixel: int = (32 * SIZE.x + columns[k]) * 8
+            for channel in 3:
+                var actual := diffuse.decode_half(pixel + channel*2)
+                if not is_finite(actual) or absf(actual - color[channel]) > 0.0007:
+                    _finish("animated_%d_%d_%d_%f_%f" % [i,k,channel,actual,color[channel]])
+                    return
+    print("QR_PATH_ANIMATED samples=15")
     _finish("ok")

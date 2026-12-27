@@ -52,7 +52,7 @@ func _frame(generation: int, world: PackedByteArray, moving: PackedByteArray,
             and cache.last_error.is_empty() and cache.revision == revision
             and calls == fetches and (before == cache.pack) == fetches.is_empty()
             and moving == original and cache.actors == expected and cache.pack.actors.is_empty()
-            and (world.is_empty() or cache.pack.world == world.slice(PREFIX)))
+            and (world.is_empty() or cache.pack.world == world.slice(Cache.Atlas.prefix(world))))
 
 func _reject(generation: int, world: PackedByteArray, moving: PackedByteArray,
         fetches: Array = []) -> bool:
@@ -64,15 +64,32 @@ func _reject(generation: int, world: PackedByteArray, moving: PackedByteArray,
             and cache.revision == revision and cache.pack == before and cache.actors.is_empty())
 
 func _run() -> String:
-    var world := _packet(7, [1, 2])
+    var legacy := _packet(7, [1, 2])
+    var world := legacy.slice(0, PREFIX)
+    world.resize(Cache.Atlas.STATIC_PREFIX)
+    world.append_array(legacy.slice(PREFIX))
+    world.encode_u32(4, Cache.Atlas.STATIC_VERSION)
+    world.encode_u32(36, 1 | (2 << 2))
+    var transform := PackedFloat32Array([-0.5, 0.125, 1.0, 3.0, 0.75, -1.0, 0.5, 0.25])
+    for i in transform.size(): world.encode_float(PREFIX + 4*i, transform[i])
+    var expected_uv := transform.to_byte_array()
+    expected_uv.resize(4 * Cache.Atlas.UV_BYTES)
+    for p in range(32, expected_uv.size(), 4): expected_uv.encode_u32(p, 0)
     var first := _packet(7, [2, 3, 2])
+    for pair in [[PREFIX, 0x7fc00000], [PREFIX+28, 0x7f800000], [PREFIX+4, 0x45800800],
+            [PREFIX+32, 0x3f800000], [4, Cache.Atlas.VERSION]]:
+        var bad := world.duplicate()
+        bad.encode_u32(pair[0], pair[1])
+        if not _reject(7, bad, first): return "uv_invalid"
     if not _reject(7, empty, first) or not _reject(7, world.slice(0, PREFIX), first):
         return "missing_world"
     if not _frame(7, world, first, 1, [1, 2, 3], [2, 3, 2]):
         return "first"
+    if cache.pack.uv != expected_uv: return "first_uv"
     var old_pack := cache.pack
     var old_actors := cache.actors
     var snapshot := old_actors.duplicate()
+    if snapshot.size() != 360 or not _reject(7, empty, world): return "uv_actor"
     world.fill(0)
     if (not _frame(7, empty, _packet(7, [3, 2]), 1, [], [3, 2])
             or not _frame(7, empty, empty, 1, [], [])
@@ -83,6 +100,11 @@ func _run() -> String:
             or cache.pack.world != old_pack.world or old_pack.materials.size() != 4 * 48
             or old_actors != snapshot):
         return "union"
+
+    expected_uv.resize(5 * Cache.Atlas.UV_BYTES)
+    for p in range(128, expected_uv.size(), 4): expected_uv.encode_u32(p, 0)
+    if cache.pack.uv != expected_uv or old_pack.uv != expected_uv.slice(0,128):
+        return "union_uv"
 
     var variants := _packet(7, [2, 2, 2, 2])
     variants.encode_float(40, 0.25)

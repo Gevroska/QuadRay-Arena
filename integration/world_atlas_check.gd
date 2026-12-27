@@ -80,7 +80,7 @@ func _success(packet: PackedByteArray) -> bool:
 
 func _cleared() -> bool:
     return (not result.last_error.is_empty() and result.world.is_empty()
-        and result.actors.is_empty() and result.materials.is_empty() and result.atlas == null)
+        and result.actors.is_empty() and result.materials.is_empty() and result.uv.is_empty() and result.atlas == null)
 
 func _reject(packet: PackedByteArray, generation: int = 7) -> bool:
     calls.clear()

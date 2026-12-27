@@ -176,18 +176,18 @@ void QR_CaptureActors(float near_plane, float far_plane) {
         if (qr_lamp_count < 0) return;
         qr_frame_lamps = (unsigned)qr_lamp_count;
     }
-    if (qr_actors) memset(qr_actors, 0, QR_WORLD_PREFIX);
+    if (qr_actors) memset(qr_actors, 0, QR_ACTOR_PREFIX);
     else qr_actors = (QRWorld *)VirtualAlloc(NULL, QR_WORLD_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     qr_scene_issue = QR_SCENE_MEMORY;
     if (!qr_actors) return;
     qr_scene_issue = QR_SCENE_ACTOR;
     if (!qr_collect_actors(qr_actors, &backEnd.refdef)) return;
     qr_actors->state = 3;
-    qr_actors->version = QR_WORLD_VERSION;
+    qr_actors->version = QR_ACTOR_VERSION;
     qr_actors->generation = (unsigned)epoch;
     qr_frame.omitted = qr_actors->omitted;
     qr_frame.approximate = qr_actors->approximate;
-    if (qr_actors->triangles) qr_frame.bytes = QR_WORLD_PREFIX + qr_actors->triangles * 120u;
+    if (qr_actors->triangles) qr_frame.bytes = QR_ACTOR_PREFIX + qr_actors->triangles * 120u;
     qr_frame.failed = 0;
 }
 
@@ -232,5 +232,11 @@ static void qr_write_frame(unsigned char *dst) {
     dst += light_bytes;
     unsigned map_bytes = qr_frame_lamps * sizeof(QRPoint);
     if (map_bytes) memcpy(dst, qr_lamps, map_bytes);
-    if (qr_frame.bytes) memcpy(dst + map_bytes, qr_actors, qr_frame.bytes);
+    if (qr_frame.bytes) {
+        // Keep the per-frame v1 actor payload compact. Only the static
+        // map copy includes the parallel UV transform table.
+        dst += map_bytes;
+        memcpy(dst, qr_actors, QR_ACTOR_PREFIX);
+        memcpy(dst + QR_ACTOR_PREFIX, qr_actors->vertices, qr_frame.bytes - QR_ACTOR_PREFIX);
+    }
 }

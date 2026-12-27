@@ -105,25 +105,80 @@ static int qr_world_source(const shader_t *shader, const unsigned *texture_ids,
     return qr_world_material(shader, texture_ids, material, 0);
 }
 
-// One-based links distinguish cutoffs, overlays, approximations and emission levels.
+// GL1 stores shader clocks in double precision. Check before narrowing even
+// under fast-math, where a floating comparison alone can miss NaN.
+static int qr_world_uv_value(double value) {
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return (bits & 0x7ff0000000000000ull) != 0x7ff0000000000000ull && fabs(value) <= 4096.0;
+}
+
+// Only called for an accepted static layer pair. Capture complete ordered
+// subsets of scroll -> turbulence -> scale. Anything else leaves the original
+// static approximation intact, including a clamped shader clock.
+static QRWorldUV qr_world_base_uv(const shader_t *source) {
+    const shader_t *shader = qr_world_shader(source);
+    const textureBundle_t *base = &shader->stages[0]->bundle[0];
+    const QRWorldUV inactive = {0};
+    if (!base->texMods || base->numTexMods < 1 || base->numTexMods > 3 ||
+        !qr_world_uv_value(shader->clampTime) || shader->clampTime != 0 ||
+        !qr_world_uv_value(shader->timeOffset)) return inactive;
+    QRWorldUV uv = {.scale = {1, 1}, .offset = (float)shader->timeOffset};
+    int order = 0;
+    for (int i = 0; i < base->numTexMods; ++i) {
+        const texModInfo_t *mod = &base->texMods[i];
+        if (mod->type == TMOD_SCROLL && order < 1) {
+            memcpy(uv.scroll, mod->scroll, sizeof(uv.scroll));
+            order = 1;
+        } else if (mod->type == TMOD_TURBULENT && order < 2) {
+            // GL1 turbulence ignores the waveform's base term.
+            uv.amplitude = mod->wave.amplitude;
+            uv.phase = mod->wave.phase;
+            uv.frequency = mod->wave.frequency;
+            order = 2;
+        } else if (mod->type == TMOD_SCALE && order < 3) {
+            memcpy(uv.scale, mod->scale, sizeof(uv.scale));
+            order = 3;
+        } else return inactive;
+    }
+    if (!qr_world_uv_value(uv.scroll[0]) || !qr_world_uv_value(uv.scroll[1]) ||
+        !qr_world_uv_value(uv.scale[0]) || !qr_world_uv_value(uv.scale[1]) ||
+        !qr_world_uv_value(uv.amplitude) || !qr_world_uv_value(uv.phase) ||
+        !qr_world_uv_value(uv.frequency)) return inactive;
+    // A genuine zero scale samples a fixed corner. Distinguish it from
+    // the inactive record using a phase with zero turbulence amplitude.
+    if (uv.scale[0] == 0 && uv.scale[1] == 0 && uv.amplitude == 0 &&
+        uv.phase == 0 && uv.frequency == 0 && uv.offset == 0 &&
+        uv.scroll[0] == 0 && uv.scroll[1] == 0) uv.phase = 1.0f;
+    return uv;
+}
+
+// One-based links distinguish cutoffs, overlays, UVs, approximations and emission levels.
 typedef struct {
     uint16_t first[QR_TEXTURES];
     uint16_t next[QR_WORLD_MATERIALS];
 } QRWorldLookup;
 
-static int qr_world_intern(QRWorld *out, QRWorldLookup *lookup, QRWorldMaterial material) {
+static int qr_world_intern_uv(QRWorld *out, QRWorldLookup *lookup, QRWorldMaterial material,
+                              QRWorldUV uv) {
     uint16_t *head = &lookup->first[material.texture];
     for (unsigned link = *head; link; link = lookup->next[link - 1]) {
         const QRWorldMaterial *saved = &out->table[link - 1];
-        if (saved->flags == material.flags && saved->cutoff == material.cutoff)
+        if (saved->flags == material.flags && saved->cutoff == material.cutoff &&
+            !memcmp(&out->uv[link - 1], &uv, sizeof(uv)))
             return (int)link - 1;
     }
     if (out->materials >= QR_WORLD_MATERIALS) return -1;
     unsigned index = out->materials++;
     out->table[index] = material;
+    out->uv[index] = uv;
     lookup->next[index] = *head;
     *head = (uint16_t)(index + 1);
     return (int)index;
+}
+
+static int qr_world_intern(QRWorld *out, QRWorldLookup *lookup, QRWorldMaterial material) {
+    return qr_world_intern_uv(out, lookup, material, (QRWorldUV){0});
 }
 
 static int qr_world_vertex(QRWorldVertex *vertex, unsigned material, const float *xyz,
@@ -282,7 +337,9 @@ static int qr_world_append(QRWorld *out, QRWorldLookup *lookup, const bmodel_t *
             ++out->omitted;
             continue;
         }
-        int index = qr_world_intern(out, lookup, material);
+        int index = (material.flags & 0x7ffcu)
+            ? qr_world_intern_uv(out, lookup, material, qr_world_base_uv(surface->shader))
+            : qr_world_intern(out, lookup, material);
         if (index < 0) return 0;
         if (*data == SF_GRID) {
             if (!qr_world_grid(out, (const srfGridMesh_t *)data, (unsigned)index)) return 0;

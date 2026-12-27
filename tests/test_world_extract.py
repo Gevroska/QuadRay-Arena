@@ -32,9 +32,16 @@ enum { GLS_ATEST_GT_0 = 0x10000000, GLS_ATEST_LT_80 = 0x20000000, GLS_ATEST_GE_8
        GLS_ATEST_BITS = 0x70000000, GLS_SRCBLEND_BITS = 0x0f, GLS_DSTBLEND_BITS = 0xf0,
        GLS_SRCBLEND_SRC_ALPHA = 0x05, GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA = 0x60 };
 typedef struct { unsigned texnum; } image_t;
+enum { TMOD_SCROLL = 1, TMOD_TURBULENT, TMOD_SCALE, TMOD_ROTATE };
+typedef struct {
+    int type;
+    float scroll[2], scale[2];
+    struct { float amplitude, phase, frequency; } wave;
+} texModInfo_t;
 typedef struct {
     image_t *image[1];
     int isLightmap, isVideoMap, numTexMods, tcGen, numImageAnimations;
+    texModInfo_t *texMods;
 } textureBundle_t;
 enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, AGEN_IDENTITY = 0, AGEN_SKIP = 1, AGEN_VERTEX = 2 };
 typedef struct {
@@ -46,6 +53,7 @@ typedef struct shader {
     shaderStage_t *stages[MAX_SHADER_STAGES];
     struct shader *remappedShader;
     float sort;
+    double timeOffset, clampTime;
     unsigned qr_surface_light;
     float qr_sun_direction[3], qr_sun_irradiance[3];
     int qr_sun_state;
@@ -181,6 +189,124 @@ static void check_unlayered(const shader_t *shader) {
     assert(material.texture == original.texture && material.cutoff == original.cutoff);
 }
 
+static void check_base_uv(const bmodel_t *model, QRWorldUV expected) {
+    assert(extract(model) && world.materials == 1 && world.approximate == 1);
+    assert(world.table[0].texture == 12 && world.table[0].flags == (1u | 31u << 2));
+    assert(!memcmp(&world.uv[0], &expected, sizeof(expected)));
+    assert(world.vertices[0].uv[0] == -2.5f && world.vertices[0].uv[1] == 3.25f);
+}
+
+static void check_uv_modifiers(surfaceType_t *face) {
+    image_t background = {7}, cover = {65535};
+    texModInfo_t mods[] = {
+        {.type = TMOD_SCROLL, .scroll = {0.25f, -0.5f}},
+        {.type = TMOD_TURBULENT, .wave = {0.125f, -0.75f, 4}},
+        {.type = TMOD_SCALE, .scale = {-2, 0.5f}}
+    };
+    shaderStage_t base = {.bundle = {{.image = {&background}, .tcGen = TCGEN_TEXTURE,
+                                      .texMods = mods, .numTexMods = 3}}};
+    shaderStage_t alpha = {.stateBits = 0x65,
+                           .bundle = {{.image = {&cover}, .tcGen = TCGEN_TEXTURE}}};
+    shader_t shader = {.sort = SS_OPAQUE, .numUnfoggedPasses = 2,
+                       .timeOffset = -1.25, .stages = {&base, &alpha}};
+    shader_t proxy = {.remappedShader = &shader, .timeOffset = 5, .clampTime = 1};
+    shader_t other = shader;
+    other.timeOffset = 2;
+    msurface_t surfaces[] = {{face, &proxy}, {face, &other}, {face, &shader}};
+    bmodel_t model = {surfaces, 1};
+    QRWorldUV inactive = {0};
+    QRWorldUV full = {{0.25f, -0.5f}, {-2, 0.5f}, 0.125f, -0.75f, 4, -1.25f};
+    check_base_uv(&model, full);
+    model.numSurfaces = 3;
+    assert(extract(&model) && world.materials == 2 && world.approximate == 3);
+    assert(world.vertices[0].material == 0 && world.vertices[3].material == 1 &&
+           world.vertices[6].material == 0 && world.uv[1].offset == 2);
+    other.timeOffset = shader.timeOffset;
+    assert(extract(&model) && world.materials == 1);
+    shaderStage_t still = base;
+    still.bundle[0].numTexMods = 0;
+    other.stages[0] = &still;
+    assert(extract(&model) && world.materials == 2);
+    assert(!memcmp(&world.uv[1], &inactive, sizeof(inactive)));
+    model.numSurfaces = 1;
+
+    // Neither actor path should inherit a previously written static transform.
+    QRWorldLookup lookup = {0};
+    world.materials = world.surfaces = world.triangles = world.approximate = 0;
+    assert(qr_world_brush(&world, &lookup, &model, texture_ids));
+    assert(world.materials == 1 && !(world.table[0].flags & 0x7ffcu));
+    assert(!memcmp(&world.uv[0], &inactive, sizeof(inactive)));
+    assert(qr_world_intern(&world, &lookup, world.table[0]) == 0);
+
+    textureBundle_t *bundle = &base.bundle[0];
+    bundle->numTexMods = 1;
+    check_base_uv(&model, (QRWorldUV){.scroll = {0.25f, -0.5f}, .scale = {1, 1}, .offset = -1.25f});
+    bundle->texMods = mods + 1;
+    check_base_uv(&model, (QRWorldUV){{0}, {1, 1}, 0.125f, -0.75f, 4, -1.25f});
+    bundle->texMods = mods + 2;
+    check_base_uv(&model, (QRWorldUV){.scale = {-2, 0.5f}, .offset = -1.25f});
+    texModInfo_t corner = {.type = TMOD_SCALE, .scale = {0, 0}};
+    bundle->texMods = &corner;
+    shader.timeOffset = 0;
+    check_base_uv(&model, (QRWorldUV){.phase = 1.0f});
+    shader.timeOffset = -1.25;
+    bundle->texMods = NULL;
+    check_base_uv(&model, inactive);
+    bundle->texMods = mods;
+    const int counts[] = {-1, 0, 4};
+    for (size_t i = 0; i < sizeof counts / sizeof *counts; ++i) {
+        bundle->numTexMods = counts[i];
+        check_base_uv(&model, inactive);
+    }
+    bundle->numTexMods = 2;
+    check_base_uv(&model, (QRWorldUV){{0.25f, -0.5f}, {1, 1}, 0.125f, -0.75f, 4, -1.25f});
+    bundle->texMods = mods + 1;
+    check_base_uv(&model, (QRWorldUV){{0}, {-2, 0.5f}, 0.125f, -0.75f, 4, -1.25f});
+    texModInfo_t pair[2];
+    bundle->texMods = pair;
+    for (int i = 0; i < 3; ++i) {
+        pair[0] = mods[i];
+        for (int j = 0; j <= i; ++j) {
+            pair[1] = mods[j];
+            check_base_uv(&model, inactive);
+        }
+    }
+    pair[0] = mods[0];
+    pair[1] = mods[2];
+    check_base_uv(&model, (QRWorldUV){.scroll = {0.25f, -0.5f}, .scale = {-2, 0.5f}, .offset = -1.25f});
+    pair[1].type = TMOD_ROTATE;
+    check_base_uv(&model, inactive);
+    bundle->texMods = mods;
+    bundle->numTexMods = 3;
+    shader.clampTime = 10;
+    check_base_uv(&model, inactive);
+    shader.clampTime = NAN;
+    check_base_uv(&model, inactive);
+    shader.clampTime = 0;
+    const double offsets[] = {NAN, INFINITY, -4096.00001, 1e100};
+    for (size_t i = 0; i < sizeof offsets / sizeof *offsets; ++i) {
+        shader.timeOffset = offsets[i];
+        check_base_uv(&model, inactive);
+    }
+    shader.timeOffset = full.offset = -4096;
+    float *fields[] = {mods[0].scroll, mods[0].scroll + 1, mods[2].scale, mods[2].scale + 1,
+                       &mods[1].wave.amplitude, &mods[1].wave.phase, &mods[1].wave.frequency};
+    const float invalid[] = {NAN, -INFINITY, 4097, -4097};
+    for (size_t i = 0; i < sizeof fields / sizeof *fields; ++i) {
+        float saved = *fields[i];
+        for (size_t j = 0; j < sizeof invalid / sizeof *invalid; ++j) {
+            *fields[i] = invalid[j];
+            check_base_uv(&model, inactive);
+        }
+        *fields[i] = saved;
+    }
+    mods[0].scroll[0] = full.scroll[0] = 4096;
+    check_base_uv(&model, full);
+    base.stateBits = GLS_ATEST_GE_80;
+    assert(extract(&model) && world.table[0].cutoff == 0.5f);
+    assert(!memcmp(&world.uv[0], &inactive, sizeof(inactive)));
+}
+
 static void check_layers(surfaceType_t *face) {
     image_t background = {7}, cover = {65535}, other = {9}, light = {8};
     shaderStage_t base = {.bundle = {{.image = {&background}, .tcGen = TCGEN_TEXTURE,
@@ -288,6 +414,7 @@ int main(void) {
         .indices = {2, 0, 1}
     };
     check_layers(&face.surfaceType);
+    check_uv_modifiers(&face.surfaceType);
     drawVert_t verts[] = {
         {{-500, 0, 0}, {0, 0}, {1, 0, 0}},
         {{-500, 3, 0}, {4, -1}, {1, 0, 0}},

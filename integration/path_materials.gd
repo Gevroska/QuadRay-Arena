@@ -107,7 +107,7 @@ func update(generation: int, packet: PackedByteArray, moving: PackedByteArray,
     if not candidate.build_pair(world, merged, generation, fetch):
         return _fail(candidate.last_error)
 
-    _source = world.slice(0, Atlas.PREFIX)
+    _source = world.slice(0, Atlas.prefix(world))
     _slots = slots
     actors = candidate.actors
     candidate.actors = PackedByteArray()

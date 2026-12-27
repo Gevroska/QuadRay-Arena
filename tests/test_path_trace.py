@@ -21,6 +21,7 @@ SCENE = (SOURCE / "path_scene.gd").read_text(encoding="utf-8")
 SHADER = (SOURCE / "path_trace.glsl").read_text(encoding="utf-8")
 VERTEX = Struct("<5fII3f")
 MATERIAL = Struct("<8f4I")
+LAYER_UV = Struct("<8f")
 LIGHT = Struct("<8f")
 CAMERA = Struct("<14f")
 VIEW = Struct("<20fIIQ4f")
@@ -61,6 +62,24 @@ def ray(x, y, jitter=(0, 0), size=(64, 64)):
     u, v = (2 * (pixel + .5 - offset) / n - 1
             for pixel, offset, n in zip((x, y), jitter, size))
     return unit(sub(sub(FORWARD, scale(LEFT, u)), scale(UP, v)))
+
+
+def layer_coordinates(vertices, weights, record, seconds):
+    """Interpolate cover and background UVs using the reference table indexing."""
+    values = LAYER_UV.unpack(record)
+    ds, dt, sx, sy, amplitude, phase, hz, offset = values
+    elapsed = seconds - offset
+    cover = background = (0, 0)
+    for (x, y, z, s, t), weight in zip(vertices, weights):
+        cover = add(cover, scale((s, t), weight))
+        modified = []
+        for value, speed, position, factor in ((s, ds, x + z, sx), (t, dt, y, sy)):
+            cycle = position / 1024 + phase + elapsed * hz
+            index = int(cycle * 1024) & 1023
+            wave = amplitude * math.sin(math.tau * index / 1023)
+            modified.append((value + (speed * elapsed) % 1 + wave) * factor)
+        background = add(background, scale(modified, weight))
+    return cover, background if any(values) else cover
 
 
 def light_strata(count):
@@ -195,7 +214,6 @@ class PathTraceTests(unittest.TestCase):
                     self.assertEqual(output.count("QR_" + name.upper() + "_OK"), 1)
 
     def test_emitter_sampling_contract(self):
-        self.assertIn("LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 5", SCENE)
         self.assertIn("_uniform(13, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, emitters)", SCENE)
         self.assertIn("binding=13, std430) readonly buffer Emitters", SHADER)
         self.assertIn("visible.id != id", SHADER)
@@ -249,6 +267,50 @@ class PathTraceTests(unittest.TestCase):
         self.assertEqual(unpack_from("<4I", view, 80), (2, 1, 99, 1 << 30))
         self.assertIn("pc.encode_u64(88,frame_id)", SCENE)
         self.assertIn("view.counts.w", SHADER)
+
+    def test_layer_uv_binding(self):
+        self.assertIn("LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 6", SCENE)
+        self.assertIn(f"const UV_BYTES := {LAYER_UV.size}", SCENE)
+        self.assertIn("_uniform(14, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, transforms)", SCENE)
+        self.assertIn("if not _update_uv(time_ms): return false", SCENE)
+        self.assertIn("binding=14, std430) readonly buffer Transforms { LayerUV transforms[];", SHADER)
+
+    def test_layer_uv_shared_sampling(self):
+        self.assertIn("vec2 whole = floor(spatial) + phase", SHADER)
+        self.assertIn("sin(slot * (2.0 * PI / 1023.0))", SHADER)
+        color = SHADER.split("vec4 surface_color(")[1].split("struct Hit")[0]
+        self.assertLess(color.index("if (layered)"), color.index("transforms[a.material]"))
+        self.assertIn("uv.wave.w != 0.0", color)
+        self.assertIn("delta - floorf(delta)", SCENE)
+        self.assertIn("vec2 scroll = uv.scroll_scale.xy", color)
+        for axis, vertex in zip("xyz", "abc"):
+            self.assertIn(f"w.{axis} * background_uv({vertex},uv,scroll,phase)", color)
+        self.assertIn("atlas_layer(base,m.rect,", color)
+        self.assertIn("atlas_layer(st,m.rect >> 16u,", color)
+        self.assertIn("surface_color(a,b,c,visible.weights,m).rgb", SHADER)
+        self.assertIn("vec3 color = surface_color(a,b,c,w,m).rgb", SHADER)
+        self.assertIn("imageStore(diffuse, p, vec4(s.color*(1.0-F0),filterable))", SHADER)
+
+    def test_layer_uv_negative_time_and_vertex_interpolation(self):
+        vertices = [(0, 0, 0, .125, .375), (128, 0, 128, .625, .125), (0, -256, 0, .875, .625)]
+        weights = (.5, .25, .25)
+        seconds = .75
+        record = LAYER_UV.pack(.5, -.25, .5, 1.5, .25, 1279 / 2048, .5, 2)
+        cover, base = layer_coordinates(vertices, weights, record, seconds)
+        self.assertEqual(cover, (.4375, .375))
+        self.assertEqual(layer_coordinates(vertices, weights, bytes(LAYER_UV.size), seconds), (cover, cover))
+        # At -1.25 seconds, scroll wraps to (.375, .3125). Phase is -0.5
+        # table slots. Only B.s (255.5) and C.t (-256.5) contribute a wave.
+        self.assertAlmostEqual(base[0], .40625 + .03125 * math.sin(math.tau * 255 / 1023))
+        self.assertAlmostEqual(base[1], 1.03125 + .09375 * math.sin(math.tau * 768 / 1023))
+
+    def test_layer_wrap_before_float_rounding(self):
+        vertices = [(0, 0, 0, .25, .75)] * 3
+        record = LAYER_UV.pack(-.1, 0, .5, 1, 0, 0, 0, 0)
+        cover, base = layer_coordinates(vertices, (.5, .25, .25), record, 10.0)
+        self.assertEqual(cover, (.25, .75))
+        self.assertAlmostEqual(base[0], .625)
+        self.assertEqual(base[1], .75)
 
     def test_primary_clips_forward_distance_only(self):
         mesh = square(.9, 0, 0, 2) + square(8, 0, 0, 10)

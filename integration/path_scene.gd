@@ -10,6 +10,7 @@ extends RefCounted
 const VERTEX_BYTES := 40
 const TRIANGLE_BYTES := 3 * VERTEX_BYTES
 const MATERIAL_BYTES := 48
+const UV_BYTES := 32
 const LIGHT_BYTES := 32
 const MAX_LIGHTS := 4096
 const MAX_TRIANGLES := 1048576
@@ -55,6 +56,11 @@ var _tlas: RID
 var _sbt: RID
 var _hit_range := 0
 var _lights: RID
+var _uv_buffer: RID
+var _uv_source := PackedByteArray()
+var _uv_values := PackedByteArray()
+var _uv_slots := PackedInt32Array()
+var _uv_time := -1
 var _source_buffer: RID
 var _source_offset := 0
 const EMISSIVE := 1
@@ -121,6 +127,11 @@ func close() -> void:
     _moving_blas = RID()
     _tlas = RID()
     _lights = RID()
+    _uv_buffer = RID()
+    _uv_source = PackedByteArray()
+    _uv_values = PackedByteArray()
+    _uv_slots.clear()
+    _uv_time = -1
     _source_buffer = RID()
     _source_offset = 0
     _material_kind.clear()
@@ -131,7 +142,7 @@ static func supported(device: RenderingDevice) -> bool:
         and device.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE)
         and device.has_feature(RenderingDevice.SUPPORTS_BUFFER_DEVICE_ADDRESS)
         and device.limit_get(RenderingDevice.LIMIT_MAX_STORAGE_IMAGES_PER_SHADER_STAGE) >= 7
-        and device.limit_get(RenderingDevice.LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 5
+        and device.limit_get(RenderingDevice.LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 6
         and device.texture_is_format_supported_for_usage(HDR, OUTPUT_USAGE)
         and device.texture_is_format_supported_for_usage(SCALAR, OUTPUT_USAGE)
         and device.texture_is_format_supported_for_usage(IDS, OUTPUT_USAGE)
@@ -239,7 +250,7 @@ static func _valid_lights(data: PackedByteArray) -> bool:
     return true
 
 func start(generation: int, extent: Vector2i, world: PackedByteArray, dynamic_capacity: int,
-        materials: PackedByteArray, atlas: RID) -> bool:
+        materials: PackedByteArray, atlas: RID, uv := PackedByteArray()) -> bool:
     if _rd != null:
         return _fail("already_started")
     last_error = ""
@@ -249,6 +260,17 @@ func start(generation: int, extent: Vector2i, world: PackedByteArray, dynamic_ca
             or materials.is_empty() or materials.size() % MATERIAL_BYTES != 0
             or materials.size() > MAX_MATERIALS * MATERIAL_BYTES):
         return _fail("scene_limits")
+    var expected := materials.size() / MATERIAL_BYTES * UV_BYTES
+    if uv.is_empty():
+        uv = PackedByteArray()
+        if uv.resize(expected) != OK: return _fail("uv_size")
+        uv.fill(0)
+    elif uv.size() != expected:
+        return _fail("uv_size")
+    else:
+        for i in range(0, expected, 4):
+            var value := uv.decode_float(i)
+            if not is_finite(value) or absf(value) > 4096.0: return _fail("uv_range")
     var device := RenderingServer.get_rendering_device()
     if not supported(device):
         return _fail("unsupported")
@@ -262,7 +284,7 @@ func start(generation: int, extent: Vector2i, world: PackedByteArray, dynamic_ca
     _material_count = materials.size()/MATERIAL_BYTES
     world_count = world.size()/TRIANGLE_BYTES
     _capacity = dynamic_capacity
-    if not _setup(world,materials,atlas):
+    if not _setup(world,materials,atlas,uv):
         close()
         return false
     return true
@@ -341,7 +363,7 @@ static func _emitters(world: PackedByteArray, materials: PackedByteArray) -> Pac
     if indices.resize(1 + count) != OK: return PackedByteArray()
     return indices.to_byte_array()
 
-func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID) -> bool:
+func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID, uv: PackedByteArray) -> bool:
     var source := RDShaderSource.new()
     source.source_compute = FileAccess.get_file_as_string("res://path_trace.glsl")
     if source.source_compute.is_empty():
@@ -361,6 +383,7 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID) -> b
     var size := maxi(1,_capacity) * TRIANGLE_BYTES
     moving_vertices = _own(_rd.vertex_buffer_create(size,PackedByteArray(),BUILD_INPUT))
     var surfaces := _own(_rd.storage_buffer_create(materials.size(),materials))
+    var transforms := _own(_rd.storage_buffer_create(uv.size(),uv))
     _lights = _own(_rd.storage_buffer_create((MAX_LIGHTS + 1) * LIGHT_BYTES))
     var sampler := _own(_rd.sampler_create(RDSamplerState.new()))
     var table := _emitters(world, materials)
@@ -381,8 +404,17 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID) -> b
         else:
             _material_kind[i] = 0
     var emitters := _own(_rd.storage_buffer_create(table.size(), table))
+    _uv_buffer = transforms
+    for p in range(0, uv.size(), UV_BYTES):
+        for offset in range(0, UV_BYTES, 4):
+            if uv.decode_float(p + offset) != 0.0:
+                _uv_slots.append(p)
+                break
+    if not _uv_slots.is_empty():
+        _uv_source = uv.duplicate()
+        _uv_values = uv.slice(_uv_slots[0], _uv_slots[-1] + UV_BYTES)
     _source_buffer = emitters
-    for rid: RID in [world_vertices,moving_vertices,surfaces,_lights,sampler,emitters]:
+    for rid: RID in [world_vertices,moving_vertices,surfaces,_lights,sampler,emitters,transforms]:
         if not rid.is_valid():
             return _fail("buffers")
     _world_blas = _blas(world_vertices,world_count)
@@ -413,6 +445,7 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID) -> b
             return _fail("outputs")
         uniforms.append(_uniform(uniforms.size(),RenderingDevice.UNIFORM_TYPE_IMAGE,image))
     uniforms.append(_uniform(13, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, emitters))
+    uniforms.append(_uniform(14, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, transforms))
     _bindings = _own(_rd.uniform_set_create(uniforms,shader,0))
     if not _bindings.is_valid():
         return _fail("bindings")
@@ -449,11 +482,38 @@ static func _view(camera: PackedByteArray, sky: Vector3, jitter: Vector2) -> Pac
         left.x,left.y,left.z,jitter.x, up.x,up.y,up.z,jitter.y,
         sky.x,sky.y,sky.z,0.0, 0.0,0.0,0.0,0.0]).to_byte_array()
 
+# Resolve only active slots on the render thread. A negative scroll can be
+# just below an integer in double precision yet round up before a float
+# shader wraps it. A fractional final scale makes that a visible jump.
+func _update_uv(time_ms: int) -> bool:
+    if _uv_slots.is_empty() or time_ms == _uv_time: return true
+    var seconds := float(time_ms if time_ms <= 0x7fffffff else time_ms - 0x100000000) * 0.001
+    for p in _uv_slots:
+        var elapsed := seconds - _uv_source.decode_float(p + 28)
+        var dst := p - _uv_slots[0]
+        for axis in [0,4]:
+            var delta := elapsed * _uv_source.decode_float(p + axis)
+            _uv_values.encode_float(dst + axis, delta - floorf(delta))
+        var phase := _uv_source.decode_float(p + 20) + elapsed * _uv_source.decode_float(p + 24)
+        # World coordinates contribute up to 256 cycles. Outside that
+        # interval remove whole cycles without changing truncation sign.
+        if absf(phase) > 256.0:
+            phase = signf(phase) * (256.0 + fmod(absf(phase),1.0))
+        var slots := phase * 1024.0
+        _uv_values.encode_float(dst + 20, floorf(slots))
+        _uv_values.encode_float(dst + 24, slots - floorf(slots))
+        _uv_values.encode_float(dst + 28, 1.0)
+    if _rd.buffer_update(_uv_buffer, _uv_slots[0], _uv_values.size(), _uv_values) != OK:
+        return _fail("uv_upload")
+    _uv_time = time_ms
+    return true
+
 # Positive signed 64-bit generation and real frame sequence. Frame gaps are
 # allowed. Inputs are borrowed for this call. Include all shadow casters and
 # reflected objects, even outside the camera frustum. Never truncate a scene.
 func cast_frame(generation: int, frame_id: int, camera: PackedByteArray, moving: PackedByteArray,
-        lights: PackedByteArray, sky: Vector3, jitter: Vector2, planes: Vector2) -> bool:
+        lights: PackedByteArray, sky: Vector3, jitter: Vector2, planes: Vector2,
+        time_ms: int = 0) -> bool:
     if _rd == null or generation != _generation or frame_id <= _last_frame:
         return _fail("stale_frame")
     var sources := PackedInt32Array()
@@ -465,6 +525,9 @@ func cast_frame(generation: int, frame_id: int, camera: PackedByteArray, moving:
     var pc := _view(camera,sky,jitter)
     if pc.is_empty() or not planes.is_finite() or planes.x <= 0.0 or planes.y <= planes.x or planes.y > 524288.0:
         return _fail("camera")
+    # Use the signed renderer clock from this snapshot, never wall time.
+    if time_ms < 0 or time_ms > 0xffffffff: return _fail("frame_time")
+    if not _update_uv(time_ms): return false
     pc.encode_u32(80,world_count)
     var sun_count := _sun_count(lights)
     pc.encode_u32(84,lights.size()/LIGHT_BYTES - sun_count)
