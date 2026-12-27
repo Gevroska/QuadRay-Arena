@@ -162,6 +162,9 @@ extends SceneTree
 class TrainingPlayer:
     extends "res://match.gd"
     var packets := []
+    var captured := false
+    func capture() -> void:
+        captured = true
     func emit_packet(kind: int, a: int, b: int) -> void:
         packets.append([kind, a, b])
 
@@ -198,6 +201,9 @@ class Host:
     var reply := ""
     var hold := false
     var safe_storage := true
+    var side_state := "SIDE 7 3 1"
+    var side_command := ""
+    var allow_side := false
 
     func _ready() -> void:
         set_process(false)
@@ -216,6 +222,7 @@ class Host:
         controls.apply.connect(apply_controls)
         controls.back.connect(return_to_setup)
         menu.match_controls_requested.connect(show_match_controls)
+        menu.side_requested.connect(request_side)
         add_child(players)
         players.hide()
         attach_appearance()
@@ -236,6 +243,10 @@ class Host:
             checked_mode = int(request.substr(8, 1))
             return "CHECKING"
         if request == "PAUSE_STATUS": return "PAUSED 100" if hold else "RUNNING 100"
+        if request == "SIDE_STATUS 7": return side_state
+        if request.begins_with("SIDE "):
+            side_command = request
+            return "QUEUED" if allow_side else "BUSY"
         if request == "MATCH_STORAGE 7 " + state:
             if not hold: return "BUSY"
             return "READY" if safe_storage else "ROOT_UNSAFE"
@@ -1001,6 +1012,66 @@ func run() -> void:
     if probe.controls.visible or probe.editing_epoch != -1:
         quit(108)
         return
+    probe.menu.show_home("classic", "faithful")
+    probe.menu.show_pause()
+    probe.menu.show()
+    probe.menu.set_paused(true)
+    probe.pause_requested = true
+    probe.panel_epoch = 7
+    probe.panel_valid = true
+    probe.selecting_roster = true
+    for bad in ["SIDE 8 3 1", "SIDE 7 3 0", "SIDE 7 4 01", "SIDE 7 2 0", "SIDE 7 0 2", "SIDE 7 0 3 "]:
+        probe.side_state = bad
+        if probe.side_snapshot() != Vector2i(-1, -1):
+            quit(121)
+            return
+    probe.side_state = "SIDE 7 3 1"
+    probe.update_sides(true)
+    if "join_blue" not in probe.menu._actions or "join_red" in probe.menu._actions:
+        quit(122)
+        return
+    probe.request_side(1)
+    probe.request_side(0)
+    session.camera_epoch = 8
+    probe.request_side(2)
+    session.camera_epoch = 7
+    probe.stage = 1
+    probe.request_side(3)
+    probe.stage = -1
+    probe.hold = false
+    probe.request_side(3)
+    probe.hold = true
+    if not probe.side_command.is_empty():
+        quit(123)
+        return
+    probe.menu._activate("spectate")
+    if probe.side_command != "SIDE 7 3" or not session.suspended or not probe.menu.visible:
+        quit(124)
+        return
+    probe.allow_side = true
+    probe.menu._activate("join_blue")
+    if (probe.side_command != "SIDE 7 2" or session.suspended or probe.menu.visible
+            or not session.captured or probe.pause_requested or "spectate" in probe.menu._actions):
+        quit(125)
+        return
+    session.router.reset()
+    session.packets.clear()
+    attack.double_click = true
+    session.handle(attack)
+    attack.double_click = false
+    attack.pressed = false
+    session.handle(attack)
+    if not session.packets.is_empty() or session.discard_menu_double:
+        quit(126)
+        return
+    attack.pressed = true
+    session.handle(attack)
+    attack.pressed = false
+    session.handle(attack)
+    if session.packets != [[1, 8, 1], [1, 8, 0]]:
+        quit(127)
+        return
+    probe.selecting_roster = false
     probe.active = null
     probe.connecting = false
     probe.ready_for_play = false

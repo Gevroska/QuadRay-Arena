@@ -188,11 +188,150 @@ int main() {
     assert(!QR_VerifyRoster(&request));
     request.base.epoch=2;
     assert(QR_VerifyRoster(&request)); // The human lost and is waiting in line.
+    second.state=0;
+    request.count=1;
+    assert(QR_VerifyRoster(&request)); // A spectator can leave a single bot waiting.
+    request.count=2;
+    second.state=CS_ACTIVE;
     first.state=0;
     assert(!QR_VerifyRoster(&request));
     for (int skill=1;skill<=5;++skill)
         for (int count=1;count<=11;++count)
             check_classic_campaign(count,skill);
+}
+"""
+
+
+SIDE = r"""// SPDX-License-Identifier: GPL-2.0-or-later
+#include "native_bus.h"
+#include <cassert>
+#include <cstring>
+#include <string>
+
+constexpr int CS_CONNECTED=2, CS_ACTIVE=4, NA_LOOPBACK=0, NA_BOT=1, NA_IP=2;
+constexpr int MAX_MODELS=256, MAX_SOUNDS=256, local=1;
+constexpr int player_info=32+MAX_MODELS+MAX_SOUNDS+local;
+struct client_t {
+    int state;
+    struct { struct { int type; } remoteAddress; } netchan;
+};
+struct { client_t clients[3]; } svs{};
+struct { int integer; } size_limit{3};
+auto sv_maxclients=&size_limit;
+struct { int restartTime; const char *configstrings[1024]; } sv{};
+int network, gametype;
+std::string commands;
+int Cvar_VariableIntegerValue(const char *key) {
+    if (!std::strcmp(key,"net_enabled")) return network;
+    assert(!std::strcmp(key,"g_gametype"));
+    return gametype;
+}
+const char *Info_ValueForKey(const char *info,const char *key) {
+    assert(info && !std::strcmp(key,"t"));
+    return info;
+}
+constexpr int qtrue=1;
+const char *immediate;
+void SV_ExecuteClientCommand(client_t *client,const char *text,int allowed) {
+    assert(client==&svs.clients[local] && allowed==qtrue);
+    commands+=text;
+    if (immediate) sv.configstrings[player_info]=immediate;
+}
+// SIDE FRAME
+
+static QRDesktopBus controls{};
+constexpr LONG64 epoch=17;
+constexpr LONG64 packed(int side) { return (epoch<<32)|(side+1); }
+
+int main() {
+    controls.version=QR_DESKTOP_CONTROLS;
+    auto &session=controls.campaign;
+    session.base.epoch=epoch;
+    session.base.connected=1;
+    session.base.active=1;
+    session.player=local;
+    svs.clients[0]={CS_ACTIVE,{NA_BOT}};
+    svs.clients[local]={CS_ACTIVE,{NA_LOOPBACK}};
+    sv.configstrings[22]="";
+    auto &team=sv.configstrings[player_info];
+    auto tick=[](LONG64 request,int slot=local) {
+        controls.side_request=request;
+        commands.clear();
+        QR_SideFrame(&controls,slot);
+        assert(!controls.side_request);
+    };
+    const char *sides[]={"0","1","2","3"};
+    const char *expected[]={"team free","team red","team blue","team spectator"};
+    for (int rule : {0,1,3,4}) {
+        session.rules=gametype=rule;
+        const auto legal=[rule](int side) { return side==3 || (rule<3 ? side==0 : side==1 || side==2); };
+        for (int from=0;from<4;++from) {
+            if (!legal(from)) continue;
+            for (int to=0;to<4;++to) {
+                team=sides[from];
+                tick(packed(to));
+                const bool change=legal(to) && from!=to;
+                assert(commands==(change ? expected[to] : ""));
+                assert(controls.side_observed==packed(from)); // VM has not accepted the command.
+                tick(0);
+                assert(commands.empty() && controls.side_observed==packed(from));
+                if (change) {
+                    team=sides[to];
+                    tick(0);
+                    assert(commands.empty() && controls.side_observed==packed(to));
+                }
+            }
+        }
+    }
+
+    session.rules=gametype=3;
+    team="1";
+    immediate="3";
+    tick(packed(2));
+    assert(commands=="team blue" && controls.side_observed==packed(3));
+    assert(QR_RosterSide(local)==3); // A following spectator still owns this slot.
+    immediate=nullptr;
+    team="1";
+    for (LONG64 bad : {packed(2)-(1LL<<32), epoch<<32, packed(4), packed(2)|(1LL<<16)}) {
+        tick(bad);
+        assert(commands.empty() && controls.side_observed==packed(1));
+    }
+    auto reject=[&](auto &field,auto invalid,int slot=local) {
+        const auto saved=field;
+        field=invalid;
+        tick(packed(2),slot);
+        assert(commands.empty() && !controls.side_observed);
+        field=saved;
+        tick(0);
+        assert(commands.empty() && controls.side_observed==packed(1));
+    };
+    reject(controls.version,0);
+    reject(session.base.epoch,0);
+    reject(session.base.connected,0);
+    reject(session.base.active,0);
+    reject(session.base.shutdown,1);
+    reject(session.rejected,1);
+    reject(session.player,0);
+    reject(session.player,-1,-1);
+    reject(size_limit.integer,local);
+    reject(svs.clients[local].state,CS_CONNECTED);
+    reject(svs.clients[local].netchan.remoteAddress.type,NA_BOT);
+    reject(network,1);
+    reject(gametype,4);
+    reject(sv.configstrings[22],"1");
+    reject(sv.restartTime,1000);
+    reject(team,nullptr);
+    reject(team,"");
+    reject(team,"0");
+    reject(team,"1x");
+    reject(team,"4");
+    svs.clients[2].netchan.remoteAddress.type=NA_IP;
+    reject(svs.clients[2].state,CS_CONNECTED);
+    reject(svs.clients[2].state,CS_ACTIVE);
+    session.rules=gametype=2; // The campaign cannot accept skirmish requests.
+    team="0";
+    tick(packed(3));
+    assert(commands.empty() && !controls.side_observed);
 }
 """
 
@@ -240,6 +379,20 @@ class SkirmishTests(unittest.TestCase):
         subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
                         "verify.cpp", "-o", "verify.exe"], cwd=self.work, env=env, check=True, timeout=90)
         subprocess.run([self.work / "verify.exe"], cwd=self.work, check=True, timeout=10)
+
+    @unittest.skipUnless(os.name == "nt", "Desktop controls need Windows")
+    def test_side_requests_and_vm_observation(self):
+        include = Path(__file__).resolve().parents[1] / "integration"
+        source = (include / "campaign.edits").read_text(encoding="utf-8")
+        start = source.index("+static int QR_RosterSide(")
+        lines = source[start:source.index("+static int QR_VerifyRoster(", start)].splitlines()
+        body = "\n".join(line.removeprefix("+") for line in lines)
+        code = SIDE.replace("// SIDE FRAME", body)
+        (self.work / "side.cpp").write_text(code, encoding="ascii", newline="\n")
+        env = dict(os.environ, TEMP=str(self.work), TMP=str(self.work), TMPDIR=str(self.work))
+        subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", include,
+                        "side.cpp", "-o", "side.exe"], cwd=self.work, env=env, check=True, timeout=90)
+        subprocess.run([self.work / "side.exe"], cwd=self.work, env=env, check=True, timeout=10)
 
     def parse(self, request):
         result = subprocess.run([self.runner], cwd=self.work, input=request.encode("utf-8"),

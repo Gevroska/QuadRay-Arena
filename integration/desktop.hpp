@@ -34,6 +34,7 @@ struct Match {
     std::string pin;
     int mode = 0, stage = -1, skill = 0;
     LONG accepted_epoch = 0;
+    LONG skirmish_epoch = 0;
     bool pending_selection = false;
     qr::Skirmish rules{};
     bool live() const { return process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT; }
@@ -328,9 +329,15 @@ inline bool skirmish_rules() {
     const auto &r = game->rules;
     const auto &info = *reinterpret_cast<const QRCampaignBus *>(game->data);
     const auto count = static_cast<LONG>(r.bots.size());
+    // The first accepted lineup must match the launch request. The game
+    // can retain a switch or rotate a duelist on an automatic restart.
+    const LONG epoch = info.base.epoch;
+    const bool later = game->skirmish_epoch > 0 && epoch > game->skirmish_epoch;
+    if (epoch < game->skirmish_epoch || !qr_side_code(epoch, r.rule, info.player_team) ||
+        (!later && info.player_team != r.team)) return false;
     return info.rules == r.rule && info.frags == r.frags && info.minutes == r.minutes &&
            info.captures == r.captures && info.warmup == r.warmup && info.friendly == r.friendly &&
-           info.slots == 1 + r.open + count && info.bot_count == count && info.player_team == r.team &&
+           info.slots == 1 + r.open + count && info.bot_count == count &&
            !info.map[sizeof(info.map)-1] && qr::catalog_detail::lower(info.map) ==
                qr::catalog_detail::lower(campaign.roster.arenas.at(r.arena).map);
 }

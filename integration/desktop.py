@@ -122,9 +122,15 @@ func quit(code: int) -> void:
         if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
             capture()
         return
+    if discard_menu_double and event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+        discard_menu_double = false
+        if event.double_click: return
     route_control(event)
 """ + text[last:]
-    edit("func handle(event: InputEvent) -> void:", """func route_control(event: InputEvent) -> void:
+    edit("func handle(event: InputEvent) -> void:", """# The second click of a menu selection must not fire a weapon.
+var discard_menu_double := false
+
+func route_control(event: InputEvent) -> void:
     for edge in router.route(event):
         emit_packet(1, edge.x, edge.y)
 

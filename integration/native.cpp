@@ -196,6 +196,30 @@ static bool match_hold(QRDesktopBus &controls, LONG expected) {
            InterlockedCompareExchange(&source.epoch, 0, 0) == expected;
 }
 
+// Only exact, numeric requests from a held skirmish can occupy the single
+// slot. A queued command is not evidence that the game changed the roster.
+static std::string side_control(QRDesktopBus &controls, int rule, const std::string &request) {
+    const LONG epoch = controls.campaign.base.epoch;
+    if (!match_hold(controls, epoch) || controls.campaign.rules != rule ||
+        InterlockedCompareExchange64(&controls.side_request, 0, 0)) return "BUSY";
+    const LONG64 observed = InterlockedCompareExchange64(&controls.side_observed, 0, 0);
+    if (!observed) return "BUSY";
+    const auto id = std::to_string(epoch);
+    for (int current = 0; current <= 3; ++current) {
+        if (observed != qr_side_code(epoch, rule, current)) continue;
+        if (request == "SIDE_STATUS " + id)
+            return "SIDE " + id + " " + std::to_string(rule) + " " + std::to_string(current);
+        for (int side = 0; side <= 3; ++side) {
+            const LONG64 code = qr_side_code(epoch, rule, side);
+            if (!code || side == current || request != "SIDE " + id + " " + std::to_string(side)) continue;
+            if (!match_hold(controls, epoch) ||
+                InterlockedCompareExchange64(&controls.side_request, code, 0)) return "BUSY";
+            return "QUEUED";
+        }
+    }
+    return "BUSY";
+}
+
 std::string session_control(const std::string &request) {
     using namespace desktop;
     using namespace std::chrono_literals;
@@ -275,6 +299,12 @@ std::string session_control(const std::string &request) {
         qr::safe_root(state);
         return match_hold(*controls, expected) ? "READY" : "BUSY";
     }
+    if (request.compare(0, 5, "SIDE ") == 0 || request.compare(0, 12, "SIDE_STATUS ") == 0) {
+        if (!game || !bus || game->data != bus || !game->live() || game->mode != 1 ||
+            game->stage >= 0 || game->rules.bots.empty() || !game->skirmish_epoch ||
+            !skirmish_rules()) return "BUSY";
+        return side_control(*reinterpret_cast<QRDesktopBus *>(bus), game->rules.rule, request);
+    }
     if (request == "PAUSE 1" || request == "PAUSE 0" || request == "PAUSE_STATUS") {
         if (!game || !bus || !game->live()) return "ENGINE_EXIT";
         auto *controls = reinterpret_cast<QRDesktopBus *>(bus);
@@ -312,7 +342,12 @@ std::string session_control(const std::string &request) {
         if (controls->output[0] && InterlockedCompareExchange(&controls->sound_ready, 0, 0) != 1)
             return "SOUND_DEVICE";
         if (!accept_campaign_frame()) return "STAGE_RULES";
+        const LONG initial = bus->epoch;
         if (!skirmish_rules()) return "SKIRMISH_RULES";
+        if (!game->rules.bots.empty() && !game->skirmish_epoch) {
+            if (initial != bus->epoch || !bus->connected) return "SKIRMISH_RULES";
+            game->skirmish_epoch = initial;
+        }
         if (!game->pending_selection) publish_selection();
         return "READY";
     }

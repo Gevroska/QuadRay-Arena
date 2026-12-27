@@ -39,6 +39,51 @@
 +    }
 +    return 1;
 +}
++// Read the roster entry even when a spectator's snapshot follows a bot.
++static int QR_RosterSide(int slot) {
++    if (slot<0 || slot>=sv_maxclients->integer || svs.clients[slot].state!=CS_ACTIVE) return -1;
++    // Classic CS_PLAYERS follows the model and sound tables.
++    const char *entry=sv.configstrings[32+MAX_MODELS+MAX_SOUNDS+slot];
++    const char *team=entry ? Info_ValueForKey(entry,"t") : NULL;
++    return team && team[0]>='0' && team[0]<='3' && !team[1] ? team[0]-'0' : -1;
++}
++// Runs on the local server thread after simulation, never during a hold.
++static void QR_SideFrame(QRDesktopBus *controls,int local) {
++    QRCampaignBus *session=&controls->campaign;
++    const LONG64 request=InterlockedExchange64(&controls->side_request,0);
++    const LONG epoch=session->base.epoch;
++    const int rule=session->rules;
++    LONG64 observed=0;
++    // Classic CS_INTERMISSION is 22.
++    if (controls->version==QR_DESKTOP_CONTROLS && epoch>0 && session->base.connected &&
++        session->base.active && !session->base.shutdown && !session->rejected &&
++        local>=0 && local<sv_maxclients->integer && local==session->player &&
++        svs.clients[local].state==CS_ACTIVE && svs.clients[local].netchan.remoteAddress.type==NA_LOOPBACK &&
++        !Cvar_VariableIntegerValue("net_enabled") && Cvar_VariableIntegerValue("g_gametype")==rule &&
++        !sv.restartTime && (!sv.configstrings[22] || !sv.configstrings[22][0])) {
++        int isolated=1;
++        for (int i=0;i<sv_maxclients->integer;i++) {
++            if (i!=local && svs.clients[i].state>=CS_CONNECTED &&
++                svs.clients[i].netchan.remoteAddress.type!=NA_BOT) isolated=0;
++        }
++        if (isolated) observed=qr_side_code(epoch,rule,QR_RosterSide(local));
++    }
++    InterlockedExchange64(&controls->side_observed,observed);
++    if (!request || !observed || request==observed) return;
++    // The game module owns cooldowns, auto-balance, duel queues and penalties.
++    static const char *const commands[]={"team free","team red","team blue","team spectator"};
++    for (int side=0;side<4;side++) {
++        if (request==qr_side_code(epoch,rule,side)) {
++            // Dispatch on this server tick. A queued map restart must not
++            // carry an untagged command into the replacement round.
++            SV_ExecuteClientCommand(&svs.clients[local],commands[side],qtrue);
++            // A new pause can precede the next tick. Publish only what the
++            // VM actually reported, including refusal or a different side.
++            InterlockedExchange64(&controls->side_observed,qr_side_code(epoch,rule,QR_RosterSide(local)));
++            return;
++        }
++    }
++}
 +// Match each bot once, regardless of slot order. Tournament spectators
 +// may wait in line. The first duel must have a human and one bot.
 +static int QR_VerifyRoster(const QRCampaignBus *session) {
@@ -66,7 +111,7 @@
 +    if (session->rules==1) {
 +        // The loser can rotate out to spectate on later duel rounds.
 +        if (session->player_team==3 && session->base.epoch>1) {
-+            if (playing!=2) return 0;
++            if (playing!=(session->count==1 ? 1 : 2)) return 0;
 +        } else if (session->player_team!=0 || playing!=1) return 0;
 +    }
 +    return matched==((1u<<session->count)-1);
@@ -129,8 +174,11 @@
 +                if (verdict>0) InterlockedExchange(&session->bot_count,bots);
 +            }
 +        }
++        if (custom && getenv("QR_DESKTOP")) QR_SideFrame((QRDesktopBus *)session,local);
 +        if (local<0) return;
 +        static DWORD joinStarted;
++        // A desktop child owns one skirmish, possibly across many rounds.
++        static int acceptedLineup;
 +        if (custom && !queued) {
 +            // The server can recognize its local slot before the client can
 +            // forward commands. Wait for the first active client snapshot.
@@ -139,7 +187,7 @@
 +            joinStarted=GetTickCount();
 +            // Some modules start the local client as a spectator even when
 +            // a team preference was supplied. Use the usual join command.
-+            if (session->local_team && SV_GameClientNum(local)->persistant[3]==3)
++            if (!acceptedLineup && session->local_team && SV_GameClientNum(local)->persistant[3]==3)
 +                Cbuf_AddText(session->local_team==1 ? "cmd team red\n" : "cmd team blue\n");
 +            if (!bots && !QR_QueueRoster(session)) InterlockedExchange(&session->rejected,1);
 +            return;
@@ -151,14 +199,15 @@
 +        }
 +        if (!bus->connected) {
 +            if (custom) session->bot_count=bots;
-+            session->player_team=SV_GameClientNum(local)->persistant[3];
++            session->player_team=custom ? QR_RosterSide(local) : SV_GameClientNum(local)->persistant[3];
 +            session->slots=sv_maxclients->integer;
 +            session->captures=Cvar_VariableIntegerValue("capturelimit");
 +            session->friendly=Cvar_VariableIntegerValue("g_friendlyFire");
 +            session->warmup=Cvar_VariableIntegerValue("g_doWarmup") ? Cvar_VariableIntegerValue("g_warmup") : 0;
 +            session->player=local;
 +            session->rules=Cvar_VariableIntegerValue("g_gametype");
-+            if (custom && ((session->local_team && session->player_team!=session->local_team) ||
++            if (custom && ((!acceptedLineup && session->player_team!=session->local_team) ||
++                           !qr_side_code(bus->epoch,session->rules,session->player_team) ||
 +                           !QR_VerifyRoster(session))) {
 +                // Active slots may precede the game VM's actual bot spawn.
 +                if ((DWORD)(GetTickCount()-joinStarted)<5000u) return;
@@ -172,6 +221,7 @@
 +                InterlockedExchange(&session->rejected,1);
 +                return;
 +            }
++            if (custom) acceptedLineup=1;
 +            session->skill=Cvar_VariableIntegerValue("g_spSkill");
 +            session->frags=Cvar_VariableIntegerValue("fraglimit");
 +            session->minutes=Cvar_VariableIntegerValue("timelimit");

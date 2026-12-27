@@ -128,6 +128,121 @@ func _check_match_controls() -> void:
             and events.is_empty(), "confirmation excludes Controls even while paused")
     menu.set_paused(false)
 
+func _check_sides(rendered: bool) -> void:
+    var left := Vector2(264, 430)
+    var right := Vector2(408, 430)
+    menu.set_sides(3, 3)
+    menu.show_pause()
+    menu._activate("join_red")
+    _click(408, 430)
+    _check("join_red" not in menu._actions and events.is_empty(), "side change waits for pause")
+    menu.set_paused(true)
+    _check(ThemeDB.fallback_font.get_string_size(Front.SIDE_HINT, HORIZONTAL_ALIGNMENT_LEFT,
+            -1, 14).x <= 408, "side hint fits below the profile")
+    for status in Front.SIDE_STATUS:
+        _check(menu._bold.get_string_size(status, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= 136,
+                "current side fits " + status)
+    if rendered:
+        await process_frame
+        await process_frame
+        var image := stage.get_texture().get_image()
+        if image == null or image.get_size() != stage.size:
+            _check(false, "side row readback")
+        else:
+            _check(_has_text(image, Rect2i(52, 412, 136, 34)), "current side visible")
+            _check(_has_text(image, Rect2i(512, 439, 408, 23)), "side hint visible")
+    _check(menu._focus == "resume", "safe default with side actions")
+    for i in 3:
+        _key(KEY_DOWN)
+    _check(menu._focus == "join_red", "reach first side by row")
+    _key(KEY_TAB)
+    _key(KEY_ENTER)
+    _key(KEY_ENTER, true)
+    _expect("side/2")
+    _mouse(left, true)
+    menu.set_sides(3, 3)
+    _mouse(left, false)
+    _mouse(left, true, true)
+    _mouse(left, false)
+    _expect("side/1")
+    _mouse(left, true)
+    menu.set_sides(3, 1)
+    _mouse(left, false)
+    menu._activate("join_red")
+    _check(menu._focus == "resume" and menu._held.is_empty() and events.is_empty(),
+            "new side retires held and stale actions")
+    _mouse(right, true)
+    menu.set_paused(false)
+    menu._activate("spectate")
+    _check(menu._focus == "resume" and "spectate" not in menu._bounds and events.is_empty(),
+            "pause loss retires side actions")
+    menu.set_paused(true)
+    _mouse(right, false)
+    _check(menu._focus == "resume" and "spectate" in menu._bounds and events.is_empty(),
+            "pause restoration discards previous press")
+    _click(408, 430)
+    _expect("side/3")
+    _mouse(right, true)
+    menu.hide()
+    menu._activate("spectate")
+    menu.show()
+    _mouse(right, false)
+    _check(menu._focus == "resume" and events.is_empty(), "hidden side press is discarded")
+    menu.show_confirmation("leave")
+    menu.set_sides(4, 3)
+    menu._activate("join_blue")
+    _mouse(right, true, true)
+    _mouse(right, false)
+    _check(menu._actions == ["resume", "leave"] and menu._focus == "resume" and events.is_empty(),
+            "confirmation rejects side requests and second click")
+    menu.show_pause()
+    _mouse(right, true, true)
+    _mouse(right, false)
+    _check(menu._focus == "resume" and events.is_empty(), "second click cannot join a side")
+    for rule in [0, 1, 3, 4]:
+        var allowed := [0, 3] if rule < 3 else [1, 2, 3]
+        for current in allowed:
+            menu.set_sides(rule, current)
+            _check(menu._current_side == current, "current side follows the host")
+            for side in 4:
+                var action: String = Front.SIDE_ACTIONS[side]
+                if side == current or side not in allowed:
+                    menu._activate(action)
+                    _check(action not in menu._actions and events.is_empty(), "exclude " + action)
+                    continue
+                _check(action in menu._bounds, "offer " + action)
+                if action not in menu._bounds: continue
+                var box := menu._bounds[action]
+                _check(Rect2(196, 405, 280, 49).encloses(box) and menu._bold.get_string_size(
+                        Front.LABEL[action], HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= box.size.x - 16,
+                        "side button fits " + action)
+                for other in menu._actions:
+                    if action != other:
+                        _check(not box.intersects(menu._bounds[other]), "side clears " + other)
+    menu.set_sides(1, 3)
+    _click(264, 430)
+    _expect("side/0")
+    for invalid in [[-1, -1], [2, 3], [5, 1], [0, 1], [1, 2], [3, 0], [4, -1], [4, 4]]:
+        menu.set_sides(0, 3)
+        _mouse(left, true)
+        menu.set_sides(invalid[0], invalid[1])
+        _mouse(left, false)
+        menu._activate("join_play")
+        _check(menu._current_side == -1 and menu._focus == "resume" and events.is_empty()
+                and menu._actions.size() == 5, "invalid or disabled snapshot clears sides")
+    menu.set_sides(4, 1)
+    menu.show_loading("Preparing match")
+    menu.show_pause()
+    _check(menu._current_side == -1, "new match discards old side")
+    for profile in ["free", "live"]:
+        menu.show_home(profile, menu._preset)
+        menu.set_sides(3, 3)
+        menu.show_pause()
+        _click(408, 430)
+        _check(menu._current_side == -1 and events.is_empty(), "no Classic sides in " + profile)
+    menu.show_home("classic", menu._preset)
+    menu.set_paused(false)
+
 func _check_server_panel(rendered: bool) -> void:
     var rows: Array[String] = [
         "Map\t" + "W".repeat(48), "Mode\tPractice", "Players\t4 / 8",
@@ -194,6 +309,7 @@ func _run() -> void:
     menu.cancel_loading.connect(func() -> void: events.append("cancel"))
     menu.resume.connect(func() -> void: events.append("resume"))
     menu.match_controls_requested.connect(func() -> void: events.append("match_controls"))
+    menu.side_requested.connect(func(side: int) -> void: events.append("side/%d" % side))
     menu.restart.connect(func() -> void: events.append("restart"))
     menu.leave.connect(func() -> void: events.append("leave"))
     menu.exit_game.connect(func() -> void: events.append("quit"))
@@ -332,6 +448,7 @@ func _run() -> void:
     _mouse(Vector2(410, 413), false)
     _check(events.is_empty(), "mouse release after page change")
     _check_match_controls()
+    await _check_sides(rendered)
     await _check_server_panel(rendered)
     _mouse(Vector2(410, 390), true)
     menu.show_pause()

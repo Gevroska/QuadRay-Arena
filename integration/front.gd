@@ -13,6 +13,7 @@ signal cancel_loading()
 signal exit_game()
 signal resume()
 signal match_controls_requested()
+signal side_requested(side: int)
 signal restart()
 signal leave()
 signal locate(profile: String)
@@ -22,6 +23,9 @@ enum Page { HOME, LOADING, FAULT, PAUSE, CONFIRM, CREDITS }
 const DESIGN := Vector2(960, 540)
 const PROFILES := ["classic", "free", "live"]
 const PRESETS := ["faithful", "enhanced", "rt"]
+const SIDE_ACTIONS := ["join_play", "join_red", "join_blue", "spectate"]
+const SIDE_STATUS := ["Playing", "Red team", "Blue team", "Spectating"]
+const SIDE_HINT := "Requests resume play. Match rules may block a change."
 const LABEL := {
     "classic": "Classic", "free": "Free", "live": "Live",
     "faithful": "Faithful", "enhanced": "Enhanced", "rt": "Hardware RT",
@@ -29,6 +33,7 @@ const LABEL := {
     "play": "PLAY", "campaign": "Campaign", "skirmish": "Skirmish", "quit": "Quit", "retry": "Retry", "locate": "Locate content",
     "safe": "Try Faithful", "back": "Back", "resume": "Resume",
     "restart": "Restart match", "match_controls": "Controls",
+    "join_play": "Play", "join_red": "Join Red", "join_blue": "Join Blue", "spectate": "Spectate",
     "leave": "Return to menu", "cancel": "Cancel loading",
 }
 const CREDIT_ROWS := [
@@ -58,6 +63,8 @@ var _focus := ""
 var _held := ""
 var _confirmation := ""
 var _paused := false
+var _side_rule := -1
+var _current_side := -1
 var _match_rows: Array[PackedStringArray] = []
 var _code := ""
 var _lines: Array[String] = []
@@ -77,7 +84,7 @@ func _ready() -> void:
     get_window().focus_exited.connect(_reset_input)
 
 func _reset_input() -> void:
-    if is_confirming() and "resume" in _actions:
+    if (is_confirming() or _focus in SIDE_ACTIONS) and "resume" in _actions:
         _focus = "resume"
     _release()
 
@@ -89,6 +96,7 @@ func _begin(page: Page) -> void:
     _page = page
     if page not in [Page.PAUSE, Page.CONFIRM]:
         _match_rows.clear()
+        set_sides(-1, -1)
     _confirmation = ""
     _actions.clear()
     _bounds.clear()
@@ -162,6 +170,22 @@ func set_paused(applied: bool) -> void:
 func _pause_status() -> String:
     return "Match paused." if _paused else "Gameplay continues while this menu is open."
 
+# The host supplies the local player's actual side. Keep the snapshot through
+# temporary pause loss, but never offer a change until the pause is applied.
+func set_sides(rule: int, current: int) -> void:
+    if _profile != "classic" or not ((rule in [0, 1] and current in [0, 3])
+            or (rule in [3, 4] and current in [1, 2, 3])):
+        rule = -1
+        current = -1
+    if rule == _side_rule and current == _current_side:
+        return
+    _side_rule = rule
+    _current_side = current
+    if _page == Page.PAUSE and _paused:
+        if _focus in SIDE_ACTIONS:
+            _focus = "resume"
+        _pause_actions()
+
 # Copy the host's display snapshot before opening either match page.
 # An empty snapshot restores the seal. Ignore malformed or excess rows.
 func set_match_info(rows: Array[String]) -> void:
@@ -200,11 +224,15 @@ func _pause_actions() -> void:
         _add("match_controls", 268, 287, 208, 49)
     _add("leave", 52, 347, 280, 49)
     _add("quit", 340, 347, 136, 49)
+    if _paused and _current_side >= 0:
+        var choices := [1, 2, 3] if _side_rule >= 3 else [0, 3]
+        choices.erase(_current_side)
+        for i in choices.size():
+            _add(SIDE_ACTIONS[choices[i]], 196 + i * 144, 405, 280 if choices.size() == 1 else 136, 49)
     if _focus not in _actions:
         _focus = "resume"
-    # A release over the reshaped row must not trigger the replacement action.
-    if _held in ["restart", "match_controls"]:
-        _release()
+    # A release over a reshaped row must not trigger the replacement action.
+    _release()
 
 func is_confirming() -> bool:
     return _page == Page.CONFIRM
@@ -215,7 +243,7 @@ func show_confirmation(action: String) -> void:
         return
     _begin(Page.CONFIRM)
     _confirmation = action
-    # A double click on any pause action must miss both new buttons.
+    # Keep both buttons clear of the actions that open this page.
     _add("resume", 52, 405, 244, 49)
     _add(action, 304, 405, 172, 49)
     _focus = "resume"
@@ -298,6 +326,9 @@ func _activate(action: String) -> void:
         resume.emit()
     elif action == "match_controls" and _page == Page.PAUSE and _paused:
         match_controls_requested.emit()
+    elif (action in SIDE_ACTIONS and _page == Page.PAUSE and _paused
+            and action in _actions and is_visible_in_tree()):
+        side_requested.emit(SIDE_ACTIONS.find(action))
     elif action == "restart":
         restart.emit()
     elif action == "leave":
@@ -362,9 +393,10 @@ func _origin() -> Vector2:
 func _gui_input(event: InputEvent) -> void:
     if not event is InputEventMouse:
         return
-    # The first click may have closed a different screen over this home action.
-    if (_page == Page.HOME and event is InputEventMouseButton and event.double_click
-            and event.pressed and event.button_index == MOUSE_BUTTON_LEFT):
+    # The first click may have changed screens. The side and confirmation
+    # buttons share a row, and other screens can overlap home actions.
+    if (_page in [Page.HOME, Page.PAUSE, Page.CONFIRM] and event is InputEventMouseButton
+            and event.double_click and event.pressed and event.button_index == MOUSE_BUTTON_LEFT):
         _release()
         return
     var point: Vector2 = (event.position - _origin()) / _zoom()
@@ -612,6 +644,9 @@ func _draw() -> void:
         Page.PAUSE:
             _text(Vector2(52, 171), "MATCH MENU", 18, FIRE, 424, false, true)
             _text(Vector2(52, 197), _pause_status(), 16, BONE, 424)
+            if _paused and _current_side >= 0:
+                _text(Vector2(52, 435), SIDE_STATUS[_current_side], 16, FIRE, 136, true, true)
+                _text(Vector2(512, 454), SIDE_HINT, 14, STEEL, 408, true)
             hint = "ESC    Resume         TAB    Navigate         ENTER    Select"
         Page.CONFIRM:
             _text(Vector2(52, 242), LABEL[_confirmation].to_upper() + "?", 20, FIRE, 424, false, true)

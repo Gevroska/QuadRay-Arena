@@ -458,6 +458,7 @@ func _ready() -> void:
     menu.exit_game.connect(func(): request_action("quit", true))
     menu.resume.connect(resume_match)
     menu.match_controls_requested.connect(show_match_controls)
+    menu.side_requested.connect(request_side)
     menu.restart.connect(func(): request_action("restart", true))
     menu.leave.connect(func(): request_action("leave", true))
     menu.locate.connect(locate)
@@ -1317,6 +1318,7 @@ func _process(_delta: float) -> void:
     if pause_requested:
         var held := control("PAUSE_STATUS").begins_with("PAUSED ")
         menu.set_paused(held)
+        update_sides(held)
         if editing_epoch >= 0 and not held: return_to_setup()
     var status := control("STATUS")
     if result_pending(status == "ENGINE_EXIT"): return
@@ -1469,9 +1471,43 @@ func request_pause() -> void:
     menu.set_match_info([])
     if active and active.camera_epoch == epoch: update_server_panel(epoch)
     pause_requested = control("PAUSE 1") == "READY"
-    menu.set_paused(pause_requested and control("PAUSE_STATUS").begins_with("PAUSED "))
+    var held := pause_requested and control("PAUSE_STATUS").begins_with("PAUSED ")
+    menu.set_paused(held)
+    update_sides(held)
+
+# Use the synchronized camera epoch and a fresh authoritative roster.
+# A followed player's snapshot does not identify the local spectator.
+func side_snapshot() -> Vector2i:
+    var unavailable := Vector2i(-1, -1)
+    if (not active or not active.suspended or not ready_for_play or not connecting or retiring
+            or selected != "classic" or not selecting_roster or stage >= 0 or not pause_requested
+            or epoch <= 0 or active.camera_epoch != epoch or not panel_valid or panel_epoch != epoch):
+        return unavailable
+    var fields := control("SIDE_STATUS %d" % epoch).split(" ")
+    if (fields.size() != 4 or fields[0] != "SIDE" or fields[1] != str(epoch)
+            or fields[2] not in ["0", "1", "3", "4"] or fields[3] not in ["0", "1", "2", "3"]):
+        return unavailable
+    var rule := int(fields[2])
+    var current := int(fields[3])
+    if current != 3 and ((rule < 3) != (current == 0)): return unavailable
+    return Vector2i(rule, current)
+
+func update_sides(held: bool) -> void:
+    var snapshot := side_snapshot() if held else Vector2i(-1, -1)
+    menu.set_sides(snapshot.x, snapshot.y)
+
+func request_side(side: int) -> void:
+    if (testing or editing_epoch >= 0 or not menu.visible or menu.is_confirming()
+            or not pause_requested or not control("PAUSE_STATUS").begins_with("PAUSED ")): return
+    var snapshot := side_snapshot()
+    if snapshot.x < 0 or side == snapshot.y or side not in [0, 1, 2, 3]: return
+    if side != 3 and ((snapshot.x < 3) != (side == 0)): return
+    if control("SIDE %d %d" % [epoch, side]) == "QUEUED":
+        active.discard_menu_double = true
+        resume_match()
 
 func clear_pause() -> void:
+    menu.set_sides(-1, -1)
     if editing_epoch >= 0: end_match_controls()
     if pause_requested: control("PAUSE 0")
     pause_requested = false

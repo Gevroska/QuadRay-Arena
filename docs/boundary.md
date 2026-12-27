@@ -87,9 +87,17 @@ Each campaign match allocates a fresh QRCampaignBus. Its QRBus prefix retains th
 
 ## Desktop pause control v1
 
-The Windows player allocates the same extended mapping for every offline match. The existing native scene and campaign regions precede a 32-bit version word (0x51524402), a signed 32-bit pause request and a signed 32-bit pause acknowledgement. Desktop mapping v2 appends the audio fields described below. The host initializes both pause fields to zero. Reject unpaired builds. Developer scene transfers retain their original layout.
+The Windows player allocates the same extended mapping for every offline match. The existing native scene and campaign regions precede a 32-bit version word (0x51524403), a signed 32-bit pause request and a signed 32-bit pause acknowledgement. Desktop mapping v3 retains the audio fields from v2 and appends the two skirmish side fields below. The host initializes both pause fields to zero. Reject unpaired builds. Developer scene transfers retain their original layout.
 
 The Godot owner thread sends PAUSE 1 or PAUSE 0 while a simulation is live. A READY reply acknowledges delivery only. The server checks for exactly one active loopback player, no other connected human and disabled networking before requesting its built-in pause. Bot connections do not prevent pausing. The engine retains the final decision. Only the server updates the applied flag. Both sides exchange the control words with interlocked operations. PAUSE_STATUS returns PAUSED or RUNNING followed by the last observed simulation time in milliseconds. Use that time for diagnostics only. A paused server keeps its simulation time stationary. The Godot menu, rendering and control transport remain live. Resume, restart and teardown clear the request. Release the engine pause only if the desktop set it and its modification counter is unchanged. Each match gets a fresh mapping.
+
+## Classic skirmish side selection v1
+
+The Windows x64 mapping ends with two aligned, interlocked 64-bit integers. The host writes a request and the local server publishes a separate observation. Zero means empty. The high 32 bits hold the positive map epoch. The low 32 bits hold one plus the side number. Side 0 means play, 1 means red, 2 means blue and 3 means spectate. Free for all and Duel allow 0 and 3. Team deathmatch and Capture the flag allow 1, 2 and 3.
+
+During a confirmed offline pause the Godot owner thread sends `SIDE_STATUS epoch` for the displayed Classic skirmish. A valid reply is `SIDE epoch rule current`. The current side comes from the local client's roster entry, even when the camera follows another player. Sending `SIDE epoch side` can queue one change to an allowed alternative for that same epoch. All fields are canonical decimal integers separated by single spaces. A stale, unavailable or pending request returns `BUSY`. The menu resumes play on `QUEUED`.
+
+On the next server sample the engine consumes the request once. It checks the epoch, connection, local slot, isolation, rules, intermission and roster before passing a fixed team command to the server's client command handler on that tick. The game module decides eligibility, cooldowns, penalties, duel rotation and team balance. A fresh roster read after dispatch reports the actual outcome, even if another pause precedes the next tick. Validate the requested side on first acceptance. On an automatic round change, accept a valid side chosen by the game for the new epoch, including a duel spectator. Choosing Restart in the menu creates a fresh session with the original lineup. Quick matches and campaigns have no side controls.
 
 ## Local server information v1
 

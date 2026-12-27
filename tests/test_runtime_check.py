@@ -98,6 +98,57 @@ static void campaign_grid() {
     s.base.magic = QR_MAGIC;
     s.base.displayed = 1;
     verify(match_hold(hold, 7), __LINE__);
+    s.rules = 3;
+    hold.side_observed = qr_side_code(7, 3, 1);
+    verify(side_control(hold, 3, "SIDE_STATUS 7") == "SIDE 7 3 1", __LINE__);
+    for (auto request : {"SIDE 7 0", "SIDE 7 1", "SIDE 7 4", "SIDE 6 2", "SIDE 07 2",
+                         "SIDE 7 2 ", "SIDE 7 02", "SIDE 7 2;quit", "SIDE_STATUS 8"}) {
+        verify(side_control(hold, 3, request) == "BUSY" && !hold.side_request, __LINE__);
+    }
+    verify(side_control(hold, 4, "SIDE 7 2") == "BUSY", __LINE__);
+    verify(side_control(hold, 3, "SIDE 7 2") == "QUEUED", __LINE__);
+    verify(side_control(hold, 3, "SIDE 7 3") == "BUSY", __LINE__);
+    verify(hold.side_request == qr_side_code(7, 3, 2) &&
+           hold.side_observed == qr_side_code(7, 3, 1), __LINE__);
+    hold.side_request = 0;
+    hold.pause_applied = 0;
+    verify(side_control(hold, 3, "SIDE 7 3") == "BUSY" && !hold.side_request, __LINE__);
+    hold.pause_applied = 1;
+    hold.side_observed = qr_side_code(6, 3, 1);
+    verify(side_control(hold, 3, "SIDE 7 2") == "BUSY" && !hold.side_request, __LINE__);
+    hold.side_observed = 0;
+    campaign.roster.arenas.push_back({"yard", "Yard", 15});
+    std::strcpy(s.map, "yard");
+    game->rules = {0, 3, 10, 0, 0, 10, 0, 1, 0, {{0, 2, 2}}};
+    s.frags = s.warmup = 10;
+    s.slots = 2;
+    s.count = s.bot_count = 1;
+    s.player_team = 2;
+    verify(!skirmish_rules(), __LINE__);
+    s.player_team = 1;
+    verify(skirmish_rules(), __LINE__);
+    game->skirmish_epoch = 7;
+    s.player_team = 2;
+    verify(!skirmish_rules(), __LINE__);
+    s.base.epoch = 8; // A warmup restart retained a player-requested switch.
+    verify(skirmish_rules(), __LINE__);
+    s.player_team = 3;
+    verify(skirmish_rules(), __LINE__);
+    s.player_team = 0;
+    verify(!skirmish_rules(), __LINE__);
+    game->rules.rule = s.rules = 1;
+    game->rules.team = 0;
+    s.player_team = 3;
+    verify(skirmish_rules(), __LINE__); // Duel rotation to spectator.
+    s.player_team = 1;
+    verify(!skirmish_rules(), __LINE__);
+    s.base.epoch = 6;
+    s.player_team = 0;
+    verify(!skirmish_rules(), __LINE__);
+    s.base.epoch = 7;
+    game->rules = {};
+    game->skirmish_epoch = 0;
+    s.warmup = 0;
     for (auto *flag : {&s.base.shutdown, &s.rejected}) {
         *flag = 1;
         verify(!match_hold(hold, 7), __LINE__);

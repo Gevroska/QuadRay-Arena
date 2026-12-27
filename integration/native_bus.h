@@ -58,16 +58,24 @@ typedef struct {
     volatile LONG rejected;
     LONG captures, warmup, friendly, slots, player_team, bot_count;
 } QRCampaignBus;
-// Desktop v2 controls follow the existing campaign region in every desktop
+// Desktop v3 controls follow the existing campaign region in every desktop
 // mapping. Developer sessions retain the unextended scene mapping.
-#define QR_DESKTOP_CONTROLS 0x51524402
+#define QR_DESKTOP_CONTROLS 0x51524403
 typedef struct {
     QRCampaignBus campaign;
     uint32_t version;
     volatile LONG pause_request, pause_applied;
     volatile LONG sound_ready; // Zero before open, 1 on success, -1 if unavailable.
     char output[1025]; // NUL-terminated UTF-8. Empty selects the system default.
+    // Atomically pair each side with its map epoch. Zero means unavailable.
+    volatile LONG64 side_request, side_observed;
 } QRDesktopBus;
+static inline LONG64 qr_side_code(LONG epoch, int rule, int side) {
+    const int teams = rule == 3 || rule == 4;
+    if (epoch <= 0 || (!teams && rule != 0 && rule != 1)) return 0;
+    if (side != 3 && (teams ? side != 1 && side != 2 : side != 0)) return 0;
+    return ((LONG64)epoch << 32) | (side + 1);
+}
 static inline QRBus *qr_connect(void) {
     const char *name = getenv("QR_SESSION");
     if (!name || strncmp(name, "Local\\QRArena", 13) || strlen(name)!=45) return NULL;
