@@ -6,6 +6,7 @@ extends "res://front.gd"
 signal back()
 signal controls_requested()
 signal calibration_requested()
+signal video_requested()
 signal apply(values: Dictionary)
 
 const Preferences := preload("res://preferences.gd")
@@ -18,7 +19,7 @@ const TITLES := {
     "reduce_bob": "Reduce bob (pitch and roll)", "crosshair": "Show crosshair",
     "crosshair_size": "Crosshair size", "simple_items": "Simple item icons",
     "marks": "Impact marks", "fps": "Show frame rate", "volume": "Effects volume",
-    "controls": "Controls", "calibrate": "Calibrate", "defaults": "Restore defaults", "cancel": "Cancel", "apply": "Apply",
+    "controls": "Controls", "calibrate": "Calibrate", "video": "Video", "defaults": "Restore defaults", "cancel": "Cancel", "apply": "Apply",
 }
 
 var _draft: Dictionary = {}
@@ -47,9 +48,10 @@ func show_setup(mode: String, player_name: String, values: Dictionary) -> void:
     for i in RIGHT.size():
         var row := i + 1 if RIGHT[i] == "volume" else i
         _add(RIGHT[i], 494, 94 + row * 42, 414, 36)
-    _add("defaults", 52, 420, 194, 46)
-    _add("controls", 258, 420, 160, 46)
-    _add("calibrate", 430, 420, 136, 46)
+    _add("defaults", 52, 420, 178, 46)
+    _add("controls", 240, 420, 106, 46)
+    _add("video", 356, 420, 88, 46)
+    _add("calibrate", 454, 420, 112, 46)
     _add("cancel", 578, 420, 158, 46)
     _add("apply", 748, 420, 160, 46)
     _focus = LEFT[0]
@@ -108,6 +110,8 @@ func _activate(action: String) -> void:
             controls_requested.emit()
         "calibrate":
             calibration_requested.emit()
+        "video":
+            video_requested.emit()
         "defaults":
             _draft = Preferences.DEFAULTS.duplicate()
             _error = ""

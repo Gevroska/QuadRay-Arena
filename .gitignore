@@ -118,6 +118,12 @@
 !/integration/controls_check.gd
 !/integration/calibration.gd
 !/integration/calibration_check.gd
+!/integration/display.gd
+!/integration/video.gd
+!/integration/video_session.gd
+!/integration/video_platform.gd
+!/integration/video_check.gd
+!/integration/display_check.gd
 !/integration/arena_menu.gd
 !/integration/preview.gd
 !/integration/preview_check.gd

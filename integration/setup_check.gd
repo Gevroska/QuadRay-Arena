@@ -10,6 +10,7 @@ var submissions: Array[Dictionary] = []
 var cancelled := 0
 var controls := 0
 var calibrations := 0
+var videos := 0
 var failed := false
 
 func _initialize() -> void:
@@ -65,6 +66,9 @@ func _keyboard() -> void:
     _key(KEY_DOWN)
     _key(KEY_ENTER)
     _check(controls == 1 and menu._draft == changed, "controls preserves draft")
+    _key(KEY_DOWN)
+    _key(KEY_ENTER)
+    _check(videos == 1 and menu._draft == changed, "video preserves draft")
     _key(KEY_DOWN)
     _key(KEY_ENTER, false, true)
     _key(KEY_ENTER)
@@ -130,6 +134,8 @@ func _pointer() -> void:
     menu.show_setup("classic", "Other", Preferences.DEFAULTS)
     _mouse(820, 442, false)
     _check(menu._draft == Preferences.DEFAULTS and submissions.is_empty(), "stale release on entry")
+    _click(390, 442)
+    _check(videos == 2, "video button")
     _click(490, 442)
     _check(calibrations == 2, "calibration button")
     _click(665, 442)
@@ -151,6 +157,7 @@ func _run() -> void:
     menu.apply.connect(func(values: Dictionary) -> void: submissions.append(values))
     menu.back.connect(func() -> void: cancelled += 1)
     menu.controls_requested.connect(func() -> void: controls += 1)
+    menu.video_requested.connect(func() -> void: videos += 1)
     menu.calibration_requested.connect(func() -> void: calibrations += 1)
     menu.show_setup("classic", "Pilot", Preferences.DEFAULTS)
     await process_frame

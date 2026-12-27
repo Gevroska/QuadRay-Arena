@@ -24,6 +24,8 @@ func _initialize() -> void:
     _free_only()
     _setup_banks()
     _binding_banks()
+    _display_banks()
+    _display_discovery()
     if not failed:
         print("QR_SLOTS_OK")
     quit(1 if failed else 0)
@@ -66,7 +68,8 @@ func _discovery() -> void:
     _check(directory.make_dir("runtime") == OK, "runtime folder")
     var profile := Profile.new()
     _check(profile.open_setup(root, "live", 7) == OK, "discovery setup")
-    for name in ["session.log", "runtime.json", "profile-free-0.a.json.log", "profile-live-8.a.json"]:
+    for name in ["session.log", "runtime.json", "profile-free-0.a.json.log", "profile-live-8.a.json",
+            "display-free-0.a.json", "display.a.json.log", "display.c.json"]:
         _check(profile._write_new(name, "{}") == OK, "unrelated file")
     _check(Slots.is_fresh(root, ALL), "ignore unrelated files")
     _check(profile.save() == OK and not Slots.is_fresh(root, ALL), "setup alone in last slot")
@@ -225,6 +228,71 @@ func _binding_banks() -> void:
                 "mode and slot bindings")
     _check(profile.save() == OK and Slots.entries(folder, "classic")[5].used, "bindings count as saved")
     _check(Slots.latest(folder, ALL) == latest, "bindings leave player selection unchanged")
+
+func _display_banks() -> void:
+    var root := folder.path_join("video")
+    var profile := Profile.new()
+    _check(profile.open_display("relative") == ERR_INVALID_PARAMETER
+            and profile.save() == ERR_UNCONFIGURED, "reject relative display root")
+    _check(directory.make_dir("video") == OK and profile.open_display(root) == OK, "open display")
+    _check(profile._current == "" and not profile.recovered and profile.settings == Profile.Display.DEFAULTS,
+            "display defaults")
+    _check(not profile.is_unlocked(0) and profile.record(0, 1, 1, Profile.EMPTY) == ERR_INVALID_PARAMETER,
+            "no display career")
+    for value in [true, -2, 144.0, 1.5, "144", Profile.LIMIT + 1]:
+        profile.settings.fps = value
+        _check(profile.save() == ERR_INVALID_DATA, "reject bad frame cap")
+    profile.settings.fps = 144
+    profile.settings.extra = 0
+    _check(profile.save() == ERR_INVALID_DATA, "reject extra display setting")
+    profile.settings.erase("extra")
+    profile.settings.erase("mode")
+    _check(profile.save() == ERR_INVALID_DATA and DirAccess.get_files_at(root).is_empty()
+            and Slots.is_fresh(root, ALL), "rejected display saves leave no files")
+
+    var selected := {"monitor": 1, "mode": 2, "width": 1280, "height": 720, "fps": 144, "sync": 0}
+    profile.settings = selected.duplicate()
+    _check(profile.save() == OK and profile._current == "display.a.json", "first display bank")
+    _check(not Slots.is_fresh(root, ["free"]) and Slots.latest(root, ALL) == {}, "display alone")
+    for mode in ALL:
+        for row in Slots.entries(root, mode):
+            _check(row.available and not row.used, "display leaves slots empty")
+    var stale := Profile.new()
+    _check(stale.open_display(root) == OK and stale.settings == selected
+            and Profile.Display.valid(stale.settings), "restore display integers")
+    profile.settings = Profile.Display.DEFAULTS.duplicate()
+    _check(profile.save() == OK and profile._current == "display.b.json" and stale.save() == ERR_BUSY,
+            "second display bank rejects stale writer")
+    _check(profile.open_display(root) == OK and profile.settings == Profile.Display.DEFAULTS
+            and not profile.recovered, "newest display bank")
+    var bank := profile._current
+    _check(directory.rename("video/" + bank, "video/" + bank + ".original") == OK
+            and profile._write_new(bank, "{") == OK, "damage newest display bank")
+    _check(profile.open_display(root) == OK and profile.recovered and profile.settings == selected,
+            "recover earlier display bank")
+    _check(profile.save() == OK and not profile.recovered, "repair display")
+    _check(Slots.choose(root, "live", 7, "Pilot", "faithful") == OK, "select with display")
+    _check(profile.open_setup(root, "free", 0) == OK and profile.settings == Profile.Preferences.DEFAULTS
+            and profile.save() == OK, "independent setup with separate fps setting")
+    _check(profile.open_display(root) == OK and profile.settings == selected and profile.save() == OK,
+            "shared display survives player and setup changes")
+    _check(Slots.latest(root, ALL).get("name") == "Pilot" and profile.open_setup(root, "free", 0) == OK
+            and profile.settings == Profile.Preferences.DEFAULTS, "display leaves player and setup intact")
+
+func _display_discovery() -> void:
+    var profile := Profile.new()
+    for name in ["display.a.json", "DISPLAY.B.JSON.DAMAGED-1", "display.a.json.tmp-0"]:
+        var root := folder.path_join(name)
+        _check(directory.make_dir(name) == OK and profile.open_display(root) == OK
+                and profile._write_new(name, "{") == OK, "display damage fixture")
+        _check(not Slots.is_fresh(root, ["live"]), "display damage or residue alone")
+        if name == "display.a.json":
+            _check(profile.open_display(root) == ERR_FILE_CORRUPT and profile.save() == ERR_UNCONFIGURED,
+                    "no reset on sole corrupt display bank")
+    var blocked := folder.path_join("obstructed")
+    _check(directory.make_dir_recursive("obstructed/display.b.json") == OK
+            and not Slots.is_fresh(blocked, ALL) and profile.open_display(blocked) == ERR_FILE_BAD_PATH
+            and profile.save() == ERR_UNCONFIGURED, "obstructed display bank")
 
 func _exhaustion() -> void:
     var profile := Profile.new()

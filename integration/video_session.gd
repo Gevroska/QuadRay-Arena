@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+extends RefCounted
+
+# Owner thread only. No gameplay clock, timers, callbacks or input packets.
+# The host supplies monotonic milliseconds and owns focus and page transitions.
+const Display := preload("res://display.gd")
+const Profile := preload("res://profile.gd")
+const TIMEOUT_MS := 15000
+const SETTLE_MS := 2000
+
+var platform: RefCounted
+var bank := Profile.new()
+var current := Display.DEFAULTS.duplicate()
+var trial: Dictionary = {}
+var message := ""
+var writable := false
+var _deadline := 0
+var _settle := 0
+var _trial_screens: Array = []
+var _checking := false
+var _restore_pending := false
+var _retry_safe := false
+var _topology: Array = []
+var _next_scan := 0
+var _started := false
+
+func _init(adapter: RefCounted) -> void:
+    platform = adapter
+
+func open(folder: String, safe_start: bool, now: int) -> void:
+    _started = true
+    _topology = platform.screens().duplicate(true)
+    _next_scan = now + SETTLE_MS
+    writable = bank.open_display(folder) == OK
+    if not writable: message = "Unreadable display settings. Restore a backup before saving."
+    elif bank.recovered: message = "Recovered an earlier display setting."
+    if safe_start:
+        _safe(now)
+    elif writable and not bank._current.is_empty():
+        if not _apply(bank.settings, now): _safe(now)
+
+func _apply(values: Dictionary, now: int) -> bool:
+    if not Display.supports(values, platform.screens()) or not platform.apply(values): return false
+    current = values.duplicate()
+    _settle = now + SETTLE_MS
+    _checking = true
+    return true
+
+func _safe(now: int) -> void:
+    _checking = false
+    _retry_safe = true
+    if _apply(Display.safe(platform.screens()), now):
+        _retry_safe = false
+        if writable: message = "Using safe video settings. Preview and keep to save a replacement."
+    else:
+        _defer_restore(now)
+
+func _defer_restore(now: int) -> void:
+    _restore_pending = true
+    _checking = false
+    _next_scan = now + 1000
+    message = "Waiting for a display to restore. Restart with --safe-video if needed."
+
+func _restore(now: int) -> void:
+    var live: Array = platform.screens()
+    if not Display.valid_screens(live):
+        _defer_restore(now)
+        return
+    _topology = live.duplicate(true)
+    _next_scan = now + SETTLE_MS
+    if _retry_safe or not _apply(current, now): _safe(now)
+
+func available() -> bool:
+    return writable and not _restore_pending
+
+func begin(values: Dictionary, now: int) -> void:
+    if not trial.is_empty() or _restore_pending: return
+    if not writable:
+        message = "Display settings unavailable. Check your save folder."
+        return
+    var live: Array = platform.screens()
+    if not Display.supports(values, live):
+        message = "That size or monitor is unavailable. Choose a different setting."
+        return
+    # Copy before applying. Some backends can issue focus events inside apply.
+    trial = values.duplicate()
+    _trial_screens = live.duplicate(true)
+    _deadline = now + TIMEOUT_MS
+    _settle = now + SETTLE_MS
+    _checking = false
+    if not platform.apply(trial):
+        cancel(now, "The display rejected this setting. Restored the previous one.")
+
+func seconds(now: int) -> int:
+    return maxi(0, ceili(float(_deadline - now) / 1000.0))
+
+func cancel(now: int, reason := "Restored the previous display settings.") -> void:
+    if trial.is_empty(): return
+    trial = {}
+    _trial_screens = []
+    message = reason
+    _restore(now)
+
+# Return true if a visible panel needs a new draft rather than a countdown.
+func poll(now: int) -> bool:
+    if not trial.is_empty():
+        if now >= _deadline:
+            cancel(now, "Time expired. Restored the previous display settings.")
+            return true
+        if now >= _settle:
+            if not _matches_trial():
+                cancel(now, "The display changed. Restored the previous settings.")
+                return true
+            _settle = now + 250
+    elif _checking:
+        if now < _settle: return false
+        _checking = false
+        if not platform.matches(current):
+            if current != Display.safe(platform.screens()):
+                _safe(now)
+            else:
+                _defer_restore(now)
+            return true
+        if _restore_pending:
+            _restore_pending = false
+            message = "Display restored. Check the settings before making changes."
+            return true
+    elif _started and now >= _next_scan:
+        _next_scan = now + SETTLE_MS
+        var live: Array = platform.screens()
+        if _restore_pending:
+            if Display.valid_screens(live):
+                _restore(now)
+            return false
+        if live != _topology:
+            _topology = live.duplicate(true)
+            message = "Available displays changed. Review your selection."
+            if not Display.supports(current, live) or not platform.matches(current):
+                _restore(now)
+            return true
+    return false
+
+func _matches_trial() -> bool:
+    return platform.screens() == _trial_screens and platform.matches(trial)
+
+func keep(now: int) -> void:
+    if trial.is_empty() or poll(now): return
+    if not _matches_trial():
+        cancel(now, "Could not verify the display. Changes reverted.")
+        return
+    bank.settings = trial.duplicate()
+    if bank.save() != OK:
+        cancel(now, "Could not save the display. Changes reverted.")
+        return
+    current = trial
+    trial = {}
+    _trial_screens = []
+    message = "Video settings saved."

@@ -11,6 +11,10 @@ const Preferences := preload("res://preferences.gd")
 var setup := preload("res://setup.gd").new()
 var calibration := preload("res://calibration.gd").new()
 var welcoming := false
+var video := preload("res://video.gd").new()
+var display_session := preload("res://video_session.gd").new(preload("res://video_platform.gd").new())
+var video_focus_lost := false
+var video_screens: Array = []
 var options := preload("res://profile.gd").new()
 const Bindings := preload("res://bindings.gd")
 var controls := preload("res://controls.gd").new()
@@ -244,10 +248,11 @@ func home() -> void:
         shutdown()
         return
     drop_catalog()
-    setup.hide()
     controls.hide()
     calibration.hide()
     welcoming = false
+    if video.visible: close_video()
+    setup.hide()
     players.hide()
     campaign.hide()
     skirmish.hide()
@@ -373,6 +378,7 @@ func _ready() -> void:
     setup.apply.connect(apply_setup)
     setup.controls_requested.connect(show_controls)
     attach_calibration()
+    attach_video()
     add_child(controls)
     controls.hide()
     controls.back.connect(return_to_setup)
@@ -451,6 +457,8 @@ func _ready() -> void:
         request_catalog.call_deferred("faithful", "", test_skirmish)
         return
     if not testing:
+        if args.is_empty() or args == PackedStringArray(["--safe-video"]):
+            display_session.open(state, not args.is_empty(), Time.get_ticks_msec())
         open_startup(args)
     if testing:
         for mode in args[1].split(","):
@@ -556,6 +564,79 @@ func apply_setup(values: Dictionary) -> void:
         setup.show_error("Could not save your settings. Check the folder and free space, then retry.")
         return
     home()
+
+func attach_video() -> void:
+    add_child(video)
+    video.hide()
+    setup.video_requested.connect(show_video)
+    video.back.connect(close_video)
+    video.preview.connect(preview_video)
+    video.keep.connect(keep_video)
+    video.revert.connect(revert_video)
+    get_window().focus_exited.connect(video_lost_focus)
+
+func show_video() -> void:
+    if not setup.visible or active or retiring or connecting or reading_catalog or testing: return
+    setup.hide()
+    video.show()
+    refresh_video()
+
+func refresh_video() -> void:
+    video_focus_lost = false
+    video_screens = display_session.platform.screens().duplicate(true)
+    var draft := display_session.current if display_session.available() else {}
+    video.show_video(draft, video_screens, display_session.message)
+
+func preview_video(values: Dictionary) -> void:
+    if not video.visible or active or connecting or not display_session.trial.is_empty(): return
+    var now := Time.get_ticks_msec()
+    if video_screens != display_session.platform.screens():
+        display_session.message = "Available displays changed. Review your selection."
+        refresh_video()
+        return
+    display_session.begin(values, now)
+    if display_session.trial.is_empty():
+        refresh_video()
+    else:
+        video.show_confirmation_page(display_session.seconds(now))
+
+func video_lost_focus() -> void:
+    # Window changes may dispatch focus notifications inside the backend.
+    # Roll back on the next host tick and never save after a focus loss.
+    if not display_session.trial.is_empty(): video_focus_lost = true
+
+func keep_video() -> void:
+    if not video.visible or display_session.trial.is_empty(): return
+    var now := Time.get_ticks_msec()
+    if video_focus_lost:
+        display_session.cancel(now)
+    elif save_folder.is_empty() or save_folder != state or initialize_storage() != "READY":
+        display_session.cancel(now, "Save folder unavailable. Changes reverted.")
+    else:
+        display_session.keep(Time.get_ticks_msec())
+    refresh_video()
+
+func revert_video() -> void:
+    if not video.visible: return
+    display_session.cancel(Time.get_ticks_msec())
+    refresh_video()
+
+func close_video() -> void:
+    if not video.visible: return
+    display_session.cancel(Time.get_ticks_msec())
+    video_focus_lost = false
+    video.hide()
+    setup.show()
+
+func update_video() -> void:
+    if video_focus_lost and not display_session.trial.is_empty():
+        revert_video()
+        return
+    var now := Time.get_ticks_msec()
+    if display_session.poll(now) and video.visible:
+        refresh_video()
+    elif video.visible and not display_session.trial.is_empty():
+        video.countdown(display_session.seconds(now))
 
 func attach_calibration() -> void:
     add_child(calibration)
@@ -724,6 +805,7 @@ func training_input() -> void:
         active.suspended = false
 
 func _process(_delta: float) -> void:
+    update_video()
     if retiring: return
     if reading_catalog:
         poll_catalog()
@@ -985,6 +1067,7 @@ func leave(success := false) -> void:
         else: home()
 
 func shutdown() -> void:
+    if video.visible: close_video()
     if saving:
         if retiring: close_after_save = true
         else: campaign.confirm_unsaved_exit()

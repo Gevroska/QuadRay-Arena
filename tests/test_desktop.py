@@ -32,15 +32,20 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 26)
-        self.assertTrue({"players.gd", "slots.gd", "setup.gd", "preferences.gd", "bindings.gd", "controls.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
+        self.assertEqual(len(files), 30)
+        self.assertTrue({"players.gd", "slots.gd", "setup.gd", "preferences.gd", "bindings.gd", "controls.gd", "display.gd", "video_session.gd", "video_platform.gd", "video.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
         self.assertFalse(any(name.endswith("_check.gd") for name in files))
         self.assertIn("player.tscn", files)
         self.assertIn("match.gd", files)
         self.assertNotIn("play.gd", files)
         self.assertNotIn("native.gd", files)
         project = (self.work/"project.godot").read_text(encoding="utf-8")
-        self.assertIn("window/size/mode=3", project)
+        # Only the normal launcher opts into fullscreen. Safe launch must
+        # also work when initial fullscreen creation itself would fail.
+        self.assertIn("window/size/mode=0", project)
+        boot = (desktop.HERE/"desktop_boot.cpp").read_text(encoding="utf-8")
+        self.assertIn('if (test == L"--safe-video") command += L"--windowed --resolution 960x540 ";', boot)
+        self.assertIn('else command += L"--fullscreen ";', boot)
         self.assertIn('run/main_scene="res://player.tscn"', project)
 
     def test_free_only(self):
@@ -59,7 +64,7 @@ class DesktopTests(unittest.TestCase):
             env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
                        TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp,
                        QR_SLOT_TEST=str(work / "saves"))
-            for check in ("players", "slots", "campaign", "ui", "skirmish", "setup", "bindings", "controls", "calibration", "preview"):
+            for check in ("players", "slots", "campaign", "ui", "skirmish", "setup", "bindings", "controls", "calibration", "preview", "display", "video"):
                 script = check + "_check.gd"
                 shutil.copyfile(desktop.HERE / script, work / script)
                 result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
@@ -85,6 +90,20 @@ class TrainingPlayer:
     func emit_packet(kind: int, a: int, b: int) -> void:
         packets.append([kind, a, b])
 
+class TestWindow:
+    extends RefCounted
+    var actual := preload("res://display.gd").DEFAULTS.duplicate()
+
+    func screens() -> Array:
+        return [{"size": Vector2i(1920,1080), "usable": Vector2i(1920,1040), "primary": true, "hz": 120}]
+
+    func apply(values: Dictionary) -> bool:
+        actual = values.duplicate()
+        return true
+
+    func matches(values: Dictionary) -> bool:
+        return actual == values
+
 class Host:
     extends "res://desktop.gd"
     var cleared := 0
@@ -103,6 +122,7 @@ class Host:
         setup.back.connect(home)
         setup.apply.connect(apply_setup)
         attach_calibration()
+        attach_video()
         setup.controls_requested.connect(show_controls)
         controls.apply.connect(apply_controls)
         controls.back.connect(return_to_setup)
@@ -282,6 +302,39 @@ func run() -> void:
     draft.fov = 103
     draft.volume = 45
     probe.setup._draft = draft.duplicate()
+    var output := TestWindow.new()
+    probe.display_session.platform = output
+    probe.display_session.open(folder, false, Time.get_ticks_msec())
+    probe.setup._activate("video")
+    if probe.setup.visible or not probe.video.visible or "preview" not in probe.video._actions:
+        quit(42)
+        return
+    probe.video._activate("mode")
+    probe.video._activate("preview")
+    if output.actual.mode != 1 or not probe.video.is_confirming() or probe.video._focus != "revert":
+        quit(43)
+        return
+    root.focus_exited.emit()
+    probe.video._activate("keep")
+    if output.actual.mode != 0 or probe.video.is_confirming() or probe.display_session.bank._current != "":
+        quit(44)
+        return
+    probe.video._activate("mode")
+    probe.video._activate("preview")
+    probe.display_session._deadline = Time.get_ticks_msec()
+    probe.update_video()
+    if probe.video.is_confirming() or output.actual.mode != 0:
+        quit(45)
+        return
+    probe.video._activate("mode")
+    probe.video._activate("mode")
+    probe.video._activate("preview")
+    probe.video._activate("keep")
+    probe.video._activate("cancel")
+    var stored := preload("res://profile.gd").new()
+    if probe.video.visible or not probe.setup.visible or probe.setup._draft != draft or stored.open_display(folder) != OK or stored.settings.mode != 2:
+        quit(46)
+        return
     probe.setup._activate("controls")
     if probe.setup.visible or not probe.controls.visible:
         quit(19)

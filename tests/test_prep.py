@@ -173,6 +173,15 @@ class BoundaryTests(unittest.TestCase):
         for path in ("calibration.json", "calibration.gd.uid", "calibration.png", "calibration_check.gd.bak"):
             self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
 
+    def test_video_manifest(self):
+        for name in ("display.gd", "video.gd", "video_session.gd", "video_platform.gd",
+                     "video_check.gd", "display_check.gd"):
+            guard.check("integration/" + name, b"source")
+            self.assertRaises(ValueError, guard.check, "integration/" + name, b"source", "120000")
+            self.assertRaises(ValueError, guard.check, "integration/" + name, b"MZfixture")
+        for path in ("display.a.json", "display.b.json.tmp-77", "video.cfg", "video.gd.uid", "video.png"):
+            self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
+
     def test_setup_manifest(self):
         for name in ("integration/setup.gd", "integration/setup_check.gd", "integration/preferences.gd",
                      "integration/preferences.hpp", "tests/test_preferences.py"):

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 extends RefCounted
 
-# Main thread, one writer per slot. The host owns the trusted, local, versioned
+# Main thread, one writer per bank pair. The host owns the trusted, local, versioned
 # content directory. No path or command is ever constructed from saved values.
 const Preferences := preload("res://preferences.gd")
 const VERSION := 1
@@ -22,7 +22,8 @@ var recovered: bool:
     get: return _damaged != ""
 
 const Bindings := preload("res://bindings.gd")
-enum Bank { PROFILE, SETUP, BINDINGS }
+const Display := preload("res://display.gd")
+enum Bank { PROFILE, SETUP, BINDINGS, DISPLAY }
 var _bank := Bank.PROFILE
 var _dir: DirAccess
 var _prefix := ""
@@ -166,6 +167,11 @@ func _valid_setup(data: Dictionary) -> bool:
             if not _integer(codes[i], -LIMIT, LIMIT): return false
             codes[i] = int(codes[i])
         return Bindings.valid(codes)
+    if _bank == Bank.DISPLAY:
+        for key in Display.DEFAULTS:
+            if not _integer(values.get(key), -1, LIMIT): return false
+            values[key] = int(values[key])
+        return Display.valid(values)
     for key in Preferences.DEFAULTS:
         var limits: Array = Preferences.LIMITS[key]
         if not _integer(values.get(key), limits[0], limits[1]): return false
@@ -222,6 +228,10 @@ func open_setup(folder: String, mode: String, slot: int) -> Error:
 func open_bindings(folder: String, mode: String, slot: int) -> Error:
     return _open(folder, mode, slot, "", Bank.BINDINGS)
 
+# Display v1 is shared by every mode and player in this local directory.
+func open_display(folder: String) -> Error:
+    return _open(folder, "", -1, "", Bank.DISPLAY)
+
 func _open(folder: String, mode: String, slot: int, version_key: String, bank: Bank) -> Error:
     _bank = bank
     _dir = null
@@ -230,9 +240,12 @@ func _open(folder: String, mode: String, slot: int, version_key: String, bank: B
         Bank.PROFILE: settings = DEFAULTS.duplicate()
         Bank.SETUP: settings = Preferences.DEFAULTS.duplicate()
         Bank.BINDINGS: settings = {"keys": Bindings.defaults()}
+        Bank.DISPLAY: settings = Display.DEFAULTS.duplicate()
     _current = ""
     _damaged = ""
-    if mode not in ["classic", "free", "live"] or slot < 0 or slot > 7 or not _valid_root(folder):
+    if not _valid_root(folder):
+        return ERR_INVALID_PARAMETER
+    if bank != Bank.DISPLAY and (mode not in ["classic", "free", "live"] or slot < 0 or slot > 7):
         return ERR_INVALID_PARAMETER
     if version_key != "" and version_key.length() != 64:
         return ERR_INVALID_PARAMETER
@@ -242,9 +255,12 @@ func _open(folder: String, mode: String, slot: int, version_key: String, bank: B
     _dir = DirAccess.open(folder)
     if _dir == null:
         return DirAccess.get_open_error()
-    _prefix = "%s-%s-%d" % [["profile", "setup", "bindings"][_bank], mode, slot]
-    if version_key != "":
-        _prefix += "-" + version_key
+    if bank == Bank.DISPLAY:
+        _prefix = "display"
+    else:
+        _prefix = "%s-%s-%d" % [["profile", "setup", "bindings"][bank], mode, slot]
+        if version_key != "":
+            _prefix += "-" + version_key
     var status := _load_banks()
     if status != OK:
         _dir = null
@@ -324,6 +340,7 @@ func _commit(next: Dictionary) -> Error:
     match _bank:
         Bank.PROFILE: valid = _valid_settings(settings)
         Bank.SETUP: valid = Preferences.valid(settings)
+        Bank.DISPLAY: valid = Display.valid(settings)
         Bank.BINDINGS:
             valid = settings.size() == 1 and settings.get("keys") is Array and Bindings.valid(settings["keys"])
     if not valid or next.generation >= LIMIT:

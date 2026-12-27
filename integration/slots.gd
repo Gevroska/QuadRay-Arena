@@ -18,7 +18,7 @@ static func is_fresh(folder: String, supported: Array) -> bool:
         if not mode is String or mode not in MODES or supported.count(mode) != 1:
             return false
     var bank := RegEx.new()
-    if bank.compile(r"^(profile|setup|bindings)-([a-z]+)-([0-9])(-[0-9a-f]{64})?" +
+    if bank.compile(r"^(?:display|(profile|setup|bindings)-([a-z]+)-([0-9])(-[0-9a-f]{64})?)" +
             r"\.[ab]\.json(?:\.(?:tmp|damaged)-[0-9]+)?$") != OK:
         return false
     var directory := DirAccess.open(folder)
@@ -30,9 +30,11 @@ static func is_fresh(folder: String, supported: Array) -> bool:
     var entry := directory.get_next()
     while not entry.is_empty():
         var found := bank.search(entry.to_lower())
-        if found != null and found.get_string(2) in supported and found.get_string(3).to_int() < COUNT:
-            # Only campaign profiles carry a version key.
-            if found.get_string(1) == "profile" or found.get_string(4).is_empty():
+        if found != null:
+            # Display banks have no player or mode. Only campaigns carry a version key.
+            var kind := found.get_string(1)
+            if kind.is_empty() or (found.get_string(2) in supported and found.get_string(3).to_int() < COUNT
+                    and (kind == "profile" or found.get_string(4).is_empty())):
                 directory.list_dir_end()
                 return false
         entry = directory.get_next()

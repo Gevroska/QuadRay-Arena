@@ -115,6 +115,14 @@ The owner thread sends PLAYER and then SETUP before a direct launch or when open
 
 Store the draft only on Apply. Use a separate pair of versioned setup banks for each mode and slot under the private state root. Each bank carries its own generation, settings, version, profile identity and digest. Use the same validation, stale writer checks and recovery procedure as player saves. Setup does not change career generations or the selected player. New matches read the saved values. A fresh slot starts with the defaults above. When setup cannot be read, use defaults for play and keep the settings editor read-only. Report recovery or unreadable settings on the Setup screen.
 
+## Display settings v1
+
+The Godot owner thread manages the main window across all profiles. The launcher requests fullscreen except for `--safe-video`, which requests a 960 × 540 window before scripts run and skips the saved display choice. The packed project defaults to a window for recovery. Automated gameplay checks use the standard fullscreen path without loading or saving display preferences.
+
+Save a separate pair of private display banks. Accept only the six integer fields in `display.gd`. Monitor −1 follows the primary screen. Nonnegative monitor ordinals refer to the current desktop enumeration. Mode 0 means desktop fullscreen, 1 means borderless and 2 means windowed. Width and height are window client pixels from the size list. Allow room for decorations. FPS 0 removes the presentation cap. Sync 0 requests disabled vertical sync and 1 requests enabled sync. Keep refresh and the monitor inventory in memory only. Do not change the Windows display mode or simulation time.
+
+Each preview copies the requested values and the screen list. Expire it after 15,000 monotonic milliseconds, including time spent applying the change. Check the observed window and screen list before saving and after a two-second settling interval. Reject a late Keep even if rendering stalled. Revert on focus loss, timeout, rejection, failed verification or failed save. If all monitors disappear, defer restoration and check again after a monitor returns. Keep remains unavailable until restoration is verified. Recovery never replaces the saved bank on its own. Window readback cannot establish driver behavior or physical frame delivery.
+
 ## Classic arena previews v1
 
 The catalog worker retains compressed image files from the same validated local packages as the arena descriptors. It accepts only levelshots with a valid arena identifier and a JPG or TGA suffix. Keep at most 128 names, 512 KiB per member and 8 MiB of member data in total. Respect descending package priority per virtual name. A duplicate in the winning archive invalidates that name. Oversized or ambiguous entries cannot reveal a shadowed lower-priority copy. Prefer TGA when both formats are available. No extraction to disk.
@@ -125,7 +133,7 @@ The menu decodes the selected image on demand with a maximum of 1024 pixels per 
 
 ## Input calibration v1
 
-The Godot owner thread checks the validated state directory on ordinary startup. Look only at direct entry names for supported modes and slots. Any player, campaign, setup or binding bank suppresses the welcome page, including damaged banks, retained backups and interrupted writes. Skip the welcome page on discovery failure or an automated launch. Skipping calibration does not save a player or change the selection.
+The Godot owner thread checks the validated state directory on ordinary startup. Look only at direct entry names for supported modes and slots. Any player, campaign, setup, binding or shared display bank suppresses the welcome page, including damaged banks, retained backups and interrupted writes. Skip the welcome page on discovery failure or an automated launch. Skipping calibration does not save a player or change the selection.
 
 A calibration session copies the Setup draft and the selected player's binding map into a separate router. Start captures the mouse. Escape, focus loss, hiding the panel or leaving the scene drops held actions and releases capture. The exercise works in a flat 960 × 540 design space and counts individual attack presses. It sends no engine input, starts no match and records no input history. Returning from the panel can update sensitivity and inversion only. Apply in Setup performs the existing validated save.
 

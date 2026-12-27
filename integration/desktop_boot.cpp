@@ -61,7 +61,7 @@ std::wstring checks() {
     std::wstring modes = count > 2 ? args[2] : L"";
     LocalFree(args);
     if (count == 1) return L"";
-    if (count == 2 && (option == L"--menu-test" || option == L"--campaign-quick" ||
+    if (count == 2 && (option == L"--safe-video" || option == L"--menu-test" || option == L"--campaign-quick" ||
                        option == L"--campaign-test" || option == L"--skirmish-test")) return option;
     if (count != 3 || (option != L"--verify" && option != L"--match-test") ||
         modes.empty() || modes.size() > 256 || modes.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz,") != std::wstring::npos)
@@ -103,7 +103,11 @@ int launch(const fs::path &app, const fs::path &root, const std::wstring &test, 
         auto trace = root / (L"window-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
                              std::to_wstring(GetTickCount64()) + L".log");
         if (qr::input_detail::exists_at(trace)) throw Fault("STATE_WRITE");
-        std::wstring command = L"window.exe --disable-crash-handler --audio-driver Dummy --log-file \"" +
+        std::wstring command = L"window.exe ";
+        // The pack defaults to a window so recovery works before scripts run.
+        if (test == L"--safe-video") command += L"--windowed --resolution 960x540 ";
+        else command += L"--fullscreen ";
+        command += L"--disable-crash-handler --audio-driver Dummy --log-file \"" +
                                trace.wstring() + L"\" -- " + test;
         if (!CreateProcessW((app / L"window.exe").c_str(), command.data(), nullptr, nullptr, FALSE,
                             CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, env.data(), app.c_str(), &si, &pi))
@@ -146,7 +150,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     bool testing = false;
     try {
         auto test = checks();
-        testing = !test.empty();
+        testing = !test.empty() && test != L"--safe-video";
         auto app = location();
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         auto root = storage(app);
