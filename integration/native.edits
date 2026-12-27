@@ -49,6 +49,18 @@
 +    unsigned id=QR_ViewIdentity(view->time);
 +    InterlockedExchange64(qr_view_stamp,((LONG64)id<<32) | (unsigned)view->time);
 +}
+@@ client/cl_input.c 507 0
++    // QuadRay desktop input, changed 2026-12-27. The VM has applied its
++    // field-of-view factor. Scale mouse deltas once, before angle conversion.
++    // Other clients and the default setting keep the original arithmetic.
++    if (cl.cgameSensitivity != 1.0f && getenv("QR_DESKTOP")) {
++        const int percent = Cvar_VariableIntegerValue("qr_zoomSensitivity");
++        if (percent >= 10 && percent <= 300 && percent != 100) {
++            const float factor = (float)percent / 100.0f;
++            mx *= factor;
++            my *= factor;
++        }
++    }
 @@ client/cl_main.c 969 0
 +        if (getenv("QR_DESKTOP") && getenv("QR_DEMO_PLAY")) {
 +            extern void QR_DemoEnd(void);

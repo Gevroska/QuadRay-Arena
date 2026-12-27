@@ -12,7 +12,8 @@ signal audio_requested()
 signal apply(values: Dictionary)
 
 const Preferences := preload("res://preferences.gd")
-const LEFT := ["sensitivity", "invert", "fov", "zoom_fov", "autoswitch", "weapon", "reduce_bob"]
+const LEFT := ["sensitivity", "invert", "fov", "zoom_fov", "zoom_sensitivity",
+        "autoswitch", "weapon", "reduce_bob"]
 const RIGHT := ["crosshair", "crosshair_size", "simple_items", "marks", "fps", "hud", "volume"]
 const HUD_LEFT := ["crosshair_style", "health_color", "target_names", "timer", "rewards",
         "attacker", "ammo_warning"]
@@ -25,6 +26,7 @@ const RAIL_COLORS := [Color.BLUE, Color.GREEN, Color.CYAN, Color.RED, Color.MAGE
 const TITLES := {
     "sensitivity": "Mouse sensitivity", "invert": "Invert mouse Y",
     "fov": "Field of view", "zoom_fov": "Zoom field of view",
+    "zoom_sensitivity": "Zoom sensitivity",
     "autoswitch": "Switch on weapon pickup", "weapon": "Show weapon",
     "reduce_bob": "Reduce bob (pitch and roll)", "crosshair": "Show crosshair",
     "crosshair_size": "Crosshair size", "simple_items": "Simple item icons",
@@ -73,10 +75,11 @@ func _layout(hud: bool, focus: String) -> void:
     _focus = focus
     var left := HUD_LEFT if hud else LEFT
     var right := HUD_RIGHT if hud else RIGHT
+    var row_step := 42 if hud else 40
     for i in left.size():
-        _add(left[i], 52, 94 + i * 42, 414, 36)
+        _add(left[i], 52, 94 + i * row_step, 414, 36)
     for i in right.size():
-        _add(right[i], 494, 94 + i * 42, 414, 36)
+        _add(right[i], 494, 94 + i * row_step, 414, 36)
     if hud:
         _add("hud_scale", 52, 425, 414, 36)
         _add("done", 748, 420, 160, 46)
@@ -128,7 +131,7 @@ func _display_value(field: String) -> String:
         "sensitivity": return "%.1f" % (value / 10.0)
         "zoom_fov": return "%.1f°" % (value / 10.0)
         "fov": return "%d°" % value
-        "volume", "hud_scale": return "%d%%" % value
+        "volume", "hud_scale", "zoom_sensitivity": return "%d%%" % value
         "crosshair_size": return str(value)
         "crosshair_style": return "Mode default" if value == 0 else str(value)
         "team_overlay": return OVERLAYS[value]
@@ -319,10 +322,12 @@ func _draw() -> void:
     var status := "Saving…" if _pending else "Changes take effect next match."
     if _hud:
         status = "Done keeps your changes in Setup. Choose Apply there to save them."
-    _text(Vector2(52, 406), status if _error.is_empty() else _error, 16,
+    elif _focus == "zoom_sensitivity" and not _pending:
+        status = "100% keeps the original zoom sensitivity. Normal aiming is unchanged."
+    _text(Vector2(52, 500), status if _error.is_empty() else _error, 16,
             STEEL if _error.is_empty() else FIRE, 856)
-    draw_line(Vector2(52, 484), Vector2(908, 484), Color("4a3836"), 1)
-    draw_line(Vector2(52, 484), Vector2(133, 484), RED, 3)
+    draw_line(Vector2(52, 478), Vector2(908, 478), Color("4a3836"), 1)
+    draw_line(Vector2(52, 478), Vector2(133, 478), RED, 3)
     var hint := "ESC    %s       TAB    Navigate       ENTER    Select       Left / Right    Adjust       SHIFT    ×10"
     hint = hint % ("Back" if _hud else "Cancel")
-    _text(Vector2(52, 516), hint, 15, STEEL, 856)
+    _text(Vector2(52, 525), hint, 15, STEEL, 856)

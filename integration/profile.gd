@@ -107,12 +107,19 @@ static func valid_config_name(label: String) -> bool:
 static func _valid_configs(configs: Dictionary, from_json: bool) -> bool:
     if configs.size() > MAX_CONFIGS:
         return false
+    var field_count := 0
     for label in configs:
         if not label is String or not valid_config_name(label) or not configs[label] is Dictionary:
             return false
         if from_json:
-            if not _decode_preferences(configs[label], false):
+            # Every save upgrades all snapshots together. A missing field in
+            # one snapshot must not turn it into an older schema.
+            var snapshot: Dictionary = configs[label]
+            if field_count != 0 and snapshot.size() != field_count:
                 return false
+            if not _decode_preferences(snapshot, false):
+                return false
+            field_count = snapshot.size()
         elif not Preferences.valid(configs[label]):
             return false
     return true
@@ -246,20 +253,22 @@ func _valid_setup(data: Dictionary) -> bool:
         return _valid_audio(values)
     return _decode_preferences(values, true)
 
-# Both banks predate HUD scale. Only standalone Setup predates the HUD fields.
+# Both banks predate zoom sensitivity and HUD scale. Only Setup predates HUD fields.
 # Decode an exact schema and keep its original keys through digest verification.
 static func _decode_preferences(values: Dictionary, allow_base: bool) -> bool:
     var fields := Preferences.DEFAULTS.keys()
     if allow_base and values.size() == Preferences.BASE_FIELDS.size():
         fields = Preferences.BASE_FIELDS
-    elif not values.has("hud_scale"):
+    elif not values.has("zoom_sensitivity"):
         fields = Preferences.BASE_FIELDS + Preferences.HUD_FIELDS
+        if values.has("hud_scale"):
+            fields.append("hud_scale")
     if values.size() != fields.size(): return false
     for key in fields:
         var limits: Array = Preferences.LIMITS[key]
         if not _integer(values.get(key), limits[0], limits[1]): return false
         values[key] = int(values[key])
-    return not values.has("hud_scale") or Preferences.valid(values)
+    return not values.has("zoom_sensitivity") or Preferences.valid(values)
 
 func _encode(progress: Dictionary) -> String:
     var data := progress.duplicate()
@@ -412,7 +421,7 @@ func _load_banks() -> Error:
         return OK
     settings = _progress.settings.duplicate(true)
     if _bank == Bank.SETUP:
-        # Only the editable copy gains HUD defaults. Stale checks compare
+        # Only the editable copy gains missing defaults. Stale checks compare
         # against the original validated snapshot until a save succeeds.
         settings.merge(Preferences.DEFAULTS)
     return OK

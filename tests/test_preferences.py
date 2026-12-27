@@ -137,6 +137,16 @@ class PreferenceTests(unittest.TestCase):
         for index, value in [(0, 0), (2, 74), (3, 99), (8, 7)]:
             self.check_request(changed(index, value))
 
+    def test_zoom_multiplier(self):
+        prefix = DEFAULT + " 3 " + HUD + " "
+        for percent in (10, 75, 100, 101, 300):
+            self.check_request(prefix + str(percent),
+                               CONFIG + HUD_CONFIG + f"set qr_zoomSensitivity {percent}\n")
+        for bad in ("", "9", "301", "-1", "+50", "1.5", "75 1", "75\n", "75;quit"):
+            self.check_request(prefix + bad)
+        self.check_request(EXTENDED + " 75")
+        self.check_request(DEFAULT + " 4 " + HUD + " 75")
+
     def test_hud_defaults_and_message_limit(self):
         self.check_request(EXTENDED, CONFIG + HUD_CONFIG)
         padded = EXTENDED.rjust(128, "0")

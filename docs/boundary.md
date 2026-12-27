@@ -105,7 +105,7 @@ Each console visit starts with a detached copy of the selected player's controls
 
 ### Named Setup copies v1
 
-Use `writeconfig duel` to save a private copy of all 27 numeric Setup settings. It takes effect immediately as a saved copy, even if you cancel the draft. Use `configs` to list names and `exec duel` to load a copy into the draft. Check the settings with `list`, then choose Done and Apply to use them. To replace or remove a saved copy, enter `writeconfig duel replace` or `deleteconfig duel confirm`. Removal drops the entry from the current list. The recovery bank can still contain the previous copy.
+Use `writeconfig duel` to save a private copy of all 29 numeric Setup settings. It takes effect immediately as a saved copy, even if you cancel the draft. Use `configs` to list names and `exec duel` to load a copy into the draft. Check the settings with `list`, then choose Done and Apply to use them. To replace or remove a saved copy, enter `writeconfig duel replace` or `deleteconfig duel confirm`. Removal drops the entry from the current list. The recovery bank can still contain the previous copy.
 
 Each mode and player slot has room for 16 names of up to 24 characters. Start with a letter and use ASCII letters, digits and underscores. Commands fold names to lowercase. Names are dictionary keys inside the player's private pair of config banks. They never select a path or supply executable text. The banks exclude identity, bindings, hardware settings and campaign data. Only a complete, validated Setup snapshot can enter the draft.
 
@@ -125,7 +125,7 @@ The render thread groups quads in packet order and anchors edge panels to the as
 
 An unobstructed single sight quad uses a Godot canvas pass at output resolution. Its center rounds down on odd dimensions. A later overlapping HUD run keeps the sight in submission order in the scene. The main thread detaches the borrowed texture before the render thread retires the images. Camera transforms, input coordinates and the simulation clock are independent of these draw adjustments.
 
-HUD scale is a local presentation preference from 75 to 100 percent. Older configuration and setup records acquire a 100 percent default after digest verification. Neither SETUP wire version transmits the new field.
+HUD scale is a local presentation preference from 75 to 100 percent. Older configuration and setup records acquire a 100 percent default after digest verification. The SETUP wire omits HUD scale in all versions.
 
 The 960 × 540 viewport in the draw packet defines the source coordinate system. The vertex shader maps it to normalized clip coordinates. The Vulkan framebuffer determines the raster size. Ray dispatch and shadow lookup use the same extent as scene distance. The display, sampling rate and dispatch dimensions cannot modify input timestamps, gameplay or the simulation clock. The standalone inspection tools keep their original capture dimensions.
 
@@ -215,9 +215,9 @@ The campaign catalog offers reset only after a recorded result, including a loss
 
 Commit an empty set of 130 result rows, zero medal totals, stage zero and skill one through the existing bank writer. Preserve the active player settings. The previous bank remains available for corruption recovery until a later save replaces it. A failed reset keeps the in-memory results and requires a fresh catalog and save read before play or another confirmation. Keep other slots, content versions, player preferences and original game files untouched.
 
-## Player setup v2
+## Player setup v3
 
-The owner thread sends PLAYER and then SETUP before a direct launch or when opening a roster or campaign. Subsequent matches and restarts in that selection reuse the same snapshot. A new player or state root clears the previous selection of settings. SETUP starts with the 13 original unsigned ASCII decimal integers separated by single spaces. When any HUD or effects extension value differs from its default, append a space, the version digit 2 and all 14 additional integers, each preceded by a space. The payload after the first space is at most 128 bytes. Reject missing, extra or invalid fields as a unit with SETUP_INVALID. The host copies validated settings into the match request by value and checks them again when writing the disposable local configuration. No saved string becomes a command.
+The owner thread sends PLAYER and then SETUP before a direct launch or when opening a roster or campaign. Subsequent matches and restarts in that selection reuse the same snapshot. A new player or state root clears the previous selection of settings. SETUP starts with the 13 original unsigned ASCII decimal integers separated by single spaces. With custom HUD or effects values, append a space, the version digit 2 and all 14 HUD integers, each preceded by a space. For custom zoom sensitivity, use the version digit 3 instead and append the zoom percentage after the 14 HUD integers, even when those HUD values are all defaults. The payload after the first space is at most 128 bytes. Reject missing, extra or invalid fields as a unit with SETUP_INVALID. The host copies validated settings into the match request by value and checks them again when writing the disposable local configuration. No saved string becomes a command.
 
 | Field in wire order | Allowed values | Default |
 | --- | --- | --- |
@@ -251,10 +251,13 @@ The owner thread sends PLAYER and then SETUP before a direct launch or when open
 | Hide ejected brass | 0 or 1 | 0 |
 | Rail core color | 1–7 | 4 |
 | Rail ring color | 1–7 | 5 |
+| Zoom sensitivity in percent, v3 only | 10–300 | 100 |
+
+The desktop client applies the zoom percentage to both mouse axes after the game module's zoom factor and before calculating angles. When the module reports its normal factor of 1, the client leaves input unchanged. At 100 percent the client skips the extra multiplication. The game module retains control of zoom transitions. The renderer never infers zoom from the displayed image or modifies aim.
 
 A hidden crosshair stays hidden regardless of style. A visible crosshair with style zero keeps the mode default. The game module indexes ten shaders modulo ten. Styles 1 through 9 select b through j and style 10 selects a. Free and Live use original generated reticles in the desktop support bundles. Rail colors follow the game module's blue, green and red bit flags. Reduction switches can disable effects. Leaving them off preserves mode restrictions.
 
-Keep the existing bank envelope. Accept exactly the original 13 settings or the complete 27. Validate old digests against the original fields and add defaults only to the editable copy. Store the draft only on Apply. Use a separate pair of versioned setup banks for each mode and slot under the private state root. Each bank carries its own generation, settings, version, profile identity and digest. Use the same validation, stale writer checks and recovery procedure as player saves. Setup does not change career generations or the selected player. New matches read the saved values. A fresh slot starts with the defaults above. When setup cannot be read, use defaults for play and keep the settings editor read-only. Report recovery or unreadable settings on the Setup screen.
+Keep the existing bank envelope. Accept only complete schemas. Setup supports the original 13 settings, the 27 including HUD effects, the 28 including HUD scale and the 29 including zoom sensitivity. Named configurations support the latter three. Validate old digests against the original fields and add defaults only to the editable copy. Store the draft only on Apply. Use a separate pair of versioned setup banks for each mode and slot under the private state root. Each bank carries its own generation, settings, version, profile identity and digest. Use the same validation, stale writer checks and recovery procedure as player saves. Setup does not change career generations or the selected player. New matches read the saved values. A fresh slot starts with the defaults above. When setup cannot be read, use defaults for play and keep the settings editor read-only. Report recovery or unreadable settings on the Setup screen.
 
 ## Desktop audio v1
 

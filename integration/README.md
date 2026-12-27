@@ -87,6 +87,8 @@ Open **Setup → Calibrate** to repeat the test with the selected player's prima
 
 Choose **Setup** for the current player and mode. Tab or the up and down arrows move between settings. Use left and right to adjust values, hold Shift for larger steps or use the mouse buttons and wheel. **Restore defaults** changes the draft. **Apply** saves it for the next match. Escape cancels. If a save fails, the draft remains available for another attempt. Settings use separate private saves and can recover the preceding values if the newest copy is damaged. If neither copy is readable, matches use defaults and Setup preserves both files. Restore a backup or choose another slot.
 
+Use **Zoom sensitivity** in Setup to adjust both mouse axes when zoomed. At 100% the original zoom response is unchanged. For example, 75% reduces zoomed mouse movement by a quarter and leaves ordinary aiming unchanged. The console accepts `zoom_sensitivity 75`.
+
 Open **Setup → HUD & effects** to select a crosshair style, health coloring, target names, timer, feedback indicators, team overlay, teammate markers, network graph and railgun colors. You can also reduce gore or hide ejected casings. Effects already disabled by the selected mode stay disabled. **Show crosshair** on the main Setup page overrides the selected style. **Done** or Escape returns to the same draft. Choose **Apply** on Setup to save it.
 
 Older setup files load with defaults for the extra controls. Applying saves the expanded settings to the alternate bank. Older players may reject this format, so keep a private backup before returning to an earlier build.

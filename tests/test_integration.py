@@ -774,6 +774,54 @@ int main(void) {
 
 
 class DesktopControlTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("QUADRAY_LAB") and shutil.which("gcc"),
+                         "Needs gcc and an external lab")
+    def test_zoom_input(self):
+        recipe = (build.HERE / "native.edits").read_text(encoding="utf-8")
+        hunk = recipe.split("@@ client/cl_input.c 507 0\n")[1].split("\n@@", 1)[0]
+        code = "\n".join(line.removeprefix("+") for line in hunk.splitlines())
+        harness = r"""
+#include <assert.h>
+#include <string.h>
+static int percent, desktop;
+static struct { float cgameSensitivity; } cl;
+static int Cvar_VariableIntegerValue(const char *key) {
+    assert(!strcmp(key, "qr_zoomSensitivity"));
+    return percent;
+}
+static const char *getenv(const char *key) {
+    assert(!strcmp(key, "QR_DESKTOP"));
+    return desktop ? "1" : NULL;
+}
+static void check(float vm, int value, float expected) {
+    cl.cgameSensitivity = vm;
+    percent = value;
+    float mx = -15.0f * vm, my = 7.0f * vm;
+    // SCALE
+    assert(mx == -15.0f * vm * expected && my == 7.0f * vm * expected);
+}
+int main(void) {
+    check(0.5f, 200, 1.0f);
+    desktop = 1;
+    check(1.0f, 200, 1.0f);
+    check(0.5f, 0, 1.0f);
+    check(0.5f, 9, 1.0f);
+    check(0.5f, 301, 1.0f);
+    check(0.5f, 100, 1.0f);
+    check(0.5f, 10, 0.1f);
+    check(0.25f, 75, 0.75f);
+    check(0.375f, 300, 3.0f);
+    check(1.0f, 75, 1.0f);
+}
+"""
+        with tempfile.TemporaryDirectory(dir=build.external("QUADRAY_LAB"), prefix="zoom-") as temp:
+            work = Path(temp)
+            env = dict(os.environ, TEMP=temp, TMP=temp, TMPDIR=temp)
+            (work / "zoom.c").write_text(harness.replace("// SCALE", code), encoding="ascii", newline="\n")
+            subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            "zoom.c", "-o", "zoom.exe"], cwd=work, env=env, check=True, timeout=90)
+            subprocess.run([work / "zoom.exe"], cwd=work, env=env, check=True, timeout=10)
+
     @unittest.skipUnless(os.name == "nt" and os.environ.get("QUADRAY_LAB") and shutil.which("gcc"),
                          "Needs Windows, gcc and an external lab")
     def test_client_demo_frame(self):

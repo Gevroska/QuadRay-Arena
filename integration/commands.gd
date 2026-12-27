@@ -10,7 +10,8 @@ const Profile := preload("res://profile.gd")
 # Use Setup names when a switch changes several cvars or restores a mode default.
 const FIELDS := {
     "sensitivity": "sensitivity", "invert": "invert", "cg_fov": "fov",
-    "cg_zoomFov": "zoom_fov", "cg_autoswitch": "autoswitch", "cg_drawGun": "weapon",
+    "cg_zoomFov": "zoom_fov", "zoom_sensitivity": "zoom_sensitivity",
+    "cg_autoswitch": "autoswitch", "cg_drawGun": "weapon",
     "cg_simpleItems": "simple_items", "crosshair": "crosshair",
     "cg_crosshairSize": "crosshair_size", "reduce_bob": "reduce_bob",
     "cg_marks": "marks", "cg_drawFPS": "fps", "s_volume": "volume",
@@ -31,6 +32,7 @@ const HELP := [
     "list shows the Setup draft. Type a setting name to see its range.",
     "Use set <name> <value>, <name> <value> or reset <name>.",
     "Try sensitivity 3.5, cg_zoomFov 22.5 or s_volume 0.18.",
+    "zoom_sensitivity takes a whole percent. Use 100 for the original zoom speed.",
     "bindlist shows controls. Try bind Mouse1. bindactions lists available actions.",
     "Use bind <key> <action> [primary|alternate] [replace] or unbind <key>.",
     "Try bind F +attack. Add replace to move a key or overwrite a slot.",

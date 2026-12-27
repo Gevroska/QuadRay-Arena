@@ -244,8 +244,8 @@ func _legacy_setup() -> void:
     _check(profile.open_setup(root, "free", 0) == OK and not profile.recovered
             and profile._progress == original and profile.settings == expected
             and profile.settings.crosshair_style == 0 and profile.settings.rail_rings == 5
-            and profile.settings.hud_scale == 100
-            and Profile.Preferences.valid(profile.settings), "legacy setup gains editable HUD defaults")
+            and profile.settings.hud_scale == 100 and profile.settings.zoom_sensitivity == 100
+            and Profile.Preferences.valid(profile.settings), "legacy setup gains editable defaults")
     _check(stale.open_setup(root, "free", 0) == OK and _bank_bytes(root) == before,
             "legacy setup reads leave both banks untouched")
     stale.settings = legacy.duplicate()
@@ -299,8 +299,8 @@ func _legacy_hud(base: Dictionary) -> void:
         "attacker": 0, "ammo_warning": 0, "team_overlay": 2, "friend_marks": 0, "lagometer": 0,
         "reduce_gore": 1, "hide_brass": 1, "rail_core": 6, "rail_rings": 3
     })
-    var full := old.merged({"hud_scale": 100})
-    var scaled := old.merged({"hud_scale": 81})
+    var full := old.merged({"hud_scale": 100, "zoom_sensitivity": 100})
+    var scaled := old.merged({"hud_scale": 81, "zoom_sensitivity": 100})
     var root := folder.path_join("legacy-hud")
     var profile := Profile.new()
     var stale := Profile.new()
@@ -310,9 +310,9 @@ func _legacy_hud(base: Dictionary) -> void:
     var before := _bank_bytes(root)
     _check(profile.open_setup(root, "live", 4) == OK and not profile.recovered
             and profile._progress == setup and profile.settings == full
-            and _bank_bytes(root) == before, "setup read supplies only the missing scale")
+            and _bank_bytes(root) == before, "setup read supplies scale and zoom sensitivity defaults")
     profile.settings = old.duplicate()
-    _check(profile.save() == ERR_INVALID_DATA, "old setup requires an explicit scale on write")
+    _check(profile.save() == ERR_INVALID_DATA, "old setup requires all fields on write")
     profile.settings = scaled.duplicate()
     _check(profile.save() == OK and _bank_bytes(root, "setup-live-4.b.json") == before
             and profile.open_setup(root, "live", 4) == OK and profile.settings == scaled
@@ -325,20 +325,100 @@ func _legacy_hud(base: Dictionary) -> void:
     _check(profile.open_configs(root, "live", 4) == OK and not profile.recovered
             and profile._progress == configs and profile.settings == {"duel": full, "team": full}
             and stale.open_configs(root, "live", 4) == OK and _bank_bytes(root) == before,
-            "snapshot reads preserve the original bank and supply default scale")
+            "snapshot reads preserve the original bank and supply missing defaults")
     _check(profile.put_config("new", old) == ERR_INVALID_DATA and _bank_bytes(root) == before,
-            "new snapshots require the scale")
+            "new snapshots require all fields")
     _check(profile.put_config("duel", scaled, true) == OK
             and stale.remove_config("team") == ERR_BUSY and _bank_bytes(root, "configs-live-4.b.json") == before,
             "migrating one snapshot preserves the old bank and rejects stale deletion")
     _check(profile.open_configs(root, "live", 4) == OK and not profile.recovered
             and profile.settings == {"duel": scaled, "team": full} and profile._progress.settings == profile.settings,
             "reload edited and untouched snapshots after migration")
-    var invalid := {"generation": 3, "settings": {"duel": old, "team": old.merged({"hud_scale": 74})}}
+    var prior := old.merged({"hud_scale": 81})
+    var invalid := {"generation": 3, "settings": {"duel": prior, "team": old.merged({"hud_scale": 74})}}
     _check(profile.open_configs(root, "live", 5) == OK and profile._write_new(
             "configs-live-5.a.json", profile._encode(invalid)) == OK
             and profile.open_configs(root, "live", 5) == ERR_FILE_CORRUPT,
-            "only a missing scale can receive the default during migration")
+            "invalid scale cannot receive a default during migration")
+    _legacy_zoom(prior)
+
+func _legacy_zoom(prior: Dictionary) -> void:
+    var root := folder.path_join("legacy-zoom")
+    var setup := Profile.new()
+    var configs := Profile.new()
+    var stale_setup := Profile.new()
+    var stale_configs := Profile.new()
+    var original := {"generation": 5, "settings": prior}
+    var snapshots := {"generation": 7, "settings": {"duel": prior, "team": prior}}
+    var expected := prior.merged({"zoom_sensitivity": 100})
+    var slow := prior.merged({"zoom_sensitivity": 10})
+    var fast := prior.merged({"zoom_sensitivity": 300})
+    _check(directory.make_dir("legacy-zoom") == OK and setup.open_setup(root, "classic", 0) == OK
+            and configs.open_configs(root, "classic", 0) == OK
+            and setup._write_new("setup-classic-0.a.json", setup._encode(original)) == OK
+            and configs._write_new("configs-classic-0.a.json", configs._encode(snapshots)) == OK,
+            "pre-zoom banks with custom HUD scale")
+    var before := _bank_bytes(root)
+    _check(setup.open_setup(root, "classic", 0) == OK and setup._progress == original
+            and setup.settings == expected and configs.open_configs(root, "classic", 0) == OK
+            and configs._progress == snapshots and configs.settings == {"duel": expected, "team": expected}
+            and stale_setup.open_setup(root, "classic", 0) == OK
+            and stale_configs.open_configs(root, "classic", 0) == OK and _bank_bytes(root) == before,
+            "supply neutral zoom without changing HUD scale, aim settings or verified banks")
+    setup.settings = prior.duplicate()
+    _check(setup.save() == ERR_INVALID_DATA and configs.put_config("new", prior) == ERR_INVALID_DATA,
+            "only reads may omit zoom sensitivity")
+    for value in [9, 301, 100.0, 100.5, true, "100"]:
+        setup.settings = prior.merged({"zoom_sensitivity": value})
+        _check(setup.save() == ERR_INVALID_DATA and configs.put_config("new", setup.settings) == ERR_INVALID_DATA
+                and _bank_bytes(root) == before, "reject invalid zoom without writing")
+    setup.settings = slow.duplicate()
+    _check(setup.save() == OK and configs.put_config("duel", fast, true) == OK,
+            "migrate both banks at independent zoom limits")
+    var saved := _bank_bytes(root)
+    _check(stale_setup.save() == ERR_BUSY and stale_configs.remove_config("team") == ERR_BUSY
+            and _bank_bytes(root) == saved, "stale migrations cannot overwrite new zoom values")
+    _check(setup.open_setup(root, "classic", 0) == OK and not setup.recovered and setup.settings == slow
+            and configs.open_configs(root, "classic", 0) == OK and not configs.recovered
+            and configs.settings == {"duel": fast, "team": expected} and configs._progress.settings == configs.settings,
+            "reload zoom and untouched snapshot after migration")
+    setup.settings = configs.settings.duel.duplicate()
+    _check(setup.save() == OK and setup.open_setup(root, "classic", 0) == OK and setup.settings == fast,
+            "restore named zoom to Setup")
+
+    # A missing HUD scale with zoom present has the previous field count but the wrong keys.
+    var partial := fast.duplicate()
+    partial.erase("hud_scale")
+    var invalid := [partial, prior.merged({"zoom_sensitivity": 9}), prior.merged({"zoom_sensitivity": 301}),
+            prior.merged({"zoom_sensitivity": 99.5}), prior.merged({"zoom_sensitivity": true})]
+    for i in invalid.size():
+        var slot: int = i + 1
+        _check(setup.open_setup(root, "classic", slot) == OK and configs.open_configs(root, "classic", slot) == OK
+                and setup._write_new("setup-classic-%d.a.json" % slot,
+                    setup._encode({"generation": 1, "settings": invalid[i]})) == OK
+                and configs._write_new("configs-classic-%d.a.json" % slot,
+                    configs._encode({"generation": 1, "settings": {"duel": invalid[i]}})) == OK,
+                "malformed zoom fixtures with matching digests")
+        _check(setup.open_setup(root, "classic", slot) == ERR_FILE_CORRUPT and setup.save() == ERR_UNCONFIGURED
+                and configs.open_configs(root, "classic", slot) == ERR_FILE_CORRUPT
+                and configs.put_config("new", fast) == ERR_UNCONFIGURED, "reject malformed zoom records")
+    var mixed := {"generation": 1, "settings": {"duel": fast, "team": prior}}
+    _check(setup.open_setup(root, "classic", 6) == OK and setup._write_new("setup-classic-6.a.json",
+            setup._encode({"generation": 1, "settings": fast}).replace(',"zoom_sensitivity":300', '')) == OK
+            and setup.open_setup(root, "classic", 6) == ERR_FILE_CORRUPT,
+            "deleting zoom from a current setup cannot bypass its digest")
+    _check(configs.open_configs(root, "classic", 6) == OK
+            and configs._write_new("configs-classic-6.a.json", configs._encode(mixed)) == OK
+            and configs.open_configs(root, "classic", 6) == ERR_FILE_CORRUPT,
+            "one missing zoom in a current snapshot bank invalidates the bank")
+    _check(setup.open_setup(root, "classic", 7) == OK and configs.open_configs(root, "classic", 7) == OK
+            and setup._write_new("setup-classic-7.a.json", setup._encode(original).replace(
+                '"hud_scale":81', '"hud_scale":80')) == OK
+            and configs._write_new("configs-classic-7.a.json", configs._encode(snapshots).replace(
+                '"hud_scale":81', '"hud_scale":80')) == OK
+            and setup.open_setup(root, "classic", 7) == ERR_FILE_CORRUPT
+            and configs.open_configs(root, "classic", 7) == ERR_FILE_CORRUPT,
+            "verify both pre-zoom digests before adding defaults")
 
 func _appearance_banks() -> void:
     var root := folder.path_join("appearance")

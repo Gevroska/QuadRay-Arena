@@ -9,7 +9,7 @@
 
 namespace qr {
 
-// Setup v1 with an optional v2 HUD block. Any thread may borrow a stable
+// Setup v1, v2 HUD, or v3 HUD and zoom. Any thread may borrow a stable
 // request for this call. The caller owns the result and appends it after
 // the defaults in a fresh match config.
 // Malformed requests fail as a whole without disclosing any input.
@@ -67,7 +67,8 @@ inline std::string preference_config(std::string_view request) {
     set("s_volume", number(0, 100), 2);
     if (cursor == end) return config;
 
-    require(end - cursor >= 2 && cursor[0] == ' ' && cursor[1] == '2');
+    require(end - cursor >= 2 && cursor[0] == ' ' && (cursor[1] == '2' || cursor[1] == '3'));
+    const bool zoom = cursor[1] == '3';
     cursor += 2;
     const unsigned style = number(0, 10);
     if (crosshair && style) set("cg_drawCrosshair", style); // Zero keeps the profile style.
@@ -87,6 +88,7 @@ inline std::string preference_config(std::string_view request) {
     if (number(0, 1)) set("cg_brassTime", 0);
     set("color1", number(1, 7));
     set("color2", number(1, 7));
+    if (zoom) set("qr_zoomSensitivity", number(10, 300));
     require(cursor == end);
     return config;
 }

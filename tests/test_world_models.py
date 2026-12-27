@@ -508,7 +508,8 @@ class WorldModelTests(unittest.TestCase):
         include = Path(__file__).resolve().parents[1] / "integration"
         recipe = (include / "native.edits").read_text(encoding="utf-8").splitlines()
         first = recipe.index("+static unsigned QR_ViewIdentity(int time) {")
-        end = recipe.index("@@ client/cl_main.c 969 0", first)
+        end = next(i for i in range(first, len(recipe)) if recipe[i].startswith("@@ "))
+        self.assertTrue(all(line.startswith("+") for line in recipe[first:end]))
         observer = "\n".join(line[1:] for line in recipe[first:end])
         code = r"""
 #include "native_bus.h"

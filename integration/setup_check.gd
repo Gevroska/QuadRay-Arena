@@ -96,10 +96,13 @@ func _console() -> void:
     _check(consoles == 2 and menu._draft == Preferences.DEFAULTS, "console pointer and shortcut")
     var trial := menu.calibration_draft()
     trial.fov = 110
+    trial.zoom_sensitivity = 83
     menu.accept_console(trial)
     trial.fov = 300
+    trial.zoom_sensitivity = 90
     menu.accept_console(trial)
-    _check(menu._draft.fov == 110 and menu._focus == "console", "validated copy only")
+    _check(menu._draft.fov == 110 and menu._display_value("zoom_sensitivity") == "83%"
+            and menu._focus == "console", "validated copy only")
     menu._activate("hud")
     _key(KEY_QUOTELEFT)
     menu._activate("console")
@@ -117,6 +120,7 @@ func _keyboard() -> void:
     var changed := original.duplicate()
     menu.show_setup("classic", "Pilot", original)
     _check(menu._display_value("sensitivity") == "3.0" and menu._display_value("zoom_fov") == "22.5°"
+            and menu._display_value("zoom_sensitivity") == "100%"
             and menu._display_value("fov") == "90°" and menu._display_value("volume") == "18%",
             "units and tenths")
     for field in Setup.LEFT + Setup.RIGHT:
@@ -146,6 +150,7 @@ func _keyboard() -> void:
     var trial := menu.calibration_draft()
     trial.sensitivity = 40
     trial.invert = 0
+    trial.zoom_sensitivity = 55
     trial.volume = 99
     _check(menu._draft == changed, "trial is independent")
     menu.accept_calibration({"sensitivity": 0})
@@ -153,7 +158,8 @@ func _keyboard() -> void:
     menu.accept_calibration(trial)
     changed.sensitivity = 40
     changed.invert = 0
-    _check(menu._draft == changed, "only aim choices return")
+    _check(menu._draft == changed and menu._draft.zoom_sensitivity == 109,
+            "calibration preserves the keyboard zoom adjustment")
     _key(KEY_DOWN)
     _key(KEY_ENTER)
     _check(audio == 1 and menu._draft == changed, "audio preserves draft")
@@ -164,7 +170,8 @@ func _keyboard() -> void:
     _key(KEY_KP_ENTER)
     _key(KEY_ESCAPE)
     _click(820, 442)
-    _check(submissions == [changed] and cancelled == 0, "single pending submission")
+    _check(submissions == [changed] and changed.zoom_sensitivity == 109 and cancelled == 0,
+            "single pending submission including zoom sensitivity")
     if not submissions.is_empty():
         submissions[0].volume = 0
     submissions.clear()
@@ -191,27 +198,28 @@ func _limits() -> void:
             elif Preferences.LIMITS[field][1] != 1:
                 _key(KEY_LEFT if side == 0 else KEY_RIGHT, true)
             _key(KEY_DOWN)
-        _check(menu._draft == values, "clamp numeric values")
+        _check(menu._draft == values and menu._display_value("zoom_sensitivity")
+                == ("10%" if side == 0 else "300%"), "clamp numeric values")
         _key(KEY_ENTER)
         _check(menu._draft == Preferences.DEFAULTS and submissions.is_empty(), "draft defaults")
         _key(KEY_ESCAPE, false, true)
         _key(KEY_ESCAPE)
     _check(cancelled == 2, "escape and echo")
 
-func _hud_fit() -> void:
+func _layout_fit() -> void:
     var screen := Rect2(Vector2.ZERO, menu.size)
     var occupied: Array[Rect2] = []
     for action in menu._actions:
         var box := menu._bounds[action]
         var scaled := Rect2(menu._origin() + box.position * menu._zoom(), box.size * menu._zoom())
-        _check(screen.encloses(scaled), "HUD fits viewport " + action)
+        _check(screen.encloses(scaled), "Setup fits viewport " + action)
         for other in occupied:
-            _check(not scaled.intersects(other), "HUD targets separate " + action)
+            _check(not scaled.intersects(other), "Setup targets separate " + action)
         occupied.append(scaled)
-        if action == "done": continue
-        var title_width := 230 if menu._toggle(action) else 180
+        if action not in menu._draft: continue
+        var title_width := 180 if menu._hud and not menu._toggle(action) else 230
         _check(ThemeDB.fallback_font.get_string_size(Setup.TITLES[action],
-                HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= title_width, "HUD title fits " + action)
+                HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= title_width, "Setup title fits " + action)
         if menu._toggle(action): continue
         var available := menu._step_box(action, 1).position.x - menu._step_box(action, -1).end.x
         if action in ["rail_core", "rail_rings"]: available -= 24
@@ -220,7 +228,7 @@ func _hud_fit() -> void:
         for value in range(bounds[0], bounds[1] + 1):
             menu._draft[action] = value
             _check(menu._bold.get_string_size(menu._display_value(action),
-                    HORIZONTAL_ALIGNMENT_LEFT, -1, 17).x <= available, "HUD choice fits " + action)
+                    HORIZONTAL_ALIGNMENT_LEFT, -1, 17).x <= available, "Setup choice fits " + action)
         menu._draft[action] = saved
 
 func _hud_pointer() -> void:
@@ -229,7 +237,7 @@ func _hud_pointer() -> void:
     _mouse(890, 322, false)
     _check(menu._focus == "crosshair_style" and menu._draft.rail_core == 4,
             "double click through HUD entry ignored")
-    _hud_fit()
+    _layout_fit()
     _click(450, 112)
     _click(155, 238)
     _click(890, 112)
@@ -255,6 +263,13 @@ func _hud_pointer() -> void:
 
 func _pointer() -> void:
     menu.show_setup("live", "Pilot", Preferences.DEFAULTS)
+    _layout_fit()
+    _click(450, 272)
+    _check(menu._focus == "zoom_sensitivity" and menu._display_value("zoom_sensitivity") == "101%"
+            and menu._draft.sensitivity == 30 and menu._draft.zoom_fov == 225,
+            "zoom sensitivity increases independently")
+    _click(315, 272)
+    _check(menu._draft == Preferences.DEFAULTS, "zoom sensitivity minus")
     _click(450, 112)
     _click(315, 238)
     _click(625, 112)
@@ -276,8 +291,12 @@ func _pointer() -> void:
     _check(calibrations == 2, "calibration button")
     _click(618, 442)
     _check(audio == 2, "audio button")
+    _click(315, 272)
+    _check(menu._draft.zoom_sensitivity == 99, "edit before cancel")
     _click(712, 442)
-    _check(cancelled == 3, "cancel button")
+    menu.show_setup("classic", "Other", Preferences.DEFAULTS)
+    _check(cancelled == 3 and submissions.is_empty() and menu._draft.zoom_sensitivity == 100,
+            "cancel discards zoom edit")
     menu.show_setup("classic", "Other", {})
     _click(820, 442)
     _check(cancelled == 4 and submissions.is_empty(), "invalid snapshot cannot apply")
@@ -291,6 +310,10 @@ func _hud_requests() -> void:
     # Freeze the wire order independently of the encoder, even for equal switches.
     var legacy := "SETUP 30 0 90 225 1 1 0 1 24 0 1 0 18"
     _check(Preferences.request(Preferences.DEFAULTS) == legacy, "legacy defaults")
+    var zoom := Preferences.DEFAULTS.duplicate()
+    zoom.zoom_sensitivity = 83
+    _check(Preferences.request(zoom) == legacy + " 3 0 1 1 0 1 1 1 0 1 1 0 0 4 5 83",
+            "zoom sensitivity follows all default HUD fields")
     var scaled := Preferences.DEFAULTS.duplicate()
     for percent in range(75, 101):
         scaled.hud_scale = percent
@@ -311,6 +334,9 @@ func _hud_requests() -> void:
         _check(Preferences.request(values) == wire, "isolated HUD request " + fields[i])
         values.hud_scale = 75
         _check(Preferences.request(values) == wire, "scaled HUD request " + fields[i])
+        values.zoom_sensitivity = 300
+        _check(Preferences.request(values) == legacy + " 3 " + " ".join(expected) + " 300",
+                "zoom preserves HUD order and excludes presentation scale " + fields[i])
 
 func _run() -> void:
     _hud_requests()
@@ -336,13 +362,15 @@ func _run() -> void:
     viewport.size = Vector2i(1600, 720)
     menu.show()
     await process_frame
+    _layout_fit()
     _click(120, 590)
+    _click(760, 363)
     _click(1347, 485)
     _key(KEY_TAB, true)
     _check(menu._focus == "hud", "reverse navigation to HUD")
     _click(1000, 429)
     await process_frame
-    _hud_fit()
+    _layout_fit()
     _click(754, 149)
     _click(1040, 205)
     _click(515, 591)
@@ -352,6 +380,7 @@ func _run() -> void:
     _check(menu._focus == "fps", "reverse navigation")
     _click(1253, 590)
     var expected := Preferences.DEFAULTS.duplicate()
+    expected.zoom_sensitivity += 1
     expected.volume += 1
     expected.crosshair_style = 1
     expected.friend_marks = 0

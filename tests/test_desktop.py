@@ -303,6 +303,7 @@ class Host:
         if request == "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45" and selected == "classic": return "READY"
         if request == "CATALOG_KEY": return catalog_key
         if request == "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45 2 10 0 1 1 1 1 1 3 1 0 1 1 7 3": return "READY"
+        if request == "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45 3 10 0 1 1 1 1 1 3 1 0 1 1 7 3 75" and selected == "classic": return "READY"
         if request == "TRAINING_LIFE": return life
         if request == "STOP": return "IDLE"
         if request == "CLEAR_CATALOG":
@@ -1157,6 +1158,20 @@ func run() -> void:
             or not is_equal_approx(probe.match_hud_scale, 0.81)
             or probe.last_setup != "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45 2 10 0 1 1 1 1 1 3 1 0 1 1 7 3"):
         quit(74)
+        return
+    var zoom := hud.duplicate()
+    zoom.zoom_sensitivity = 75
+    probe.show_setup("classic", "enhanced")
+    probe.apply_setup(zoom)
+    probe.show_setup("classic", "enhanced")
+    if probe.setup._draft != zoom:
+        quit(78)
+        return
+    probe.setup.back.emit()
+    probe.last_setup = ""
+    if (probe.setup.visible or not probe.prepare_player() or probe.options.settings != zoom
+            or probe.last_setup != "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45 3 10 0 1 1 1 1 1 3 1 0 1 1 7 3 75"):
+        quit(75)
         return
     var session := TrainingPlayer.new()
     session.root = root
