@@ -61,9 +61,150 @@ static void expect(int line, const std::string &request, const std::string &resu
 }
 
 #define CHECK(...) expect(__LINE__, __VA_ARGS__)
+
+static void campaign_grid() {
+    using namespace desktop;
+    CHECK("RESULT", "RESULT_UNAVAILABLE");
+    campaign = {};
+    for (int i = 0; i < 26; ++i) {
+        qr::Stage stage{"arena" + std::to_string(i), "Synthetic", {"One"}, 10 + i, i};
+        if (i % 2) stage.opponents.push_back("Two");
+        campaign.stages.push_back(stage);
+    }
+
+    // Match owns one anonymous mapping across the grid. Leave process, job
+    // and work empty so destruction only releases the mapping and its view.
+    game = std::make_unique<Match>();
+    game->mode = 1;
+    game->mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                       sizeof(QRCampaignBus), nullptr);
+    if (!game->mapping) std::exit(4);
+    game->data = static_cast<QRBus *>(MapViewOfFile(game->mapping, FILE_MAP_ALL_ACCESS,
+                                                   0, 0, sizeof(QRCampaignBus)));
+    if (!game->data) std::exit(5);
+    auto &s = *reinterpret_cast<QRCampaignBus *>(game->data);
+    CHECK("FINALIZE", "RESULT_UNAVAILABLE");
+    auto verify = [](bool ok, int line) {
+        if (!ok) {
+            std::cerr << "campaign line " << line << " stage " << game->stage
+                      << " skill " << game->skill << '\n';
+            std::exit(6);
+        }
+    };
+    s.rules = 2;
+    s.player = 1;
+    s.base.shots = s.base.human_moved = s.base.bot_moved = 1;
+    constexpr char win[] = "postgame 2 1 60 2 3 4 8 1 1 0 8 0 1 3";
+    constexpr char defeat[] = "postgame 3 1 10 0 0 0 -1 0 2 0 6 0 1 2 1 2 -1";
+    for (int i = 0; i < 26; ++i) {
+        game->stage = i;
+        const bool loss = i % 2;
+        std::snprintf(s.map, sizeof(s.map), "Arena%d", i);
+        s.frags = 10 + i;
+        s.minutes = i;
+        s.count = s.bot_count = loss ? 2 : 1;
+        std::strcpy(s.postgame, loss ? defeat : win);
+        for (int skill = 1; skill <= 5; ++skill) {
+            s.skill = game->skill = skill;
+            s.base.epoch = s.result_epoch = i * 5 + skill;
+            s.base.respawn_player = loss;
+            s.result_ready = 0;
+            game->accepted_epoch = 0;
+            verify(!campaign_rules() && accept_campaign_frame() && !game->pending_selection, __LINE__);
+            verify(campaign_rules(), __LINE__);
+            CHECK("RESULT", "PLAYING");
+            verify(InterlockedCompareExchange(&s.result_ready, 1, 0) == 0, __LINE__);
+            const auto result = "RESULT {\"index\":" + std::to_string(i) +
+                ",\"skill\":" + std::to_string(skill) + ",\"activity\":true," +
+                (loss ? R"("respawn":true,"rank":3,"score":-1,"awards":[0,0,0,0,-1,0],"board":[)"
+                        R"({"place":1,"score":6,"slot":2,"player":false},)"
+                        R"({"place":2,"score":2,"slot":0,"player":false},)"
+                        R"({"place":3,"score":-1,"slot":1,"player":true}]})"
+                      : R"("respawn":false,"rank":1,"score":8,"awards":[1,2,3,4,8,1],"board":[)"
+                        R"({"place":1,"score":8,"slot":1,"player":true},)"
+                        R"({"place":2,"score":3,"slot":0,"player":false}]})");
+            CHECK("RESULT", result);
+            CHECK("FINALIZE", result);
+            verify(s.result_ready == 1, __LINE__);
+        }
+    }
+
+    // Change one observation at a time on the last otherwise valid result.
+    auto mismatch = [&](auto &field, auto bad, int line) {
+        const auto saved = field;
+        field = bad;
+        verify(!campaign_rules() && standings(false) == "RESULT_INVALID", line);
+        field = saved;
+    };
+    mismatch(s.rules, 0, __LINE__);
+    mismatch(s.skill, 4, __LINE__);
+    mismatch(s.frags, 34, __LINE__);
+    mismatch(s.minutes, 24, __LINE__);
+    mismatch(s.map[0], 'B', __LINE__);
+    mismatch(s.map[sizeof(s.map) - 1], 'x', __LINE__);
+    mismatch(s.count, 1, __LINE__);
+    mismatch(s.bot_count, 1, __LINE__);
+    CHECK("STAGE_ROSTER", "READY");
+    s.bot_count = 0;
+    CHECK("STAGE_ROSTER", "PENDING");
+    CHECK("RESULT", "RESULT_INVALID");
+    s.bot_count = 2;
+    s.rejected = 1;
+    CHECK("STAGE_ROSTER", "STAGE_RULES");
+    s.rejected = 0;
+    mismatch(s.player_team, 1, __LINE__);
+    mismatch(s.rejected, 1, __LINE__);
+    mismatch(game->stage, 26, __LINE__);
+    campaign.stages.back().opponents.pop_back();
+    verify(!campaign_rules(), __LINE__);
+    campaign.stages.back().opponents.push_back("Two");
+
+    for (auto flag : {&s.base.shots, &s.base.human_moved, &s.base.bot_moved,
+                      &s.base.wrong, &s.base.overflow}) {
+        const LONG saved = *flag;
+        *flag = !saved;
+        verify(standings(false).find("\"activity\":false,") != std::string::npos, __LINE__);
+        *flag = saved;
+    }
+
+    for (bool pending : {false, true}) {
+        game->accepted_epoch = 0;
+        s.bot_count = pending ? 0 : 2;
+        verify(accept_campaign_frame() && game->pending_selection == pending, __LINE__);
+        s.bot_count = 2;
+        ++s.base.epoch;
+        ++s.result_epoch;
+        verify(!accept_campaign_frame(), __LINE__);
+        CHECK("RESULT", "RESULT_INVALID");
+        CHECK("FINALIZE", "RESULT_INVALID");
+        --s.result_epoch;
+        --s.base.epoch;
+    }
+    --s.result_epoch;
+    CHECK("RESULT", "RESULT_INVALID");
+    ++s.result_epoch;
+    s.player = 0;
+    CHECK("RESULT", "RESULT_INVALID");
+    s.player = 1;
+    s.result_ready = -1;
+    CHECK("FINALIZE", "RESULT_INVALID");
+    s.result_ready = 1;
+    std::strcpy(s.postgame, win);  // One opponent reported for a two-opponent stage.
+    CHECK("RESULT", "RESULT_INVALID");
+    s.postgame[0] = 0;
+    CHECK("RESULT", "RESULT_INVALID");
+    s.result_ready = 0;
+    CHECK("FINALIZE", "PLAYING");
+    verify(InterlockedCompareExchange(&s.result_ready, 1, 0) == -2, __LINE__);
+    CHECK("RESULT", "PLAYING");
+    game.reset();
+    campaign = {};
+}
+
 int main() {
     namespace fs = std::filesystem;
     owner = std::this_thread::get_id();
+    campaign_grid();
     auto root = fs::current_path();
     const auto home = "ROOT " + (root / "home").u8string();
     const auto other = "ROOT " + (root / "other").u8string();

@@ -42,9 +42,11 @@ ROSTER = r"""// SPDX-License-Identifier: GPL-2.0-or-later
 #include <cstring>
 struct QRBotSpec { char character[65]; int skill, team; };
 struct QRCampaignBus {
-    struct { int epoch; } base;
+    struct { int epoch; int connected=1; } base;
     int count, rules, player_team;
     QRBotSpec bots[11];
+    int player=0, result_ready=0, result_epoch=0, bot_count=0, rejected=0;
+    char postgame[1024]{};
 };
 struct client_t {
     int state;
@@ -55,13 +57,94 @@ struct client_t {
 constexpr int CS_ACTIVE=1, NA_BOT=2, NA_LOOPBACK=0;
 struct { int integer; } size_limit{3};
 auto sv_maxclients=&size_limit;
-struct { client_t clients[3]; } svs{};
+struct { client_t clients[12]; } svs{};
 auto SV_GameClientNum(int n) { return &svs.clients[n]; }
 const char *Info_ValueForKey(const char *const *values,const char *key) {
     return values[std::strcmp(key,"skill")!=0];
 }
 #define Q_stricmp std::strcmp
+struct { int serverId; } sv{1};
 // VERIFY
+// Single-thread fixture for the actual publication hook. No real mapping.
+static QRCampaignBus transport{};
+static QRCampaignBus *qr_connect() { return &transport; }
+static void InterlockedExchange(int *dest,int value) { *dest=value; }
+static void InterlockedCompareExchange(int *dest,int value,int expected) {
+    if (*dest==expected) *dest=value;
+}
+#define getenv(key) "2"
+// PUBLISH
+#undef getenv
+static void check_classic_campaign(int count,int skill) {
+    const char *levels[]={"1.00","2.00","3.00","4.00","5.00"};
+    QRCampaignBus request{{1},count,2,0,{}};
+    svs={};
+    sv_maxclients->integer=12;
+    svs.clients[0]={CS_ACTIVE,{NA_LOOPBACK},{},{}};
+    for (int i=0;i<count;++i) {
+        request.bots[i]={"alpha",skill,0};
+        svs.clients[i+1]={CS_ACTIVE,{NA_BOT},{levels[skill-1],"alpha"},{}};
+    }
+    // The last requested character joins first. All other slots repeat.
+    request.bots[count-1]={"bravo",skill,0};
+    auto &first=svs.clients[1];
+    first.userinfo[1]="bravo";
+    int local, opponent, ready=1, dead=1;
+    auto observe=[&]() { return QR_ObserveBots(0,&local,&opponent,&ready,&dead); };
+    assert(observe()==count && local==0 && opponent==1);
+    qr_rosterServer=sv.serverId;
+    assert(QR_CampaignSample(&request,count,30000)==1);
+    assert(QR_FinalRoster(&request));
+    ++sv.serverId;
+    assert(!QR_FinalRoster(&request));
+    qr_rosterServer=sv.serverId;
+    request.player=1;
+    assert(!QR_FinalRoster(&request));
+    request.player=0;
+    ready=dead=1;
+    first.state=0;
+    assert(observe()==count-1 && opponent==(count==1 ? -1 : 2) && !ready && !dead);
+    assert(!QR_VerifyRoster(&request));
+    assert(QR_CampaignSample(&request,count-1,29999)==0);
+    assert(QR_CampaignSample(&request,count-1,30000)==-1);
+    first.state=CS_ACTIVE;
+    assert(observe()==count && opponent==1 && QR_VerifyRoster(&request));
+    first.userinfo[1]="alpha";
+    assert(!QR_FinalRoster(&request)); // Correct headcount, wrong multiplicity.
+    transport=request;
+    transport.bot_count=count;
+    QR_Postgame("postgame stale");
+    assert(transport.result_ready==-1);
+    first.userinfo[1]="bravo";
+    QR_Postgame("postgame late");
+    assert(transport.result_ready==-1); // The next sample cannot repair a rejected result.
+    transport=request;
+    transport.rejected=1;
+    QR_Postgame("postgame expired");
+    assert(transport.result_ready==-1);
+    transport=request;
+    QR_Postgame("postgame fresh");
+    assert(transport.result_ready==1 && transport.result_epoch==1 && transport.bot_count==count);
+    first.userinfo[1]="alpha";
+    QR_Postgame("postgame replacement");
+    assert(transport.result_ready==1 && !std::strcmp(transport.postgame,"postgame fresh"));
+    first.userinfo[1]="bravo";
+    auto &last=svs.clients[count];
+    last.userinfo[0]=levels[skill%5];
+    assert(!QR_VerifyRoster(&request));
+    last.userinfo[0]=levels[skill-1];
+    last.persistant[3]=3;
+    assert(!QR_VerifyRoster(&request)); // No duel queue in Classic.
+    last.persistant[3]=1;
+    assert(!QR_VerifyRoster(&request));
+    last.persistant[3]=0;
+    assert(QR_VerifyRoster(&request));
+    if (count<11) {
+        svs.clients[count+1]=last;
+        assert(observe()==count+1 && !QR_VerifyRoster(&request));
+    }
+}
+
 int main() {
     QRCampaignBus request{{1},2,3,1,{{"alpha",3,1},{"bravo",2,2}}};
     svs.clients[0]={CS_ACTIVE,{0},{},{}}; // Human.
@@ -107,6 +190,9 @@ int main() {
     assert(QR_VerifyRoster(&request)); // The human lost and is waiting in line.
     first.state=0;
     assert(!QR_VerifyRoster(&request));
+    for (int skill=1;skill<=5;++skill)
+        for (int count=1;count<=11;++count)
+            check_classic_campaign(count,skill);
 }
 """
 
@@ -145,7 +231,10 @@ class SkirmishTests(unittest.TestCase):
         start = source.index("+static int QR_VerifyRoster(")
         lines = source[start:source.index("\n@@", start)].splitlines()
         body = "\n".join(line.removeprefix("+") for line in lines)
-        code = ROSTER.replace("// VERIFY", body)
+        start = source.index("+static void QR_Postgame(")
+        lines = source[start:source.index("\n@@", start)].splitlines()
+        publish = "\n".join(line.removeprefix("+") for line in lines)
+        code = ROSTER.replace("// VERIFY", body).replace("// PUBLISH", publish)
         (self.work / "verify.cpp").write_text(code, encoding="ascii", newline="\n")
         env = dict(os.environ, TEMP=str(self.work), TMP=str(self.work), TMPDIR=str(self.work))
         subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror",

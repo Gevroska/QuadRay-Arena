@@ -160,6 +160,20 @@ void preview(void *, GDExtensionClassInstancePtr, const GDExtensionConstVariantP
                static_cast<unsigned>(image->size()));
 }
 
+// Owner thread only. ACCEPT has observed a connected, displayed frame.
+// Campaign bots can still be joining. Keep the draft private until this
+// same simulation epoch has supplied a verified roster.
+void publish_selection() {
+    using namespace desktop;
+    if (!game->pin.empty()) {
+        qr::commit_pin(state, game->mode, game->pin);
+        game->pin.clear();
+        if (game->stage >= 0 || !game->rules.bots.empty()) campaign.selection.clear();
+    }
+    selected_content.at(game->mode) = {};
+    game->pending_selection = false;
+}
+
 std::string session_control(const std::string &request) {
     using namespace desktop;
     using namespace std::chrono_literals;
@@ -225,6 +239,10 @@ std::string session_control(const std::string &request) {
         if (InterlockedCompareExchange(&controls->sound_ready, 0, 0) != 1) return "NO_OUTPUT";
         return controls->output[0] ? "SELECTED" : "DEFAULT";
     }
+    if (request == "STAGE_ROSTER") {
+        if (!game || game->stage < 0 || !campaign_rules(false)) return "STAGE_RULES";
+        return campaign_rules() ? "READY" : "PENDING";
+    }
     if (request == "TRAINING_LIFE" && game && game->stage == 0 && bus && bus->connected)
         return bus->human_health > 0 ? "ALIVE" : "DEAD";
     if (request == "RESULT" || request == "FINALIZE") return standings(request == "FINALIZE");
@@ -240,14 +258,9 @@ std::string session_control(const std::string &request) {
         auto *controls = reinterpret_cast<QRDesktopBus *>(bus);
         if (controls->output[0] && InterlockedCompareExchange(&controls->sound_ready, 0, 0) != 1)
             return "SOUND_DEVICE";
-        if (!campaign_rules()) return "STAGE_RULES";
+        if (!accept_campaign_frame()) return "STAGE_RULES";
         if (!skirmish_rules()) return "SKIRMISH_RULES";
-        if (!game->pin.empty()) {
-            qr::commit_pin(state, game->mode, game->pin);
-            game->pin.clear();
-            if (game->stage >= 0 || !game->rules.bots.empty()) campaign.selection.clear();
-        }
-        selected_content.at(game->mode) = {};
+        if (!game->pending_selection) publish_selection();
         return "READY";
     }
     if (request == "STATUS") {
@@ -261,7 +274,11 @@ std::string session_control(const std::string &request) {
         if (!game->live()) return "ENGINE_EXIT";
         if (!game->rules.bots.empty() && reinterpret_cast<QRCampaignBus *>(bus)->rejected)
             return "SKIRMISH_INVALID";
+        if (game->stage >= 0 && reinterpret_cast<QRCampaignBus *>(bus)->rejected)
+            return "STAGE_RULES";
         if (!bus->connected) return "CONNECTING";
+        if (game->accepted_epoch && game->accepted_epoch != bus->epoch) return "STAGE_RULES";
+        if (game->pending_selection && campaign_rules()) publish_selection();
         std::ostringstream s;
         s << "ACTIVE " << bus->epoch << ' ' << bus->end_count << ' ' << bus->shots << ' '
           << bus->human_moved << ' ' << bus->bot_moved << ' ' << bus->respawn_player << ' '
@@ -366,6 +383,12 @@ std::string session_control(const std::string &request) {
         if (!(input >> stage.index >> stage.skill) || input >> more || stage.skill < 1 || stage.skill > 5 ||
             stage.index < 0 || static_cast<size_t>(stage.index) >= campaign.stages.size()) return "STAGE_INVALID";
         stage.map = campaign.stages[stage.index].map;
+        stage.names = campaign.stages[stage.index].opponents;
+        for (const auto &name : stage.names) {
+            auto found = campaign.opponents.find(qr::catalog_detail::lower(name));
+            if (found == campaign.opponents.end()) return "STAGE_INVALID";
+            stage.characters.push_back(found->second);
+        }
         stage.verified = campaign.verified;
         cancelled = false;
         preparing = std::async(std::launch::async, desktop::prepare, 1, state, campaign.selection, stage);

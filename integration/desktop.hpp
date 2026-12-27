@@ -31,6 +31,8 @@ struct Match {
     fs::path work;
     std::string pin;
     int mode = 0, stage = -1, skill = 0;
+    LONG accepted_epoch = 0;
+    bool pending_selection = false;
     qr::Skirmish rules{};
     bool live() const { return process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT; }
     ~Match() {
@@ -150,6 +152,7 @@ struct Campaign {
     qr::input_detail::pk3::Previews previews;
     // Private comparison strings only. Never exposed to the UI or executed.
     std::vector<std::string> characters;
+    std::map<std::string, std::string> opponents;
 };
 inline Campaign campaign;
 inline std::future<Campaign> scanning;
@@ -210,7 +213,7 @@ inline Campaign load_catalog(fs::path state, ContentChoice source, bool with_bot
     qr::input_detail::pk3::Selection limits{false};
     for (auto it = files.rbegin(); it != files.rend(); ++it) {
         qr::input_detail::Reader reader(*it);
-        qr::input_detail::pk3::validate(reader, limits, &scripts, with_bots, &book.previews);
+        qr::input_detail::pk3::validate(reader, limits, &scripts, true, &book.previews);
     }
     std::vector<std::string> texts, bots;
     for (const auto &[name, text] : scripts) {
@@ -222,14 +225,22 @@ inline Campaign load_catalog(fs::path state, ContentChoice source, bool with_bot
         if (name.substr(name.size()-4) == ".bot") bots.push_back(text);
     }
     try {
-        if (with_bots) {
-            book.roster = qr::roster(texts, bots);
-            qr::catalog_detail::each_record(bots, [&](qr::catalog_detail::Fields fields) {
-                const auto ai = fields["aifile"];
-                qr::catalog_detail::require(!ai.empty() && ai.size() < 64);
-                book.characters.emplace_back(ai);
-            });
-        } else book.stages = qr::catalog(texts);
+        if (with_bots) book.roster = qr::roster(texts, bots);
+        else book.stages = qr::catalog(texts);
+        std::set<std::string> identities;
+        qr::catalog_detail::each_record(bots, [&](qr::catalog_detail::Fields fields) {
+            const auto ai = fields["aifile"];
+            const auto name = fields["name"];
+            qr::catalog_detail::require(!ai.empty() && ai.size() < 64 && qr::catalog_detail::identifier(name));
+            if (with_bots) book.characters.emplace_back(ai);
+            else {
+                qr::catalog_detail::require(identities.insert(qr::catalog_detail::lower(ai)).second);
+                qr::catalog_detail::require(book.opponents.emplace(qr::catalog_detail::lower(name), ai).second);
+            }
+        });
+        for (const auto &stage : book.stages)
+            for (const auto &name : stage.opponents)
+                qr::catalog_detail::require(book.opponents.count(qr::catalog_detail::lower(name)) == 1);
     } catch (const std::invalid_argument &) {
         throw Fault(with_bots ? "ROSTER_INVALID" : "CATALOG_INVALID");
     }
@@ -285,15 +296,33 @@ inline bool skirmish_rules() {
                qr::catalog_detail::lower(campaign.roster.arenas.at(r.arena).map);
 }
 
-inline bool campaign_rules() {
+// The VM staggers bot spawns. Accept the first playable frame immediately,
+// but require a complete, verified roster before crediting any result.
+inline bool campaign_rules(bool require_roster = true) {
     if (!game || game->stage < 0) return true;
     if (static_cast<size_t>(game->stage) >= campaign.stages.size()) return false;
     const auto &expected = campaign.stages[game->stage];
-    const auto *session = reinterpret_cast<const QRCampaignBus *>(game->data);
+    auto *session = reinterpret_cast<QRCampaignBus *>(game->data);
+    if ((require_roster || game->accepted_epoch) && (!game->accepted_epoch ||
+        game->accepted_epoch != session->base.epoch)) return false;
+    if (session->rejected || session->player_team != 0 || session->count < 1 ||
+        static_cast<size_t>(session->count) != expected.opponents.size()) return false;
+    if (require_roster && InterlockedCompareExchange(&session->bot_count, 0, 0) != session->count) return false;
     return session->rules == 2 && session->skill == game->skill &&
            session->frags == expected.fraglimit && session->minutes == expected.timelimit &&
            session->map[sizeof(session->map) - 1] == 0 &&
            qr::catalog_detail::lower(session->map) == qr::catalog_detail::lower(expected.map);
+}
+
+// Owner thread only. Bind the first displayed campaign frame to this
+// server epoch even when its installation can be committed immediately.
+inline bool accept_campaign_frame() {
+    if (!game || game->stage < 0) return true;
+    const LONG epoch = game->data->epoch;
+    if (!epoch || !campaign_rules(false)) return false;
+    game->accepted_epoch = epoch;
+    game->pending_selection = !campaign_rules();
+    return true;
 }
 
 inline std::string standings(bool finish) {
@@ -393,18 +422,21 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     controls.version = QR_DESKTOP_CONTROLS;
     if (stage.output.size() >= sizeof(controls.output)) throw Fault("SOUND_DEVICE");
     std::memcpy(controls.output, stage.output.c_str(), stage.output.size() + 1);
-    if (custom) {
-        auto &info = *reinterpret_cast<QRCampaignBus *>(session->data);
-        info.count = static_cast<LONG>(stage.rules.bots.size());
-        info.local_team = stage.rules.team;
-        if (info.count > 11 || stage.names.size() != stage.rules.bots.size()) throw Fault("SKIRMISH_INVALID");
+    if (single || custom) {
+        auto &info = controls.campaign;
+        const char *invalid = single ? "STAGE_INVALID" : "SKIRMISH_INVALID";
+        if (stage.names.empty() || stage.names.size() > (single ? 7u : 11u) ||
+            stage.characters.size() != stage.names.size() || (single ? custom : stage.names.size() != stage.rules.bots.size()))
+            throw Fault(invalid);
+        info.count = static_cast<LONG>(stage.names.size());
+        info.local_team = single ? 0 : stage.rules.team;
         for (size_t i = 0; i < stage.names.size(); ++i) {
-            if (!qr::catalog_detail::identifier(stage.names[i]) || i >= stage.characters.size() ||
-                stage.characters[i].empty() || stage.characters[i].size() >= 64) throw Fault("SKIRMISH_INVALID");
+            if (!qr::catalog_detail::identifier(stage.names[i]) || stage.characters[i].empty() ||
+                stage.characters[i].size() >= 64) throw Fault(invalid);
             std::memcpy(info.bots[i].character, stage.characters[i].c_str(), stage.characters[i].size()+1);
             std::memcpy(info.bots[i].name, stage.names[i].c_str(), stage.names[i].size() + 1);
-            info.bots[i].skill = stage.rules.bots[i].skill;
-            info.bots[i].team = stage.rules.bots[i].team;
+            info.bots[i].skill = single ? stage.skill : stage.rules.bots[i].skill;
+            info.bots[i].team = single ? 0 : stage.rules.bots[i].team;
         }
     }
     wchar_t win[32768];
@@ -420,7 +452,7 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
         vars[L"QR_MEDIA_0"] = legacy(media[0]);
         vars[L"QR_MEDIA_1"] = legacy(media[1]);
     }
-    if (single) vars[L"QR_CAMPAIGN"] = L"1";
+    if (single) vars[L"QR_CAMPAIGN"] = L"2";
     if (custom) vars[L"QR_SKIRMISH"] = L"1";
     std::wstring env;
     for (const auto &item : vars) {

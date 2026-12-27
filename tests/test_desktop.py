@@ -420,21 +420,33 @@ func run() -> void:
         slot += 1
     # Drive real result processing and reopen the same slot after every save.
     # This synthetic fixture never launches or awards an engine match.
-    for index in [0, 3, 1, 4, 2, 2, 5]:
+    # Close tier one out of order. Lose, win and replay each boundary.
+    var boundaries := {0: 1, 2: 2, 8: 3, 12: 4, 16: 5, 20: 6, 24: 7, 25: 0}
+    var order := [0, 3, 1, 4, 2] + range(5, 26)
+    var outcomes := []
+    for index in order:
+        if index in boundaries: outcomes.append([index, 2, 0])
+        outcomes.append([index, 1, boundaries.get(index, 0)])
+        if index in boundaries: outcomes.append([index, 1, 0])
+    for entry in outcomes:
+        var index: int = entry[0]
+        var rank: int = entry[1]
         var career := Host.new()
         root.add_child(career)
         if career.profile.open_profile(folder, "classic", 6, "b".repeat(64)) != OK:
             quit(11)
             return
-        var opened := career.profile.is_unlocked(5)
         career.stage = index
         career.skill = 2
-        var expected_tier := 1 if index == 0 else (2 if index == 2 and not opened else 0)
-        var record := {"index": index, "skill": 2, "rank": 1, "score": 1, "awards": [0,0,0,0,1,0],
-                "board": [{"slot": 0, "place": 1, "score": 1, "player": true}]}
+        var expected_tier: int = entry[2]
+        var record := {"index": index, "skill": 2, "rank": rank, "score": 1, "awards": [0,0,0,0,1,0],
+                "board": [{"slot": 0, "place": rank, "score": 1, "player": true}]}
+        if rank == 2:
+            record.board.push_front({"slot": 1, "place": 1, "score": 2, "player": false})
         career.consume_result("RESULT " + JSON.stringify(record))
         await process_frame
-        if career.saving or career.result.new_tier != expected_tier or career.profile.best_rank(index, 2) != 1:
+        if (career.saving or career.result.new_tier != expected_tier or career.profile.best_rank(index, 2) != rank
+                or career.profile.is_complete() != (index == 25 and rank == 1)):
             quit(12)
             return
         career.free()

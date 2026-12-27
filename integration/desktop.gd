@@ -1148,7 +1148,13 @@ func _process(_delta: float) -> void:
         if int(fields[9]) or int(fields[10]):
             fault("INPUT_DELIVERY")
         elif active.frames >= 100 and int(fields[3]) > 0 and int(fields[4]) > 0 and int(fields[5]) > 0:
-            if test_campaign and not quick_campaign: return
+            if test_campaign:
+                if not quick_campaign: return
+                var roster_status := control("STAGE_ROSTER")
+                if roster_status == "PENDING": return
+                if roster_status != "READY":
+                    fault("STAGE_RULES")
+                    return
             if not full_match and not verify_pause(): return
             if full_match and after_epoch == 0:
                 if int(fields[2]) == 0: return

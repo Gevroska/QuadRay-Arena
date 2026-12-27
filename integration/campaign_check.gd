@@ -4,6 +4,7 @@ extends SceneTree
 # Synthetic catalog and versioned saves. The runner disposes of QR_SLOT_TEST.
 const Campaign := preload("res://campaign.gd")
 const Profile := preload("res://profile.gd")
+const TIER_ENDS := [0, 4, 8, 12, 16, 20, 24, 25]
 
 var viewport := SubViewport.new()
 var menu := Campaign.new()
@@ -36,12 +37,83 @@ func _expect(value: String) -> void:
 func _win(stage: int, skill: int) -> void:
     _check(progress.record(stage, skill, 1, [0, 0, 0, 0, 1, 0]) == OK, "save victory")
 
-func _reopen(stage: int, skill: int, label: String) -> void:
-    progress = Profile.new()
-    _check(progress.open_profile(folder, "classic", 0, "a".repeat(64)) == OK, "open career")
-    menu.resume_catalog(records, progress)
+func _selection(stage: int, skill: int, label: String) -> void:
     _check(menu._result.is_empty() and menu._stage == stage and menu._skill == skill
+            and menu._records.size() == 26 and menu._records[stage] == records[stage]
+            and menu._tier == TIER_ENDS.bsearch(stage) and "stage%d" % stage in menu._actions
+            and "skill%d" % skill in menu._actions and "play" in menu._actions
             and menu._focus == "play" and events.is_empty(), label)
+
+func _reopen(stage: int, skill: int, label: String, slot := 0) -> void:
+    progress = Profile.new()
+    _check(progress.open_profile(folder, "classic", slot, "a".repeat(64)) == OK
+            and not progress.recovered, "open career " + label)
+    menu.resume_catalog(records, progress)
+    _selection(stage, skill, label)
+
+func _career_bests(stage: int, skill: int) -> Array:
+    # Accuracy is a single medal even though both matches earned it.
+    return [1, skill, skill, 1, stage + 1, 1]
+
+func _check_outcome(stage: int, skill: int, won: bool, totals: Array) -> void:
+    var rank := 1 if won else 2
+    var label := "stage %d skill %d rank %d" % [stage, skill, rank]
+    var awards := [1, skill, 0, 1, stage + 1, 1] if won else [1, 0, skill, 0, -stage - skill, 0]
+    var best := _career_bests(stage, skill) if won else awards.duplicate()
+    for i in awards.size():
+        totals[i] += awards[i]
+    _check(progress.record(stage, skill, rank, awards) == OK, "record " + label)
+    if failed:
+        return
+
+    var advance := won and stage < 25
+    var selected := stage + 1 if advance else stage
+    var tier := TIER_ENDS.bsearch(selected)
+    var unlock := tier if tier > TIER_ENDS.bsearch(stage) else 0
+    var notice := ""
+    if unlock > 0:
+        notice = "Final unlocked" if unlock == 7 else "Tier %d unlocked" % unlock
+    menu.show_result({"index": stage, "skill": skill, "rank": rank, "awards": awards,
+            "score": awards[4], "board": [], "new_tier": unlock}, progress, true)
+    var action := "next" if advance else ("back" if won else "play")
+    _check(menu._focus == action and ("next" in menu._actions) == advance
+            and menu._unlock_notice() == notice, "result actions " + label)
+    _key(KEY_ENTER)
+    if won:
+        _selection(selected, skill, "continue " + label)
+    else:
+        _expect("%d/%d" % [stage, skill])
+
+    _reopen(selected, skill, "resume " + label, skill)
+    _check(progress.last_stage == stage and progress.last_skill == skill
+            and progress.best_rank(stage, skill) == rank and progress.best_awards(stage, skill) == best
+            and progress.medal_totals() == totals, "saved result " + label)
+    _check(progress.is_complete() == (won and stage == 25), "completion " + label)
+    for arena in 26:
+        _check(progress.is_unlocked(arena) == (arena <= TIER_ENDS[tier]), "unlock %d after " % arena + label)
+    _key(KEY_ENTER)
+    _expect("%d/%d" % [selected, skill])
+
+func _check_careers() -> void:
+    # Each skill gets a fresh slot so wins at other skills cannot open a tier.
+    for skill in range(1, 6):
+        _reopen(0, 1, "fresh skill slot %d" % skill, skill)
+        menu.show_catalog(records, progress, 0, skill)
+        _key(KEY_ENTER)
+        _expect("0/%d" % skill)
+        var totals := [0, 0, 0, 0, 0, 0]
+        for stage in 26:
+            for won in [false, true]:
+                if failed:
+                    return
+                _check_outcome(stage, skill, won, totals)
+        # Check that later saves preserved earlier wins and left other skills empty.
+        for stage in 26:
+            for row in range(1, 6):
+                var rank := 1 if row == skill else 0
+                var best := _career_bests(stage, skill) if rank == 1 else [0, 0, 0, 0, 0, 0]
+                _check(progress.best_rank(stage, row) == rank and progress.best_awards(stage, row) == best,
+                        "slot %d stage %d skill %d" % [skill, stage, row])
 
 func _key(code: Key, echo := false) -> void:
     for down in [true, false]:
@@ -309,6 +381,7 @@ func _run() -> void:
     _expect("25/4")
     _win(3, 2)
     _reopen(3, 2, "completed career keeps last replay and skill")
+    _check_careers()
     viewport.queue_free()
     await process_frame
     if not failed:

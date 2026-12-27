@@ -8,6 +8,12 @@
 +    if (!getenv("QR_CAMPAIGN") || !text || strncmp(text,"postgame ",9)) return;
 +    if (!session) session=(QRCampaignBus *)qr_connect();
 +    if (!session || session->result_ready || !session->base.connected) return;
++    extern int QR_FinalRoster(const QRCampaignBus *);
++    if (session->rejected || !QR_FinalRoster(session)) {
++        InterlockedCompareExchange(&session->result_ready,-1,0);
++        return;
++    }
++    InterlockedExchange(&session->bot_count,session->count);
 +    size_t i=0;
 +    while (i<sizeof(session->postgame)-1 && text[i]) {
 +        session->postgame[i]=text[i];
@@ -65,6 +71,21 @@
 +    }
 +    return matched==((1u<<session->count)-1);
 +}
++// A complete sample at the deadline succeeds. A missing or mismatched
++// lineup may wait only while the simulation has time left.
++static int QR_CampaignSample(const QRCampaignBus *session,int bots,unsigned elapsed) {
++    if (bots==session->count && QR_VerifyRoster(session)) return 1;
++    return elapsed>=30000u ? -1 : 0;
++}
++// The server thread checks the active slots in the same call that publishes
++// the postgame command. A previous frame cannot qualify a replacement bot.
++static int qr_rosterServer;
++int QR_FinalRoster(const QRCampaignBus *session) {
++    const int slot=session->player;
++    return sv.serverId==qr_rosterServer && slot>=0 && slot<sv_maxclients->integer &&
++        svs.clients[slot].state==CS_ACTIVE && svs.clients[slot].netchan.remoteAddress.type==NA_LOOPBACK &&
++        SV_GameClientNum(slot)->persistant[3]==0 && QR_VerifyRoster(session);
++}
 +// Count the whole roster, including queued duelists. Only sample activity
 +// from a playing bot. A change of slot cannot establish motion or respawn.
 +static int QR_ObserveBots(int custom,int *local,int *opponent,int *ready,int *dead) {
@@ -93,6 +114,21 @@
 +    if (custom || getenv("QR_CAMPAIGN")) {
 +        QRCampaignBus *session=(QRCampaignBus *)bus;
 +        int bots=QR_ObserveBots(custom,&local,&opponent,&ready[1],&wasDead[1]);
++        static unsigned campaignStart;
++        if (!custom) {
++            if (session->result_ready) return;
++            if (qr_rosterServer!=sv.serverId) {
++                qr_rosterServer=sv.serverId;
++                campaignStart=(unsigned)sv.time;
++                InterlockedExchange(&session->bot_count,0);
++            }
++            if (!session->bot_count && !session->rejected) {
++                // Observe only. The VM owns bot creation and spawn delays.
++                const int verdict=QR_CampaignSample(session,bots,(unsigned)sv.time-campaignStart);
++                if (verdict<0) InterlockedExchange(&session->rejected,1);
++                if (verdict>0) InterlockedExchange(&session->bot_count,bots);
++            }
++        }
 +        if (local<0) return;
 +        static DWORD joinStarted;
 +        if (custom && !queued) {
@@ -114,7 +150,7 @@
 +            return;
 +        }
 +        if (!bus->connected) {
-+            session->bot_count=bots;
++            if (custom) session->bot_count=bots;
 +            session->player_team=SV_GameClientNum(local)->persistant[3];
 +            session->slots=sv_maxclients->integer;
 +            session->captures=Cvar_VariableIntegerValue("capturelimit");
