@@ -266,6 +266,7 @@ class Host:
         if request == "PLAYER Test Pilot" and selected == "classic": return "READY"
         if request == "PLAYER Pilot Two" and selected == "live": return "READY"
         if request == "SETUP 30 0 90 225 1 1 0 1 24 0 1 0 18": return "READY"
+        if request == "SETUP 31 1 90 225 1 1 0 1 24 0 1 0 18": return "READY"
         if request == "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45" and selected == "classic": return "READY"
         if request == "CATALOG_KEY": return catalog_key
         if request == "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45 2 10 0 1 1 1 1 1 3 1 0 1 1 7 3": return "READY"
@@ -437,21 +438,79 @@ func run() -> void:
         first.poll_content()
         first.content._activate("proceed")
         await process_frame
+        first.calibration._activate("faster")
+        first.calibration._activate("invert")
         double_click(first.calibration, Vector2(820, 443))
         if first.setup.visible or not first.sound.visible or first.sound.draft() != {"master": 100, "device": ""}:
             quit(47)
             return
-        first.sound._activate("back")
+        var first_screen := TestWindow.new()
+        first.display_session.platform = first_screen
+        first.display_session.open(clean, false, Time.get_ticks_msec())
+        var pending := first.setup.calibration_draft().duplicate()
+        if pending.sensitivity != 31 or pending.invert != 1:
+            quit(119)
+            return
+        double_click(first.sound, Vector2(660, 443))
+        if (first.audio_welcome or first.sound.visible or not first.video.visible
+                or not first.video_welcome or first.setup.visible or first.video.is_confirming()):
+            quit(111)
+            return
+        first.video._activate("mode")
+        first.video._activate("preview")
+        if not first.video.is_confirming() or first_screen.actual.mode != 1:
+            quit(112)
+            return
+        root.focus_exited.emit()
+        first.video._activate("keep")
+        if first.video.is_confirming() or not first.video_welcome or first_screen.actual.mode != 0:
+            quit(113)
+            return
+        first.video._activate("cancel")
+        if first.video_welcome or first.video.visible or first.setup.calibration_draft() != pending:
+            quit(114)
+            return
         if first.calibration.visible or first.welcoming or not first.setup.visible or not first.last_setup.is_empty() or not first.Slots.is_fresh(clean, first.supported):
             quit(35)
             return
+        if mode == "classic":
+            first.show_sound(true)
+            first.save_folder = ""
+            first.sound._activate("apply")
+            if first.video.visible or not first.sound.visible or not first.audio_welcome:
+                quit(115)
+                return
+            first.save_folder = clean
+            first.sound._adjust("master", -7)
+            var audio_dir: DirAccess = first.audio_bank._dir
+            first.audio_bank._dir = null
+            first.sound._activate("apply")
+            first.audio_bank._dir = audio_dir
+            if (not first.sound.visible or first.video.visible or first.sound.draft().master != 93
+                    or not first.sound._status().begins_with("Could not save audio.")):
+                quit(120)
+                return
+            double_click(first.sound, Vector2(820, 443))
+            if first.sound.visible or not first.video.visible or not first.video_welcome or first.video.is_confirming():
+                quit(116)
+                return
+            first.video._activate("mode")
+            first.video._activate("preview")
+            first.video._activate("keep")
+            if not first.video_welcome or first_screen.actual.mode != 1 or first.display_session.current.mode != 1:
+                quit(117)
+                return
+            first.video._activate("cancel")
+            if first.video.visible or not first.setup.visible or first.setup.calibration_draft() != pending:
+                quit(118)
+                return
         double_click(first.setup, Vector2(490, 443))
         if not first.calibration.visible or first.calibration._running or first.setup.visible:
             quit(41)
             return
         first.calibration._activate("cancel")
         first.setup._activate("apply")
-        if not first.menu.visible or first.setup.visible or first.Slots.is_fresh(clean, first.supported) or first.last_setup.is_empty():
+        if not first.menu.visible or first.setup.visible or first.Slots.is_fresh(clean, first.supported) or first.last_setup != first.Preferences.request(pending):
             quit(36)
             return
         first.open_startup(PackedStringArray())

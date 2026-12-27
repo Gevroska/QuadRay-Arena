@@ -14,6 +14,7 @@ const BUTTONS := {
     "back": Rect2(576, 420, 160, 46), "apply": Rect2(748, 420, 160, 46),
 }
 const TITLES := {"refresh": "Refresh devices", "test": "Test stereo", "back": "Back to Setup", "apply": "Apply audio"}
+const WELCOME_HINT := "Apply or skip audio to continue to Video. Use Apply in Setup to save your input settings."
 const TRACK := Rect2(116, 286, 320, 12)
 
 var _draft: Dictionary = {}
@@ -217,8 +218,15 @@ func _status() -> String:
     if _index < 0: return "Reconnect the output and refresh, or choose another device. Your selection is unchanged."
     if _effects == 0: return "Test muted. Raise this player's effects volume in Setup to hear the pulses."
     if _draft.master == 0: return "Test muted. Raise the master volume to hear the pulses."
-    if _welcome: return "Check your audio, then return to Setup to review and save your input settings."
     return "Apply audio saves the output and master volume for all players."
+
+func _heading() -> String:
+    return "WELCOME    /    AUDIO    /    STEP 2 OF 3" if _welcome else "SETUP    /    AUDIO"
+
+func _button_title(action: String) -> String:
+    if _welcome and action == "back": return "Skip audio"
+    if _testing and action == "test": return "Testing…"
+    return TITLES[action]
 
 func _draw_row(field: String) -> void:
     var box := _bounds[field]
@@ -274,18 +282,19 @@ func _draw_button(action: String) -> void:
     var low := Color("f25224") if primary else Color("18191e")
     _gradient(box, low if _held == action or not enabled else high, low)
     draw_rect(box, BONE if focused else Color("585961"), false, 2 if focused else 1)
-    var title: String = "Testing…" if _testing and action == "test" else TITLES[action]
-    _text(Vector2(box.position.x, box.get_center().y + 6), title, 17,
+    _text(Vector2(box.position.x, box.get_center().y + 6), _button_title(action), 17,
             INK if primary else (BONE if enabled else STEEL), box.size.x, true, true)
 
 func _draw() -> void:
     _gradient(Rect2(Vector2.ZERO, size), Color("191920"), INK)
     draw_set_transform(_origin(), 0, Vector2.ONE * _zoom())
-    _text(Vector2(52, 50), "SETUP    /    AUDIO", 30, BONE, 856, false, true)
+    _text(Vector2(52, 50), _heading(), 30, BONE, 856, false, true)
     if _actions.is_empty(): return
     if not _draft.is_empty():
         _draw_output()
         _draw_test()
+    if _welcome:
+        _text(Vector2(52, 346), WELCOME_HINT, 16, BONE, 856)
     var status_color := FIRE if not _message.is_empty() or "test" not in _actions else STEEL
     draw_multiline_string(ThemeDB.fallback_font, Vector2(52, 368), _status(),
             HORIZONTAL_ALIGNMENT_LEFT, 856, 16, 2, status_color)
@@ -293,5 +302,6 @@ func _draw() -> void:
         if action == "back" or not _draft.is_empty(): _draw_button(action)
     draw_line(Vector2(52, 484), Vector2(908, 484), Color("4a3836"), 1)
     draw_line(Vector2(52, 484), Vector2(133, 484), RED, 3)
-    var hint := "ESC    Back       TAB    Navigate       ENTER    Select       Left / Right    Adjust       SHIFT    ×10 volume"
-    _text(Vector2(52, 516), hint, 15, STEEL, 856)
+    var escape := _button_title("back") if _welcome else "Back"
+    var hint := "ESC    %s       TAB    Navigate       ENTER    Select       Left / Right    Adjust       SHIFT    ×10 volume"
+    _text(Vector2(52, 516), hint % escape, 15, STEEL, 856)

@@ -212,6 +212,8 @@ The Godot owner thread checks the validated state directory on ordinary startup.
 
 A calibration session copies the Setup draft and the selected player's binding map into a separate router. Start captures the mouse. Escape, focus loss, hiding the panel or leaving the scene drops held actions and releases capture. The exercise works in a flat 960 × 540 design space and counts individual attack presses. It sends no engine input, starts no match and records no input history. Returning from the panel can update sensitivity and inversion only. Apply in Setup performs the existing validated save.
 
+During welcome, accepting calibration opens Audio. Skipping audio or saving it successfully opens Video. Returning from Video restores the input draft in Setup. Opening Video alone does not preview or save a change. The normal display confirmation and rollback rules apply. Audio and display saves remain independent of Setup. Going home or closing the game ends the review.
+
 ## Desktop bindings v2
 
 The offline pause menu exposes Controls after the simulation has acknowledged its hold. The owner thread checks the active epoch, displayed camera, mode and slot before applying any edit. `MATCH_STORAGE` takes the decimal epoch and private root. It checks the epoch against the producer before and after the storage check, accepts only the current private root, validates it again and requires the same active, connected and paused session. This command never selects a new folder. It returns `READY` on success.

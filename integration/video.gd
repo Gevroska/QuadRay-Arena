@@ -11,6 +11,7 @@ signal revert()
 const Display := preload("res://display.gd")
 const MODES := ["Borderless", "Exclusive", "Windowed"]
 const WINDOWED := 2
+const WELCOME_HINT := "Back to Setup discards unsaved video changes. Use Apply there to save your input settings."
 const FIELDS := ["monitor", "mode", "resolution", "fps", "sync"]
 const TITLES := {
     "monitor": "Monitor", "mode": "Display mode", "resolution": "Window size",
@@ -23,14 +24,16 @@ var _screens: Array = []
 var _sizes: Array[Vector2i] = []
 var _screen := -1
 var _message := ""
+var _welcome := false
 var _pending := false
 var _seconds := 0
 
 func _init() -> void:
     _begin(Page.HOME)
 
-func show_video(values: Dictionary, screens: Array, message: String = "") -> void:
+func show_video(values: Dictionary, screens: Array, message: String = "", welcome := false) -> void:
     _pending = false
+    _welcome = welcome
     _message = message
     _draft = {}
     _screens = []
@@ -241,6 +244,12 @@ func _draw_row(field: String, box: Rect2) -> void:
         draw_rect(box, BONE, false, 2)
         draw_line(box.position, box.position + Vector2(0, 44), FIRE, 4)
 
+func _heading() -> String:
+    return "WELCOME    /    VIDEO    /    STEP 3 OF 3" if _welcome else "SETUP    /    VIDEO"
+
+func _button_title(action: String) -> String:
+    return "Back to Setup" if _welcome and action == "cancel" else TITLES[action]
+
 func _button(action: String, box: Rect2) -> void:
     var enabled := action in _actions and not _pending
     var primary := enabled and action in ["preview", "revert"]
@@ -249,7 +258,7 @@ func _button(action: String, box: Rect2) -> void:
     var low := Color("f25224") if primary else Color("18191e")
     _gradient(box, low if _held == action or not enabled else high, low)
     draw_rect(box, BONE if focused else Color("585961"), false, 2 if focused else 1)
-    _text(Vector2(box.position.x, box.get_center().y + 6), TITLES[action], 17,
+    _text(Vector2(box.position.x, box.get_center().y + 6), _button_title(action), 17,
             INK if primary else (BONE if enabled else STEEL), box.size.x, true, true)
 
 func _draw_details() -> void:
@@ -284,8 +293,8 @@ func _status() -> String:
 func _draw() -> void:
     _gradient(Rect2(Vector2.ZERO, size), Color("191920"), INK)
     draw_set_transform(_origin(), 0, Vector2.ONE * _zoom())
-    _text(Vector2(52, 50), "SETUP    /    VIDEO", 30, BONE, 856, false, true)
-    var hint := "ESC    Cancel       TAB    Navigate       ENTER    Select       Left / Right or wheel    Adjust"
+    _text(Vector2(52, 50), _heading(), 30, BONE, 856, false, true)
+    var hint := "ESC    %s       TAB    Navigate       ENTER    Select       Left / Right or wheel    Adjust" % _button_title("cancel")
     if is_confirming():
         _text(Vector2(52, 172), "Keep these display settings?", 31, BONE, 856, true, true)
         _text(Vector2(52, 232), "Reverting automatically in %d s" % _seconds, 22, FIRE, 856, true, true)
@@ -301,6 +310,8 @@ func _draw() -> void:
         if action not in FIELDS:
             _button(action, _bounds[action])
     if not is_confirming():
+        if _welcome:
+            _text(Vector2(52, 378), WELCOME_HINT, 16, BONE, 856)
         _text(Vector2(52, 398), _status(), 16, STEEL if _message.is_empty() and "preview" in _actions else FIRE, 856)
     draw_line(Vector2(52, 484), Vector2(908, 484), Color("4a3836"), 1)
     draw_line(Vector2(52, 484), Vector2(133, 484), RED, 3)

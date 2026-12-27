@@ -248,7 +248,7 @@ func _draw() -> void:
         return
     var intro := "Test your settings here. Use Apply in Setup to save changes."
     if _welcome:
-        intro = "Try your controls here. Choose Free in the menu to play without a separate installation."
+        intro = "Step 1 of 3    Try your controls here. Free needs no separate installation."
     _text(Vector2(52, 76), intro, 16, STEEL, 856)
     _draw_range()
     _draw_mappings()

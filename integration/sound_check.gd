@@ -46,14 +46,37 @@ func _click(x: int, y: int, double := false, button := MOUSE_BUTTON_LEFT) -> voi
     _mouse(x, y, true, double, button)
     _mouse(x, y, false, false, button)
 
+func _welcome() -> void:
+    menu.show_sound(DEFAULT, DEVICES, 18, true)
+    await process_frame
+    _check("STEP 2 OF 3" in menu._heading() and menu._button_title("back") == "Skip audio"
+            and "all players" in menu._status(), "welcome audio step and save scope")
+    _check("Video" in Sound.WELCOME_HINT and "input" in Sound.WELCOME_HINT
+            and ThemeDB.fallback_font.get_string_size(Sound.WELCOME_HINT,
+                    HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= 856, "welcome guidance fits")
+    _key(KEY_RIGHT)
+    _click(820, 442)
+    _key(KEY_ESCAPE)
+    _check(submissions == [{"device": FIRST, "master": 52}] and returns == 0, "apply waits for a reply")
+    menu.show_message("Could not save audio.")
+    _check(menu._status() == "Could not save audio." and menu.draft().device == FIRST
+            and returns == 0, "failed welcome save stays on Audio")
+    _key(KEY_ESCAPE)
+    _click(660, 442)
+    _check(returns == 1 and submissions.size() == 1, "explicit skip after failure")
+    menu.show_sound({}, [], 18, true)
+    _click(660, 442)
+    _check(returns == 2 and submissions.size() == 1, "skip unavailable audio by pointer")
+    submissions.clear()
+    returns = 0
+
 func _keyboard() -> void:
     var values := DEFAULT.duplicate()
     var devices := DEVICES.duplicate(true)
     menu.show_sound(values, devices, 18, true)
     values.master = 0
     devices[1].key = FIRST
-    _check(menu.draft() == DEFAULT and menu._focus == "device" and "input" in menu._status(),
-            "isolated welcome draft")
+    _check(menu.draft() == DEFAULT and menu._focus == "device", "isolated welcome draft")
     _key(KEY_LEFT)
     _key(KEY_DOWN)
     _key(KEY_RIGHT, true)
@@ -77,6 +100,8 @@ func _keyboard() -> void:
     tests.clear()
     if not refreshes.is_empty(): refreshes[0].device = ""
     menu.show_sound(menu.draft(), [DEVICES[0]], 18, false)
+    _check(menu._heading() == "SETUP    /    AUDIO" and menu._button_title("back") == "Back to Setup",
+            "ordinary audio clears welcome labels")
     _click(820, 442)
     _click(350, 442)
     _check(menu.draft() == changed and "apply" not in menu._actions and "test" not in menu._actions
@@ -173,6 +198,7 @@ func _run() -> void:
     await process_frame
     await process_frame
     _check(menu.size == Vector2(960, 540), "fill host")
+    await _welcome()
     _keyboard()
     _pointer()
     _labels_and_errors()

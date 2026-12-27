@@ -45,9 +45,48 @@ func _click(x: int, y: int, double := false) -> void:
     _mouse(x, y, true, double)
     _mouse(x, y, false)
 
+func _welcome() -> void:
+    menu.show_video(Display.DEFAULTS, SCREENS, "", true)
+    await process_frame
+    _check("STEP 3 OF 3" in menu._heading() and menu._button_title("cancel") == "Back to Setup"
+            and "Keep" in menu._status(), "welcome video step and save action")
+    _check("unsaved" in Video.WELCOME_HINT and "input" in Video.WELCOME_HINT
+            and ThemeDB.fallback_font.get_string_size(Video.WELCOME_HINT,
+                    HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= 856, "welcome guidance fits")
+    _click(536, 336)
+    _check(menu._draft.sync != Display.DEFAULTS.sync, "welcome edit is local")
+    _key(KEY_ESCAPE)
+    _check(decisions == ["back"] and previews.is_empty(), "escape leaves edits unsubmitted")
+    decisions.clear()
+    menu.show_video(Display.DEFAULTS, SCREENS, "", true)
+    _check(menu._draft == Display.DEFAULTS, "reopen discards unsaved edits")
+    for action in ["revert", "keep"]:
+        _click(825, 441)
+        _check(previews == [Display.DEFAULTS], "welcome preview")
+        previews.clear()
+        menu.show_confirmation_page(15)
+        _check(menu._focus == "revert" and menu._actions == ["revert", "keep"], "safe welcome default")
+        if action == "revert": _key(KEY_ESCAPE)
+        else: _click(600, 330)
+        _check(decisions == [action], "single welcome decision")
+        decisions.clear()
+        var reply := "Video settings saved." if action == "keep" else "Restored the previous display settings."
+        menu.show_video(Display.DEFAULTS, SCREENS, reply, true)
+        _check(not menu.is_confirming() and menu._status() == reply
+                and menu._button_title("cancel") == "Back to Setup", "host reply keeps welcome navigation")
+    _click(660, 441)
+    _check(decisions == ["back"] and previews.is_empty(), "return to Setup by pointer")
+    decisions.clear()
+    menu.show_video({}, [], "Display unavailable.", true)
+    _key(KEY_ENTER)
+    _check(decisions == ["back"] and previews.is_empty(), "unavailable display can return to Setup")
+    decisions.clear()
+
 func _choices() -> void:
     var screens := SCREENS.duplicate(true)
     menu.show_video(Display.DEFAULTS, screens)
+    _check(menu._heading() == "SETUP    /    VIDEO" and menu._button_title("cancel") == "Cancel",
+            "ordinary video clears welcome labels")
     screens[1].hz = 0
     _check(menu._screen == 1 and menu._screens[1].hz == 144 and menu._focus == "monitor",
             "isolated primary screen")
@@ -194,6 +233,7 @@ func _run() -> void:
     await process_frame
     await process_frame
     _check(menu.size == Vector2(960, 540), "fill host")
+    await _welcome()
     _choices()
     _unavailable()
     _confirmation()

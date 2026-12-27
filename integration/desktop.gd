@@ -20,6 +20,7 @@ var match_output := "-"
 var video := preload("res://video.gd").new()
 var display_session := preload("res://video_session.gd").new(preload("res://video_platform.gd").new())
 var video_focus_lost := false
+var video_welcome := false
 var video_screens: Array = []
 var options := preload("res://profile.gd").new()
 const Bindings := preload("res://bindings.gd")
@@ -860,7 +861,7 @@ func attach_sound() -> void:
     add_child(sound)
     sound.hide()
     setup.audio_requested.connect(show_sound)
-    sound.back.connect(close_sound)
+    sound.back.connect(finish_audio_review)
     sound.refresh.connect(refresh_sound)
     sound.test.connect(test_sound)
     sound.apply.connect(apply_sound)
@@ -903,8 +904,17 @@ func refresh_sound() -> void:
     stop_sound()
     list_sound(sound.draft())
 
+# Advance only on a deliberate skip or successful save. Shutdown and
+# home transitions close the panel directly without starting another step.
+func finish_audio_review() -> void:
+    if not sound.visible: return
+    var first_run := audio_welcome
+    close_sound()
+    if first_run: show_video(true)
+
 func close_sound() -> void:
     if not sound.visible: return
+    audio_welcome = false
     stop_sound()
     sound.hide()
     sound.show_sound({}, [], 0, false)
@@ -961,7 +971,7 @@ func apply_sound(values: Dictionary) -> void:
     if audio_bank.save() != OK:
         sound.show_message("Could not save audio. Check the folder or reopen to load newer settings.")
         return
-    close_sound()
+    finish_audio_review()
 
 # Only copy a validated device into the child at match launch. Recheck a
 # named output after arena browsing, since a headset can disappear meanwhile.
@@ -981,8 +991,9 @@ func attach_video() -> void:
     video.revert.connect(revert_video)
     get_window().focus_exited.connect(video_lost_focus)
 
-func show_video() -> void:
+func show_video(first_run := false) -> void:
     if not setup.visible or active or retiring or connecting or reading_catalog or testing: return
+    video_welcome = first_run
     setup.hide()
     video.show()
     refresh_video()
@@ -991,7 +1002,7 @@ func refresh_video() -> void:
     video_focus_lost = false
     video_screens = display_session.platform.screens().duplicate(true)
     var draft := display_session.current if display_session.available() else {}
-    video.show_video(draft, video_screens, display_session.message)
+    video.show_video(draft, video_screens, display_session.message, video_welcome)
 
 func preview_video(values: Dictionary) -> void:
     if not video.visible or active or connecting or not display_session.trial.is_empty(): return
@@ -1031,6 +1042,7 @@ func close_video() -> void:
     if not video.visible: return
     display_session.cancel(Time.get_ticks_msec())
     video_focus_lost = false
+    video_welcome = false
     video.hide()
     setup.show()
 
