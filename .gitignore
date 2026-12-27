@@ -112,6 +112,10 @@
 !/integration/preferences.hpp
 !/integration/setup.gd
 !/integration/setup_check.gd
+!/integration/bindings.gd
+!/integration/bindings_check.gd
+!/integration/controls.gd
+!/integration/controls_check.gd
 
 # Keep these exclusions when expanding the source tree.
 **/.godot/

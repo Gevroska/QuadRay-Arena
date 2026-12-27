@@ -17,6 +17,8 @@ static func entries(folder: String, mode: String) -> Array:
         if available and not used:
             var options := Profile.new()
             used = options.open_setup(folder, mode, slot) == OK and options._current != ""
+            if not used:
+                used = options.open_bindings(folder, mode, slot) == OK and options._current != ""
         result.append({"name": profile.settings.name if available else "",
                 "available": available, "recovered": profile.recovered, "used": used})
     return result

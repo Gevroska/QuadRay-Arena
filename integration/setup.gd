@@ -4,6 +4,7 @@ extends "res://front.gd"
 # Main thread only. The host owns visibility, storage and match startup.
 # Replace the draft on entry. Give the host a separate snapshot on Apply.
 signal back()
+signal controls_requested()
 signal apply(values: Dictionary)
 
 const Preferences := preload("res://preferences.gd")
@@ -16,7 +17,7 @@ const TITLES := {
     "reduce_bob": "Reduce bob (pitch and roll)", "crosshair": "Show crosshair",
     "crosshair_size": "Crosshair size", "simple_items": "Simple item icons",
     "marks": "Impact marks", "fps": "Show frame rate", "volume": "Effects volume",
-    "defaults": "Restore defaults", "cancel": "Cancel", "apply": "Apply",
+    "controls": "Controls", "defaults": "Restore defaults", "cancel": "Cancel", "apply": "Apply",
 }
 
 var _draft: Dictionary = {}
@@ -46,11 +47,17 @@ func show_setup(mode: String, player_name: String, values: Dictionary) -> void:
         var row := i + 1 if RIGHT[i] == "volume" else i
         _add(RIGHT[i], 494, 94 + row * 42, 414, 36)
     _add("defaults", 52, 420, 194, 46)
+    _add("controls", 258, 420, 160, 46)
     _add("cancel", 578, 420, 158, 46)
     _add("apply", 748, 420, 160, 46)
     _focus = LEFT[0]
 
-# The host supplies a short player-facing message. Keep the failed draft editable.
+# Keep controls accessible when the separate setup banks cannot be read.
+func allow_controls() -> void:
+    if _draft.is_empty() and _actions == ["cancel"]:
+        _add("controls", 258, 420, 160, 46)
+        queue_redraw()
+
 func show_error(message: String) -> void:
     _pending = false
     _error = message
@@ -85,6 +92,8 @@ func _activate(action: String) -> void:
     match action:
         "cancel":
             back.emit()
+        "controls":
+            controls_requested.emit()
         "defaults":
             _draft = Preferences.DEFAULTS.duplicate()
             _error = ""
@@ -166,6 +175,10 @@ func _gui_input(event: InputEvent) -> void:
         queue_redraw()
     if event is InputEventMouseButton:
         if event.button_index == MOUSE_BUTTON_LEFT:
+            # Controls returns to this page on release at the same coordinates.
+            if event.double_click and row not in _draft:
+                _release()
+                return
             _held = hit
             queue_redraw()
         elif row in _draft and not _toggle(row) and event.button_index in [

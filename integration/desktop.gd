@@ -10,6 +10,10 @@ const Slots := preload("res://slots.gd")
 const Preferences := preload("res://preferences.gd")
 var setup := preload("res://setup.gd").new()
 var options := preload("res://profile.gd").new()
+const Bindings := preload("res://bindings.gd")
+var controls := preload("res://controls.gd").new()
+var bindings := preload("res://profile.gd").new()
+var match_keys := Bindings.defaults()
 var players := preload("res://players.gd").new()
 var player_slots := {"classic": 0, "live": 0, "free": 0}
 var player_name := "Player"
@@ -195,6 +199,7 @@ func home() -> void:
         shutdown()
         return
     setup.hide()
+    controls.hide()
     players.hide()
     campaign.hide()
     skirmish.hide()
@@ -319,6 +324,11 @@ func _ready() -> void:
     setup.hide()
     setup.back.connect(home)
     setup.apply.connect(apply_setup)
+    setup.controls_requested.connect(show_controls)
+    add_child(controls)
+    controls.hide()
+    controls.back.connect(return_to_setup)
+    controls.apply.connect(apply_controls)
     menu.setup_requested.connect(show_setup)
     add_child(players)
     players.hide()
@@ -380,7 +390,12 @@ func _ready() -> void:
                 return
             options.settings.fov = 103
             options.settings.volume = 7
-            if options.save() != OK:
+            if options.save() != OK or bindings.open_bindings(save_folder, "classic", 3) != OK:
+                fault("STATE_WRITE")
+                return
+            bindings.settings["keys"][1] = -MOUSE_BUTTON_XBUTTON1
+            bindings.settings["keys"][14] = KEY_J
+            if bindings.save() != OK:
                 fault("STATE_WRITE")
                 return
         request_catalog.call_deferred("faithful", "", test_skirmish)
@@ -465,6 +480,7 @@ func show_setup(mode: String, graphics: String) -> void:
         setup.show_error("Could not read this player. Choose another slot or restore your backup.")
         return
     if options.open_setup(save_folder, mode, slot) != OK:
+        setup.allow_controls()
         setup.show_error("Unreadable settings. Matches use defaults. Restore a backup or choose another slot.")
         return
     setup.show_setup(mode, prefs.settings.name, options.settings)
@@ -485,6 +501,38 @@ func apply_setup(values: Dictionary) -> void:
         return
     home()
 
+func show_controls() -> void:
+    if not setup.visible or active or retiring or connecting or reading_catalog or testing: return
+    setup.hide()
+    controls.show()
+    var label: String = menu.player_labels.get(selected, "Player")
+    if (save_folder.is_empty() or save_folder != state or initialize_storage() != "READY"
+            or bindings.open_bindings(save_folder, selected, player_slots[selected]) != OK):
+        controls.show_controls(selected, label, [])
+        controls.show_error("Cannot read controls. Matches use defaults. Check your save folder or choose another slot.")
+        return
+    controls.show_controls(selected, label, bindings.settings["keys"].duplicate())
+    if bindings.recovered:
+        controls.show_error("Recovered earlier controls. Apply to save a new copy.")
+
+func return_to_setup() -> void:
+    controls.hide()
+    setup.show()
+
+func apply_controls(values: Array) -> void:
+    if not controls.visible or active or retiring or connecting or reading_catalog or testing: return
+    if save_folder.is_empty() or save_folder != state or initialize_storage() != "READY":
+        controls.show_error("This save folder is unavailable. Reopen the game with a private folder.")
+        return
+    if not Bindings.valid(values):
+        controls.show_error("Check your controls and try again.")
+        return
+    bindings.settings = {"keys": values.duplicate()}
+    if bindings.save() != OK:
+        controls.show_error("Could not save your controls. Check the folder and free space, then retry.")
+        return
+    return_to_setup()
+
 func prepare_player() -> bool:
     var prefs := preload("res://profile.gd").new()
     if prefs.open_profile(save_folder, selected, player_slots[selected]) != OK:
@@ -497,6 +545,9 @@ func prepare_player() -> bool:
     if control("PLAYER " + player_name) != "READY":
         fault("PLAYER_INVALID")
         return false
+    match_keys = Bindings.defaults()
+    if (not testing or test_skirmish) and bindings.open_bindings(save_folder, selected, player_slots[selected]) == OK:
+        match_keys = bindings.settings["keys"].duplicate()
     var values := Preferences.DEFAULTS.duplicate()
     if not testing or test_skirmish:
         # Keep unreadable setup files intact. Careers remain playable with defaults.
@@ -545,6 +596,11 @@ func start(mode: String, graphics: String, folder := "") -> void:
 
 func open_match() -> void:
     active = Play.new()
+    if not active.router.configure(match_keys):
+        active.free()
+        active = null
+        fault("SETUP_INVALID")
+        return
     active.selected = preset
     active.suspended = true
     active.menu_requested.connect(open_menu)
@@ -617,6 +673,7 @@ func _process(_delta: float) -> void:
         active.suspended = false
         if testing:
             active.training_test = test_campaign
+            active.binding_test = test_skirmish
             active.live_test = selected == "live"
             active.automated = true
             active.entered = false
@@ -665,6 +722,7 @@ func verify_pause() -> bool:
         pause_check = PauseCheck.REQUESTED
         pause_epoch = epoch
         active.suspended = true
+        active.router.reset()
         active.emit_packet(3, 0, 0)
         open_menu()
         return false

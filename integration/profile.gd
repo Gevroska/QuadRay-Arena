@@ -21,7 +21,9 @@ var last_skill: int:
 var recovered: bool:
     get: return _damaged != ""
 
-var _setup := false
+const Bindings := preload("res://bindings.gd")
+enum Bank { PROFILE, SETUP, BINDINGS }
+var _bank := Bank.PROFILE
 var _dir: DirAccess
 var _prefix := ""
 var _progress := {}
@@ -84,10 +86,10 @@ static func _unlocked(rows: Array, stage: int) -> bool:
     return true
 
 func is_unlocked(stage: int) -> bool:
-    return not _setup and _dir != null and stage >= 0 and stage < STAGES and _unlocked(_progress.rows, stage)
+    return _bank == Bank.PROFILE and _dir != null and stage >= 0 and stage < STAGES and _unlocked(_progress.rows, stage)
 
 func is_complete() -> bool:
-    return not _setup and _dir != null and _won(_progress.rows, STAGES - 1)
+    return _bank == Bank.PROFILE and _dir != null and _won(_progress.rows, STAGES - 1)
 
 # A missing result has rank zero. Awards are independent personal bests.
 func best_rank(stage: int, skill: int) -> int:
@@ -151,11 +153,19 @@ static func _valid_progress(data: Dictionary) -> bool:
 
 # JSON numbers arrive as floats. Canonicalize only integral, bounded values
 # before checking the digest. A setup bank never carries campaign rows.
-static func _valid_setup(data: Dictionary) -> bool:
+func _valid_setup(data: Dictionary) -> bool:
     if not _integer(data.get("generation"), 1, LIMIT) or not data.get("settings") is Dictionary:
         return false
     data.generation = int(data.generation)
     var values: Dictionary = data.settings
+    if _bank == Bank.BINDINGS:
+        if values.size() != 1 or not values.get("keys") is Array or values["keys"].size() != 46:
+            return false
+        var codes: Array = values["keys"]
+        for i in codes.size():
+            if not _integer(codes[i], -LIMIT, LIMIT): return false
+            codes[i] = int(codes[i])
+        return Bindings.valid(codes)
     for key in Preferences.DEFAULTS:
         var limits: Array = Preferences.LIMITS[key]
         if not _integer(values.get(key), limits[0], limits[1]): return false
@@ -191,11 +201,11 @@ func _read(file_name: String, result: Dictionary) -> Error:
     var data: Dictionary = parser.data
     if data.has("version") and not _integer(data.version, VERSION, VERSION):
         return ERR_FILE_UNRECOGNIZED
-    if data.size() != (5 if _setup else 9) or not data.has_all(["version", "profile", "digest"]):
+    if data.size() != (9 if _bank == Bank.PROFILE else 5) or not data.has_all(["version", "profile", "digest"]):
         return ERR_FILE_CORRUPT
     for key in ["version", "profile", "digest"]:
         data.erase(key)
-    var valid := _valid_setup(data) if _setup else _valid_progress(data)
+    var valid := _valid_progress(data) if _bank == Bank.PROFILE else _valid_setup(data)
     if not valid or _encode(data) != raw:
         return ERR_FILE_CORRUPT
     result.merge(data)
@@ -203,17 +213,23 @@ func _read(file_name: String, result: Dictionary) -> Error:
 
 # An empty key keeps the original v1 filenames and embedded profile identity.
 func open_profile(folder: String, mode: String, slot: int, version_key: String = "") -> Error:
-    return _open(folder, mode, slot, version_key, false)
+    return _open(folder, mode, slot, version_key, Bank.PROFILE)
 
 # Setup uses its own pair of banks so that older players can read careers.
 func open_setup(folder: String, mode: String, slot: int) -> Error:
-    return _open(folder, mode, slot, "", true)
+    return _open(folder, mode, slot, "", Bank.SETUP)
 
-func _open(folder: String, mode: String, slot: int, version_key: String, setup: bool) -> Error:
-    _setup = setup
+func open_bindings(folder: String, mode: String, slot: int) -> Error:
+    return _open(folder, mode, slot, "", Bank.BINDINGS)
+
+func _open(folder: String, mode: String, slot: int, version_key: String, bank: Bank) -> Error:
+    _bank = bank
     _dir = null
     _progress = {}
-    settings = Preferences.DEFAULTS.duplicate() if _setup else DEFAULTS.duplicate()
+    match _bank:
+        Bank.PROFILE: settings = DEFAULTS.duplicate()
+        Bank.SETUP: settings = Preferences.DEFAULTS.duplicate()
+        Bank.BINDINGS: settings = {"keys": Bindings.defaults()}
     _current = ""
     _damaged = ""
     if mode not in ["classic", "free", "live"] or slot < 0 or slot > 7 or not _valid_root(folder):
@@ -226,7 +242,7 @@ func _open(folder: String, mode: String, slot: int, version_key: String, setup: 
     _dir = DirAccess.open(folder)
     if _dir == null:
         return DirAccess.get_open_error()
-    _prefix = ("setup-%s-%d" if _setup else "profile-%s-%d") % [mode, slot]
+    _prefix = "%s-%s-%d" % [["profile", "setup", "bindings"][_bank], mode, slot]
     if version_key != "":
         _prefix += "-" + version_key
     var status := _load_banks()
@@ -256,15 +272,15 @@ func _load_banks() -> Error:
     if _progress.is_empty():
         if _damaged != "":
             return ERR_FILE_CORRUPT
-        if _setup:
-            _progress = {"generation": 0, "settings": Preferences.DEFAULTS.duplicate()}
+        if _bank != Bank.PROFILE:
+            _progress = {"generation": 0, "settings": settings.duplicate(true)}
             return OK
         var rows := []
         for i in STAGES * SKILLS:
             rows.append([])
         _progress = {"generation": 0, "rows": rows, "medals": EMPTY.duplicate(),
                      "last_stage": 0, "last_skill": 1, "settings": DEFAULTS.duplicate()}
-    settings = _progress.settings.duplicate()
+    settings = _progress.settings.duplicate(true)
     return OK
 
 func _write_new(file_name: String, text: String) -> Error:
@@ -304,10 +320,15 @@ func _check_banks(target: String) -> Error:
 # Only publish validated bytes. A same-directory rename replaces the inactive
 # bank. Interruption leaves the active bank intact. Preserve corrupt files.
 func _commit(next: Dictionary) -> Error:
-    var valid := Preferences.valid(settings) if _setup else _valid_settings(settings)
+    var valid := false
+    match _bank:
+        Bank.PROFILE: valid = _valid_settings(settings)
+        Bank.SETUP: valid = Preferences.valid(settings)
+        Bank.BINDINGS:
+            valid = settings.size() == 1 and settings.get("keys") is Array and Bindings.valid(settings["keys"])
     if not valid or next.generation >= LIMIT:
         return ERR_INVALID_DATA
-    next.settings = settings.duplicate()
+    next.settings = settings.duplicate(true)
     next.generation += 1
     var target := _prefix + (".b.json" if _current == _prefix + ".a.json" else ".a.json")
     var status := _check_banks(target)

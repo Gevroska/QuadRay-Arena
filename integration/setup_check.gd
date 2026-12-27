@@ -8,6 +8,7 @@ var viewport := SubViewport.new()
 var menu := Setup.new()
 var submissions: Array[Dictionary] = []
 var cancelled := 0
+var controls := 0
 var failed := false
 
 func _initialize() -> void:
@@ -60,6 +61,9 @@ func _keyboard() -> void:
             changed[field] += 9
         _key(KEY_TAB)
     _check(original == Preferences.DEFAULTS and menu._draft == changed, "isolated keyboard draft")
+    _key(KEY_DOWN)
+    _key(KEY_ENTER)
+    _check(controls == 1 and menu._draft == changed, "controls preserves draft")
     _key(KEY_DOWN)
     _key(KEY_DOWN)
     _key(KEY_ENTER, false, true)
@@ -128,6 +132,7 @@ func _run() -> void:
     viewport.add_child(menu)
     menu.apply.connect(func(values: Dictionary) -> void: submissions.append(values))
     menu.back.connect(func() -> void: cancelled += 1)
+    menu.controls_requested.connect(func() -> void: controls += 1)
     menu.show_setup("classic", "Pilot", Preferences.DEFAULTS)
     await process_frame
     await process_frame

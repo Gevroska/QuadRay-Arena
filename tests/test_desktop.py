@@ -32,8 +32,8 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 21)
-        self.assertTrue({"players.gd", "slots.gd", "setup.gd", "preferences.gd"}.issubset(files))
+        self.assertEqual(len(files), 23)
+        self.assertTrue({"players.gd", "slots.gd", "setup.gd", "preferences.gd", "bindings.gd", "controls.gd"}.issubset(files))
         self.assertFalse(any(name.endswith("_check.gd") for name in files))
         self.assertIn("player.tscn", files)
         self.assertIn("match.gd", files)
@@ -59,7 +59,7 @@ class DesktopTests(unittest.TestCase):
             env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
                        TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp,
                        QR_SLOT_TEST=str(work / "saves"))
-            for check in ("players", "slots", "campaign", "ui", "skirmish", "setup"):
+            for check in ("players", "slots", "campaign", "ui", "skirmish", "setup", "bindings", "controls"):
                 script = check + "_check.gd"
                 shutil.copyfile(desktop.HERE / script, work / script)
                 result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
@@ -97,6 +97,12 @@ class Host:
         add_child(menu)
         add_child(setup)
         setup.hide()
+        add_child(controls)
+        controls.hide()
+        setup.back.connect(home)
+        setup.controls_requested.connect(show_controls)
+        controls.apply.connect(apply_controls)
+        controls.back.connect(return_to_setup)
         add_child(players)
         players.hide()
         add_child(skirmish)
@@ -204,22 +210,106 @@ func run() -> void:
     draft.invert = 1
     draft.fov = 103
     draft.volume = 45
+    probe.setup._draft = draft.duplicate()
+    probe.setup._activate("controls")
+    if probe.setup.visible or not probe.controls.visible:
+        quit(19)
+        return
+    var custom := probe.Bindings.defaults()
+    custom[1] = -MOUSE_BUTTON_XBUTTON1
+    custom[14] = KEY_J
+    probe.controls._draft = custom.duplicate()
+    for double in [false, true]:
+        var page = probe.setup if double else probe.controls
+        for down in [true, false]:
+            var click := InputEventMouseButton.new()
+            click.position = page._origin() + Vector2(820, 442) * page._zoom()
+            click.button_index = MOUSE_BUTTON_LEFT
+            click.double_click = double and down
+            click.pressed = down
+            page._gui_input(click)
+    if not probe.setup.visible or probe.controls.visible or probe.setup._pending or probe.setup._draft != draft:
+        quit(20)
+        return
+    probe.setup._activate("controls")
+    if probe.controls._draft != custom:
+        quit(21)
+        return
+    probe.controls._activate("defaults")
+    for double in [false, true]:
+        var page = probe.setup if double else probe.controls
+        for down in [true, false]:
+            var click := InputEventMouseButton.new()
+            click.position = page._origin() + Vector2(640, 442) * page._zoom()
+            click.button_index = MOUSE_BUTTON_LEFT
+            click.double_click = double and down
+            click.pressed = down
+            page._gui_input(click)
+    if not probe.setup.visible or probe.controls.visible or probe.setup._draft != draft:
+        quit(26)
+        return
     probe.apply_setup(draft)
     probe.last_setup = ""
     if probe.setup.visible or not probe.prepare_player() or probe.options.settings != draft or probe.last_setup != "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45":
         quit(13)
         return
+    if probe.match_keys != custom:
+        quit(22)
+        return
+    var session := TrainingPlayer.new()
+    session.root = root
+    session.released = false
+    if not session.router.configure(probe.match_keys):
+        quit(23)
+        return
+    var key := InputEventKey.new()
+    key.physical_keycode = KEY_J
+    key.keycode = KEY_A
+    key.pressed = true
+    var side := InputEventMouseButton.new()
+    side.button_index = MOUSE_BUTTON_XBUTTON1
+    side.pressed = true
+    session.handle(key)
+    session.handle(side)
+    session.release_cursor()
+    session.handle(key)
+    session.released = false
+    session.handle(key)
+    key.pressed = false
+    session.handle(key)
+    side.pressed = false
+    session.handle(side)
+    session.suspended = true
+    key.pressed = true
+    session.handle(key)
+    if session.packets != [[1, 8, 1], [1, 1, 1], [3, 0, 0], [1, 8, 1], [1, 8, 0]]:
+        quit(24)
+        return
+    session.packets.clear()
+    session.router.reset()
+    session.binding_test = true
+    session.exercise()
+    session.exercise()
+    if session.packets != [[1, 8, 1], [1, 1, 1]]:
+        quit(27)
+        return
+    session.free()
     probe.selected = "live"
-    if not probe.prepare_player() or probe.options.settings != probe.Preferences.DEFAULTS or probe.last_setup != "SETUP 30 0 90 225 1 1 0 1 24 0 1 0 18":
+    if not probe.prepare_player() or probe.match_keys != probe.Bindings.defaults() or probe.options.settings != probe.Preferences.DEFAULTS or probe.last_setup != "SETUP 30 0 90 225 1 1 0 1 24 0 1 0 18":
         quit(14)
         return
     if probe.options._write_new("setup-live-5.a.json", "{") != OK:
         quit(15)
         return
     probe.show_setup("live", "faithful")
-    if probe.menu.visible or not probe.setup.visible or probe.setup._actions != ["cancel"]:
+    if probe.menu.visible or not probe.setup.visible or probe.setup._actions != ["cancel", "controls"]:
         quit(16)
         return
+    probe.setup._activate("controls")
+    if not probe.controls.visible or probe.controls._draft != probe.Bindings.defaults():
+        quit(25)
+        return
+    probe.controls._activate("cancel")
     probe.home()
     if not probe.prepare_player() or FileAccess.get_file_as_string(folder.path_join("setup-live-5.a.json")) != "{":
         quit(17)
@@ -275,7 +365,7 @@ func run() -> void:
         text = (desktop.HERE/"native.gd").read_text(encoding="utf-8")
         adapted = desktop.match_adapter(text)
         for marker in ("extends Node", "menu_requested", "restart_requested",
-                       "func retire()", "live_test", "step()"):
+                       "func retire()", "live_test", "step()", "router.route(event)", "router.reset()"):
             self.assertIn(marker, adapted)
         for marker in ("extends SceneTree", "QR_START", "QR_WARM", "root.add_child(screen)"):
             self.assertNotIn(marker, adapted)

@@ -44,6 +44,7 @@ integration/catalog.hpp integration/standings.h integration/campaign.gd
 integration/campaign_check.gd integration/campaign.edits tests/test_catalog.py tests/test_standings.py
 integration/skirmish.hpp integration/skirmish.gd integration/skirmish_check.gd tests/test_skirmish.py
 integration/players.gd integration/players_check.gd integration/slots.gd integration/slots_check.gd
+integration/bindings.gd integration/bindings_check.gd integration/controls.gd integration/controls_check.gd
 integration/preferences.gd integration/preferences.hpp integration/setup.gd integration/setup_check.gd tests/test_preferences.py
 """.split())
 MAX_SIZE = 128 * 1024

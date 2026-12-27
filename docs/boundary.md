@@ -115,6 +115,19 @@ The owner thread sends PLAYER and then SETUP before a direct launch or when open
 
 Store the draft only on Apply. Use a separate pair of versioned setup banks for each mode and slot under the private state root. Each bank carries its own generation, settings, version, profile identity and digest. Use the same validation, stale writer checks and recovery procedure as player saves. Setup does not change career generations or the selected player. New matches read the saved values. A fresh slot starts with the defaults above. When setup cannot be read, use defaults for play and keep the settings editor read-only. Report recovery or unreadable settings on the Setup screen.
 
+## Desktop bindings v1
+
+The Godot owner thread opens a separate pair of private binding banks per mode and slot. The settings dictionary contains a single keys array with 46 integers. Pair zero maps to action one and each following pair advances one action. Each pair holds a primary and an alternate. Zero is unbound, positive values identify Godot physical keys and negative values identify mouse buttons. Use the supported set in `bindings.gd`. Reject duplicates except zero. A missing or unreadable map uses defaults for play. Preserve damaged files and offer recovery through Controls.
+
+Copy the saved map into a fresh router before the match accepts input. For keys use the physical code whenever present. The logical code is a fallback for events without a physical code. Send kind 1 with the unchanged action number and 1 on the first press, then 0 on the last release. Both sides of a modifier may be held. Only actions 10 through 20 accept the wheel. A wheel step sends both edges unless the action is already held. Focus loss or menu entry clears held sources and sends kind 3 to release all actions when captured. A click used for recapture does not shoot. The host retains its reserved shortcuts, mouse motion packets and time source. No binding text or new engine command crosses the transport.
+
+| Action numbers | Actions in order |
+| --- | --- |
+| 1–7 | Forward, strafe left, back, strafe right, jump, crouch, walk |
+| 8–11 | Attack, zoom, next weapon, previous weapon |
+| 12–20 | Weapons 1–9 |
+| 21–23 | Scores, engine Enter, use item |
+
 ## Classic skirmish request v1
 
 The Godot owner thread uses ROSTER followed by an optional installation selection. Poll ROSTER_STATUS until ready or failed. The worker loads only verified local descriptors. It returns an immutable roster of arenas with map, title and modes and an ordered array of bot labels. Bit values 1, 2, 4 and 8 mean Free For All, Tournament, Team Deathmatch and Capture the Flag respectively. Single-player arenas also belong to Free For All. Preserve descriptor ordering within ordinary singles, special singles and other arenas.

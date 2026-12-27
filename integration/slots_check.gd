@@ -22,6 +22,7 @@ func _initialize() -> void:
     _exhaustion()
     _free_only()
     _setup_banks()
+    _binding_banks()
     if not failed:
         print("QR_SLOTS_OK")
     quit(1 if failed else 0)
@@ -155,6 +156,35 @@ func _setup_banks() -> void:
     _check(Slots.latest(folder, ALL) == latest, "setup does not select a player")
     _check(profile.open_profile(folder, "classic", 0) == OK and profile.settings.name == "Renamed"
             and profile.best_rank(0, 5) == 1, "setup leaves identity and results intact")
+
+func _binding_banks() -> void:
+    var profile := Profile.new()
+    var latest := Slots.latest(folder, ALL)
+    var defaults := Profile.Bindings.defaults()
+    _check(profile.open_bindings(folder, "classic", 0) == OK, "bindings open")
+    _check(profile.settings == {"keys": defaults} and not profile.is_unlocked(0), "independent controls")
+    var alternate := defaults.duplicate()
+    alternate[1] = -MOUSE_BUTTON_XBUTTON2
+    profile.settings["keys"] = alternate
+    _check(profile.save() == OK, "save alternate")
+    alternate[1] = KEY_W
+    _check(profile.save() == ERR_INVALID_DATA, "reject conflict")
+    alternate[1] = KEY_F5
+    _check(profile.save() == ERR_INVALID_DATA, "reject reserved")
+    alternate[1] = KEY_J
+    _check(profile.save() == OK, "save second generation")
+    var bank := profile._current
+    _check(directory.rename(bank, bank + ".original") == OK and profile._write_new(bank, "{") == OK,
+            "damage newest controls")
+    _check(profile.open_bindings(folder, "classic", 0) == OK and profile.recovered
+            and profile.settings["keys"][1] == -MOUSE_BUTTON_XBUTTON2, "recover alternate")
+    _check(profile.save() == OK and not profile.recovered, "repair controls")
+    _check(profile.open_setup(folder, "classic", 0) == OK and profile.settings.volume == 12, "setup intact")
+    for pair in [["live", 0], ["free", 0], ["classic", 5]]:
+        _check(profile.open_bindings(folder, pair[0], pair[1]) == OK and profile.settings["keys"] == defaults,
+                "mode and slot bindings")
+    _check(profile.save() == OK and Slots.entries(folder, "classic")[5].used, "bindings count as saved")
+    _check(Slots.latest(folder, ALL) == latest, "bindings leave player selection unchanged")
 
 func _exhaustion() -> void:
     var profile := Profile.new()

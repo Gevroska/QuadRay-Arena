@@ -74,6 +74,7 @@ signal menu_requested()
 signal restart_requested()
 signal quit_requested()
 var training_test := false
+var binding_test := false
 var live_test := false
 var camera_epoch := 0
 var submitted_epoch := 0
@@ -104,6 +105,39 @@ func quit(code: int) -> void:
     edit('    if validating:\n        return', '    if automated:\n        return')
     edit("            emit_packet(3, 0, 0)\n            emit_packet(4, 0, 0)\n            return",
          '            call_deferred("emit_signal", "restart_requested")\n            return')
+    # Preserve the probe's raw mapping. The desktop routes only recognized
+    # physical controls to the same action numbers, with a fresh router per match.
+    first = text.index("const KEYS :=")
+    last = text.index("func emit_packet(", first)
+    text = text[:first] + 'var router := preload("res://bindings.gd").new()\n\n' + text[last:]
+    edit("func release_cursor() -> void:", "func release_cursor() -> void:\n    router.reset()")
+    first = text.index("        var key := KEYS.find(event.physical_keycode)")
+    last = text.index("    if event is InputEventMouseMotion", first)
+    text = text[:first] + """    if released:
+        if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
+            capture()
+        return
+    route_control(event)
+""" + text[last:]
+    edit("func handle(event: InputEvent) -> void:", """func route_control(event: InputEvent) -> void:
+    for edge in router.route(event):
+        emit_packet(1, edge.x, edge.y)
+
+# The disposable skirmish slot binds attack to J and alternate forward to Mouse 4.
+# Keep the raw exercise disabled so neither action can come from another source.
+func check_controls() -> void:
+    if entered: return
+    entered = true
+    var key := InputEventKey.new()
+    key.physical_keycode = KEY_J
+    key.pressed = true
+    route_control(key)
+    var button := InputEventMouseButton.new()
+    button.button_index = MOUSE_BUTTON_XBUTTON1
+    button.pressed = true
+    route_control(button)
+
+func handle(event: InputEvent) -> void:""")
     edit("    frames = number", "    frames = number\n    camera_epoch = submitted_epoch")
     edit("    pending = true", """    if b.decode_u32(60) != 0x51520402:
         quit(10)
@@ -113,6 +147,7 @@ func quit(code: int) -> void:
     # Desktop verification stays in memory. Never open a marker from an inherited environment.
     for entry, end, body in [
             ("func exercise() -> void:", "    var due :=",
+             "    if binding_test:\n        check_controls()\n        return\n"
              "    if live_test:\n        live_input()\n        return\n"),
             ("func live_input() -> void:", "    var due :=", "")]:
         first = text.index(entry)
@@ -142,7 +177,7 @@ def project(work, free_only=False):
     for name in project_files("native", "native.gd"):
         if name not in ("project.godot", "native.gd"):
             shutil.copyfile(HERE / name, work / name)
-    for name in ("front.gd", "desktop.gd", "campaign.gd", "skirmish.gd", "players.gd", "slots.gd", "preferences.gd", "setup.gd", "profile.gd", "player.tscn"):
+    for name in ("front.gd", "desktop.gd", "campaign.gd", "skirmish.gd", "players.gd", "slots.gd", "preferences.gd", "setup.gd", "bindings.gd", "controls.gd", "profile.gd", "player.tscn"):
         shutil.copyfile(HERE / name, work / name)
     shutil.copyfile(ROOT/"tests"/"lighting.gdshader", work/"lighting.gdshader")
     match_source = match_adapter((HERE/"native.gd").read_text(encoding="utf-8"))

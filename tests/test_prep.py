@@ -149,6 +149,14 @@ class BoundaryTests(unittest.TestCase):
         for path in ("players.json", "profile-free-0.a.json", "slots.gd.uid", "name.cfg", "players.gd.bak"):
             self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
 
+    def test_binding_manifest(self):
+        for name in ("bindings.gd", "bindings_check.gd", "controls.gd", "controls_check.gd"):
+            guard.check("integration/" + name, b"source")
+            self.assertRaises(ValueError, guard.check, "integration/" + name, b"source", "120000")
+            self.assertRaises(ValueError, guard.check, "integration/" + name, b"PK\x03\x04")
+        for name in ("bindings-live-7.b.json", "controls.cfg", "controls.gd.uid", "bindings.gd.bak"):
+            self.assertRaises(ValueError, guard.check, "integration/" + name, b"text")
+
     def test_setup_manifest(self):
         for name in ("integration/setup.gd", "integration/setup_check.gd", "integration/preferences.gd",
                      "integration/preferences.hpp", "tests/test_preferences.py"):
