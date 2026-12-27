@@ -107,6 +107,20 @@ class BoundaryTests(unittest.TestCase):
                     "gdextension_interface.h", "session.cfg", "session.png", "local.env"):
             self.assertRaises(ValueError, guard.check, "integration/" + key, b"text")
 
+    def test_desktop_manifest(self):
+        for name in ("integration/desktop.hpp", "integration/desktop.py", "integration/front.gd",
+                     "integration/player.tscn", "integration/desktop_inputs.hpp",
+                     "integration/desktop_boot.cpp"):
+            guard.check(name, b"source")
+            for mode in ("100755", "120000", "160000"):
+                self.assertRaises(ValueError, guard.check, name, b"text", mode)
+            for raw in (b"MZ", b"PK\x03\x04", b"IBSP", b"IDP3", b"X" + b":/account"):
+                self.assertRaises(ValueError, guard.check, name, raw)
+        for key in ("profile.json", "runtime.exe", "game.pck", "source.zip", "content.pk3",
+                    "player_hashes.h", "runtime_hashes.h", "desktop_boot.exe", "desktop.sha256",
+                    "settings.cfg", "desktop.hpp.bak", "desktop.gd.uid"):
+            self.assertRaises(ValueError, guard.check, "integration/" + key, b"text")
+
     def test_disguised_content(self):
         guard.check("README.md", b"Asset-free instructions")
         for payload in (b"MZtext", b"PK\x03\x04", b"\x00", b"\xff", b"IDP3",

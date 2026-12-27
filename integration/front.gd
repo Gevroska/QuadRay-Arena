@@ -1,0 +1,454 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+extends Control
+
+# Main thread only. The host owns visibility, pointer capture and the simulation.
+# Pass player-facing messages here, never paths, logs or raw exception strings.
+signal launch(profile: String, preset: String)
+signal cancel_loading()
+signal exit_game()
+signal resume()
+signal restart()
+signal leave()
+signal locate(profile: String)
+
+enum Page { HOME, LOADING, FAULT, PAUSE }
+
+const DESIGN := Vector2(960, 540)
+const PROFILES := ["classic", "free", "live"]
+const PRESETS := ["faithful", "enhanced", "rt"]
+const LABEL := {
+    "classic": "Classic", "free": "Free", "live": "Live",
+    "faithful": "Faithful", "enhanced": "Enhanced", "rt": "Hardware RT",
+    "play": "PLAY", "quit": "Quit", "retry": "Retry", "locate": "Locate content",
+    "safe": "Try Faithful", "back": "Back", "resume": "Resume",
+    "restart": "Restart match", "leave": "Return to menu", "cancel": "Cancel loading",
+}
+const BONE := Color("fff3dc")
+const STEEL := Color("b8b9bc")
+const FIRE := Color("ff9c51")
+const RED := Color("ed3e29")
+const INK := Color("0d0e13")
+
+var _page := Page.HOME
+var free_only := false
+var _profile := "classic"
+var _preset := "faithful"
+var _actions: Array[String] = []
+var _bounds: Dictionary[String, Rect2] = {}
+var _focus := ""
+var _held := ""
+var _code := ""
+var _lines: Array[String] = []
+var _scroll := 0
+var _bold := FontVariation.new()
+
+func _init() -> void:
+    process_mode = Node.PROCESS_MODE_ALWAYS
+    mouse_filter = Control.MOUSE_FILTER_STOP
+    _bold.base_font = ThemeDB.fallback_font
+    _bold.variation_embolden = 0.7
+    show_home("classic", "faithful")
+
+func _ready() -> void:
+    set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+    visibility_changed.connect(_release)
+    get_window().focus_exited.connect(_release)
+
+func _release() -> void:
+    _held = ""
+    queue_redraw()
+
+func _begin(page: Page) -> void:
+    _page = page
+    _actions.clear()
+    _bounds.clear()
+    _lines.clear()
+    _focus = ""
+    _scroll = 0
+    _release()
+
+func _add(action: String, x: int, y: int, w: int, h: int) -> void:
+    _actions.append(action)
+    _bounds[action] = Rect2(x, y, w, h)
+
+func show_home(profile: String, preset: String) -> void:
+    _begin(Page.HOME)
+    _profile = profile if profile in PROFILES else "classic"
+    _preset = preset if preset in PRESETS else "faithful"
+    if free_only:
+        _profile = "free"
+        _add("free", 52, 196, 424, 49)
+    else:
+        for i in 3:
+            _add(PROFILES[i], 52 + i * 144, 196, 136, 49)
+    for i in 3:
+        _add(PRESETS[i], 52 + i * 144, 292, 136, 49)
+    _add("play", 52, 382, 280, 62)
+    _add("quit", 340, 382, 136, 62)
+    _focus = "play"
+
+func show_loading(message: String, cancellable: bool = true) -> void:
+    _begin(Page.LOADING)
+    _wrap(message)
+    if cancellable:
+        _add("cancel", 268, 394, 208, 49)
+        _focus = "cancel"
+
+func show_fault(code: String, message: String) -> void:
+    _begin(Page.FAULT)
+    _code = code.left(24).replace("\n", " ")
+    _wrap(message)
+    if _profile == "free":
+        _add("retry", 52, 334, 424, 49)
+    else:
+        _add("retry", 52, 334, 208, 49)
+        _add("locate", 268, 334, 208, 49)
+    _add("safe", 52, 394, 208, 49)
+    _add("back", 268, 394, 208, 49)
+    _focus = "retry"
+
+func show_pause() -> void:
+    _begin(Page.PAUSE)
+    _add("resume", 52, 214, 424, 62)
+    _add("restart", 52, 287, 424, 49)
+    _add("leave", 52, 347, 280, 49)
+    _add("quit", 340, 347, 136, 49)
+    _focus = "resume"
+
+func _wrap(message: String) -> void:
+    var font := ThemeDB.fallback_font
+    for paragraph in message.split("\n"):
+        var line := ""
+        for word in paragraph.split(" ", false):
+            var candidate: String = word if line.is_empty() else line + " " + word
+            if font.get_string_size(candidate, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= 416:
+                line = candidate
+                continue
+            if not line.is_empty():
+                _lines.append(line)
+            line = ""
+            for letter in word:
+                if font.get_string_size(line + letter, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x > 416:
+                    _lines.append(line)
+                    line = ""
+                line += letter
+        _lines.append(line)
+
+func _capacity() -> int:
+    return 4 if _page == Page.FAULT else 7
+
+func _scroll_by(step: int) -> void:
+    _scroll = clampi(_scroll + step, 0, maxi(0, _lines.size() - _capacity()))
+    queue_redraw()
+
+func _activate(action: String) -> void:
+    if action in PROFILES:
+        _profile = action
+    elif action in PRESETS:
+        _preset = action
+    elif action == "back":
+        show_home(_profile, _preset)
+    elif action == "cancel":
+        # Send one request. The host decides when it is safe to leave this page.
+        _actions.clear()
+        _bounds.clear()
+        _focus = ""
+        _release()
+        cancel_loading.emit()
+    elif action in ["play", "retry", "safe"]:
+        if action == "safe":
+            _preset = "faithful"
+        launch.emit(_profile, _preset)
+    elif action == "locate":
+        locate.emit(_profile)
+    elif action == "resume":
+        resume.emit()
+    elif action == "restart":
+        restart.emit()
+    elif action == "leave":
+        leave.emit()
+    elif action == "quit":
+        exit_game.emit()
+
+func _move_row(direction: int) -> void:
+    var start := _bounds[_focus].get_center()
+    var best := INF
+    for action in _actions:
+        var offset := _bounds[action].get_center() - start
+        if offset.y * direction <= 0:
+            continue
+        var distance := absf(offset.y) * DESIGN.x + absf(offset.x)
+        if distance < best:
+            _focus = action
+            best = distance
+
+func _input(event: InputEvent) -> void:
+    if not is_visible_in_tree() or not event is InputEventKey or not event.pressed:
+        return
+    if event.alt_pressed or event.ctrl_pressed or event.meta_pressed:
+        return
+    var key: Key = event.keycode
+    if key not in [KEY_ESCAPE, KEY_PAGEUP, KEY_PAGEDOWN, KEY_ENTER, KEY_KP_ENTER,
+            KEY_SPACE, KEY_TAB, KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN]:
+        return
+    get_viewport().set_input_as_handled()
+    if key in [KEY_PAGEUP, KEY_PAGEDOWN]:
+        _scroll_by(-_capacity() if key == KEY_PAGEUP else _capacity())
+        return
+    if _actions.is_empty():
+        return
+    _release()
+    match key:
+        KEY_ESCAPE:
+            if not event.echo and _page == Page.PAUSE:
+                resume.emit()
+            elif not event.echo and _page == Page.LOADING:
+                _activate("cancel")
+            elif not event.echo and _page == Page.FAULT:
+                _activate("back")
+        KEY_ENTER, KEY_KP_ENTER, KEY_SPACE:
+            if not event.echo:
+                _activate(_focus)
+        KEY_UP, KEY_DOWN:
+            _move_row(-1 if key == KEY_UP else 1)
+        KEY_TAB, KEY_LEFT, KEY_RIGHT:
+            var back: bool = key == KEY_LEFT or (key == KEY_TAB and event.shift_pressed)
+            var next := _actions.find(_focus) + (-1 if back else 1)
+            _focus = _actions[posmod(next, _actions.size())]
+
+func _zoom() -> float:
+    return maxf(0.001, minf(size.x / DESIGN.x, size.y / DESIGN.y))
+
+func _origin() -> Vector2:
+    return (size - DESIGN * _zoom()) * 0.5
+
+func _gui_input(event: InputEvent) -> void:
+    if not event is InputEventMouse:
+        return
+    var point: Vector2 = (event.position - _origin()) / _zoom()
+    var hit := ""
+    for action in _actions:
+        if _bounds[action].has_point(point):
+            hit = action
+            break
+    # A release carried over from a previous page cannot change focus or confirm.
+    if event is InputEventMouseButton and not event.pressed:
+        if event.button_index == MOUSE_BUTTON_LEFT and not _held.is_empty():
+            var activate: bool = _held == hit
+            _release()
+            if activate:
+                _focus = hit
+                _activate(hit)
+        return
+    mouse_default_cursor_shape = CURSOR_ARROW if hit.is_empty() else CURSOR_POINTING_HAND
+    if not hit.is_empty() and _focus != hit:
+        _focus = hit
+        queue_redraw()
+    if event is InputEventMouseButton:
+        if event.button_index == MOUSE_BUTTON_LEFT:
+            _held = hit
+            queue_redraw()
+        elif event.button_index in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN]:
+            _scroll_by(-1 if event.button_index == MOUSE_BUTTON_WHEEL_UP else 1)
+
+func _text(at: Vector2, value: String, pixels: int, color: Color, width: float,
+        centered := false, bold := false) -> void:
+    var font: Font = _bold if bold else ThemeDB.fallback_font
+    var align := HORIZONTAL_ALIGNMENT_CENTER if centered else HORIZONTAL_ALIGNMENT_LEFT
+    draw_string(font, at, value, align, width, pixels, color)
+
+func _gradient(box: Rect2, top: Color, bottom: Color) -> void:
+    var p := box.position
+    var e := box.end
+    draw_polygon(PackedVector2Array([p, Vector2(e.x, p.y), e, Vector2(p.x, e.y)]),
+            PackedColorArray([top, top, bottom, bottom]))
+
+func _plate(action: String) -> void:
+    var box := _bounds[action]
+    var p := box.position
+    var e := box.end
+    var primary := action in ["play", "resume", "retry"]
+    var chosen := action == _profile or action == _preset
+    var focused := action == _focus
+    var high := Color("35333a") if focused else Color("26272e")
+    var low := Color("18191e")
+    if chosen:
+        high = Color("8c291e")
+        low = Color("47171b")
+    if primary:
+        high = Color("ffb260") if focused else FIRE
+        low = Color("f25224")
+    if action == _held:
+        high = low
+    var shape := PackedVector2Array([p + Vector2(8, 0), Vector2(e.x, p.y),
+        e - Vector2(0, 8), e - Vector2(8, 0), Vector2(p.x, e.y), p + Vector2(0, 8)])
+    draw_polygon(shape, PackedColorArray([high, high, low, low, low, high]))
+    shape.append(shape[0])
+    draw_polyline(shape, FIRE if chosen or primary else Color("585961"), 1.0, true)
+    if focused:
+        draw_polyline(shape, BONE, 2.0, true)
+        draw_line(p + Vector2(-4, 10), Vector2(p.x - 4, e.y - 7), FIRE, 3)
+    if chosen:
+        var mark := Vector2(box.get_center().x, e.y - 3)
+        draw_line(mark - Vector2(14, 0), mark + Vector2(14, 0), FIRE, 3)
+    var pixels := 24 if action == "play" else (19 if primary else 16)
+    var pos := Vector2(p.x, box.get_center().y + pixels * 0.35)
+    _text(pos, LABEL[action], pixels, INK if primary else BONE, box.size.x, true, true)
+    if primary:
+        for i in 3:
+            var tip := Vector2(e.x - 40 + i * 8, box.get_center().y)
+            draw_polyline(PackedVector2Array([tip - Vector2(5, 7), tip, tip + Vector2(-5, 7)]),
+                    Color(INK, 0.45 + i * 0.25), 3.0, true)
+
+# The skyline, buttresses and radial seal are drawn in the same 960 x 540
+# coordinate space as hit testing. Static pages redraw only when UI state changes.
+func _spire(base: Vector2, height: float, half_width: float, lit: bool) -> void:
+    var apex := base - Vector2(0, height)
+    var ledge := apex + Vector2(0, height * 0.38)
+    var side := Vector2(half_width, 0)
+    var wall := Color("1a161e") if lit else Color("100f16")
+    draw_colored_polygon(PackedVector2Array([base - side, ledge - side,
+            apex, ledge + side, base + side]), wall)
+    draw_colored_polygon(PackedVector2Array([base, ledge, apex, ledge + side,
+            base + side]), Color("321920") if lit else Color("20151c"))
+    draw_line(ledge - side, ledge + side, INK, 5)
+    draw_line(ledge - side, apex, Color("9b3327") if lit else Color("45242c"), 1, true)
+    if lit:
+        for i in range(-1, 2):
+            var window := ledge + Vector2(i * half_width * 0.5, 12 + absi(i) * 7)
+            draw_line(window, window + Vector2(0, height * 0.18), Color("a83221"), 2)
+
+func _horizon(center: Vector2) -> void:
+    for i in range(36, 0, -1):
+        draw_circle(center, 90 + 6 * i, Color(0.94, 0.11, 0.045, 0.036))
+    for i in 23:
+        var x := 486 + 21 * i
+        _spire(Vector2(x, 427), 84 + (i * 73) % 126, 14, false)
+    for side in [-1, 1]:
+        for i in 3:
+            var edge := center.x + float(side) * (161 + 31 * i)
+            _spire(Vector2(edge, 464), 226 + 77 * i, 19, true)
+        var pillar := center + Vector2(float(side) * 213, 250)
+        _spire(pillar, 304, 24, false)
+        for i in 3:
+            var from := pillar - Vector2(0, 164 - 16 * i)
+            var to := from + Vector2(-float(side) * 117, 114)
+            draw_line(from, to, Color("110f15"), 10, true)
+            draw_line(from, to, Color("58242a"), 1, true)
+    _gradient(Rect2(464, 342, 496, 130), Color(INK, 0), INK)
+    for i in 74:
+        var spark := Vector2(503 + (i * 67) % 451, 34 + (i * i * 13) % 361)
+        draw_line(spark, spark + Vector2(1, -2 - i % 4), Color(FIRE, 0.26), 1, true)
+
+func _seal(c: Vector2) -> void:
+    draw_circle(c, 158, Color("260e14"))
+    draw_circle(c, 155, RED, false, 2, true)
+    draw_circle(c, 150, Color("09090e"))
+    draw_circle(c, 147, Color("51212a"), false, 1, true)
+    for i in 96:
+        var v := Vector2.from_angle(i * TAU / 96.0)
+        var major := i % 4 == 0
+        draw_line(c + v * (130 if major else 137), c + v * 144,
+                FIRE if major else Color("a05342"), 2 if major else 1, true)
+    for i in 12:
+        var angle := i * TAU / 12.0
+        draw_arc(c, 124, angle + 0.025, angle + 0.5, 16, Color("55212b"), 7, true)
+        draw_arc(c, 127, angle + 0.025, angle + 0.5, 16, RED, 1.5, true)
+    draw_circle(c, 116, Color("210e16"))
+    for i in range(18, 0, -1):
+        draw_circle(c, 25 + i * 5, Color(0.98, 0.18, 0.04, 0.08))
+    for i in 4:
+        var axis := Vector2.from_angle(i * TAU / 4.0)
+        var tangent := axis.orthogonal()
+        var tip := c + axis * 174
+        var foot := c + axis * 32
+        var shoulder := foot + tangent * 38 + axis * 24
+        var heel := foot + tangent * 25
+        draw_colored_polygon(PackedVector2Array([tip, shoulder, heel, foot]), INK)
+        draw_polygon(PackedVector2Array([tip, shoulder, foot]),
+                PackedColorArray([BONE, FIRE, RED]))
+        draw_colored_polygon(PackedVector2Array([tip, foot, foot - tangent * 16]),
+                Color("90221c"))
+        draw_line(tip, foot, BONE, 2, true)
+        var bar := c + axis * 82 - tangent * 19
+        draw_line(bar, bar + tangent * 37 - axis * 11, INK, 5, true)
+        var facet := (axis + tangent).normalized()
+        draw_line(c + facet * 66, c + facet * 110, Color("df572c"), 2, true)
+    for i in 3:
+        var r := float(27 - i * 9)
+        var x := Vector2(r, 0)
+        var y := Vector2(0, r)
+        draw_colored_polygon(PackedVector2Array([c + x, c + y, c - x, c - y]),
+                [FIRE, INK, BONE][i])
+
+func _masthead() -> void:
+    # A cut-metal wordmark built from a shared 44 by 46 stroke grid.
+    var glyphs := {
+        "Q": [0, 8, 8, 0, 36, 0, 44, 8, 44, 38, 36, 46, 8, 46, 0, 38, 0, 8],
+        "U": [0, -5, 0, 38, 8, 46, 36, 46, 44, 38, 44, -5],
+        "A": [0, 51, 0, 9, 9, 0, 35, 0, 44, 9, 44, 51],
+        "D": [0, -5, 0, 46, 34, 46, 44, 36, 44, 10, 34, 0, 0, 0],
+        "R": [0, 51, 0, 0, 35, 0, 44, 8, 44, 17, 35, 25, 0, 25],
+        "Y": [-1, -3, 22, 23, 45, -3],
+    }
+    for i in 7:
+        var glyph := "QUADRAY"[i]
+        var origin := Vector2(58 + i * 61, 54)
+        var points := PackedVector2Array()
+        var coords: Array = glyphs[glyph]
+        for j in range(0, coords.size(), 2):
+            points.append(origin + Vector2(coords[j], coords[j + 1]))
+        var color := BONE if i < 4 else FIRE
+        draw_polyline(points, color, 10, true)
+        if glyph == "A":
+            draw_line(origin + Vector2(0, 27), origin + Vector2(44, 27), color, 9)
+        elif glyph == "Q":
+            draw_line(origin + Vector2(25, 29), origin + Vector2(48, 52), color, 8, true)
+        elif glyph == "R":
+            draw_line(origin + Vector2(22, 24), origin + Vector2(44, 48), color, 10, true)
+        elif glyph == "Y":
+            draw_line(origin + Vector2(22, 20), origin + Vector2(22, 51), color, 10)
+    draw_line(Vector2(52, 130), Vector2(177, 130), RED, 2)
+    draw_line(Vector2(351, 130), Vector2(476, 130), RED, 2)
+    for i in 5:
+        _text(Vector2(194 + i * 30, 137), "ARENA"[i], 18, BONE, 20, true, true)
+
+func _draw() -> void:
+    _gradient(Rect2(Vector2.ZERO, size), Color("191920"), INK)
+    draw_set_transform(_origin(), 0, Vector2.ONE * _zoom())
+    var center := Vector2(716, 220)
+    _horizon(center)
+    _seal(center)
+    _masthead()
+    _text(Vector2(512, 427), LABEL[_profile].to_upper() + "   /   " + LABEL[_preset].to_upper(),
+            16, BONE, 408, true, true)
+    var hint := "WASD    Move         SPACE    Jump         LMB    Fire         ESC    Match menu"
+    match _page:
+        Page.HOME:
+            _text(Vector2(52, 183), "CONTENT", 15, FIRE, 424, false, true)
+            _text(Vector2(52, 279), "GRAPHICS", 15, FIRE, 424, false, true)
+        Page.PAUSE:
+            _text(Vector2(52, 171), "MATCH MENU", 18, FIRE, 424, false, true)
+            _text(Vector2(52, 197), "Gameplay continues while this menu is open.", 16, BONE, 424)
+            hint = "ESC    Resume         TAB    Navigate         ENTER    Select"
+        Page.FAULT, Page.LOADING:
+            var fault := _page == Page.FAULT
+            var heading := "LAUNCH FAILED    /    " + _code if fault else "LOADING"
+            _text(Vector2(52, 186), heading, 17, FIRE, 424, false, true)
+            for i in mini(_lines.size(), _capacity()):
+                _text(Vector2(52, 217 + i * 23), _lines[_scroll + i], 16, BONE, 424)
+            if _lines.size() > _capacity():
+                var span := "%d–%d of %d" % [_scroll + 1, _scroll + _capacity(), _lines.size()]
+                _text(Vector2(52, 223 + _capacity() * 23), span + "     Wheel or PgUp / PgDn",
+                        14, STEEL, 424)
+            hint = "ESC    Back         TAB    Navigate         ENTER    Select" if fault else ""
+            if fault and _profile == "free":
+                hint = "ESC    Back         TAB    Navigate         Repair the Free runtime if files are missing."
+            elif "cancel" in _actions:
+                hint = "ESC    Cancel loading"
+    for action in _actions:
+        _plate(action)
+    draw_rect(Rect2(0, 474, 960, 66), INK)
+    draw_line(Vector2(0, 474), Vector2(960, 474), Color("4a3836"), 1)
+    draw_line(Vector2(52, 474), Vector2(133, 474), RED, 3)
+    _text(Vector2(52, 513), hint, 15, STEEL, 856)

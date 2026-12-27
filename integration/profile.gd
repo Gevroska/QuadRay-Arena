@@ -1,0 +1,397 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+extends RefCounted
+
+# Main thread, one writer per slot. The host owns the trusted, local, versioned
+# content directory. No path or command is ever constructed from saved values.
+const VERSION := 1
+const STAGES := 26
+const SKILLS := 5
+const LIMIT := 2147483647
+const EMPTY := [0, 0, 0, 0, 0, 0]
+const DEFAULTS := {"name": "Player", "preset": "faithful"}
+
+var settings: Dictionary = DEFAULTS.duplicate()
+var last_stage: int:
+    get: return _progress.get("last_stage", 0)
+var last_skill: int:
+    get: return _progress.get("last_skill", 1)
+var recovered: bool:
+    get: return _damaged != ""
+
+var _dir: DirAccess
+var _prefix := ""
+var _progress := {}
+var _current := ""
+var _damaged := ""
+
+static func _valid_root(folder: String) -> bool:
+    var path := folder.replace("\\", "/")
+    if not path.is_absolute_path() or path.begins_with("//") or "://" in path:
+        return false
+    if OS.get_name() == "Windows":
+        if path.length() < 3 or path.substr(1, 2) != ":/" or ":" in path.substr(2):
+            return false
+        if path.left(1).to_lower() not in "abcdefghijklmnopqrstuvwxyz":
+            return false
+    elif not path.begins_with("/"):
+        return false
+    for part in path.split("/", false):
+        if part.ends_with(".") or part != part.strip_edges():
+            return false
+    return true
+
+static func _valid_settings(value: Variant) -> bool:
+    if not value is Dictionary or value.size() != 2 or value.get("preset") not in ["faithful", "enhanced", "rt"]:
+        return false
+    var label: Variant = value.get("name")
+    if not label is String or label.length() < 1 or label.length() > 31 or label.strip_edges() != label:
+        return false
+    for ch in label:
+        if ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _.-":
+            return false
+    return true
+
+static func _integer(value: Variant, low: int, high: int) -> bool:
+    # Godot parses JSON numbers as doubles. Convert only after bounding them.
+    return (value is int or value is float) and value >= low and value <= high and int(value) == value
+
+static func _index(stage: int, skill: int) -> int:
+    return stage * SKILLS + skill - 1
+
+static func _won(rows: Array, stage: int) -> bool:
+    for skill in range(1, SKILLS + 1):
+        var row: Array = rows[_index(stage, skill)]
+        if not row.is_empty() and row[0] == 1:
+            return true
+    return false
+
+static func _unlocked(rows: Array, stage: int) -> bool:
+    if stage == 0:
+        return true
+    if not _won(rows, 0):
+        return false
+    var tier_start := stage - (stage - 1) % 4
+    for earlier in range(1, tier_start):
+        if not _won(rows, earlier):
+            return false
+    return true
+
+func is_unlocked(stage: int) -> bool:
+    return _dir != null and stage >= 0 and stage < STAGES and _unlocked(_progress.rows, stage)
+
+func is_complete() -> bool:
+    return _dir != null and _won(_progress.rows, STAGES - 1)
+
+# A missing result has rank zero. Awards are independent personal bests.
+func best_rank(stage: int, skill: int) -> int:
+    if not is_unlocked(stage) or skill < 1 or skill > SKILLS:
+        return 0
+    var row: Array = _progress.rows[_index(stage, skill)]
+    return 0 if row.is_empty() else row[0]
+
+func best_awards(stage: int, skill: int) -> Array:
+    if best_rank(stage, skill) == 0:
+        return EMPTY.duplicate()
+    return _progress.rows[_index(stage, skill)].slice(1)
+
+func medal_totals() -> Array:
+    return _progress.get("medals", EMPTY).duplicate()
+
+# Validate all counts and reconstruct the only allowed JSON representation.
+# Each stage has five rows, either [] or [rank, award_0, ..., award_5].
+static func _valid_progress(data: Dictionary) -> bool:
+    if not _integer(data.get("generation"), 1, LIMIT) or not _valid_settings(data.get("settings")):
+        return false
+    if not _integer(data.get("last_stage"), 0, STAGES - 1) or not _integer(data.get("last_skill"), 1, SKILLS):
+        return false
+    for key in ["generation", "last_stage", "last_skill"]:
+        data[key] = int(data[key])
+    if not data.get("medals") is Array or data.medals.size() != EMPTY.size():
+        return false
+    for i in EMPTY.size():
+        if not _integer(data.medals[i], 0, LIMIT):
+            return false
+        data.medals[i] = int(data.medals[i])
+    if not data.get("rows") is Array or data.rows.size() != STAGES * SKILLS:
+        return false
+    var minima := EMPTY.duplicate()
+    var played := false
+    for stage in STAGES:
+        var allowed := _unlocked(data.rows, stage)
+        for skill in range(1, SKILLS + 1):
+            var row: Variant = data.rows[_index(stage, skill)]
+            if not row is Array:
+                return false
+            if row.is_empty():
+                continue
+            if not allowed or row.size() != 7 or not _integer(row[0], 1, 64):
+                return false
+            played = true
+            row[0] = int(row[0])
+            for i in EMPTY.size():
+                if not _integer(row[i + 1], 0, LIMIT):
+                    return false
+                row[i + 1] = int(row[i + 1])
+                minima[i] += row[i + 1]
+                if minima[i] > data.medals[i]:
+                    return false
+    if not played:
+        return data.last_stage == 0 and data.last_skill == 1 and data.medals == EMPTY
+    return not data.rows[_index(data.last_stage, data.last_skill)].is_empty()
+
+func _encode(progress: Dictionary) -> String:
+    var data := progress.duplicate()
+    data["version"] = VERSION
+    data["profile"] = _prefix
+    data["digest"] = JSON.stringify(data).sha256_text()
+    return JSON.stringify(data)
+
+func _read(file_name: String, result: Dictionary) -> Error:
+    if _dir.is_link(file_name) or _dir.dir_exists(file_name):
+        return ERR_FILE_BAD_PATH
+    var file := FileAccess.open(_dir.get_current_dir().path_join(file_name), FileAccess.READ)
+    if file == null:
+        return FileAccess.get_open_error()
+    var length := file.get_length()
+    if length > 32768:
+        return ERR_FILE_UNRECOGNIZED
+    if length <= 0:
+        return ERR_FILE_CORRUPT
+    var buffer := file.get_buffer(length)
+    file.close()
+    if buffer.size() != length:
+        return ERR_FILE_CANT_READ
+    var raw := buffer.get_string_from_utf8()
+    var parser := JSON.new()
+    if raw.to_utf8_buffer() != buffer or parser.parse(raw) != OK or not parser.data is Dictionary:
+        return ERR_FILE_CORRUPT
+    var data: Dictionary = parser.data
+    if data.has("version") and not _integer(data.version, VERSION, VERSION):
+        return ERR_FILE_UNRECOGNIZED
+    if data.size() != 9 or not data.has_all(["version", "profile", "digest"]):
+        return ERR_FILE_CORRUPT
+    for key in ["version", "profile", "digest"]:
+        data.erase(key)
+    if not _valid_progress(data) or _encode(data) != raw:
+        return ERR_FILE_CORRUPT
+    result.merge(data)
+    return OK
+
+func open_profile(folder: String, mode: String, slot: int) -> Error:
+    _dir = null
+    _progress = {}
+    settings = DEFAULTS.duplicate()
+    _current = ""
+    _damaged = ""
+    if mode not in ["classic", "free", "live"] or slot < 0 or slot > 7 or not _valid_root(folder):
+        return ERR_INVALID_PARAMETER
+    _dir = DirAccess.open(folder)
+    if _dir == null:
+        return DirAccess.get_open_error()
+    _prefix = "profile-%s-%d" % [mode, slot]
+    var status := _load_banks()
+    if status != OK:
+        _dir = null
+        _progress = {}
+        _damaged = ""
+    return status
+
+func _load_banks() -> Error:
+    for suffix in [".a.json", ".b.json"]:
+        var file_name: String = _prefix + suffix
+        var state := {}
+        var status := _read(file_name, state)
+        if status == ERR_FILE_NOT_FOUND:
+            continue
+        if status == ERR_FILE_CORRUPT:
+            _damaged = file_name
+            continue
+        if status != OK:
+            return status
+        if not _progress.is_empty() and state.generation == _progress.generation and state != _progress:
+            return ERR_FILE_CORRUPT
+        if _progress.is_empty() or state.generation > _progress.generation:
+            _progress = state
+            _current = file_name
+    if _progress.is_empty():
+        if _damaged != "":
+            return ERR_FILE_CORRUPT
+        var rows := []
+        for i in STAGES * SKILLS:
+            rows.append([])
+        _progress = {"generation": 0, "rows": rows, "medals": EMPTY.duplicate(),
+                     "last_stage": 0, "last_skill": 1, "settings": DEFAULTS.duplicate()}
+    settings = _progress.settings.duplicate()
+    return OK
+
+func _write_new(file_name: String, text: String) -> Error:
+    if _dir.is_link(file_name) or _dir.file_exists(file_name) or _dir.dir_exists(file_name):
+        return ERR_ALREADY_EXISTS
+    var file := FileAccess.open(_dir.get_current_dir().path_join(file_name), FileAccess.WRITE)
+    if file == null:
+        return FileAccess.get_open_error()
+    file.store_string(text)
+    file.flush()
+    var status := file.get_error()
+    file.close()
+    return status
+
+# Fail closed if the on-disk profile changed since open. This also catches
+# sequential use of stale handles. The host must still serialize writers.
+func _check_banks(target: String) -> Error:
+    var state := {}
+    if _current != "":
+        var current_status := _read(_current, state)
+        if current_status != OK:
+            return current_status
+        if state != _progress:
+            return ERR_BUSY
+        state.clear()
+    var status := _read(target, state)
+    if status == ERR_FILE_NOT_FOUND or (status == ERR_FILE_CORRUPT and target == _damaged):
+        return OK
+    if status != OK:
+        return status
+    if target == _damaged or state.generation > _progress.generation:
+        return ERR_BUSY
+    if state.generation == _progress.generation and state != _progress:
+        return ERR_BUSY
+    return OK
+
+# Only publish validated bytes. A same-directory rename replaces the inactive
+# bank. Interruption leaves the active bank intact. Preserve corrupt files.
+func _commit(next: Dictionary) -> Error:
+    if not _valid_settings(settings) or next.generation >= LIMIT:
+        return ERR_INVALID_DATA
+    next.settings = settings.duplicate()
+    next.generation += 1
+    var target := _prefix + (".b.json" if _current == _prefix + ".a.json" else ".a.json")
+    var status := _check_banks(target)
+    if status != OK:
+        return status
+    var scratch := target + ".tmp-" + str(Time.get_ticks_usec())
+    status = _write_new(scratch, _encode(next))
+    if status != OK:
+        return status
+    var check := {}
+    status = _read(scratch, check)
+    if status != OK or check != next:
+        return ERR_FILE_CANT_WRITE
+    if _dir.is_link(target) or _dir.dir_exists(target):
+        return ERR_FILE_BAD_PATH
+    if _damaged == target:
+        var backup := target + ".damaged-" + str(Time.get_ticks_usec())
+        if _dir.is_link(backup) or _dir.file_exists(backup) or _dir.dir_exists(backup):
+            return ERR_ALREADY_EXISTS
+        status = _dir.rename(target, backup)
+        if status != OK:
+            return status
+        _damaged = ""
+    status = _dir.rename(scratch, target)
+    if status == OK:
+        _current = target
+        _progress = next
+    return status
+
+func save() -> Error:
+    if _dir == null:
+        return ERR_UNCONFIGURED
+    return _commit(_progress.duplicate())
+
+# Submit each completed match once. Progress changes only on a successful save.
+func record(stage: int, skill: int, rank: int, awards: Array) -> Error:
+    if _dir == null:
+        return ERR_UNCONFIGURED
+    if not is_unlocked(stage) or skill < 1 or skill > SKILLS or rank < 1 or rank > 64 or awards.size() != 6:
+        return ERR_INVALID_PARAMETER
+    var next := _progress.duplicate(true)
+    var row: Array = next.rows[_index(stage, skill)]
+    if row.is_empty():
+        row.append(rank)
+        row.append_array(EMPTY)
+    row[0] = mini(row[0], rank)
+    for i in EMPTY.size():
+        if not awards[i] is int or not _integer(awards[i], 0, LIMIT - next.medals[i]):
+            return ERR_INVALID_PARAMETER
+        row[i + 1] = maxi(row[i + 1], awards[i])
+        next.medals[i] += awards[i]
+    next.last_stage = stage
+    next.last_skill = skill
+    return _commit(next)
+
+# The caller supplies and disposes of a dedicated empty temporary directory.
+static func self_test(folder: String) -> Error:
+    if not _valid_root(folder):
+        return ERR_INVALID_PARAMETER
+    var directory := DirAccess.open(folder)
+    if directory == null:
+        return DirAccess.get_open_error()
+    directory.include_hidden = true
+    if not directory.get_files().is_empty() or not directory.get_directories().is_empty():
+        return ERR_ALREADY_IN_USE
+    var trial = new()
+    if trial.open_profile(folder, "../free", 0) == OK or trial.open_profile(folder, "classic", 8) == OK:
+        return FAILED
+    if trial.open_profile(folder, "classic", 0) != OK or trial.settings != DEFAULTS:
+        return FAILED
+    if not trial.is_unlocked(0) or trial.is_unlocked(1) or trial.record(1, 1, 1, EMPTY) == OK:
+        return FAILED
+    if trial.record(0, 0, 1, EMPTY) == OK or trial.record(0, 1, 1, [1, 2, 3, 4, 5, -1]) == OK:
+        return FAILED
+    trial.settings.name = "bad;name"
+    if trial.record(0, 1, 1, EMPTY) == OK or trial.best_rank(0, 1) != 0:
+        return FAILED
+    trial.settings = {"name": "Player 2", "preset": "enhanced"}
+    if trial.record(0, 1, 2, [1, 0, 0, 0, 0, 1]) != OK or trial.is_unlocked(1):
+        return FAILED
+    if trial.record(0, 5, 1, EMPTY) != OK or trial.record(0, 1, 4, [2, 3, 0, 0, 0, 0]) != OK:
+        return FAILED
+    for tier in 6:
+        var first := 1 + tier * 4
+        for offset in [2, 1, 3, 0]:
+            var stage: int = first + offset
+            if not trial.is_unlocked(stage) or trial.is_unlocked(first + 4):
+                return FAILED
+            if trial.record(stage, 1 + stage % SKILLS, 1, EMPTY) != OK:
+                return FAILED
+    if trial.is_complete() or trial.record(25, 3, 1, EMPTY) != OK:
+        return FAILED
+    for mode in ["live", "free", "classic"]:
+        var slot := 7 if mode == "classic" else 0
+        if trial.open_profile(folder, mode, slot) != OK or trial.is_unlocked(1) or trial.settings != DEFAULTS:
+            return FAILED
+        if trial.save() != OK:
+            return FAILED
+    if trial.open_profile(folder, "classic", 0) != OK or not trial.is_complete():
+        return FAILED
+    if trial.best_rank(0, 1) != 2 or trial.best_rank(0, 5) != 1 or trial.best_rank(0, 2) != 0:
+        return FAILED
+    if trial.best_awards(0, 1) != [2, 3, 0, 0, 0, 1] or trial.medal_totals() != [3, 3, 0, 0, 0, 1]:
+        return FAILED
+    if trial.last_stage != 25 or trial.last_skill != 3 or trial.settings.preset != "enhanced":
+        return FAILED
+    var stale = new()
+    if stale.open_profile(folder, "classic", 0) != OK:
+        return FAILED
+    # Simulate an interrupted write and a truncated newest bank.
+    trial.settings.preset = "rt"
+    if trial.save() != OK or trial._write_new(trial._current + ".tmp-0", "{") != OK:
+        return FAILED
+    if stale.save() != ERR_BUSY:
+        return FAILED
+    var newest: String = trial._current
+    if directory.rename(newest, newest + ".original") != OK or trial._write_new(newest, "{") != OK:
+        return FAILED
+    if trial.open_profile(folder, "classic", 0) != OK or not trial.recovered or not trial.is_complete():
+        return FAILED
+    if trial.settings.preset != "enhanced" or trial.save() != OK or trial.recovered:
+        return FAILED
+    if directory.rename(newest, newest + ".saved") != OK or trial._write_new(newest, '{"version":2}') != OK:
+        return FAILED
+    if trial.open_profile(folder, "classic", 0) != ERR_FILE_UNRECOGNIZED or trial.save() == OK:
+        return FAILED
+    if trial.open_profile(folder, "free", 4) != OK or trial._write_new("profile-free-4.a.json", "{}") != OK:
+        return FAILED
+    if trial.open_profile(folder, "free", 4) != ERR_FILE_CORRUPT or trial.save() == OK:
+        return FAILED
+    return OK

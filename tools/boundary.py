@@ -41,7 +41,8 @@ def inspect_scene(packet: bytes, previous: int = 0) -> tuple[int, int, int]:
     end = start + draws * DRAW.size
     if (h[0] != SCENE_V4 or not 1 <= draws <= 4096 or not size
             or size % (3 * VERTEX.size) or len(packet) != end + trailing
-            or sequence <= previous or any(h[3:5]) or any(h[14:])):
+            or sequence <= previous or any(h[3:5])
+            or (any(h[14:]) and (h[15] != 0x51520402 or h[14] > 0x7fffffff))):
         raise ValueError("invalid scene header")
     counts = [0] * 4
     vertices = 0

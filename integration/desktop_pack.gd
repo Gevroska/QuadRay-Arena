@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+extends SceneTree
+
+func _initialize() -> void:
+    var pack := PCKPacker.new()
+    var args := OS.get_cmdline_user_args()
+    if args.size() != 1 or pack.pck_start(args[0]) != OK:
+        quit(1)
+        return
+    for name in [".godot/global_script_class_cache.cfg", "project.godot", "desktop.gd",
+            "player.tscn", "front.gd", "profile.gd", "match.gd", "native.gdextension",
+            "native_render.gd", "native_pipeline.gd", "scene.vert", "scene.frag",
+            "native_trace.gd", "native_trace.glsl", "lighting.gdshader"]:
+        var path: String = "res://" + name
+        if pack.add_file(path, ProjectSettings.globalize_path(path)) != OK:
+            quit(2)
+            return
+    if pack.flush() != OK:
+        quit(3)
+        return
+    print("QR_PACK_OK")
+    quit(0)

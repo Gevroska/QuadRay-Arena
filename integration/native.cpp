@@ -6,6 +6,9 @@
 #include "gdextension_interface.h"
 #include "native_bus.h"
 #include <timeapi.h>
+#ifdef QR_DESKTOP
+#include "desktop.hpp"
+#endif
 namespace {
 GDExtensionInterfaceGetProcAddress lookup;
 GDExtensionClassLibraryPtr library;
@@ -26,7 +29,7 @@ void receive(void *,GDExtensionClassInstancePtr,const GDExtensionConstVariantPtr
     auto type=api<GDExtensionInterfaceVariantGetType>("variant_get_type");
     constexpr auto bytes=GDEXTENSION_VARIANT_TYPE_PACKED_BYTE_ARRAY;
     error->error=GDEXTENSION_CALL_OK;
-if (std::this_thread::get_id()!=owner || !bus || (n!=1 && n!=2) || type(args[0])!=bytes) {
+    if (std::this_thread::get_id()!=owner || !bus || (n!=1 && n!=2) || type(args[0])!=bytes) {
         nil(result); return;
     }
     const unsigned char *data=nullptr;
@@ -111,11 +114,112 @@ void send_event(void *,GDExtensionClassInstancePtr,const GDExtensionConstVariant
     ev.stamp=stamp;ev.kind=(uint32_t)words[0];ev.a=(int32_t)words[1];ev.b=(int32_t)words[2];
     InterlockedExchange(&bus->write,(index+1)%512);
 }
+#ifdef QR_DESKTOP
+std::string session_control(const std::string &request) {
+    using namespace desktop;
+    using namespace std::chrono_literals;
+    if (std::this_thread::get_id() != owner) return "THREAD";
+    if (request == "WINDOW") {
+        std::wstring name = L"Local\\QuadRayWindow" + std::to_wstring(GetCurrentProcessId());
+        auto event = OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str());
+        if (!event) return "WINDOW_SIGNAL";
+        bool ok = SetEvent(event);
+        CloseHandle(event);
+        return ok ? "READY" : "WINDOW_SIGNAL";
+    }
+    if (request == "STOP") {
+        cancelled = true;
+        if (preparing.valid()) {
+            if (preparing.wait_for(0s) != std::future_status::ready) return "STOPPING";
+            try { game = preparing.get(); } catch (...) {}
+        }
+        bus = nullptr;
+        last = 0;
+        if (game) {
+            stopping = std::async(std::launch::async, [](Game ended) { ended.reset(); }, std::move(game));
+        }
+        if (stopping.valid()) {
+            if (stopping.wait_for(0s) != std::future_status::ready) return "STOPPING";
+            stopping.get();
+        }
+        return "IDLE";
+    }
+    if (stopping.valid()) return "STOPPING";
+    if (request == "ACCEPT") {
+        if (!game || !game->live() || !bus || !bus->connected || !bus->displayed)
+            return "ENGINE_EXIT";
+        if (!game->pin.empty()) {
+            qr::commit_pin(state, game->mode, game->pin);
+            game->pin.clear();
+        }
+        return "READY";
+    }
+    if (request == "STATUS") {
+        if (preparing.valid()) {
+            if (preparing.wait_for(0s) != std::future_status::ready) return "CHECKING";
+            game = preparing.get();
+            bus = game->data;
+            last = 0;
+        }
+        if (!game) return "IDLE";
+        if (!game->live()) return "ENGINE_EXIT";
+        if (!bus->connected) return "CONNECTING";
+        std::ostringstream s;
+        s << "ACTIVE " << bus->epoch << ' ' << bus->end_count << ' ' << bus->shots << ' '
+          << bus->human_moved << ' ' << bus->bot_moved << ' ' << bus->respawn_player << ' '
+          << bus->human_score << ' ' << bus->bot_score << ' ' << bus->wrong << ' ' << bus->overflow;
+        return s.str();
+    }
+    if (game || preparing.valid()) return "BUSY";
+    if (request.compare(0, 5, "ROOT ") == 0) {
+        auto path = fs::u8path(request.substr(5));
+        path.make_preferred();
+        qr::safe_root(path);
+        state = path;
+        return "READY";
+    }
+    if (state.empty()) return "ROOT_UNSAFE";
+    if (request.size() >= 8 && request.compare(0, 6, "START ") == 0 && request[7] == ' ') {
+        cancelled = false;
+        preparing = std::async(std::launch::async, desktop::prepare, request[6]-'0', state,
+                               fs::u8path(request.substr(8)));
+        return "CHECKING";
+    }
+    return "UNKNOWN";
+}
+
+void control(void *,GDExtensionClassInstancePtr,const GDExtensionConstVariantPtr *args,
+             GDExtensionInt n,GDExtensionVariantPtr result,GDExtensionCallError *error) {
+    error->error = GDEXTENSION_CALL_OK;
+    constexpr auto kind = GDEXTENSION_VARIANT_TYPE_STRING;
+    auto type = api<GDExtensionInterfaceVariantGetType>("variant_get_type");
+    std::string reply = "ARGUMENT";
+    if (n == 1 && type(args[0]) == kind) {
+        auto raw = api<GDExtensionInterfaceGetVariantGetInternalPtrFunc>("variant_get_ptr_internal_getter")(kind);
+        auto string = raw(const_cast<void *>(args[0]));
+        auto utf = api<GDExtensionInterfaceStringToUtf8Chars>("string_to_utf8_chars");
+        int64_t count = utf(string,nullptr,0);
+        if (count > 0 && count <= 4096) {
+            std::string request(count, '\0');
+            utf(string,request.data(),count);
+            try { reply = session_control(request); }
+            catch (const qr::Fault &issue) { reply = issue.what(); }
+            catch (...) { reply = "STATE_WRITE"; }
+        }
+    }
+    void *s = nullptr;
+    api<GDExtensionInterfaceStringNewWithUtf8Chars>("string_new_with_utf8_chars")(&s,reply.c_str());
+    api<GDExtensionInterfaceGetVariantFromTypeConstructor>("get_variant_from_type_constructor")(kind)(result,&s);
+    api<GDExtensionInterfaceVariantGetPtrDestructor>("variant_get_ptr_destructor")(kind)(&s);
+}
+#endif
 void init(void *,GDExtensionInitializationLevel level) {
     if(level!=GDEXTENSION_INITIALIZATION_SCENE) return;
     owner=std::this_thread::get_id();
+#ifndef QR_DESKTOP
     bus=qr_connect();
     if(!bus) return;
+#endif
     Name cls("ArenaTransport"), parent("Object"), method("receive"), empty("");
     GDExtensionClassCreationInfo6 info{};
     info.is_abstract=info.is_exposed=true;
@@ -137,6 +241,13 @@ void init(void *,GDExtensionInitializationLevel level) {
     call.call_func=receive;
     api<GDExtensionInterfaceClassdbRegisterExtensionClassMethod>("classdb_register_extension_class_method")(
         library,&cls.p,&call);
+#ifdef QR_DESKTOP
+    Name session("control");
+    call.name=&session.p;
+    call.call_func=control;
+    api<GDExtensionInterfaceClassdbRegisterExtensionClassMethod>("classdb_register_extension_class_method")(
+        library,&cls.p,&call);
+#endif
     Name send("send_event");
     call.name=&send.p;
     call.has_return_value=false;
@@ -148,12 +259,21 @@ void init(void *,GDExtensionInitializationLevel level) {
         GDEXTENSION_VARIANT_TYPE_STRING)(&hint);
 }
 void fini(void *,GDExtensionInitializationLevel level) {
-    if(level!=GDEXTENSION_INITIALIZATION_SCENE || !bus) return;
+    if(level!=GDEXTENSION_INITIALIZATION_SCENE) return;
+#ifdef QR_DESKTOP
+    // Normal exits have drained through the frame loop. On emergency unload
+    // no worker can survive the extension code it is running.
+    while (session_control("STOP") == "STOPPING") Sleep(5);
+#else
+    if(!bus) return;
+#endif
     Name cls("ArenaTransport");
     api<GDExtensionInterfaceClassdbUnregisterExtensionClass>("classdb_unregister_extension_class")(
         library,&cls.p);
+#ifndef QR_DESKTOP
     InterlockedExchange(&bus->shutdown,1);
     UnmapViewOfFile(bus); bus=nullptr;
+#endif
 }
 }
 extern "C" __declspec(dllexport) GDExtensionBool arena_entry(

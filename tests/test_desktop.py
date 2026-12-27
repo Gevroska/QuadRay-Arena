@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Synthetic checks of the standalone packaging boundary. No installed game required."""
+import hashlib
+import os
+import shutil
+import subprocess
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+
+with patch.object(sys, "path", sys.path.copy()), patch.dict(sys.modules):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
+    import desktop
+    import build
+    import beacon
+    import glyphs
+
+
+class DesktopTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name).resolve()
+
+    def test_release_project(self):
+        desktop.project(self.work)
+        files = {f.relative_to(self.work).as_posix() for f in self.work.rglob("*") if f.is_file()}
+        pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
+        for name in files:
+            self.assertIn('"' + name + '"', pack)
+        self.assertEqual(len(files), 15)
+        self.assertIn("player.tscn", files)
+        self.assertIn("match.gd", files)
+        self.assertNotIn("play.gd", files)
+        self.assertNotIn("native.gd", files)
+        project = (self.work/"project.godot").read_text(encoding="utf-8")
+        self.assertIn("window/size/mode=3", project)
+        self.assertIn('run/main_scene="res://player.tscn"', project)
+
+    def test_free_only(self):
+        desktop.project(self.work, free_only=True)
+        project = (self.work/"project.godot").read_text(encoding="utf-8")
+        self.assertIn("free_only=true", project)
+
+    def test_child_window_contract(self):
+        text = (desktop.HERE/"native.gd").read_text(encoding="utf-8")
+        adapted = desktop.match_adapter(text)
+        for marker in ("extends Node", "menu_requested", "restart_requested",
+                       "func retire()", "live_test", "step()"):
+            self.assertIn(marker, adapted)
+        for marker in ("extends SceneTree", "QR_START", "QR_WARM", "root.add_child(screen)"):
+            self.assertNotIn(marker, adapted)
+        with self.assertRaises(ValueError):
+            desktop.match_adapter(text + "\nextends SceneTree\n")
+        with self.assertRaises(ValueError):
+            desktop.match_adapter(text.replace("extends SceneTree", ""))
+
+    @unittest.skipUnless(sys.platform == "win32" and os.environ.get("QUADRAY_LAB") and shutil.which("g++"),
+                         "Needs the external Windows integration toolchain")
+    def test_native_selection_and_corruption(self):
+        lab = desktop.external("QUADRAY_LAB")
+        with tempfile.TemporaryDirectory(dir=lab, prefix="selection-") as tmp:
+            work = Path(tmp)
+            (work/"state").mkdir()
+            base = work/"source"/"baseq3"
+            base.mkdir(parents=True)
+            test = work/"select.cpp"
+            test.write_text(r"""// SPDX-License-Identifier: GPL-2.0-or-later
+#include "desktop_inputs.hpp"
+#include <iostream>
+int main() {
+    auto root = std::filesystem::current_path();
+    auto state = root/"state";
+    std::string pin;
+    try {
+        std::atomic_bool cancel{true};
+        qr::cancel_flag = &cancel;
+        try {
+            qr::inputs(state, 1, root/"source", &pin);
+            return 10;
+        } catch (const qr::Fault &issue) {
+            if (std::string(issue.what()) != "CANCELLED") return 11;
+        }
+        cancel = false;
+        auto files = qr::inputs(state, 1, root/"source", &pin);
+        if (pin.empty() || files.size() != 9) return 12;
+        cancel = true;
+        try {
+            qr::commit_pin(state, 1, pin);
+            return 13;
+        } catch (const qr::Fault &issue) {
+            if (std::string(issue.what()) != "CANCELLED") return 14;
+        }
+        cancel = false;
+        qr::commit_pin(state, 1, pin);
+        if (qr::inputs(state, 1) != files) return 15;
+        return 0;
+    } catch (const qr::Fault &issue) {
+        std::cout << issue.what();
+        return 1;
+    }
+}
+""", encoding="ascii")
+            desktop.run("g++", "-std=c++17", "-static", "-O2", "-I", desktop.HERE,
+                        "select.cpp", "-lbcrypt", "-lz", "-o", "select.exe", cwd=work)
+
+            def run():
+                return subprocess.run([work/"select.exe"], cwd=work, capture_output=True, timeout=15)
+
+            for i in range(9):
+                with zipfile.ZipFile(base/f"pak{i}.pk3", "x", compression=8 if i % 2 else 0) as archive:
+                    archive.writestr("asset", b"fixture " * 200)
+            self.assertEqual(run().returncode, 0)
+            pin = work/"state"/"classic-inputs.v1"
+            saved = pin.read_bytes()
+            for i in range(2):
+                path = base/f"pak{i}.pk3"
+                original = path.read_bytes()
+                for case in range(6):
+                    data = bytearray(original)
+                    if case == 0:
+                        data[35] ^= 16
+                    elif case == 1:
+                        del data[-4:]
+                    elif case == 2:
+                        data[30] ^= 1
+                    elif case == 3:
+                        data[14] ^= 1
+                    elif case == 4:
+                        data.clear()
+                    else:
+                        data[:] = b"invalid"
+                    path.write_bytes(data)
+                    result = run()
+                    self.assertEqual((result.returncode, result.stdout), (1, b"INPUT_LAYOUT"))
+                    self.assertEqual(pin.read_bytes(), saved)
+                path.write_bytes(original)
+
+    def test_classic_manifest(self):
+        binaries = self.work/"build"/"classic-native"/"out"/"RelWithDebInfo"
+        binaries.mkdir(parents=True)
+        for name in desktop.BINARIES:
+            (binaries/name).write_bytes(name.encode("ascii"))
+        target = self.work/"test player"/"classic"
+        desktop.bundle(target, "classic", self.work, self.work/"build")
+        expected = ["QR_DESKTOP_1_1"] + [hashlib.sha256(n.encode("ascii")).hexdigest()
+                                         for n in desktop.BINARIES]
+        self.assertEqual((target/"build.txt").read_bytes(), ("\n".join(expected)+"\n").encode())
+        self.assertEqual({f.name for f in target.iterdir()}, {"build.txt", *desktop.BINARIES})
+        with self.assertRaises(FileExistsError):
+            desktop.bundle(target, "classic", self.work, self.work/"build")
+
+    def test_live_support_has_no_player_assets(self):
+        vm = self.work/"io-build"/"Debug"/"baseq3"/"vm"
+        vm.mkdir(parents=True)
+        for name in build.MODULES:
+            (vm/name).write_bytes(("fixture-" + name).encode("ascii"))
+        target = self.work/"support"
+        target.mkdir()
+        with patch.dict(sys.modules, {"beacon": beacon, "glyphs": glyphs, "build": build}):
+            desktop.live_support(target, self.work)
+        allowed = {"gfx/2d/crosshaira.tga", "default.cfg", *beacon.files(),
+                   *("vm/" + name for name in build.MODULES)}
+        with zipfile.ZipFile(target/"support.pk3") as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertEqual(set(archive.namelist()), allowed)
+            self.assertEqual(len(archive.infolist()), len(allowed))
+            for name in build.MODULES:
+                self.assertEqual(archive.read("vm/"+name), (vm/name).read_bytes())

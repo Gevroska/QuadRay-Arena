@@ -43,7 +43,7 @@ typedef struct {
     struct QRTexture { unsigned start; volatile LONG size; } textures[QR_TEXTURES];
     unsigned char pool[QR_POOL];
 } QRBus;
-static QRBus *qr_connect(void) {
+static inline QRBus *qr_connect(void) {
     const char *name = getenv("QR_SESSION");
     if (!name || strncmp(name, "Local\\QRArena", 13) || strlen(name)!=45) return NULL;
     HANDLE h = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);

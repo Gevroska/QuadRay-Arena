@@ -41,6 +41,15 @@ class NativeScene(unittest.TestCase):
         for i in (0, 63, 64, 159, 303, 304, len(blob) - 1):
             self.assertRaises(ValueError, boundary.inspect_scene, blob[:i])
 
+    def test_presentation_epoch(self):
+        blob = bytearray(self.packet())
+        for epoch in (0, 1, 200):
+            struct.pack_into("<II", blob, 56, epoch, 0x51520402)
+            self.assertEqual(boundary.inspect_scene(bytes(blob)), (7, 1, 1))
+        for epoch, tag in ((1, 0), (0, 0x51520403), (0x80000000, 0x51520402)):
+            struct.pack_into("<II", blob, 56, epoch, tag)
+            self.assertRaises(ValueError, boundary.inspect_scene, bytes(blob))
+
     def test_multiple_draws_without_camera(self):
         blob = self.packet()
         header = bytearray(blob[:64])

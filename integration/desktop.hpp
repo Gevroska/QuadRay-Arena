@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// One child simulation per match. Only the owner thread changes the active mapping.
+// The worker may hash inputs and create the child, never call a Godot API.
+#pragma once
+#include "desktop_inputs.hpp"
+#include <runtime_hashes.h>
+#include <chrono>
+#include <atomic>
+#include <fstream>
+#include <future>
+#include <sstream>
+#include <map>
+#include <memory>
+#include <vector>
+#include <bcrypt.h>
+
+namespace desktop {
+namespace fs = std::filesystem;
+using qr::Fault;
+
+struct Match {
+    HANDLE mapping = nullptr, process = nullptr, job = nullptr;
+    QRBus *data = nullptr;
+    fs::path work;
+    std::string pin;
+    int mode = 0;
+    bool live() const { return process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT; }
+    ~Match() {
+        if (data) InterlockedExchange(&data->shutdown, 1);
+        if (process && WaitForSingleObject(process, 4000) == WAIT_TIMEOUT)
+            TerminateProcess(process, 1);
+        if (job) CloseHandle(job);
+        bool stopped = !process || WaitForSingleObject(process, 1000) == WAIT_OBJECT_0;
+        if (process) CloseHandle(process);
+        // Only a newly-created random match directory is ever assigned to work.
+        // Leave it for recovery if its identity or the child exit is uncertain.
+        if (stopped && !work.empty()) {
+            try {
+                qr::safe_root(work);
+                std::error_code ec;
+                fs::remove_all(work, ec);
+            } catch (...) {}
+        }
+        if (data) UnmapViewOfFile(data);
+        if (mapping) CloseHandle(mapping);
+    }
+    Match() = default;
+    Match(const Match &) = delete;
+};
+using Game = std::unique_ptr<Match>;
+inline Game game;
+inline std::future<Game> preparing;
+inline fs::path state;
+inline std::atomic_bool cancelled{false};
+inline std::future<void> stopping;
+
+inline fs::path install() {
+    wchar_t file[32768];
+    const auto n = GetModuleFileNameW(nullptr, file, 32768);
+    if (!n || n >= 32768) throw Fault("APP_PATH");
+    return fs::path(file).parent_path();
+}
+
+inline std::wstring random_id() {
+    unsigned char bytes[16];
+    if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        throw Fault("SESSION_ID");
+    std::wstring result;
+    for (auto v : bytes) {
+        result += L"0123456789abcdef"[v >> 4];
+        result += L"0123456789abcdef"[v & 15];
+    }
+    return result;
+}
+
+inline std::wstring legacy(const fs::path &path) {
+    auto s = path.wstring();
+    auto safe = [](const std::wstring &v) {
+        if (v.empty() || v.size() >= 230) return false;
+        for (auto c : v) if (c < 32 || c >= 127 || c == '"' || c == '+' || c == ';') return false;
+        return true;
+    };
+    if (!safe(s)) {
+        wchar_t shorter[260];
+        DWORD n = GetShortPathNameW(s.c_str(), shorter, 260);
+        if (!n || n >= 260 || !safe(shorter)) throw Fault("INPUT_PATH");
+        return shorter;
+    }
+    return s;
+}
+
+inline void settings(const fs::path &file, int mode) {
+    std::ofstream out(file);
+    out << "set s_musicvolume 0\nset s_volume 0.18\nset cg_autoswitch 1\nset sensitivity 3\n"
+           "set s_muteWhenUnfocused 0\nset s_muteWhenMinimized 0\nset timelimit 0\nset fraglimit 3\n"
+           "set g_doWarmup 0\nset g_gravity 800\nset g_speed 320\nset pmove_fixed 0\nset pmove_msec 8\n"
+           "set name Player\nbind w +forward\nbind a +moveleft\nbind s +back\nbind d +moveright\n"
+           "bind SPACE +moveup\nbind CTRL +movedown\nbind SHIFT +speed\nbind MOUSE1 +attack\n"
+           "bind MOUSE2 +zoom\nbind MWHEELUP weapnext\nbind MWHEELDOWN weapprev\nbind TAB +scores\n"
+           "bind e +button2\n";
+    for (int i = 1; i <= 9; i++) out << "bind " << i << " \"weapon " << i << "\"\n";
+    if (mode == 2) out << "set model relay/default\nset headmodel relay/default\nset bot_nochat 1\n";
+    if (mode == 3) out << "set com_blood 0\nset model sarge/default\nset headmodel sarge/default\nset bot_nochat 1\n";
+    out.close();
+    if (!out) throw Fault("STATE_WRITE");
+}
+
+inline void checked_copy(const fs::path &src, const fs::path &dest, const std::string &hash) {
+    qr::verify_file(src, hash);
+    if (!CopyFileW(src.c_str(), dest.c_str(), TRUE)) throw Fault("STATE_WRITE");
+    qr::verify_file(dest, hash);
+}
+
+inline Game start(int mode, const fs::path &root, const fs::path &selection) {
+    if (mode < 1 || mode > 3) throw Fault("INPUT_MODE");
+    const wchar_t *names[] = {L"", L"classic", L"free", L"live"};
+    const wchar_t *games[] = {L"", L"baseq3", L"relay", L"local47"};
+    const wchar_t *maps[] = {L"", L"q3dm1", L"relay", L"campgrounds"};
+    auto source = install() / L"runtime" / names[mode];
+    qr::safe_root(root);
+    if (!runtime_hashes[mode][0]) throw Fault("BUILD_VERSION");
+    qr::verify_file(source / "build.txt", runtime_hashes[mode]);
+    std::ifstream manifest(source / "build.txt");
+    std::string tag, hash, extra;
+    if (!(manifest >> tag) || tag != "QR_DESKTOP_1_"+std::to_string(mode)) throw Fault("BUILD_VERSION");
+    std::vector<std::string> hashes;
+    for (int i = 0; i < (mode == 1 ? 3 : 4); ++i) {
+        if (!(manifest >> hash) || hash.size() != 64) throw Fault("BUILD_VERSION");
+        hashes.push_back(hash);
+    }
+    if (manifest >> extra) throw Fault("BUILD_VERSION");
+    auto session = std::make_unique<Match>();
+    session->mode = mode;
+    std::vector<fs::path> media;
+    if (mode != 2) media = qr::inputs(root, mode, selection, &session->pin);
+    qr::check_cancel();
+    const auto id = random_id();
+    auto work = root / names[mode] / (L"arena-"+id);
+    fs::create_directory(work.parent_path());
+    qr::safe_root(work.parent_path());
+    if (!fs::create_directory(work)) throw Fault("STATE_WRITE");
+    qr::safe_root(work);
+    session->work = work;
+    auto home = work / "home" / games[mode];
+    fs::create_directories(home);
+    settings(home / "local.cfg", mode);
+    const wchar_t *files[] = {L"ioquake3.exe", L"renderer_opengl1.dll", L"SDL2.dll"};
+    for (int i = 0; i < 3; i++) checked_copy(source/files[i], work/files[i], hashes[i]);
+    std::wstring base = L"inputs";
+    if (mode == 1) {
+        if (media.size() != 9) throw Fault("INPUT_LAYOUT");
+        base = legacy(media.front().parent_path().parent_path());
+    } else {
+        auto folder = work / L"inputs" / games[mode];
+        fs::create_directories(folder);
+        checked_copy(source/L"support.pk3", folder/(mode == 2 ? L"relay.pk3" : L"rules.pk3"), hashes[3]);
+    }
+    qr::check_cancel();
+    auto name = L"Local\\QRArena"+id;
+    session->mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                          sizeof(QRBus), name.c_str());
+    if (!session->mapping || GetLastError() == ERROR_ALREADY_EXISTS) throw Fault("SESSION_ID");
+    session->data = static_cast<QRBus *>(MapViewOfFile(session->mapping, FILE_MAP_ALL_ACCESS,
+                                                      0, 0, sizeof(QRBus)));
+    if (!session->data) throw Fault("MEMORY");
+    session->data->magic = QR_MAGIC;
+    wchar_t win[32768];
+    DWORD length = GetWindowsDirectoryW(win, 32768);
+    if (!length || length >= 32768) throw Fault("APP_PATH");
+    std::map<std::wstring, std::wstring> vars = {
+        {L"APPDATA", work}, {L"LOCALAPPDATA", work}, {L"PATH", fs::path(win)/L"System32"},
+        {L"QR_DESKTOP", L"1"}, {L"QR_LOG", L"engine.txt"}, {L"QR_SESSION", name}, {L"SYSTEMROOT", win},
+        {L"TEMP", work}, {L"TMP", work}, {L"USERPROFILE", work}, {L"WINDIR", win},
+        {L"__GL_SHADER_DISK_CACHE_PATH", work}};
+    if (mode == 3) {
+        if (media.size() != 2) throw Fault("INPUT_LAYOUT");
+        vars[L"QR_MEDIA_0"] = legacy(media[0]);
+        vars[L"QR_MEDIA_1"] = legacy(media[1]);
+    }
+    std::wstring env;
+    for (const auto &item : vars) {
+        env += item.first + L"=" + item.second;
+        env.push_back(0);
+    }
+    // A wide working directory and relative private paths keep ANSI engine names short.
+    std::wstring cmd = L".\\ioquake3.exe +set fs_basepath \"" + base +
+        L"\" +set fs_homepath home +set net_enabled 0 +set cl_motd 0 +set cl_allowDownload 0"
+        L" +set sv_allowDownload 0 +set sv_public 0 +set com_introplayed 1 +set r_fullscreen 0"
+        L" +set r_mode -1 +set r_customWidth 960 +set r_customHeight 540 +set r_ignorehwgamma 1"
+        L" +set r_swapInterval 0 +set cl_renderer opengl1 +set s_initsound 1"
+        L" +set vm_game 2 +set vm_cgame 2 +set vm_ui 2 +set com_maxfps 85"
+        L" +set com_maxfpsUnfocused 85 +set com_maxfpsMinimized 85 +set cl_maxpackets 30"
+        L" +set sv_fps 20 +set g_gametype 0 +set fraglimit 3 +set sv_maxclients 4 +set bot_enable 1"
+        L" +exec local.cfg +map " + maps[mode];
+    session->job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION policy{};
+    policy.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!session->job || !SetInformationJobObject(session->job, JobObjectExtendedLimitInformation,
+                                                   &policy, sizeof(policy))) throw Fault("ENGINE_JOB");
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION process{};
+    qr::check_cancel();
+    if (!CreateProcessW((work/files[0]).c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+                        env.data(), work.c_str(), &si, &process)) throw Fault("ENGINE_START");
+    session->process = process.hProcess;
+    bool ok = AssignProcessToJobObject(session->job, session->process) &&
+              ResumeThread(process.hThread) != static_cast<DWORD>(-1);
+    CloseHandle(process.hThread);
+    if (!ok) {
+        TerminateProcess(process.hProcess, 1);
+        throw Fault("ENGINE_JOB");
+    }
+    qr::check_cancel();
+    return session;
+}
+
+inline Game prepare(int mode, fs::path root, fs::path selection) {
+    struct CancellationScope {
+        CancellationScope() { qr::cancel_flag = &cancelled; }
+        ~CancellationScope() { qr::cancel_flag = nullptr; }
+    } cancel;
+    return start(mode, root, selection);
+}
+} // namespace desktop

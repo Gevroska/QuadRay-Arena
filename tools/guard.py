@@ -35,6 +35,11 @@ integration/native_trace.glsl integration/play.cpp integration/play.gd
 integration/play.gdextension integration/play.py integration/play_bus.h
 integration/project.godot integration/qr_bus.h integration/scene.frag
 integration/scene.vert tests/test_integration.py
+integration/desktop.py integration/desktop.gd integration/desktop.hpp
+integration/front.gd integration/profile.gd integration/desktop_inputs.hpp
+integration/player.tscn integration/ui_check.gd integration/desktop_pack.gd
+integration/desktop_boot.cpp
+tests/test_desktop.py
 """.split())
 MAX_SIZE = 128 * 1024
 OWNER = re.compile(rb"Gevroska <(?:[0-9]+\+)?Gevroska@users\.noreply\.github\.com> [0-9]+ [+-][0-9]{4}")

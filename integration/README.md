@@ -1,6 +1,6 @@
 # QuadRay Arena offline integration
 
-This is the playable Windows x64 prototype. Its [source license](NOTICE.md) is GPL-2.0-or-later. Build tools, game installations and generated files stay outside this checkout. Launch through Python. Opening this directory directly in the Godot editor cannot start a match and may generate unwanted project files.
+This is the playable Windows x64 prototype. Its [source license](NOTICE.md) is GPL-2.0-or-later. Build tools, game installations and generated files stay outside this checkout. Use the standalone player for desktop checks or the Python harness for development. Opening this directory directly in the Godot editor cannot start a match and may generate unwanted project files.
 
 ## Build from a clean checkout
 
@@ -29,9 +29,29 @@ if ($LASTEXITCODE) { throw 'Integration build failed' }
 python -B integration/menu.py
 ```
 
-To build a subset, use `--mode free`, `--mode classic` or `--mode live` and optionally `--renderer native` or `--renderer comparison`. The default job count is four. Each build uses a new directory in the lab. Only completed builds update the relevant selectors. Keep the external build, source files, navigation output and reference QVMs in place. The hash checks detect changed local inputs. They cannot establish trust in an untrusted build. Python, the built files and Godot are required at play time. Git and compilers are only needed during setup and builds.
+To build a subset, use `--mode free`, `--mode classic` or `--mode live` and optionally `--renderer native` or `--renderer comparison`. The default job count is four. Each build uses a new directory in the lab. Only completed builds update the relevant selectors. Keep the external build, source files, navigation output and reference QVMs in place. The hash checks detect changed local inputs. They cannot establish trust in an untrusted build. The development harness requires Python, the built files and Godot at play time. Git and compilers are only needed during setup and builds.
 
-## Play
+## Standalone desktop candidate
+
+Use the native builds above. Put the official Godot 4.8 stable export templates archive `Godot_v4.8-stable_export_templates.tpz` at the lab root. The builder checks its SHA-256 and uses the Windows x64 release template. Leave the game input variables unset. Prepare an empty private installation directory outside the lab and a separate writable, private, unsynced folder for player state.
+
+```powershell
+$env:QUADRAY_DESKTOP = Read-Host 'Empty installation directory'
+$env:QUADRAY_STATE = Read-Host 'Existing private state directory'
+python -B integration/desktop.py
+if ($LASTEXITCODE) { throw 'Player build failed' }
+& (Join-Path $env:QUADRAY_DESKTOP 'QuadRay Arena.exe')
+```
+
+Use `--free-only` on the builder for an isolated Free installation. Building needs the external tools. The finished player uses the compiled Windows launcher, Godot release template, packed project and local runtime. Open **QuadRay Arena.exe** directly. Without a state variable it asks for a local parent folder and uses its **QuadRay State** subfolder. Choose the same private location on subsequent launches. Do not select a synchronized, shared or source directory. Use one instance per state folder. Keep the installation and input files stable while playing.
+
+The launcher verifies the files paired with the executable and writes private startup diagnostics. The Godot menu starts a separate offline simulation after checking the selected runtime. Free needs no installation records. For Classic or Live, try Play and use **Locate content** to choose an authorized installation root containing the supported `baseq3` layout. Only select a trusted source. The player validates archive structure, lengths and CRCs before first use, then pins the file hashes after a successful connection. Hash checks detect changes and cannot authenticate the original content. The checks reject unsupported archive layouts. Preserve the private state folder for settings and recovery. No game data is part of the player build.
+
+Escape opens the menu. The current offline match continues behind it. Resume returns control, Restart reloads the arena, and Leave returns to mode selection. The native renderer still requires Vulkan and a hidden simulation graphics context. Hardware ray shadows remain experimental. The desktop slice runs one fixed bot match per profile. Campaign integration, full settings and release qualification are pending.
+
+The executable accepts `--menu-test`, `--verify free,live,classic` and `--match-test free,live,classic`. Use a private test state with the required records, or specify just `free`. The first test opens the menu. Verification requires movement, weapon fire, bot movement and fresh rendered frames. Match tests additionally wait for intermission, request a restart and check the new session epoch. Inspect the private window log for each pass and the final `QR_DESKTOP_OK` marker on gameplay runs. Report physical input, audio and hardware coverage separately. Retain the prototype workflow below for comparison.
+
+## Play the developer build
 
 Choose a mode, renderer and preset, then press **Start match**. The first Vulkan startup may be slow. The launcher retries a stalled startup once before starting the game. Keep the terminal open. Run one match at a time. Click to capture the mouse. Escape releases it while play continues.
 

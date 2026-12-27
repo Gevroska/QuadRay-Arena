@@ -155,6 +155,8 @@
 +        QRSlot *slot=&shared->slots[i];
 +        if(InterlockedCompareExchange(&slot->state,1,0)!=0)continue;
 +        h.seq=InterlockedIncrement(&shared->produced);
++        h.unused[0]=(unsigned)shared->epoch;
++        h.unused[1]=0x51520402; // Desktop camera epoch extension, bytes 56 and 60.
 +        unsigned char *out=slot->data;
 +        unsigned length=sizeof(h)+h.geometry+h.draws*sizeof(QRDraw)+h.scene_bytes;
 +        memcpy(out,&h,sizeof(h));out+=sizeof(h);
@@ -175,3 +177,8 @@
 @@ sdl/sdl_glimp.c 1188 26
 +extern void QR_Geometry(void);
 +static void QR_Submit(void) { QR_Geometry(); }
+@@ server/sv_main.c 1072 0
++        if (getenv("QR_DESKTOP")) {
++            bus->human_moved=bus->bot_moved=bus->shots=0;
++            bus->respawn_player=bus->respawn_bot=0;
++        }

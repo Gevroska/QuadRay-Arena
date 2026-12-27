@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Build a private standalone Windows player candidate in an empty external folder."""
+import argparse
+import hashlib
+from pathlib import Path
+import shutil
+import tempfile
+import zipfile
+
+from build import HERE, ROOT, BINARIES, PINS, run, source
+from inputs import child, external, require
+from integrity import check_build
+from play import select_build, project_files
+
+TEMPLATES = "Godot_v4.8-stable_export_templates.tpz"
+TEMPLATE_HASH = "b8469c093e25fab3b78c8e3e12474cd962550116ba363eac7bb83adc9c730c78"
+NAMES = ("classic", "free", "live")
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def live_support(folder, lab):
+    """Build the support archive from our own UI and bot code plus the external QVMs."""
+    import beacon
+    import glyphs
+    from build import MODULES
+    files = beacon.files()
+    files["scripts/bots.txt"] = files["scripts/bots.txt"].replace(b"relay/default", b"visor/default")
+    files["default.cfg"] = (b"seta model sarge/default\nseta headmodel sarge/default\n"
+                            b"seta bot_nochat 1\nseta s_musicvolume 0\nseta com_blood 0\n"
+                            b"seta cg_draw3dIcons 0\nseta cg_drawCrosshair 1\n")
+    files["gfx/2d/crosshaira.tga"] = glyphs.resources()["gfx/2d/crosshaira.tga"]
+    for name in MODULES:
+        files["vm/"+name] = (lab/"io-build"/"Debug"/"baseq3"/"vm"/name).read_bytes()
+    with zipfile.ZipFile(folder / "support.pk3", "x", compression=zipfile.ZIP_DEFLATED) as z:
+        for key, value in sorted(files.items()):
+            z.writestr(zipfile.ZipInfo(key), value, compress_type=zipfile.ZIP_DEFLATED)
+
+
+def bundle(folder, mode, lab, build):
+    folder.mkdir(parents=True)
+    release = build / (mode+"-native") / "out" / "RelWithDebInfo"
+    for name in BINARIES:
+        shutil.copyfile(release/name, folder/name)
+    if mode == "free":
+        import freepack
+        freepack.pack(folder/"generated", lab, build, "native")
+        (folder/"generated"/"relay.pk3").rename(folder/"support.pk3")
+        (folder/"generated").rmdir()
+    elif mode == "live":
+        live_support(folder, lab)
+    names = list(BINARIES) + (["support.pk3"] if mode != "classic" else [])
+    hashes = [digest(folder/name) for name in names]
+    version = "QR_DESKTOP_1_"+str(NAMES.index(mode)+1)
+    (folder/"build.txt").write_text("\n".join([version]+hashes)+"\n", encoding="ascii", newline="\n")
+
+
+def match_adapter(text):
+    """Reuse the tested scene transport as a child Node of the desktop shell."""
+    def edit(old, new):
+        nonlocal text
+        require(text.count(old) == 1, "Match adapter anchor changed.")
+        text = text.replace(old, new)
+    edit("extends SceneTree", """extends Node
+var root: Window
+var suspended := false
+var automated := false
+var selected := "faithful"
+signal close_requested(code: int)
+signal menu_requested()
+signal restart_requested()
+var live_test := false
+var camera_epoch := 0
+var submitted_epoch := 0
+func quit(code: int) -> void:
+    set_process(false)
+    call_deferred("emit_signal", "close_requested", code)
+""")
+    edit("func _initialize() -> void:", "func _ready() -> void:\n    root = get_window()")
+    edit("func _finalize() -> void:", "func retire() -> void:\n    set_process(false)")
+    edit("root.add_child(screen)", "add_child(screen)")
+    edit('if GDExtensionManager.load_extension("res://native.gdextension") != GDExtensionManager.LOAD_STATUS_OK or not ClassDB.class_exists("ArenaTransport"):',
+         'if not ClassDB.class_exists("ArenaTransport"):')
+    edit('set_mode(OS.get_environment("QR_PRESET"))', 'set_mode(selected)')
+    edit('validating = "--exercise" in OS.get_cmdline_user_args()', 'validating = false')
+    edit('func handle(event: InputEvent) -> void:', '''func handle(event: InputEvent) -> void:
+    if suspended: return
+    if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
+        release_cursor()
+        suspended = true
+        call_deferred("emit_signal", "menu_requested")
+        return''')
+    edit("    if validating:\n        exercise()", "    if automated and not suspended:\n        exercise()")
+    edit('if FileAccess.file_exists(OS.get_environment("QR_FINISH")):', 'if validating and FileAccess.file_exists(OS.get_environment("QR_FINISH")):')
+    edit('func _process(_delta: float) -> bool:', 'func _process(_delta: float) -> void:\n    step()\n\nfunc step() -> bool:')
+    edit('Escape releases mouse', 'Escape opens menu')
+    edit('    if validating:\n        return', '    if automated:\n        return')
+    edit("            emit_packet(3, 0, 0)\n            emit_packet(4, 0, 0)\n            return",
+         '            call_deferred("emit_signal", "restart_requested")\n            return')
+    edit("    frames = number", "    frames = number\n    camera_epoch = submitted_epoch")
+    edit("    pending = true", """    if b.decode_u32(60) != 0x51520402:
+        quit(10)
+        return false
+    submitted_epoch = b.decode_u32(56) if has_camera else 0
+    pending = true""")
+    # Desktop verification stays in memory. Never open a marker from an inherited environment.
+    for entry, end, body in [
+            ("func exercise() -> void:", "    var due :=",
+             "    if live_test:\n        live_input()\n        return\n"),
+            ("func live_input() -> void:", "    var due :=", "")]:
+        first = text.index(entry)
+        last = text.index(end, first)
+        text = (text[:first] + entry + "\n" + body + "    if not entered:\n"
+                "        entered = true\n        origin = Time.get_ticks_usec()\n" + text[last:])
+    return text
+
+
+def project(work, free_only=False):
+    for name in project_files("native", "native.gd"):
+        if name not in ("project.godot", "native.gd"):
+            shutil.copyfile(HERE / name, work / name)
+    for name in ("front.gd", "desktop.gd", "profile.gd", "player.tscn"):
+        shutil.copyfile(HERE / name, work / name)
+    shutil.copyfile(ROOT/"tests"/"lighting.gdshader", work/"lighting.gdshader")
+    match_source = match_adapter((HERE/"native.gd").read_text(encoding="utf-8"))
+    (work/"match.gd").write_text(match_source, encoding="utf-8", newline="\n")
+    (work/"project.godot").write_text(f"""config_version=5
+[quadray]
+free_only={str(free_only).lower()}
+[application]
+config/name="QuadRay Arena"
+run/main_scene="res://player.tscn"
+[display]
+window/size/viewport_width=960
+window/size/viewport_height=540
+window/size/mode=3
+window/stretch/mode="canvas_items"
+window/stretch/aspect="expand"
+[debug]
+file_logging/enable_file_logging=false
+""", encoding="ascii")
+    (work/".godot").mkdir()
+    (work/".godot"/"global_script_class_cache.cfg").write_text("list=Array[Dictionary]([])\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--free-only", action="store_true")
+    args = parser.parse_args()
+    import os
+    require(not os.environ.get("QUADRAY_DATA") and not os.environ.get("QR_LIVE_ROOT"), "Unset game inputs.")
+    lab = external("QUADRAY_LAB")
+    out = external("QUADRAY_DESKTOP")
+    require(not lab.is_relative_to(out) and not out.is_relative_to(lab) and not any(out.iterdir()),
+            "Use an empty external desktop target separate from the lab.")
+    source(lab, "ioq3")
+    builds = {}
+    for mode in (("free",) if args.free_only else NAMES):
+        builds[mode] = select_build(lab, mode, "native")
+        check_build(lab, builds[mode], mode, "native")
+    archive = child(lab, TEMPLATES)
+    require(digest(archive) == TEMPLATE_HASH, "Unexpected export templates.")
+    with zipfile.ZipFile(archive) as templates:
+        with templates.open("templates/windows_release_x86_64.exe") as src, (out/"window.exe").open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+    editor = Path(os.environ["QUADRAY_GODOT"]).resolve(strict=True)
+    require(editor.is_relative_to(lab) and editor.is_file(), "Expected editor in external lab.")
+    manifest_hashes = [""] * (len(NAMES) + 1)
+    for mode, build in builds.items():
+        folder = out/"runtime"/mode
+        bundle(folder, mode, lab, build)
+        manifest_hashes[NAMES.index(mode) + 1] = digest(folder/"build.txt")
+    with tempfile.TemporaryDirectory(dir=lab, prefix="pack-") as tmp:
+        work = Path(tmp)
+        literals = ", ".join('"' + value + '"' for value in manifest_hashes)
+        (work/"runtime_hashes.h").write_text("constexpr const char *runtime_hashes[] = {" +
+                                            literals + "};\n", encoding="ascii")
+        require("4.8.stable.official."+PINS["godot"][1][:9] in run(editor, "--version", cwd=work, quiet=True),
+                "Unexpected editor.")
+        run(editor, "--headless", "--dump-gdextension-interface", cwd=work, quiet=True)
+        run("g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-static", "-O2",
+            "-DQR_DESKTOP", "-I.", "-shared", HERE/"native.cpp", "-o", "native.dll",
+            "-lwinmm", "-lbcrypt", "-lz", cwd=work)
+        shutil.copyfile(work/"native.dll", out/"native.dll")
+        scene = work/"project"
+        scene.mkdir()
+        project(scene, args.free_only)
+        log = run(editor, "--headless", "--disable-crash-handler", "--path", scene,
+                  "--script", HERE/"desktop_pack.gd", "--", out/"window.pck", cwd=scene, quiet=True)
+        require("QR_PACK_OK" in log and "ERROR:" not in log, "Project pack failed.")
+    for name in ("NOTICE.md", "COPYING"):
+        shutil.copyfile(HERE/name, out/name)
+    # Install the entry point last. Embed the paired player hashes in the launcher.
+    with tempfile.TemporaryDirectory(dir=lab, prefix="boot-") as tmp:
+        work = Path(tmp)
+        hashes = ""
+        for key, name in (("exe", "window.exe"), ("pck", "window.pck"), ("dll", "native.dll")):
+            hashes += f'constexpr char player_{key}[] = "{digest(out/name)}";\n'
+        (work/"player_hashes.h").write_text(hashes, encoding="ascii", newline="\n")
+        run("g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-static", "-O2",
+            "-municode", "-mwindows", "-I.", HERE/"desktop_boot.cpp", "-o", "launch.exe",
+            "-lole32", "-lshell32", "-lbcrypt", "-lz", cwd=work)
+        shutil.copyfile(work/"launch.exe", out/"QuadRay Arena.exe")
+    print("Local desktop candidate built. Release and dependency review remain separate.")
+
+
+if __name__ == "__main__":
+    main()
