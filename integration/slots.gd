@@ -18,7 +18,7 @@ static func is_fresh(folder: String, supported: Array) -> bool:
         if not mode is String or mode not in MODES or supported.count(mode) != 1:
             return false
     var bank := RegEx.new()
-    if bank.compile(r"^(?:display|audio|(profile|setup|bindings|appearance)-([a-z]+)-([0-9])(-[0-9a-f]{64})?)" +
+    if bank.compile(r"^(?:display|audio|(profile|setup|bindings|appearance|configs)-([a-z]+)-([0-9])(-[0-9a-f]{64})?)" +
             r"\.[ab]\.json(?:\.(?:tmp|damaged)-[0-9]+)?$") != OK:
         return false
     var directory := DirAccess.open(folder)
@@ -53,6 +53,8 @@ static func entries(folder: String, mode: String) -> Array:
             used = options.open_setup(folder, mode, slot) == OK and options._current != ""
             if not used:
                 used = options.open_bindings(folder, mode, slot) == OK and options._current != ""
+            if not used:
+                used = options.open_configs(folder, mode, slot) == OK and not options.settings.is_empty()
             if not used and mode == "classic":
                 used = options.open_appearance(folder, slot) == OK and options._current != ""
         result.append({"name": profile.settings.name if available else "",

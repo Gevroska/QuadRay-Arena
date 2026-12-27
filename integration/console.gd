@@ -2,7 +2,8 @@
 extends "res://front.gd"
 
 # Main thread only. The host shows this panel for one Setup draft and hides
-# it on either signal. Only Setup can save the returned settings.
+# it on either signal. Only Setup can change active settings. Named copies
+# use a separate store supplied by the host for this visit.
 signal back()
 signal accept(values: Dictionary)
 
@@ -27,16 +28,18 @@ var _problem := ""
 func _init() -> void:
     _begin(Page.HOME)
 
-func show_console(mode: String, values: Dictionary, keys: Array) -> void:
+func show_console(mode: String, values: Dictionary, keys: Array, configs: Callable = Callable()) -> void:
     _close()
     _add("cancel", 674, 420, 110, 46)
-    if mode not in PROFILES or not _commands.open(values, keys):
+    if mode not in PROFILES or not _commands.open(values, keys, configs):
         _lines.append("Settings unavailable. Cancel to return to Setup.")
         return
     _profile = mode
     _add("done", 794, 420, 114, 46)
     _lines.append("Type help for commands, list for settings or bindlist for controls.")
     _lines.append("Try cg_fov to check your view or cg_fov 103 to change it.")
+    if configs.is_valid():
+        _lines.append("writeconfig duel saves a copy now. Use configs to list copies or exec duel to load one.")
 
 func _close() -> void:
     _commands.close()

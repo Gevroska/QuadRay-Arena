@@ -87,11 +87,19 @@ Each campaign match allocates a fresh QRCampaignBus. Its QRBus prefix retains th
 
 ## Setup console v1
 
-The Setup page opens an in-memory console for the selected mode and player. Only the Godot owner thread operates it. Opening copies the current Setup draft and the player's control bindings. A player with no saved controls uses the same default bindings as a new match. An unreadable binding bank disables queries without resetting it. The console clears input, output, history and snapshots when it closes. History never crosses player or mode boundaries.
+The Setup page opens an in-memory console for the selected mode and player. Only the Godot owner thread operates it. Opening copies the current Setup draft and the player's control bindings. A player with no saved controls uses the same default bindings as a new match. An unreadable binding bank disables queries without resetting it. The console clears input, output, history and in-memory drafts when it closes. History never crosses player or mode boundaries.
 
 Run one local command per line, up to 96 printable ASCII characters. Accept a leading slash or backslash. Reject command chaining, embedded controls, paths, command substitution, unknown names and invalid numeric values. Do not execute text in the engine, file system or shell. Only known settings may change. The console displays the Setup draft, which can differ from the configuration used by a running game.
 
-Use Tab for completion and Up or Down to recall lines. Escape cancels the console draft. Done returns a validated copy to Setup. Only Apply in Setup saves a replacement. A stale page or invalid result cannot write a different player's settings. The existing numeric Setup protocol remains unchanged.
+Use Tab for completion and Up or Down to recall lines. Escape cancels the console draft. Done returns a validated copy to Setup. Only Apply in Setup makes the draft active for future matches. A stale page or invalid result cannot write a different player's settings. The existing numeric Setup protocol remains unchanged.
+
+### Named Setup copies v1
+
+Use `writeconfig duel` to save a private copy of all 27 numeric Setup settings. It takes effect immediately as a saved copy, even if you cancel the draft. Use `configs` to list names and `exec duel` to load a copy into the draft. Check the settings with `list`, then choose Done and Apply to use them. To replace or remove a saved copy, enter `writeconfig duel replace` or `deleteconfig duel confirm`. Removal drops the entry from the current list. The recovery bank can still contain the previous copy.
+
+Each mode and player slot has room for 16 names of up to 24 characters. Start with a letter and use ASCII letters, digits and underscores. Commands fold names to lowercase. Names are dictionary keys inside the player's private pair of config banks. They never select a path or supply executable text. The banks exclude identity, bindings, hardware settings and campaign data. Only a complete, validated Setup snapshot can enter the draft.
+
+The host checks the active page, mode, slot and storage root for each operation. It opens the bank on first use and retains its generation until close. On a stale write, reopen the console to read the current copies. Failure to open the bank leaves ordinary Setup editing available.
 
 ## Desktop pause control v1
 
@@ -224,7 +232,7 @@ CONTENT_DISCARD drops the pending result. CONTENT_USE with the verified mode tra
 
 ## Input calibration v1
 
-The Godot owner thread checks the validated state directory on ordinary startup. Look only at direct entry names for supported modes and slots. Any player, campaign, setup, binding, audio or display bank suppresses the welcome page, including damaged banks, retained backups and interrupted writes. Skip the welcome page on discovery failure or an automated launch. Skipping calibration does not save a player or change the selection.
+The Godot owner thread checks the validated state directory on ordinary startup. Look only at direct entry names for supported modes and slots. Any player, campaign, setup, named config, appearance, binding, audio or display bank suppresses the welcome page, including damaged banks, retained backups and interrupted writes. Skip the welcome page on discovery failure or an automated launch. Skipping calibration does not save a player or change the selection.
 
 A calibration session copies the Setup draft and the selected player's binding map into a separate router. Start captures the mouse. Escape, focus loss, hiding the panel or leaving the scene drops held actions and releases capture. The exercise works in a flat 960 × 540 design space and counts individual attack presses. It sends no engine input, starts no match and records no input history. Returning from the panel can update sensitivity and inversion only. Apply in Setup performs the existing validated save.
 

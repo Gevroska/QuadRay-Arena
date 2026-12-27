@@ -13,6 +13,7 @@ var command_panel := preload("res://console.gd").new()
 var console_mode := ""
 var console_slot := -1
 var console_root := ""
+var console_bank: RefCounted
 var calibration := preload("res://calibration.gd").new()
 var welcoming := false
 var sound := preload("res://sound.gd").new()
@@ -848,19 +849,36 @@ func show_console() -> void:
             and bank.open_bindings(save_folder, selected, console_slot) == OK):
         keys = bank.settings["keys"].duplicate()
     setup.hide()
-    command_panel.show_console(selected, values, keys)
+    command_panel.show_console(selected, values, keys, console_configs)
     command_panel.show()
+
+func same_console_owner() -> bool:
+    return (console_mode == selected and console_slot == player_slots.get(selected, -1)
+            and save_folder == console_root and save_folder == state)
+
+# One lazy snapshot per console visit. Recheck ownership and storage before
+# each operation, retaining the generation for stale writer detection.
+func console_configs() -> RefCounted:
+    if (not command_panel.visible or not same_console_owner() or active or connecting
+            or retiring or testing or saving or reading_catalog or now_closing
+            or save_folder.is_empty() or initialize_storage() != "READY"):
+        return null
+    if console_bank == null:
+        var bank := preload("res://profile.gd").new()
+        if bank.open_configs(console_root, console_mode, console_slot) != OK: return null
+        console_bank = bank
+    return console_bank
 
 func close_console() -> void:
     command_panel.hide()
+    console_bank = null
     console_mode = ""
     console_slot = -1
     console_root = ""
 
 func return_from_console(values: Dictionary = {}) -> void:
     if not command_panel.visible: return
-    var same: bool = (console_mode == selected and console_slot == player_slots.get(selected, -1)
-            and save_folder == console_root and save_folder == state)
+    var same := same_console_owner()
     close_console()
     if active or connecting or retiring or testing or saving or reading_catalog or now_closing: return
     if not same:

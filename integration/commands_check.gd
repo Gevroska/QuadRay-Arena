@@ -8,6 +8,38 @@ const Bindings := preload("res://bindings.gd")
 var console := Commands.new()
 var failed := false
 
+# Keep the production name and value validators. Simulate only the owner's
+# selection and persistence so these checks never need a player directory.
+class MemoryBank:
+    extends "res://profile.gd"
+
+    var available := true
+    var writable := true
+    var requests := 0
+
+    func _init() -> void:
+        settings = {}
+
+    func fetch() -> RefCounted:
+        requests += 1
+        return self if available else null
+
+    func put_config(label: String, values: Dictionary, overwrite: bool = false) -> Error:
+        if not writable:
+            return ERR_BUSY
+        if settings.has(label):
+            if not overwrite:
+                return ERR_ALREADY_EXISTS
+        elif settings.size() >= MAX_CONFIGS:
+            return ERR_OUT_OF_MEMORY
+        settings[label] = values
+        return OK
+
+    func remove_config(label: String) -> Error:
+        if not writable:
+            return ERR_FILE_CANT_WRITE
+        return OK if settings.erase(label) else ERR_DOES_NOT_EXIST
+
 func _check(condition: bool, description: String) -> void:
     if not condition:
         failed = true
@@ -104,9 +136,9 @@ func _completion() -> void:
     var options := console.complete("")
     var ordered := options.duplicate()
     ordered.sort()
-    _check(options == ordered and options.size() == Preferences.DEFAULTS.size() + 9, "sorted names")
+    _check(options == ordered and options.size() == Preferences.DEFAULTS.size() + 13, "sorted names")
     var help := " ".join(console.execute("help"))
-    for action in ["clear", "done", "cancel"]:
+    for action in ["clear", "done", "cancel", "configs", "exec", "writeconfig", "deleteconfig"]:
         _check(action in options and help.contains(action), "view action " + action)
     _check(console.complete("/Set CG_z") == PackedStringArray(["/set cg_zoomFov"])
             and console.complete("\\reset cg_f") == PackedStringArray(["\\reset cg_fov"])
@@ -116,11 +148,91 @@ func _completion() -> void:
     _check(console.complete("set cg_fov 9").is_empty() and console.complete("bind ;").is_empty()
             and console.complete("help\n").is_empty(), "no invalid completions")
 
+func _configs() -> void:
+    var bank := MemoryBank.new()
+    _check(console.open(Preferences.DEFAULTS, Bindings.defaults(), bank.fetch), "snapshot session")
+    for line in ["configs extra", "writeconfig", "writeconfig a confirm", "writeconfig a replace x",
+            "deleteconfig a", "deleteconfig a replace", "deleteconfig a confirm x", "exec",
+            "exec a b", "exec a.cfg", "exec ../file", "writeconfig 1", "writeconfig _a",
+            "deleteconfig .. confirm", "writeconfig " + "a".repeat(25), "exec a;list"]:
+        _reject(line)
+    _check(console.complete("exec a.").is_empty() and console.complete("exec a ").is_empty()
+            and bank.requests == 0, "reject malformed commands before requesting a bank")
+    _check(console.execute("configs") == PackedStringArray(["No saved snapshots."]), "empty list")
+    _reject("exec missing")
+    _reject("deleteconfig missing confirm")
+    console.execute("cg_fov 103")
+    console.execute("color2 7")
+    var original := console.draft()
+    console.execute("/WrItEcOnFiG Zoom_1")
+    console.execute("cg_fov 112")
+    _reject("writeconfig ZOOM_1")
+    _check(bank.settings.get("zoom_1") == original, "independent case-folded snapshot")
+    console.execute("writeconfig Alpha")
+    console.execute("writeconfig ZOOM_1 RePlAcE")
+    var replacement := console.draft()
+    _check(bank.settings.get("zoom_1") == replacement, "explicit overwrite")
+    _check(console.execute("configs") == PackedStringArray(["alpha", "zoom_1"])
+            and console.complete("/EXEC ") == PackedStringArray(["/exec alpha", "/exec zoom_1"])
+            and console.complete("\\writeconfig Z") == PackedStringArray(["\\writeconfig zoom_1"])
+            and console.complete("deleteconfig A") == PackedStringArray(["deleteconfig alpha"])
+            and console.complete("deleteconfig alpha ").is_empty()
+            and console.complete("writeconfig zoom_1 r").is_empty(), "sorted list and safe completion")
+    console.close()
+    _check(not console._configs.is_valid(), "close releases the owner callback")
+    _check(console.open(Preferences.DEFAULTS, [], bank.fetch), "new draft after cancel")
+    console.execute("exec ZoOm_1")
+    _check(console.draft() == replacement, "load complete saved draft after cancel")
+    console.execute("reset color2")
+    _check(bank.settings.get("zoom_1") == replacement, "exec does not alias saved values")
+    var before := console.draft()
+    _reject("deleteconfig alpha")
+    _check(bank.settings.has("alpha"), "missing confirmation preserves snapshot")
+    console.execute("deleteconfig ALPHA CoNfIrM")
+    _check(not bank.settings.has("alpha") and console.draft() == before, "immediate delete")
+    console.close()
+
+func _config_failures() -> void:
+    var bank := MemoryBank.new()
+    bank.settings["saved"] = Preferences.DEFAULTS.duplicate()
+    bank._damaged = "synthetic"
+    _check(console.open(Preferences.DEFAULTS, [], bank.fetch), "recovered session")
+    for line in ["configs", "exec saved", "writeconfig saved", "writeconfig other"]:
+        _check(" ".join(console.execute(line)).contains("recovered"), "recovery notice")
+    console.execute("cg_fov 108")
+    bank.writable = false
+    var saved := bank.settings.duplicate(true)
+    _reject("writeconfig saved replace")
+    _reject("deleteconfig saved confirm")
+    _check(bank.settings == saved, "write failures preserve snapshots")
+    bank.writable = true
+    bank.available = false
+    for line in ["configs", "exec saved", "writeconfig stale", "deleteconfig saved confirm"]:
+        _reject(line)
+    _check(console.complete("exec ").is_empty() and bank.settings == saved, "stale session")
+    bank.available = true
+    bank.settings["saved"] = {"fov": 100}
+    _reject("exec saved")
+    bank.settings = {}
+    for i in MemoryBank.MAX_CONFIGS:
+        console.execute("writeconfig player_%d" % i)
+    _reject("writeconfig overflow")
+    console.execute("reset cg_fov")
+    console.execute("writeconfig player_0 replace")
+    _check(bank.settings.size() == MemoryBank.MAX_CONFIGS
+            and bank.settings.get("player_0") == Preferences.DEFAULTS, "replace at capacity")
+    _check(console.open(Preferences.DEFAULTS, []), "reopen without bank")
+    _reject("configs")
+    _reject("writeconfig another")
+    _check(console.complete("exec ").is_empty(), "no names from previous player")
+
 func _initialize() -> void:
     _snapshots()
     _settings()
     _syntax()
     _completion()
+    _configs()
+    _config_failures()
     if not failed:
         print("QR_COMMANDS_OK")
     quit(1 if failed else 0)

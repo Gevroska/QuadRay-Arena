@@ -753,7 +753,15 @@ func run() -> void:
     if probe.command_panel._lines.back() != "Mouse1 = Attack":
         quit(133)
         return
+    command_line("configs")
+    if probe.console_bank == null:
+        quit(135)
+        return
     probe.player_slots.classic = 3
+    command_line("writeconfig blocked")
+    if not probe.command_panel._lines.back().begins_with("Error:") or not probe.console_bank.settings.is_empty():
+        quit(136)
+        return
     probe.command_panel.accept.emit(probe.Preferences.DEFAULTS.duplicate())
     if not probe.menu.visible or probe.setup.visible or probe.command_panel.visible:
         quit(129)
@@ -911,12 +919,38 @@ func run() -> void:
         quit(134)
         return
     command_line("cg_fov 112")
+    command_line("writeconfig duel")
+    command_line("cg_fov 103")
+    command_line("writeconfig duel")
+    if not probe.command_panel._lines.back().begins_with("Error:"):
+        quit(137)
+        return
     command_line("cancel")
     if not probe.setup.visible or probe.setup._draft.fov != 90 or probe.command_panel.visible:
         quit(131)
         return
+    if probe.console_bank != null or probe.console_configs() != null:
+        quit(138)
+        return
     probe.setup._activate("console")
+    command_line("exec DUEL")
+    if probe.command_panel._commands.draft().fov != 112 or probe.setup._draft.fov != 90:
+        quit(139)
+        return
+    probe.save_folder = ""
+    command_line("deleteconfig duel confirm")
+    if not probe.command_panel._lines.back().begins_with("Error:"):
+        quit(140)
+        return
+    probe.save_folder = folder
     command_line("cg_fov 103")
+    command_line("writeconfig duel replace")
+    command_line("reset cg_fov")
+    command_line("exec duel")
+    command_line("deleteconfig duel confirm")
+    if stored.open_configs(folder, "classic", 4) != OK or not stored.settings.is_empty() or stored._current.is_empty():
+        quit(141)
+        return
     command_line("done")
     if (probe.command_panel.visible or not probe.setup.visible or probe.setup._draft != draft
             or not probe.last_setup.is_empty() or probe.setup._pending):

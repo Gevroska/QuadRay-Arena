@@ -13,6 +13,7 @@ const MIN_FRAGS := -LIMIT - 1
 const EMPTY := [0, 0, 0, 0, 0, 0]
 const DEFAULTS := {"name": "Player", "preset": "faithful"}
 const AUDIO_DEFAULTS := {"device": "", "master": 100}
+const MAX_CONFIGS := 16
 
 var settings: Dictionary = DEFAULTS.duplicate()
 var last_stage: int:
@@ -24,7 +25,7 @@ var recovered: bool:
 
 const Bindings := preload("res://bindings.gd")
 const Display := preload("res://display.gd")
-enum Bank { PROFILE, SETUP, BINDINGS, DISPLAY, AUDIO, APPEARANCE }
+enum Bank { PROFILE, SETUP, BINDINGS, DISPLAY, AUDIO, APPEARANCE, CONFIGS }
 var _bank := Bank.PROFILE
 var _career_slot := -1
 var career_slot: int:
@@ -94,6 +95,27 @@ static func _valid_appearance(values: Dictionary) -> bool:
 static func _integer(value: Variant, low: int, high: int) -> bool:
     # Godot parses JSON numbers as doubles. Convert only after bounding them.
     return (value is int or value is float) and value >= low and value <= high and int(value) == value
+
+static func valid_config_name(label: String) -> bool:
+    if label.is_empty() or label.length() > 24 or label[0] not in "abcdefghijklmnopqrstuvwxyz":
+        return false
+    for ch in label:
+        if ch not in "abcdefghijklmnopqrstuvwxyz0123456789_":
+            return false
+    return true
+
+static func _valid_configs(configs: Dictionary, from_json: bool) -> bool:
+    if configs.size() > MAX_CONFIGS:
+        return false
+    for label in configs:
+        if not label is String or not valid_config_name(label) or not configs[label] is Dictionary:
+            return false
+        if from_json:
+            if not _decode_preferences(configs[label], false):
+                return false
+        elif not Preferences.valid(configs[label]):
+            return false
+    return true
 
 static func _valid_award(index: int, value: Variant) -> bool:
     return _integer(value, MIN_FRAGS if index == FRAGS else 0, LIMIT)
@@ -201,6 +223,8 @@ func _valid_setup(data: Dictionary) -> bool:
         return false
     data.generation = int(data.generation)
     var values: Dictionary = data.settings
+    if _bank == Bank.CONFIGS:
+        return _valid_configs(values, true)
     if _bank == Bank.APPEARANCE:
         return _valid_appearance(values)
     if _bank == Bank.BINDINGS:
@@ -220,8 +244,12 @@ func _valid_setup(data: Dictionary) -> bool:
         if not _integer(values.get("master"), 0, 100): return false
         values.master = int(values.master)
         return _valid_audio(values)
-    # Accept only complete schemas. Keep the original fields for the digest.
-    var legacy := values.size() == Preferences.BASE_FIELDS.size()
+    return _decode_preferences(values, true)
+
+# Only the standalone Setup bank accepts the complete legacy schema.
+# Keep the original fields for the digest.
+static func _decode_preferences(values: Dictionary, allow_legacy: bool) -> bool:
+    var legacy := allow_legacy and values.size() == Preferences.BASE_FIELDS.size()
     var fields: Array = Preferences.BASE_FIELDS if legacy else Preferences.DEFAULTS.keys()
     if values.size() != fields.size(): return false
     for key in fields:
@@ -277,6 +305,9 @@ func open_profile(folder: String, mode: String, slot: int, version_key: String =
 func open_setup(folder: String, mode: String, slot: int) -> Error:
     return _open(folder, mode, slot, "", Bank.SETUP)
 
+func open_configs(folder: String, mode: String, slot: int) -> Error:
+    return _open(folder, mode, slot, "", Bank.CONFIGS)
+
 # Empty selects the mode default. The host checks a saved identifier against
 # the current Classic catalog before every match.
 func open_appearance(folder: String, slot: int) -> Error:
@@ -305,6 +336,7 @@ func _open(folder: String, mode: String, slot: int, version_key: String, bank: B
         Bank.DISPLAY: settings = Display.DEFAULTS.duplicate()
         Bank.AUDIO: settings = AUDIO_DEFAULTS.duplicate()
         Bank.APPEARANCE: settings = {"choice": ""}
+        Bank.CONFIGS: settings = {}
     _current = ""
     _damaged = ""
     if not _valid_root(folder):
@@ -312,6 +344,8 @@ func _open(folder: String, mode: String, slot: int, version_key: String, bank: B
     if bank not in [Bank.DISPLAY, Bank.AUDIO] and (mode not in ["classic", "free", "live"] or slot < 0 or slot > 7):
         return ERR_INVALID_PARAMETER
     if bank == Bank.APPEARANCE and (mode != "classic" or version_key != ""):
+        return ERR_INVALID_PARAMETER
+    if bank == Bank.CONFIGS and version_key != "":
         return ERR_INVALID_PARAMETER
     if not _valid_optional_hash(version_key):
         return ERR_INVALID_PARAMETER
@@ -324,6 +358,8 @@ func _open(folder: String, mode: String, slot: int, version_key: String, bank: B
         _prefix = "audio"
     elif bank == Bank.APPEARANCE:
         _prefix = "appearance-classic-%d" % slot
+    elif bank == Bank.CONFIGS:
+        _prefix = "configs-%s-%d" % [mode, slot]
     else:
         _prefix = "%s-%s-%d" % [["profile", "setup", "bindings"][bank], mode, slot]
         if version_key != "":
@@ -391,7 +427,13 @@ func _write_new(file_name: String, text: String) -> Error:
 # sequential use of stale handles. The host must still serialize writers.
 func _check_banks(target: String) -> Error:
     var state := {}
-    if _current != "":
+    if _current == "":
+        # The first commit targets A. A restored B can supersede that write
+        # on reload, so both banks must still be absent.
+        var other := _read(_prefix + ".b.json", state)
+        if other != ERR_FILE_NOT_FOUND:
+            return ERR_BUSY if other == OK else other
+    else:
         var current_status := _read(_current, state)
         if current_status != OK:
             return current_status
@@ -419,11 +461,13 @@ func _commit(next: Dictionary) -> Error:
         Bank.DISPLAY: valid = Display.valid(settings)
         Bank.AUDIO: valid = _valid_audio(settings)
         Bank.APPEARANCE: valid = _valid_appearance(settings)
+        Bank.CONFIGS: valid = _valid_configs(next.settings, false)
         Bank.BINDINGS:
             valid = settings.size() == 1 and settings.get("keys") is Array and Bindings.valid(settings["keys"])
     if not valid or next.generation >= LIMIT:
         return ERR_INVALID_DATA
-    next.settings = settings.duplicate(true)
+    if _bank != Bank.CONFIGS:
+        next.settings = settings.duplicate(true)
     next.generation += 1
     var target := _prefix + (".b.json" if _current == _prefix + ".a.json" else ".a.json")
     var status := _check_banks(target)
@@ -451,12 +495,45 @@ func _commit(next: Dictionary) -> Error:
     if status == OK:
         _current = target
         _progress = next
+        if _bank == Bank.CONFIGS:
+            settings = _progress.settings.duplicate(true)
     return status
 
 func save() -> Error:
     if _dir == null:
         return ERR_UNCONFIGURED
+    if _bank == Bank.CONFIGS:
+        return ERR_UNAVAILABLE
     return _commit(_progress.duplicate())
+
+# Named configs expose a detached view. Edit a private candidate so a failed
+# write never changes the visible collection or the stale-writer comparison.
+func put_config(label: String, values: Dictionary, overwrite: bool = false) -> Error:
+    if _dir == null:
+        return ERR_UNCONFIGURED
+    if _bank != Bank.CONFIGS or not valid_config_name(label):
+        return ERR_INVALID_PARAMETER
+    if _progress.settings.has(label):
+        if not overwrite:
+            return ERR_ALREADY_EXISTS
+    elif _progress.settings.size() >= MAX_CONFIGS:
+        return ERR_OUT_OF_MEMORY
+    if not Preferences.valid(values):
+        return ERR_INVALID_DATA
+    var next := _progress.duplicate(true)
+    next.settings[label] = values.duplicate(true)
+    return _commit(next)
+
+func remove_config(label: String) -> Error:
+    if _dir == null:
+        return ERR_UNCONFIGURED
+    if _bank != Bank.CONFIGS or not valid_config_name(label):
+        return ERR_INVALID_PARAMETER
+    if not _progress.settings.has(label):
+        return ERR_DOES_NOT_EXIST
+    var next := _progress.duplicate(true)
+    next.settings.erase(label)
+    return _commit(next)
 
 # Keep the active bank for recovery. Only a successful commit advances the
 # generation and publishes empty results with the current player settings.
@@ -570,9 +647,100 @@ static func self_test(folder: String) -> Error:
         return FAILED
     if trial.open_profile(folder, "free", 4) != ERR_FILE_CORRUPT or trial.save() == OK:
         return FAILED
-    if _test_signed_frags(folder) != OK:
+    if _test_signed_frags(folder) != OK or _test_configs(folder) != OK:
         return FAILED
     return _test_version_keys(folder)
+
+static func _test_configs(folder: String) -> Error:
+    var trial = new()
+    var stale = new()
+    var defaults := Preferences.DEFAULTS
+    var draft := defaults.duplicate()
+    if trial.open_setup(folder, "classic", 0) != OK or trial.put_config("a", draft) != ERR_INVALID_PARAMETER:
+        return FAILED
+    if trial.open_configs(folder, "classic", 0) != OK or not trial.settings.is_empty():
+        return FAILED
+    for label in ["", "_", "0a", "A", "a.b", "a/b", "a b", "a\n", "a\u00e9", "a".repeat(25)]:
+        if trial.put_config(label, draft) != ERR_INVALID_PARAMETER or trial.remove_config(label) != ERR_INVALID_PARAMETER:
+            return FAILED
+    var legacy := {}
+    for key in Preferences.BASE_FIELDS:
+        legacy[key] = defaults[key]
+    if trial.put_config("a", legacy) != ERR_INVALID_DATA:
+        return FAILED
+    for value in [true, 90.0, 90.5, "90", 131]:
+        if trial.put_config("a", defaults.merged({"fov": value}, true)) != ERR_INVALID_DATA:
+            return FAILED
+    if trial.put_config("a", draft) != OK or trial._current != "configs-classic-0.a.json":
+        return FAILED
+    draft.rail_rings = 7
+    if trial.settings.a != defaults or trial.put_config("a", draft) != ERR_ALREADY_EXISTS:
+        return FAILED
+    trial.settings.a.fov = 110
+    if trial.save() != ERR_UNAVAILABLE or trial._progress.settings.a != defaults:
+        return FAILED
+    if stale.open_configs(folder, "classic", 0) != OK or not Preferences.valid(stale.settings.a):
+        return FAILED
+    if trial.put_config("a", draft, true) != OK or trial.settings.a != draft:
+        return FAILED
+    if (stale.remove_config("a") != ERR_BUSY or stale.put_config("b", draft) != ERR_BUSY
+            or stale.settings != {"a": defaults}):
+        return FAILED
+    for sample in [["live", 0], ["free", 0], ["classic", 1]]:
+        if trial.open_configs(folder, sample[0], sample[1]) != OK or not trial.settings.is_empty():
+            return FAILED
+    if trial.open_setup(folder, "classic", 0) != OK or trial.settings != defaults:
+        return FAILED
+    if trial.open_configs(folder, "classic", 0) != OK or trial.settings != {"a": draft}:
+        return FAILED
+    # A legacy snapshot with a matching digest still invalidates the entire bank.
+    var newest: String = trial._current
+    var damaged: String = trial._encode({"generation": 2, "settings": {"a": draft, "b": legacy}})
+    if trial._dir.rename(newest, newest + ".original") != OK or trial._write_new(newest, damaged) != OK:
+        return FAILED
+    if trial.open_configs(folder, "classic", 0) != OK or not trial.recovered or trial.settings != {"a": defaults}:
+        return FAILED
+    if trial.remove_config("a") != OK or trial.recovered or trial.remove_config("a") != ERR_DOES_NOT_EXIST:
+        return FAILED
+    if trial.open_configs(folder, "classic", 0) != OK or not trial.settings.is_empty():
+        return FAILED
+    var longest := "x_0".repeat(8)
+    if trial.put_config(longest, defaults) != OK:
+        return FAILED
+    for i in range(MAX_CONFIGS - 1):
+        if trial.put_config("name_%d" % i, defaults) != OK:
+            return FAILED
+    if trial.put_config("extra", defaults) != ERR_OUT_OF_MEMORY or trial.put_config(longest, draft, true) != OK:
+        return FAILED
+    if (trial.open_configs(folder, "classic", 0) != OK or trial.settings.size() != MAX_CONFIGS
+            or trial.settings[longest] != draft):
+        return FAILED
+    var excess: Dictionary = trial.settings.merged({"extra": defaults})
+    var invalid := [excess, {"Upper": defaults}, {"a": []}, {"a": defaults.merged({"fov": 90.5}, true)},
+            {"a": defaults.merged({"volume": true}, true)}, {"a": defaults.merged({"rail_rings": 8}, true)}]
+    for slot in invalid.size():
+        if trial.open_configs(folder, "free", slot) != OK:
+            return FAILED
+        var raw: String = trial._encode({"generation": 1, "settings": invalid[slot]})
+        if trial._write_new("configs-free-%d.a.json" % slot, raw) != OK:
+            return FAILED
+        if (trial.open_configs(folder, "free", slot) != ERR_FILE_CORRUPT
+                or trial.put_config("a", draft) != ERR_UNCONFIGURED):
+            return FAILED
+    if stale.open_configs(folder, "live", 6) != OK:
+        return FAILED
+    var restored: String = stale._encode({"generation": 2, "settings": {"duel": defaults}})
+    if stale._write_new("configs-live-6.b.json", restored) != OK or stale.put_config("new", draft) != ERR_BUSY:
+        return FAILED
+    if stale._dir.file_exists("configs-live-6.a.json") or not stale.settings.is_empty():
+        return FAILED
+    if trial.open_configs(folder, "live", 6) != OK or trial.settings != {"duel": defaults}:
+        return FAILED
+    if trial.open_configs(folder, "free", 7) != OK or trial._write_new("configs-free-7.a.json", " ".repeat(32769)) != OK:
+        return FAILED
+    if trial.open_configs(folder, "free", 7) != ERR_FILE_UNRECOGNIZED:
+        return FAILED
+    return OK
 
 static func _test_version_keys(folder: String) -> Error:
     var trial = new()

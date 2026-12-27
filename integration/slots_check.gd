@@ -39,6 +39,8 @@ func _initialize() -> void:
     _audio_discovery()
     _career_reset()
     _career_failures()
+    _check(directory.make_dir("banks") == OK and Profile.self_test(folder.path_join("banks")) == OK,
+            "profile and named config storage")
     if not failed:
         print("QR_SLOTS_OK")
     quit(1 if failed else 0)
@@ -92,6 +94,14 @@ func _discovery() -> void:
     _check(not Slots.is_fresh(root, ["free"]) and Slots.is_fresh(root, ["classic"]), "controls by mode")
     _check(Slots.choose(root, "classic", 5, "Player", "faithful") == OK
             and not Slots.is_fresh(root, ["classic"]), "default identity alone")
+
+    root = folder.path_join("configs")
+    _check(directory.make_dir("configs") == OK and profile.open_configs(root, "free", 2) == OK, "configs folder")
+    _check(Slots.is_fresh(root, ALL) and not Slots.entries(root, "free")[2].used, "empty configs")
+    _check(profile.put_config("duel", Profile.Preferences.DEFAULTS) == OK, "save a config")
+    _check(not Slots.is_fresh(root, ALL) and Slots.is_fresh(root, ["live"]), "config discovery")
+    _check(Slots.entries(root, "free")[2].used and not Slots.entries(root, "classic")[2].used, "config owner")
+    _check(profile.remove_config("duel") == OK and not Slots.entries(root, "free")[2].used, "last config removed")
 
     root = folder.path_join("broken")
     _check(directory.make_dir("broken") == OK and profile.open_profile(root, "free", 0) == OK, "damage folder")
