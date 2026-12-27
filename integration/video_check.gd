@@ -57,7 +57,7 @@ func _choices() -> void:
     _key(KEY_TAB)
     _key(KEY_RIGHT)
     _click(536, 226)
-    _check(menu._value("mode") == "Borderless" and menu._value("resolution") == "Desktop"
+    _check(menu._value("mode") == "Exclusive" and menu._value("resolution") == "Desktop"
             and menu._focus == "mode" and "resolution" not in menu._actions, "locked desktop size")
     _key(KEY_DOWN)
     _check(menu._focus == "fps", "skip disabled size")

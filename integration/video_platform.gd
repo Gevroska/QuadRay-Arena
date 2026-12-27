@@ -2,8 +2,8 @@
 extends RefCounted
 
 const Display := preload("res://display.gd")
-const FULLSCREEN := 0
-const BORDERLESS := 1
+const BORDERLESS := 0
+const EXCLUSIVE := 1
 const WINDOWED := 2
 
 # Main thread only. One adapter per host, targeting Godot's main window.
@@ -62,49 +62,51 @@ func apply(values: Dictionary) -> bool:
     _applying = false
     return ok
 
+# On Windows a manually sized frameless window covering a monitor can
+# be promoted to exclusive fullscreen. Select Godot's modes explicitly.
+static func window_mode(choice: int) -> DisplayServer.WindowMode:
+    if choice == BORDERLESS: return DisplayServer.WINDOW_MODE_FULLSCREEN
+    if choice == EXCLUSIVE: return DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN
+    return DisplayServer.WINDOW_MODE_WINDOWED
+
 func _place(values: Dictionary, monitor: int) -> bool:
     var mode := DisplayServer.window_get_mode()
-    if values.mode == FULLSCREEN:
-        # A large restored window may still overlap the previous monitor
-        # more than the destination. Move in desktop fullscreen instead.
-        if mode != DisplayServer.WINDOW_MODE_FULLSCREEN:
-            DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
+    var target := window_mode(values.mode)
+    if mode != target and mode != DisplayServer.WINDOW_MODE_WINDOWED:
+        # Leave the old fullscreen surface before changing its type.
+        DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+        if _monitor(values) != monitor:
+            return false
+    if values.mode != WINDOWED:
+        if mode != target:
+            DisplayServer.window_set_mode(target)
             if _monitor(values) != monitor:
                 return false
         if DisplayServer.window_get_current_screen() != monitor:
             DisplayServer.window_set_current_screen(monitor)
         return DisplayServer.window_get_current_screen() == monitor
 
-    if mode != DisplayServer.WINDOW_MODE_WINDOWED:
-        DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
-    var borderless: bool = values.mode == BORDERLESS
-    if DisplayServer.window_get_flag(DisplayServer.WINDOW_FLAG_BORDERLESS) != borderless:
-        DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_BORDERLESS, borderless)
+    if DisplayServer.window_get_flag(DisplayServer.WINDOW_FLAG_BORDERLESS):
+        DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_BORDERLESS, false)
     if _monitor(values) != monitor:
         return false
     var area := DisplayServer.screen_get_usable_rect(monitor)
     var size := Vector2i(values.width, values.height)
-    if borderless:
-        area = Rect2i(DisplayServer.screen_get_position(monitor), DisplayServer.screen_get_size(monitor))
-        size = area.size
 
-    # Size before moving to absolute desktop coordinates. A cross-screen
-    # move can change DPI and frame insets, so correct once on arrival.
+    # A cross-screen move can change DPI and frame insets.
     var moving := DisplayServer.window_get_current_screen() != monitor
-    _fit(area, size, borderless)
+    _fit(area, size)
     if moving and DisplayServer.window_get_current_screen() == monitor:
-        _fit(area, size, borderless)
+        _fit(area, size)
     return true
 
-func _fit(area: Rect2i, size: Vector2i, borderless: bool) -> void:
+func _fit(area: Rect2i, size: Vector2i) -> void:
     if DisplayServer.window_get_size() != size:
         DisplayServer.window_set_size(size)
-    var position := area.position
     var client := DisplayServer.window_get_position()
-    if not borderless:
-        var frame := DisplayServer.window_get_size_with_decorations()
-        var inset := client - DisplayServer.window_get_position_with_decorations()
-        position += (area.size - frame) / 2 + inset
+    var frame := DisplayServer.window_get_size_with_decorations()
+    var inset := client - DisplayServer.window_get_position_with_decorations()
+    var position := area.position + (area.size - frame) / 2 + inset
     if client != position:
         DisplayServer.window_set_position(position)
 
@@ -118,14 +120,10 @@ func matches(values: Dictionary) -> bool:
         return false
     if Engine.max_fps != values.fps or DisplayServer.window_get_vsync_mode() != _vsync(values):
         return false
-    var mode := DisplayServer.window_get_mode()
-    var size := DisplayServer.window_get_size()
-    if values.mode == FULLSCREEN:
-        return mode == DisplayServer.WINDOW_MODE_FULLSCREEN and size == DisplayServer.screen_get_size(monitor)
-    if mode != DisplayServer.WINDOW_MODE_WINDOWED:
+    if DisplayServer.window_get_mode() != window_mode(values.mode):
         return false
-    var borderless := DisplayServer.window_get_flag(DisplayServer.WINDOW_FLAG_BORDERLESS)
-    if values.mode == WINDOWED:
-        return not borderless and size == Vector2i(values.width, values.height)
-    return borderless and size == DisplayServer.screen_get_size(monitor) \
-            and DisplayServer.window_get_position() == DisplayServer.screen_get_position(monitor)
+    var size := DisplayServer.window_get_size()
+    if values.mode != WINDOWED:
+        return size == DisplayServer.screen_get_size(monitor)
+    return not DisplayServer.window_get_flag(DisplayServer.WINDOW_FLAG_BORDERLESS) \
+            and size == Vector2i(values.width, values.height)

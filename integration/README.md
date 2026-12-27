@@ -57,7 +57,7 @@ Open **Setup → Calibrate** to repeat the test with the selected player's prima
 
 Choose **Setup** for the current player and mode. Tab or the up and down arrows move between settings. Use left and right to adjust values, hold Shift for larger steps or use the mouse buttons and wheel. **Restore defaults** changes the draft. **Apply** saves it for the next match. Escape cancels. If a save fails, the draft remains available for another attempt. Settings use separate private saves and can recover the preceding values if the newest copy is damaged. If neither copy is readable, matches use defaults and Setup preserves both files. Restore a backup or choose another slot.
 
-In **Setup → Video**, choose a monitor, display mode, frame limit and vertical sync. Fullscreen and Borderless use the Windows desktop dimensions. Windowed offers client sizes that fit the work area. Windows controls the refresh rate. These choices affect presentation. Matches still use an internal 960 × 540 image centered at its original aspect ratio.
+In **Setup → Video**, choose a monitor, display mode, frame limit and vertical sync. Borderless (the default) and Exclusive both use the Windows desktop dimensions in fullscreen. Exclusive requests Godot's exclusive fullscreen mode. Windowed offers client sizes that fit the work area. Windows controls the refresh rate. These choices affect presentation. Matches still use an internal 960 × 540 image centered at its original aspect ratio.
 
 Select **Preview** to try a change. Choose **Keep** within 15 seconds to save it for all players and modes. Escape, losing focus or waiting out the timer restores the previous settings. The confirmation starts on **Revert**. Video changes save separately from the other Setup fields.
 

@@ -9,7 +9,7 @@ signal keep()
 signal revert()
 
 const Display := preload("res://display.gd")
-const MODES := ["Fullscreen", "Borderless", "Windowed"]
+const MODES := ["Borderless", "Exclusive", "Windowed"]
 const WINDOWED := 2
 const FIELDS := ["monitor", "mode", "resolution", "fps", "sync"]
 const TITLES := {

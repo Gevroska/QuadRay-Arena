@@ -38,6 +38,10 @@ func _initialize() -> void:
     if not Profile._valid_root(dir) or DirAccess.make_dir_absolute(dir) != OK:
         quit(2)
         return
+    check(Platform.window_mode(Display.DEFAULTS.mode) == DisplayServer.WINDOW_MODE_FULLSCREEN
+            and Platform.window_mode(1) == DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN
+            and Platform.window_mode(2) == DisplayServer.WINDOW_MODE_WINDOWED,
+            "borderless desktop, exclusive fullscreen and windowed use separate platform modes")
     var backend := Platform.new()
     if DisplayServer.get_name() == "headless":
         check(backend.screens().is_empty() and not backend.apply(REQUEST) and not backend.matches(REQUEST),
