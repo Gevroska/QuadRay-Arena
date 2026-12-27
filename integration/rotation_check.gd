@@ -46,7 +46,8 @@ class Host:
         commands.append(request)
         if request == "LAN_FILES 1 0 0": return "CHECKING"
         if request.begins_with("LAN_PEER "): return "CHECKING"
-        if request == "LAN_STATUS": return lan_reply
+        if request == "LAN_STATUS" and checking_lan: return lan_reply
+        if request == "LAN_STATUS_TIMED" and peer_busy: return lan_reply
         if request.begins_with("MATCH "): return "CHECKING"
         if request == "STATUS": return observation
         if request == "ACCEPT": return "READY"

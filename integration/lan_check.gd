@@ -132,6 +132,38 @@ func _busy() -> void:
     panel.show_status("Late result", false)
     _check(backs == 1 and _empty(), "cancel across status refresh and discard late result")
 
+func _ping() -> void:
+    _open()
+    var samples := {"LAN_MATCH 0": "<1 ms", "LAN_MATCH 1": "1 ms",
+            "LAN_MATCH 89999": "89999 ms", "LAN_MATCH": "unavailable"}
+    for reply: String in samples:
+        panel.show_status("Checking…", true)
+        panel.show_match(reply)
+        _check(not panel._busy and panel._lines == [
+                "Build, gameplay modules, arena and game type match.",
+                "Compatibility check ping was %s. No match has started." % samples[reply]],
+                "complete compatibility result")
+        for line in panel._lines:
+            _check(panel._width(line) <= 856, "ping fits status panel")
+    for bad in ["LAN_MATCH ", "LAN_MATCH  1", "LAN_MATCH 0 ", "LAN_MATCH 01", "LAN_MATCH +1",
+            "LAN_MATCH -1", "LAN_MATCH -0", "LAN_MATCH 1.0", "LAN_MATCH 90000", "LAN_MATCH 100000",
+            "LAN_MATCH 1 ms", "LAN_MATCH 1\n", "LAN_MATCH\t1", "LAN_MATCHED", "LAN_MATCH 1 2"]:
+        panel.show_status("Checking…", true)
+        panel.show_match(bad)
+        _check(not panel._busy and panel._lines == ["Invalid LAN check result. Please try again."],
+                "reject malformed ping")
+    panel.show_status("Checking…", true)
+    panel.show_match("LAN_MATCH 42")
+    _click("join")
+    _check(panel._lines.is_empty(), "role change clears ping")
+    panel.show_status("Checking…", true)
+    panel.show_match("LAN_MATCH 42")
+    panel.hide()
+    _check(_empty(), "hidden ping cleared")
+    _open()
+    panel.show_match("LAN_MATCH 42")
+    _check(panel._lines.is_empty(), "ignore stale ping on return")
+
 func _pointer() -> void:
     _open()
     _click("join")
@@ -153,8 +185,8 @@ func _pointer() -> void:
     _click("check")
     _check(requests == [["join", "127.0.0.2", "127.0.0.1", 27980]], "mouse keypad")
     requests.clear()
-    panel.show_status("Files match.", false)
-    _check(not panel._busy and panel._lines == ["Files match."], "finished check")
+    panel.show_match("LAN_MATCH 42")
+    _check(not panel._busy and "42 ms" in " ".join(panel._lines), "finished check")
     _click("Erase")
     _check(panel._lines.is_empty(), "clear result on edit")
     _click("0")
@@ -179,6 +211,7 @@ func _run() -> void:
     _keyboard()
     await process_frame
     _busy()
+    _ping()
     viewport.size = Vector2i(1600, 720)
     await process_frame
     _pointer()

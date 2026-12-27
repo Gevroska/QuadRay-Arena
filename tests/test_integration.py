@@ -3,6 +3,7 @@
 from pathlib import Path
 import json
 import mmap
+import re
 import os
 import shutil
 import struct
@@ -500,6 +501,21 @@ int main(int argc, char **argv) {
             package.write_bytes(b"change")
             self.assertRaisesRegex(ValueError, "changed", inputs.verified, "live", self.root, self.root)
 
+    def test_native_recipe_covers_local_includes(self):
+        for mode in build.MODES:
+            recipe = integrity.native_recipe(mode)
+            layer = "campaign.edits" if mode == "classic" else mode + ".edits"
+            self.assertTrue({"build.py", "native.cpp", "native_bus.h", "native.edits", "qr_bus.h",
+                             "common.edits", layer, "lan_exchange.hpp", "lan_socket.hpp"} <= recipe.keys())
+            for name in recipe:
+                source = (build.HERE / name).read_text(encoding="utf-8")
+                for header in re.findall(r'^\+?\s*#\s*include\s*"([^"]+)"', source, re.MULTILINE):
+                    if header == "gdextension_interface.h":
+                        continue  # Generated from the pinned external editor.
+                    if header == "play_bus.h":
+                        header = "native_bus.h"
+                    self.assertIn(header, recipe, (mode, name))
+
     def test_classic_campaign_requires_paired_engine(self):
         session = self.root / "quadray" / "build-sample"
         release = session / "classic-native/out/RelWithDebInfo"
@@ -513,9 +529,12 @@ int main(int argc, char **argv) {
         integrity.check_build(*args)
         manifest = session / "classic-native.json"
         current = json.loads(manifest.read_text(encoding="utf-8"))
-        current["native"]["campaign.edits"] = "0" * 64
-        manifest.write_text(json.dumps(current), encoding="utf-8")
-        self.assertRaisesRegex(ValueError, "Rebuild", integrity.check_build, *args)
+        for changed in ("campaign.edits", "lan_exchange.hpp", "peer.hpp", "preferences.hpp"):
+            original = current["native"][changed]
+            current["native"][changed] = "0" * 64
+            manifest.write_text(json.dumps(current), encoding="utf-8")
+            self.assertRaisesRegex(ValueError, "Rebuild", integrity.check_build, *args)
+            current["native"][changed] = original
         del current["native"]
         manifest.write_text(json.dumps(current), encoding="utf-8")
         self.assertRaisesRegex(ValueError, "Rebuild", integrity.check_build, *args)

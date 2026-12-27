@@ -150,6 +150,8 @@
 !/integration/lan_check.gd
 !/integration/lan_socket.hpp
 !/integration/lan_exchange.hpp
+!/integration/pair_packet.h
+!/integration/pair_bus.h
 !/integration/appearance.hpp
 !/integration/appearance.gd
 !/integration/appearance_check.gd

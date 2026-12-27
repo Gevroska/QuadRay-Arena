@@ -129,6 +129,8 @@ For Classic, select a skirmish arena and match type, then choose **Direct LAN**.
 
 The [direct check](../docs/boundary.md#direct-lan-check-v2) compares the selected game type and gameplay files with a trusted peer. It does not authenticate the other PC, open the game server, transfer missing files or start multiplayer. Only loopback has been exercised. Back cancels the check and clears the addresses.
 
+A successful check shows the round-trip time for one exchange in milliseconds, including time spent waiting for both menus to poll. This reading describes the file check only. If a retry makes the timing ambiguous, the menu shows that ping is unavailable. Editing the addresses or changing roles clears the result.
+
 ## Play the developer build
 
 Choose a mode, renderer and preset, then press **Start match**. The first Vulkan startup may be slow. The launcher retries a stalled startup once before starting the game. Keep the terminal open. Run one match at a time. Click to capture the mouse. Escape releases it while play continues.

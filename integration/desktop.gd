@@ -204,9 +204,11 @@ func peer_reply(reply: String) -> void:
         return
     peer_busy = false
     peer_waiting = false
+    if reply.begins_with("LAN_MATCH"):
+        lan.show_match(reply)
+        return
     var message := "Could not verify local files. Check your installation in Content."
     match reply:
-        "LAN_MATCH": message = "Build, gameplay modules, arena and game type match. No match has started."
         "LAN_RANDOM", "LAN_CLOCK": message = "Could not start a reliable LAN check. Please try again."
         "LAN_LOCAL_TIMEOUT": message = "Local verification timed out before opening a connection."
         "LAN_MODULES": message = "Missing gameplay modules. Check your installation."
@@ -1784,7 +1786,7 @@ func _process(_delta: float) -> void:
                 show_peer_panel(peer_title, peer_rule)
                 peer_reply(failure)
         else:
-            peer_reply(control("LAN_STATUS"))
+            peer_reply(control("LAN_STATUS_TIMED"))
         return
     if listing_demos:
         poll_demos()

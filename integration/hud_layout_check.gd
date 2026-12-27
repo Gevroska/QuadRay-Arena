@@ -96,10 +96,49 @@ func _packet() -> void:
     _expect(view.x + box.get_center().x * 0.75 == 480
             and box.get_center().y - view.y == 270, "aim")
 
+func _notifications() -> void:
+    # The first and last VM glyphs are close enough for the row tolerance
+    # to consume a native glyph if the coordinate systems are mixed.
+    var cells := [Rect2(0, 0, 12, 18), Rect2(16, 0, 8, 16), Rect2(24, 0, 8, 16),
+            Rect2(944, 0, 8, 16), Rect2(8, 16, 8, 16), Rect2(18, 18, 12, 18)]
+    var data := PackedByteArray()
+    var start := 64 + cells.size() * 6 * 32
+    data.resize(start + 144 + 64)
+    data.encode_u32(4, 1)
+    data.encode_u32(8, start - 64)
+    data.encode_u32(48, 64)
+    data.encode_u32(start + 92, 2)
+    data.encode_u32(start + 112, cells.size() * 6)
+    data.encode_u32(start + 124, 960)
+    data.encode_u32(start + 128, 540)
+    data.encode_u32(start + 140, Layout.TEXT)
+    for i in cells.size():
+        var cell: Rect2 = cells[i]
+        for j in 6:
+            var p := 64 + (i * 6 + j) * 32
+            data.encode_float(p, cell.position.x if j % 2 else cell.end.x)
+            data.encode_float(p + 4, cell.position.y if j < 3 else cell.end.y)
+    var copy := data.duplicate()
+    for scale: float in [1.0, 0.75]:
+        var spans: Array = Layout.plan(data, scale)[start]
+        var grid := Vector4(0, 540 * (1 - scale), 960 * scale, 540 * scale)
+        _expect(spans.size() == 3 and spans[0].viewport.z == 720 * scale
+                and spans[1].first == 6 and spans[1].count == 24 and spans[1].viewport == grid
+                and spans[2].first == 30 and spans[2].viewport.z == 720 * scale, "native text split")
+        var stack: Array[Layout.Run] = [
+            _run(0, Layout.SCORE, Rect2(176, 86, 64, 32)),
+            Layout.Run.new(1, 6, 6, cells[3], Layout.NOTIFY)]
+        _expect(Layout._arrange(stack, scale, Vector2i(1280, 720))[1][0].viewport == grid,
+                "notification over scoreboard")
+    _expect(copy == data, "immutable notifications")
+    data.encode_u32(48, 0)
+    _expect(Layout.plan(data).is_empty(), "menu text bypass")
+
 func _initialize() -> void:
     for scale in [0.75, 1.0]:
         _groups(scale, Layout.SCORE)
         _groups(scale, 0)
     _packet()
+    _notifications()
     if not failed: print("QR_HUD_LAYOUT_OK")
     quit(1 if failed else 0)

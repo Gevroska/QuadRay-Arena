@@ -6,7 +6,7 @@ extends SceneTree
 const Renderer := preload("res://native_render.gd")
 const SIZES := [Vector2i(1360, 765), Vector2i(960, 720), Vector2i(1280, 720), Vector2i(1600, 1000),
         Vector2i(2520, 1080), Vector2i(1365, 767)]
-const GEOMETRY := 7 * 6 * 32
+const GEOMETRY := 10 * 6 * 32
 const DRAWS := 64 + GEOMETRY
 const CAMERA := DRAWS + 5 * 144
 var renderer := Renderer.new()
@@ -29,12 +29,13 @@ func _image(ring: bool) -> PackedByteArray:
     bytes.append_array(image.get_data())
     return bytes
 
-func _quad(data: PackedByteArray, index: int, rect: Rect2, rgba: int) -> void:
-    # Emulate the independent X/Y scaling of the 640 x 480 source layout.
+func _quad(data: PackedByteArray, index: int, rect: Rect2, rgba: int,
+        units := Vector2(1.5, 1.125)) -> void:
+    # VM quads expand from 640 x 480. Console cells already use packet pixels.
     var p := 64 + index * 6 * 32
     for uv: Vector2 in [Vector2.ZERO, Vector2.RIGHT, Vector2.ONE,
             Vector2.ZERO, Vector2.ONE, Vector2.DOWN]:
-        var xy := (rect.position + rect.size * uv) * Vector2(1.5, 1.125)
+        var xy := (rect.position + rect.size * uv) * units
         data.encode_float(p, xy.x)
         data.encode_float(p + 4, xy.y)
         data.encode_float(p + 12, uv.x)
@@ -83,15 +84,20 @@ func _packet(seq: int, side: int, zoom: bool) -> PackedByteArray:
     _quad(data, 2, Rect2(40, 16, 16, 16), 0xff0000ff)
     _quad(data, 3, Rect2(584, 16, 16, 16), 0xff00ff00)
     _quad(data, 4, Rect2(608, 16, 16, 16), 0xff00ff00)
+    # Share a text draw with the VM. Sample two adjacent cells and the last
+    # column of the same notification row, including a long gap of spaces.
+    _quad(data, 5, Rect2(8, 0, 8, 16), 0xff00ffff, Vector2.ONE)
+    _quad(data, 6, Rect2(16, 0, 8, 16), 0xffffff00, Vector2.ONE)
+    _quad(data, 7, Rect2(944, 0, 8, 16), 0xffff00ff, Vector2.ONE)
     _draw(data, 0, 0, 6, 1)
     _draw(data, 1, 6, 12, 3)
-    _draw(data, 2, 18, 12, 3)
+    _draw(data, 2, 18, 30, 3)
     # A near foreground surface overlaps a status model whose geometry
     # extends beyond the source clip planes in both directions.
-    _quad(data, 5, Rect2(0, 360, 180, 120), 0xff111111)
-    _quad(data, 6, Rect2(-320, -240, 1280, 960), 0xffff0000)
-    _draw(data, 3, 30, 6, 0)
-    _draw(data, 4, 36, 6, 0)
+    _quad(data, 8, Rect2(0, 360, 180, 120), 0xff111111)
+    _quad(data, 9, Rect2(-320, -240, 1280, 960), 0xffff0000)
+    _draw(data, 3, 48, 6, 0)
+    _draw(data, 4, 54, 6, 0)
     for i in [3, 4]:
         var p: int = DRAWS + 144 * i
         data.encode_u32(p + 80, 0x100)
@@ -139,6 +145,21 @@ func _measure(image: Image, pixels: Vector2i, side: int, zoom: bool) -> String:
         return "ring size"
     if maxf(error.x, error.y) > 0.5: return "ring center"
     if image.get_pixelv(Vector2i(center)).r > 0.4: return "ring opening"
+    # Account for rounding at both the scene attachment and the final canvas.
+    var cell := 8.0 * scale * renderer.hud_scale
+    var row := Rect2i(0, floori(corner.y) - 2, pixels.x, ceili(2 * cell) + 5)
+    var first := _bounds(image, row, Color.YELLOW)
+    var second := _bounds(image, row, Color.CYAN)
+    var last := _bounds(image, row, Color.MAGENTA)
+    for glyph: Rect2i in [first, second, last]:
+        if (absf(glyph.size.x - cell) > 2.0 or absf(glyph.size.y - 2 * cell) > 2.0
+                or absf(glyph.position.y - corner.y) > 1.5):
+            return "notification cell"
+    if absf(second.position.x - first.position.x - cell) > 2.0:
+        return "notification pitch"
+    if (absf(first.position.x - corner.x - cell) > 1.5
+            or absf(last.end.x - corner.x - 119 * cell) > 1.5):
+        return "notification row"
     var origin := Vector2(corner.x, pixels.y - corner.y - 80 * unit)
     var icon := _bounds(image, Rect2i(Vector2i(origin), Vector2i.ONE * ceili(80 * unit)), Color.BLUE)
     if (absf(icon.size.x - 48 * unit) > 1.5 or absf(icon.size.y - 48 * unit) > 1.5

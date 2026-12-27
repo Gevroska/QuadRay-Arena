@@ -53,7 +53,8 @@ class Exchange {
     Kind role_{};
     unsigned port_ = 0, client_ = 0;
     std::uint64_t token_ = 0, session_ = 0, start_ = 0, retry_ = 0, completed_ = 0;
-    unsigned transmissions_ = 0;
+    unsigned transmissions_ = 0, measured_sends_ = 0;
+    std::uint64_t last_poll_ = 0, sent_at_ = 0;
     bool accepted_ = false, answered_ = false, sent_request_ = false;
     Result comparison_ = Result::malformed;
 
@@ -82,11 +83,27 @@ class Exchange {
         return code;
     }
 
+    // A repeated offer or request has no sequence number to distinguish its
+    // replies. Suppress the ambiguous sample without changing delivery.
+    const char *complete(std::uint64_t received, unsigned *rtt_ms) noexcept {
+        if (rtt_ms && comparison_ == Result::compatible && measured_sends_ == 1 &&
+            received >= sent_at_ && received - sent_at_ < no_ping)
+            *rtt_ms = static_cast<unsigned>(received - sent_at_);
+        return finish(status(comparison_));
+    }
+
     bool transmit(Phase phase, const Packet &data, unsigned port) noexcept {
-        return ++transmissions_ <= 96 && socket_.send(envelope(phase, token_, data), port);
+        if (++transmissions_ > 96 || !socket_.send(envelope(phase, token_, data), port)) return false;
+        if (phase == offer || phase == request) {
+            ++measured_sends_;
+            sent_at_ = last_poll_;
+        }
+        return true;
     }
 
 public:
+    // The host deadline is 90 seconds. Zero is a valid same-tick sample.
+    static constexpr unsigned no_ping = 90000;
     bool active() const noexcept { return port_ != 0; }
 
     void close() noexcept {
@@ -95,7 +112,8 @@ public:
         local_ = {};
         offer_ = request_ = {};
         role_ = {};
-        port_ = client_ = transmissions_ = 0;
+        port_ = client_ = transmissions_ = measured_sends_ = 0;
+        last_poll_ = sent_at_ = 0;
         token_ = session_ = start_ = retry_ = completed_ = 0;
         comparison_ = Result::malformed;
         accepted_ = answered_ = sent_request_ = false;
@@ -116,17 +134,22 @@ public:
         role_ = role;
         port_ = port;
         local_ = local;
-        start_ = retry_ = now;
+        last_poll_ = start_ = retry_ = now;
         if (role == Kind::offer) session_ = random;
         else token_ = random;
         return "LAN_WAIT";
     }
 
-    const char *poll(std::uint64_t now) noexcept {
+    // The optional output belongs to the caller for this poll only. Report
+    // an application round trip on the final compatible reply, never a peer
+    // timestamp, file check duration or the host's receipt grace period.
+    const char *poll(std::uint64_t now, unsigned *rtt_ms = nullptr) noexcept {
+        if (rtt_ms) *rtt_ms = no_ping;
         if (!active()) return "LAN_IDLE";
-        if (now < start_) return finish("LAN_CLOCK");
+        if (now < last_poll_) return finish("LAN_CLOCK");
+        last_poll_ = now;
         const bool host = role_ == Kind::offer;
-        if (answered_ && now - completed_ >= 1600) return finish(status(comparison_));
+        if (answered_ && now - completed_ >= 1600) return complete(completed_, rtt_ms);
         if (!answered_ && now - start_ >= (host ? 90000u : 30000u)) return finish("LAN_TIMEOUT");
         for (unsigned budget = 0; budget < 8; ++budget) {
             Datagram packet{};
@@ -151,7 +174,8 @@ public:
                                     BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0 || !next) return finish("LAN_RANDOM");
                 session_ = next;
                 lobby_.close();
-                token_ = client_ = 0;
+                token_ = client_ = measured_sends_ = 0;
+                sent_at_ = 0;
             }
             if (host) {
                 if (packet[5] == hello && data == Packet{} && !answered_) {
@@ -195,7 +219,7 @@ public:
                 accepted_ = true;
                 retry_ = now;
             } else if (packet[5] == receipt && sent_request_ && data == offer_) {
-                return finish(status(comparison_));
+                return complete(now, rtt_ms);
             }
         }
         if (!host && now >= retry_) {

@@ -13,7 +13,13 @@ def media_sources(build, target):
 
 
 def native_recipe(mode):
-    names = ("common.edits", "native.edits", "native_bus.h", "fx.h", "qr_bus.h",
+    # Include the desktop receiver's local headers as well as engine inputs.
+    # A stale receiver must never be packed with a newer menu command set.
+    names = ("build.py", "common.edits", "native.edits", "native_bus.h", "fx.h", "qr_bus.h",
+             "desktop.hpp", "desktop_inputs.hpp", "appearance.hpp", "pose_paint.hpp", "catalog.hpp",
+             "runtime_check.hpp", "demo_store.hpp", "skirmish.hpp", "preferences.hpp", "standings.h",
+             "peer_content.hpp", "peer.hpp", "lan_socket.hpp", "lan_exchange.hpp",
+             "sound_session.hpp", "sound_output.hpp",
              "latency_input.h", "world_bus.h", "world_extract.h", "world_models.h", "world_lamps.h",
              "world_frame.h", "native.cpp",
              "campaign.edits" if mode == "classic" else mode + ".edits")

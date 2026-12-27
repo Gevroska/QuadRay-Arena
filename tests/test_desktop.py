@@ -145,7 +145,7 @@ int main() {
                        QR_SLOT_TEST=str(work / "saves"))
             for name, data in avatars.resources().items():
                 (work / Path(name).name).write_bytes(data)
-            for check in ("hud_layout", "players", "appearance", "pose_mesh", "pose_config", "pose_view", "slots", "campaign", "ui", "skirmish", "rotation", "setup", "commands", "console", "bindings", "controls", "calibration", "preview", "display", "video", "sound", "content"):
+            for check in ("hud_layout", "lan", "players", "appearance", "pose_mesh", "pose_config", "pose_view", "slots", "campaign", "ui", "skirmish", "rotation", "setup", "commands", "console", "bindings", "controls", "calibration", "preview", "display", "video", "sound", "content"):
                 script = check + "_check.gd"
                 shutil.copyfile(desktop.HERE / script, work / script)
                 result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
@@ -242,6 +242,7 @@ class Host:
         attach_appearance()
         add_child(skirmish)
         skirmish.hide()
+        attach_peer()
         add_child(campaign)
         campaign.reset_requested.connect(reset_campaign)
         stage = 0
@@ -320,6 +321,69 @@ class Host:
             simulated_close = true
         else:
             super.shutdown()
+
+class PeerHost:
+    extends Host
+    var starts := 0
+    var polls := 0
+    var stops := 0
+
+    func control(request: String) -> String:
+        if request == "CLEAR_CATALOG": return "READY"
+        if request == "LAN_PEER 2 0 0 host 127.0.0.1 127.0.0.2 27980":
+            starts += 1
+            polls = 0
+            return "CHECKING"
+        if request == "LAN_STATUS_TIMED":
+            polls += 1
+            return "LAN_WAIT" if polls == 1 else reply
+        if request == "STOP":
+            stops += 1
+            return "STOPPING" if stops == 1 else "IDLE"
+        push_error("Unexpected direct LAN request")
+        return "UNEXPECTED"
+
+    func check_direct() -> int:
+        loaded = true
+        connecting = false
+        ready_for_play = false
+        selected = "free"
+        home()
+        for attempt in [1, 2, 3]:
+            # Retry in place after success, then reopen after cancellation.
+            if attempt != 2:
+                menu._activate("direct")
+                if (not lan.visible or menu.visible or not lan._lines.is_empty()
+                        or lan._values != {"local": "", "peer": "", "port": "27980"}): return 181
+                lan._values.local = "127.0.0.1"
+                lan._values.peer = "127.0.0.2"
+            reply = "LAN_MATCH 42" if attempt != 3 else "LAN_MATCH"
+            lan._activate("check")
+            if (starts != attempt or polls != 0 or not peer_busy or peer_waiting or not lan._busy
+                    or "42 ms" in " ".join(lan._lines)): return 182
+            _process(0.0)
+            if polls != 1 or not peer_busy or not peer_waiting or not lan._busy: return 183
+            if attempt == 2:
+                lan._activate("back")
+                if (not retiring or stops != 1 or peer_busy or peer_waiting or not peer_query.is_empty()
+                        or lan.visible or not lan._values.is_empty() or not lan._lines.is_empty()): return 184
+                _process(0.0)
+                if peer_available() or polls != 1: return 185
+                # Allow release_match to resume its STOP loop in either signal handler order.
+                for frame in 2:
+                    if not retiring: break
+                    await get_tree().process_frame
+                if retiring or stops != 2 or not peer_available() or not menu.visible: return 186
+                continue
+            _process(0.0)
+            var ping := "42 ms" if attempt == 1 else "unavailable"
+            if (polls != 2 or peer_busy or peer_waiting or lan._busy or not lan.visible
+                    or active or connecting or ready_for_play or lan._lines != [
+                    "Build, gameplay modules, arena and game type match.",
+                    "Compatibility check ping was %s. No match has started." % ping]): return 187
+        lan._activate("back")
+        if stops != 2 or not menu.visible or not lan._values.is_empty() or not lan._lines.is_empty(): return 188
+        return 0
 
 class DemoHost:
     extends Host
@@ -484,6 +548,13 @@ func command_line(input: String) -> void:
 
 func run() -> void:
     var folder := ProjectSettings.globalize_path("res://").trim_suffix("/")
+    var peer := PeerHost.new()
+    root.add_child(peer)
+    var peer_failure := await peer.check_direct()
+    peer.free()
+    if peer_failure:
+        quit(peer_failure)
+        return
     var demos := DemoHost.new()
     root.add_child(demos)
     var sample := TrainingPlayer.new()

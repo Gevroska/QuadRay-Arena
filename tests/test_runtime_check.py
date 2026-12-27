@@ -63,6 +63,44 @@ static void expect(int line, const std::string &request, const std::string &resu
 
 #define CHECK(...) expect(__LINE__, __VA_ARGS__)
 
+static void ping_check(bool timed) {
+    using namespace qr::peer;
+    const Identity id{2, 0, 71, {1}, {2}, {3}};
+    const auto now = [] {
+        using namespace std::chrono;
+        return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+    };
+    qr::lan::Exchange host;
+    unsigned port = 0;
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        port = 49152 + ((GetCurrentProcessId() + attempt) % 16384);
+        if (std::string(host.start(Kind::offer, id, "127.0.0.1", "127.0.0.2", port, now())) == "LAN_WAIT")
+            break;
+    }
+    assert(host.active());
+    peer_plan = {Kind::spectate, "127.0.0.2", "127.0.0.1", port};
+    desktop::cancelled = false;
+    desktop::checking_lan = std::async(std::launch::async, [id] { return id; });
+    const auto *poll = timed ? "LAN_STATUS_TIMED" : "LAN_STATUS";
+    CHECK(poll, "LAN_WAIT", "CHECKING");
+    std::string result;
+    for (int i = 0; i < 2000; ++i) {
+        result = command(poll);
+        if (result != "LAN_WAIT") break;
+        assert(std::string(host.poll(now())) == "LAN_WAIT");
+        Sleep(1);
+    }
+    if (timed) {
+        assert(result.rfind("LAN_MATCH ", 0) == 0);
+        const auto ms = std::stoul(result.substr(10));
+        assert(ms < qr::lan::Exchange::no_ping && result == "LAN_MATCH " + std::to_string(ms));
+    } else {
+        assert(result == "LAN_MATCH");
+    }
+    CHECK("LAN_STATUS_TIMED", "LAN_IDLE");
+    CHECK("LAN_STATUS", "LAN_IDLE");
+}
+
 static void order_grid(QRDesktopBus &hold) {
     auto &s = hold.campaign;
     for (int rule : {0, 1, 2, 3, 4}) {
@@ -509,6 +547,9 @@ int main() {
     CHECK("CONTENT 2 ", "ROOT_UNSAFE");
     CHECK(home, "READY");
     CHECK("LAN_STATUS", "LAN_IDLE");
+    CHECK("LAN_STATUS_TIMED", "LAN_IDLE");
+    ping_check(false);
+    ping_check(true);
     for (auto args : {"1 0 0", "2 4 0", "2 0 1", "3 0 -1", "3 0 00", "2 0", "1 2 0",
                       "4 0 0", "2 +0 0", "2 0 0 ", "2 0 0 quit", "2 0 4294967296"})
         CHECK(std::string("LAN_FILES ") + args, "LAN_INVALID");
@@ -539,6 +580,7 @@ int main() {
     CHECK("DEMO_LIST 1", "BUSY");
     CHECK("STOP", "IDLE", "STOPPING");
     CHECK("LAN_STATUS", "LAN_IDLE");
+    CHECK("LAN_STATUS_TIMED", "LAN_IDLE");
     assert(!peer_link.active() && !peer_plan.port);
     CHECK("DEMO_LIST 4", "DEMO_INVALID");
     CHECK("DEMO_LIST 1", "CHECKING");

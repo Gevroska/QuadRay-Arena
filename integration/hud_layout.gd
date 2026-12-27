@@ -12,6 +12,8 @@ const SCORE := 2
 const TEXT := 3
 const DIGIT := 4
 const SELECT := 5
+# Internal only. The client and the VM share the same font and draw batch.
+const NOTIFY := -1
 
 # Render the sight at output resolution so scene scaling, reconstruction and
 # window changes cannot resample it into a non-square footprint. The original
@@ -136,6 +138,14 @@ static func _status(raw: Vector4, board: bool, scale: float) -> Vector4:
     return Vector4(transform.x + raw.x * 0.75 * scale, transform.y + raw.y * scale,
             width * scale, raw.w * scale)
 
+static func _role(category: int, box: Rect2) -> int:
+    # Con_DrawNotify uses SCR_DrawSmallChar in packet pixels at con_scale 1.
+    # VM small text is 12 x 18 here, even when it shares this shader and row.
+    if (category == TEXT and box.size == Vector2(8, 16)
+            and box.position.y >= 0 and fmod(box.position.y, 16.0) == 0.0):
+        return NOTIFY
+    return category
+
 static func _row(a: Rect2, b: Rect2, category: int) -> bool:
     if category not in [TEXT, DIGIT]: return false
     if absf(a.position.y - b.position.y) > 3.0 or absf(a.size.y - b.size.y) > 3.0:
@@ -188,7 +198,11 @@ static func _arrange(runs: Array[Run], scale: float, extent: Vector2i) -> Dictio
         var run := runs[i]
         var bounds := run.box
         var viewport: Vector4
-        if run.model != Vector4.ZERO:
+        if run.role == NOTIFY:
+            # Keep the native grid at the top left even after a scoreboard
+            # or a long gap. Only the player's uniform HUD scale applies.
+            viewport = Vector4(0, 540 * (1.0 - scale), 960 * scale, 540 * scale)
+        elif run.model != Vector4.ZERO:
             viewport = _status(run.model, i >= board, scale)
         else:
             if i < board and run.role != SIGHT:
@@ -265,12 +279,14 @@ static func plan(b: PackedByteArray, scale := 1.0, extent := Vector2i(960, 540))
         var head := first
         while head < first + vertices:
             var bounds := _quad(b, head)
+            var role := _role(category, bounds)
             var stop := head + 6
             while stop < first + vertices and category in [TEXT, DIGIT]:
                 var next := _quad(b, stop)
-                if not _row(bounds, next, category): break
+                if _role(category, next) != role: break
+                if role != NOTIFY and not _row(bounds, next, role): break
                 bounds = bounds.merge(next)
                 stop += 6
-            runs.append(Run.new(p, head, stop - head, bounds, category))
+            runs.append(Run.new(p, head, stop - head, bounds, role))
             head = stop
     return _arrange(runs, scale, extent)

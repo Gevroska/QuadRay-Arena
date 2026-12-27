@@ -19,11 +19,13 @@ HARNESS = r"""// SPDX-License-Identifier: GPL-2.0-or-later
 
 using qr::lan::allowed;
 using qr::lan::Datagram;
+using qr::lan::Exchange;
 using qr::lan::Socket;
 
 static_assert(!std::is_copy_constructible_v<Socket>);
 static_assert(!std::is_copy_assignable_v<Socket>);
 static_assert(Datagram{}.size() == 144);
+static_assert(Exchange::no_ping != 0);
 
 constexpr auto host_ip = "127.0.0.1";
 constexpr auto client_ip = "127.0.0.2";
@@ -286,9 +288,135 @@ static void verify_tags() {
     client.close();
 }
 
+static void check_poll(Exchange &side, std::uint64_t now, const char *expected,
+                       unsigned sample = Exchange::no_ping) {
+    unsigned ms = ~sample;
+    assert(std::string(side.poll(now, &ms)) == expected && ms == sample);
+}
+
+// Hold each simulated clock still while Windows delivers a loopback datagram.
+// The two relay sockets let us delay or repeat a single leg independently.
+static Datagram outgoing(Exchange &side, std::uint64_t now, Socket &relay, unsigned phase,
+                         unsigned &source) {
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + seconds(2);
+    Datagram packet{};
+    for (;;) {
+        check_poll(side, now, "LAN_WAIT");
+        const int result = relay.receive(packet, source);
+        assert(result == 0 || result == 1);
+        if (result == 1) {
+            assert(packet[5] == phase);
+            return packet;
+        }
+        assert(steady_clock::now() < deadline);
+        Sleep(1);
+    }
+}
+
+enum class Timing { normal, zero, retry_offer, lost_request, lost_receipt, rejoin, mismatch, backwards };
+
+static void verify_timing(Timing test) {
+    using namespace qr::peer;
+    const Identity local{1, 0, 71, {1}, {2}, {3}};
+    auto peer = local;
+    if (test == Timing::mismatch) ++peer.arena[0];
+    Exchange host, client;
+    Socket to_host, to_client;
+    unsigned port = 0, relay = 0;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        port = Sender(host_addr).port();
+        if (std::string(host.start(Kind::offer, local, host_ip, client_ip, port, 0)) == "LAN_WAIT") break;
+    }
+    assert(host.active() && to_host.open(false, client_ip, host_ip, port));
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        relay = Sender(host_addr).port();
+        if (to_client.open(true, host_ip, client_ip, relay)) break;
+        relay = 0;
+    }
+    assert(relay);
+    const auto role = test == Timing::normal ? Kind::spectate : Kind::join;
+    unsigned source = 0, from_host = 0;
+    auto begin = [&](unsigned now) {
+        assert(std::string(client.start(role, peer, client_ip, host_ip, relay, now)) == "LAN_WAIT");
+        return outgoing(client, now, to_client, 1, source);
+    };
+    unsigned hello_time = 0;
+    auto hello = begin(hello_time);
+    unsigned offered = test == Timing::zero ? 0 : 8000;
+    auto offer = [&](unsigned now) {
+        assert(to_host.send(hello, port));
+        return outgoing(host, now, to_host, 2, from_host);
+    };
+    auto packet = offer(offered);
+    if (test == Timing::retry_offer || test == Timing::rejoin) {
+        hello_time += 500;
+        assert(outgoing(client, hello_time, to_client, 1, source) == hello);
+        offered += 500;
+        assert(offer(offered) == packet);
+        if (test == Timing::rejoin) {
+            client.close();
+            check_poll(client, hello_time, "LAN_IDLE");
+            hello_time += 2000;
+            hello = begin(hello_time);
+            offered += 2000;
+            packet = offer(offered);
+        }
+    }
+    assert(to_client.send(packet, source));
+    const unsigned sent = test == Timing::zero ? 0 : hello_time + 170;
+    auto request = outgoing(client, sent, to_client, 3, source);
+    unsigned received = offered + (test == Timing::zero ? 0 : 37);
+    if (test == Timing::lost_request) {
+        // Only the retry reaches the host. Its single offer remains timed
+        // through the 500 ms delay, and grace begins at first delivery.
+        check_poll(host, received, "LAN_WAIT");
+        const auto retry = outgoing(client, sent + 500, to_client, 3, source);
+        assert(retry == request);
+        request = retry;
+        received += 500;
+    }
+    assert(to_host.send(request, port));
+    const auto receipt = outgoing(host, received, to_host, 4, from_host);
+    if (test == Timing::backwards) {
+        check_poll(host, received - 1, "LAN_CLOCK");
+        check_poll(client, sent - 1, "LAN_CLOCK");
+        assert(!host.active() && !client.active());
+        return;
+    }
+    const bool resent = test == Timing::lost_request || test == Timing::lost_receipt;
+    const unsigned elapsed = (test == Timing::zero ? 0 : 23) + (resent ? 500 : 0);
+    if (test == Timing::lost_receipt) {
+        // Drop the first receipt. The duplicate request must not move the
+        // host sample or restart the grace period.
+        assert(outgoing(client, sent + 500, to_client, 3, source) == request);
+        assert(to_host.send(request, port));
+        assert(outgoing(host, received + 500, to_host, 4, from_host) == receipt);
+    }
+    assert(to_client.send(receipt, source));
+    const bool match = test != Timing::mismatch;
+    const auto expected = match ? "LAN_MATCH" : "LAN_MAP";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (;;) {
+        unsigned ms = 1234;
+        const std::string result = client.poll(sent + elapsed, &ms);
+        if (result != "LAN_WAIT") {
+            assert(result == expected);
+            assert(ms == (match && !resent ? elapsed : Exchange::no_ping));
+            break;
+        }
+        assert(ms == Exchange::no_ping && std::chrono::steady_clock::now() < deadline);
+        Sleep(1);
+    }
+    check_poll(host, received + 1599, "LAN_WAIT");
+    check_poll(host, received + 1600, expected,
+               match && test != Timing::retry_offer ? received - offered : Exchange::no_ping);
+    check_poll(host, received + 1600, "LAN_IDLE");
+    check_poll(client, sent + elapsed, "LAN_IDLE");
+}
+
 static void verify_pair(qr::peer::Identity peer, qr::peer::Kind role, const char *expected) {
     using namespace qr::peer;
-    using qr::lan::Exchange;
     const Identity local{1, 0, 71, {1}, {2}, {3}};
     Exchange host, client;
     unsigned port = 0;
@@ -316,9 +444,11 @@ static void verify_pair(qr::peer::Identity peer, qr::peer::Kind role, const char
     assert(std::string(host.poll(4100)) == "LAN_IDLE");
     assert(std::string(client.poll(4100)) == "LAN_IDLE");
     assert(std::string(host.start(Kind::offer, local, host_ip, client_ip, port, 5000)) == "LAN_WAIT");
-    assert(std::string(host.poll(95000)) == "LAN_TIMEOUT" && !host.active());
+    check_poll(host, 95000, "LAN_TIMEOUT");
+    assert(!host.active());
     assert(std::string(client.start(role, peer, client_ip, host_ip, port, 0)) == "LAN_WAIT");
-    assert(std::string(client.poll(30000)) == "LAN_TIMEOUT" && !client.active());
+    check_poll(client, 30000, "LAN_TIMEOUT");
+    assert(!client.active());
     client.close();
 }
 
@@ -326,6 +456,9 @@ int main() {
     using namespace qr::peer;
     const Identity local{1, 0, 71, {1}, {2}, {3}};
     verify_tags();
+    for (auto test : {Timing::normal, Timing::zero, Timing::retry_offer, Timing::lost_request,
+                      Timing::lost_receipt, Timing::rejoin, Timing::mismatch, Timing::backwards})
+        verify_timing(test);
     verify_pair(local, Kind::join, "LAN_MATCH");
     verify_pair(local, Kind::spectate, "LAN_MATCH");
     auto remote = local;

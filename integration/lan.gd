@@ -2,7 +2,7 @@
 extends "res://front.gd"
 
 # Main thread only. The desktop owns visibility, revalidation, network work
-# and cancellation. It supplies display text only for the current visit.
+# and cancellation. Results are only valid for the current visit.
 signal back()
 signal check_peer(role: String, local_ip: String, peer_ip: String, port: int)
 
@@ -45,6 +45,21 @@ func show_peer(profile: String, arena: String, rule: String) -> void:
     _add("back", 52, 428, 172, 46)
     _add("check", 614, 428, 294, 46)
     _focus = _field
+
+func show_match(reply: String) -> void:
+    if not _busy:
+        return
+    var ping := "unavailable"
+    if reply != "LAN_MATCH":
+        var sample := reply.trim_prefix("LAN_MATCH ")
+        # String.to_int accepts partial numbers. Require the exact canonical reply.
+        var ms := sample.to_int() if sample.length() <= 5 else -1
+        if ms < 0 or ms >= 90000 or reply != "LAN_MATCH %d" % ms:
+            show_status("Invalid LAN check result. Please try again.", false)
+            return
+        ping = "<1 ms" if ms == 0 else "%d ms" % ms
+    show_status("Build, gameplay modules, arena and game type match.\n" +
+            "Compatibility check ping was %s. No match has started." % ping, false)
 
 func show_status(message: String, busy: bool) -> void:
     if _actions.is_empty():

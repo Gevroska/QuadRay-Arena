@@ -69,6 +69,7 @@ integration/peer.hpp tests/test_peer.py
 integration/peer_content.hpp tests/test_peer_content.py
 integration/lan.gd integration/lan_check.gd
 integration/lan_socket.hpp integration/lan_exchange.hpp tests/test_lan_socket.py
+integration/pair_packet.h integration/pair_bus.h tests/test_pair_packet.py tests/test_pair_bus.py
 integration/appearance.hpp integration/appearance.gd integration/appearance_check.gd tests/test_appearance.py
 integration/pose_mesh.gd integration/pose_mesh_check.gd
 integration/pose_config.gd integration/pose_config_check.gd

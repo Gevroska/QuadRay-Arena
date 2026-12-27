@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Local Godot frame receiver, Windows x64, stock 4.8 ABI.
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -429,19 +430,28 @@ std::string session_control(const std::string &request) {
     }
     if (stopping.valid()) return "STOPPING";
     if (exit_uncertain) return "STOP_FAILED";
+    const bool timed = request == "LAN_STATUS_TIMED";
+    const auto peer_clock = [] {
+        using namespace std::chrono;
+        return static_cast<std::uint64_t>(duration_cast<milliseconds>(
+            steady_clock::now().time_since_epoch()).count());
+    };
     if (peer_link.active()) {
-        if (request != "LAN_STATUS") return "BUSY";
-        return peer_link.poll(GetTickCount64());
+        if (!timed && request != "LAN_STATUS") return "BUSY";
+        unsigned elapsed = qr::lan::Exchange::no_ping;
+        std::string result = peer_link.poll(peer_clock(), timed ? &elapsed : nullptr);
+        if (elapsed != qr::lan::Exchange::no_ping) result += " " + std::to_string(elapsed);
+        return result;
     }
     if (checking_lan.valid()) {
-        if (request != "LAN_STATUS") return "BUSY";
+        if (!timed && request != "LAN_STATUS") return "BUSY";
         if (checking_lan.wait_for(0s) != std::future_status::ready) return "CHECKING";
         const auto plan = std::move(peer_plan);
         peer_plan = {};
         const auto identity = checking_lan.get();
         if (cancelled) return "CANCELLED";
         if (!plan.port) return "LAN_VERIFIED";
-        return peer_link.start(plan.role, identity, plan.here, plan.remote, plan.port, GetTickCount64());
+        return peer_link.start(plan.role, identity, plan.here, plan.remote, plan.port, peer_clock());
     }
     if (demo_listing.valid()) {
         if (request != "DEMO_LIST_STATUS") return "BUSY";
@@ -638,7 +648,7 @@ std::string session_control(const std::string &request) {
         return "READY";
     }
     if (state.empty()) return "ROOT_UNSAFE";
-    if (request == "LAN_STATUS") return "LAN_IDLE";
+    if (timed || request == "LAN_STATUS") return "LAN_IDLE";
     const bool direct = request.compare(0, 9, "LAN_PEER ") == 0;
     if (direct || request.compare(0, 10, "LAN_FILES ") == 0) {
         int mode, rule;

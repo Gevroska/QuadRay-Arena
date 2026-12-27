@@ -210,7 +210,9 @@ class BoundaryTests(unittest.TestCase):
                      "integration/lan.gd", "integration/lan_check.gd", "integration/lan_socket.hpp",
                      "integration/hud_layout.gd", "integration/hud_render_check.gd",
                      "integration/hud_layout_check.gd",
-                     "integration/lan_exchange.hpp", "tests/test_lan_socket.py"):
+                     "integration/lan_exchange.hpp", "tests/test_lan_socket.py",
+                     "integration/pair_packet.h", "integration/pair_bus.h",
+                     "tests/test_pair_packet.py", "tests/test_pair_bus.py"):
             guard.check(name, b"source")
             self.assertRaises(ValueError, guard.check, name, b"text", "120000")
             self.assertRaises(ValueError, guard.check, name, b"PK\x03\x04")
@@ -219,6 +221,8 @@ class BoundaryTests(unittest.TestCase):
                      "integration/hud_layout.gd.uid", "integration/hud_layout_check.gd.bak",
                      "integration/hud_render_check.gdc", "integration/hud.png",
                      "integration/lan.gd.import", "tests/test_lan_socket.pyc", "integration/lan_socket.hpp.bak",
+                     "integration/pair_packet.h.old", "integration/pair_bus.h.bak",
+                     "tests/test_pair_packet.pyc", "tests/test_pair_bus.pyc", "integration/pair_dump.bin",
                      "tests/test_peer_content.pyc", "tests/identity.txt", "integration/server.cfg", "integration/lan.json"):
             self.assertRaises(ValueError, guard.check, path, b"text")
 
