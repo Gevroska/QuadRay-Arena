@@ -173,6 +173,15 @@ class BoundaryTests(unittest.TestCase):
         for path in ("calibration.json", "calibration.gd.uid", "calibration.png", "calibration_check.gd.bak"):
             self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
 
+    def test_audio_manifest(self):
+        for name in ("sound.gd", "sound_check.gd", "sound_output.hpp", "sound_session.hpp"):
+            guard.check("integration/" + name, b"source")
+            self.assertRaises(ValueError, guard.check, "integration/" + name, b"source", "120000")
+            self.assertRaises(ValueError, guard.check, "integration/" + name, b"MZfixture")
+        for path in ("audio.a.json", "audio.b.json.tmp-77", "output.cfg", "sound.gd.uid",
+                     "sound.wav", "SDL2.dll", "SDL_audio.h", "sound_output.hpp.bak"):
+            self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
+
     def test_video_manifest(self):
         for name in ("display.gd", "video.gd", "video_session.gd", "video_platform.gd",
                      "video_check.gd", "display_check.gd"):

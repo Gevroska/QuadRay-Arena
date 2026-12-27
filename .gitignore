@@ -123,6 +123,10 @@
 !/integration/video_session.gd
 !/integration/video_platform.gd
 !/integration/video_check.gd
+!/integration/sound.gd
+!/integration/sound_check.gd
+!/integration/sound_session.hpp
+!/integration/sound_output.hpp
 !/integration/display_check.gd
 !/integration/arena_menu.gd
 !/integration/preview.gd

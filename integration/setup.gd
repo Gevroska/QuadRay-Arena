@@ -7,6 +7,7 @@ signal back()
 signal controls_requested()
 signal calibration_requested()
 signal video_requested()
+signal audio_requested()
 signal apply(values: Dictionary)
 
 const Preferences := preload("res://preferences.gd")
@@ -19,7 +20,7 @@ const TITLES := {
     "reduce_bob": "Reduce bob (pitch and roll)", "crosshair": "Show crosshair",
     "crosshair_size": "Crosshair size", "simple_items": "Simple item icons",
     "marks": "Impact marks", "fps": "Show frame rate", "volume": "Effects volume",
-    "controls": "Controls", "calibrate": "Calibrate", "video": "Video", "defaults": "Restore defaults", "cancel": "Cancel", "apply": "Apply",
+    "controls": "Controls", "calibrate": "Calibrate", "video": "Video", "audio": "Audio", "defaults": "Restore defaults", "cancel": "Cancel", "apply": "Apply",
 }
 
 var _draft: Dictionary = {}
@@ -52,14 +53,17 @@ func show_setup(mode: String, player_name: String, values: Dictionary) -> void:
     _add("controls", 240, 420, 106, 46)
     _add("video", 356, 420, 88, 46)
     _add("calibrate", 454, 420, 112, 46)
-    _add("cancel", 578, 420, 158, 46)
-    _add("apply", 748, 420, 160, 46)
+    _add("audio", 576, 420, 88, 46)
+    _add("cancel", 674, 420, 110, 46)
+    _add("apply", 794, 420, 114, 46)
     _focus = LEFT[0]
 
-# Keep controls accessible when the separate setup banks cannot be read.
+# Independent banks stay accessible if this player's setup is unreadable.
 func allow_controls() -> void:
     if _draft.is_empty() and _actions == ["cancel"]:
         _add("controls", 258, 420, 160, 46)
+        _add("audio", 430, 420, 140, 46)
+        _add("video", 582, 420, 140, 46)
         queue_redraw()
 
 func calibration_draft() -> Dictionary:
@@ -112,6 +116,8 @@ func _activate(action: String) -> void:
             calibration_requested.emit()
         "video":
             video_requested.emit()
+        "audio":
+            audio_requested.emit()
         "defaults":
             _draft = Preferences.DEFAULTS.duplicate()
             _error = ""

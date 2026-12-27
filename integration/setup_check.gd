@@ -11,6 +11,7 @@ var cancelled := 0
 var controls := 0
 var calibrations := 0
 var videos := 0
+var audio := 0
 var failed := false
 
 func _initialize() -> void:
@@ -85,6 +86,9 @@ func _keyboard() -> void:
     changed.invert = 0
     _check(menu._draft == changed, "only aim choices return")
     _key(KEY_DOWN)
+    _key(KEY_ENTER)
+    _check(audio == 1 and menu._draft == changed, "audio preserves draft")
+    _key(KEY_DOWN)
     _key(KEY_DOWN)
     _key(KEY_ENTER, false, true)
     _check(submissions.is_empty(), "echo cannot apply")
@@ -138,7 +142,9 @@ func _pointer() -> void:
     _check(videos == 2, "video button")
     _click(490, 442)
     _check(calibrations == 2, "calibration button")
-    _click(665, 442)
+    _click(618, 442)
+    _check(audio == 2, "audio button")
+    _click(712, 442)
     _check(cancelled == 3, "cancel button")
     menu.show_setup("classic", "Other", {})
     _click(820, 442)
@@ -158,6 +164,7 @@ func _run() -> void:
     menu.back.connect(func() -> void: cancelled += 1)
     menu.controls_requested.connect(func() -> void: controls += 1)
     menu.video_requested.connect(func() -> void: videos += 1)
+    menu.audio_requested.connect(func() -> void: audio += 1)
     menu.calibration_requested.connect(func() -> void: calibrations += 1)
     menu.show_setup("classic", "Pilot", Preferences.DEFAULTS)
     await process_frame

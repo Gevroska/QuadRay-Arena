@@ -8,6 +8,7 @@
 #include <timeapi.h>
 #ifdef QR_DESKTOP
 #include "desktop.hpp"
+#include "sound_session.hpp"
 #endif
 namespace {
 GDExtensionInterfaceGetProcAddress lookup;
@@ -172,6 +173,7 @@ std::string session_control(const std::string &request) {
         return ok ? "READY" : "WINDOW_SIGNAL";
     }
     if (request == "STOP") {
+        sound.close();
         cancelled = true;
         if (scanning.valid()) {
             if (scanning.wait_for(0s) != std::future_status::ready) return "STOPPING";
@@ -205,6 +207,11 @@ std::string session_control(const std::string &request) {
         const LONG applied = InterlockedCompareExchange(&controls->pause_applied, 0, 0);
         return std::string(applied ? "PAUSED " : "RUNNING ") + std::to_string(bus->clock_ms);
     }
+    if (request == "SOUND_STATUS" && game && game->live() && bus) {
+        auto *controls = reinterpret_cast<QRDesktopBus *>(bus);
+        if (InterlockedCompareExchange(&controls->sound_ready, 0, 0) != 1) return "NO_OUTPUT";
+        return controls->output[0] ? "SELECTED" : "DEFAULT";
+    }
     if (request == "TRAINING_LIFE" && game && game->stage == 0 && bus && bus->connected)
         return bus->human_health > 0 ? "ALIVE" : "DEAD";
     if (request == "RESULT" || request == "FINALIZE") return standings(request == "FINALIZE");
@@ -217,6 +224,9 @@ std::string session_control(const std::string &request) {
     if (request == "ACCEPT") {
         if (!game || !game->live() || !bus || !bus->connected || !bus->displayed)
             return "ENGINE_EXIT";
+        auto *controls = reinterpret_cast<QRDesktopBus *>(bus);
+        if (controls->output[0] && InterlockedCompareExchange(&controls->sound_ready, 0, 0) != 1)
+            return "SOUND_DEVICE";
         if (!campaign_rules()) return "STAGE_RULES";
         if (!skirmish_rules()) return "SKIRMISH_RULES";
         if (!game->pin.empty()) {
@@ -249,11 +259,18 @@ std::string session_control(const std::string &request) {
         auto path = fs::u8path(request.substr(5));
         path.make_preferred();
         qr::safe_root(path);
-        if (state != path) { campaign = {}; player_name = "Player"; setup_request.clear(); }
+        if (state != path) {
+            campaign = {};
+            player_name = "Player";
+            setup_request.clear();
+            sound.close();
+            sound.selected.clear();
+        }
         state = path;
         return "READY";
     }
     if (state.empty()) return "ROOT_UNSAFE";
+    if (request.compare(0, 6, "SOUND_") == 0) return sound.command(install(), request);
     if (request == "CLEAR_CATALOG") {
         campaign = {};
         return "READY";
@@ -262,6 +279,7 @@ std::string session_control(const std::string &request) {
         auto label = request.substr(7);
         if (!valid_player(label)) return "PLAYER_INVALID";
         player_name = label;
+        sound.selected.clear();
         setup_request.clear();
         return "READY";
     }
@@ -288,6 +306,7 @@ std::string session_control(const std::string &request) {
         StageRequest stage;
         stage.player = player_name;
         stage.setup = setup_request;
+        stage.output = sound.selected;
         const auto &list = campaign.roster;
         try { stage.rules = qr::skirmish(list, request.substr(6)); }
         catch (const std::invalid_argument &) { return "SKIRMISH_INVALID"; }
@@ -306,6 +325,7 @@ std::string session_control(const std::string &request) {
         StageRequest stage;
         stage.player = player_name;
         stage.setup = setup_request;
+        stage.output = sound.selected;
         std::string more;
         if (!(input >> stage.index >> stage.skill) || input >> more || stage.skill < 1 || stage.skill > 5 ||
             stage.index < 0 || static_cast<size_t>(stage.index) >= campaign.stages.size()) return "STAGE_INVALID";
@@ -321,6 +341,7 @@ std::string session_control(const std::string &request) {
         StageRequest stage;
         stage.player = player_name;
         stage.setup = setup_request;
+        stage.output = sound.selected;
         preparing = std::async(std::launch::async, desktop::prepare, request[6]-'0', state,
                                fs::u8path(request.substr(8)), stage);
         return "CHECKING";
@@ -409,6 +430,7 @@ void fini(void *,GDExtensionInitializationLevel level) {
     // Normal exits have drained through the frame loop. On emergency unload
     // no worker can survive the extension code it is running.
     while (session_control("STOP") == "STOPPING") Sleep(5);
+    desktop::sound.finish();
 #else
     if(!bus) return;
 #endif

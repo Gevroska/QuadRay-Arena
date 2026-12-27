@@ -32,8 +32,8 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 30)
-        self.assertTrue({"players.gd", "slots.gd", "setup.gd", "preferences.gd", "bindings.gd", "controls.gd", "display.gd", "video_session.gd", "video_platform.gd", "video.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
+        self.assertEqual(len(files), 31)
+        self.assertTrue({"players.gd", "slots.gd", "setup.gd", "preferences.gd", "bindings.gd", "controls.gd", "display.gd", "video_session.gd", "video_platform.gd", "sound.gd", "video.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
         self.assertFalse(any(name.endswith("_check.gd") for name in files))
         self.assertIn("player.tscn", files)
         self.assertIn("match.gd", files)
@@ -47,6 +47,75 @@ class DesktopTests(unittest.TestCase):
         self.assertIn('if (test == L"--safe-video") command += L"--windowed --resolution 960x540 ";', boot)
         self.assertIn('else command += L"--fullscreen ";', boot)
         self.assertIn('run/main_scene="res://player.tscn"', project)
+
+    @unittest.skipUnless(os.name == "nt" and os.environ.get("QUADRAY_LAB") and shutil.which("g++"),
+                         "Needs Windows, the pinned external SDL source tree and g++")
+    def test_synthetic_stereo_output(self):
+        lab = desktop.external("QUADRAY_LAB")
+        sdk = lab/"ioq3"/"code"/"thirdparty"
+        if not sdk.is_dir():
+            self.skipTest("Missing external SDL source tree")
+        library = sdk/"libs"/"win64"/"SDL2.dll"
+        self.assertEqual(desktop.digest(library), desktop.SDL_HASH)
+        with tempfile.TemporaryDirectory(dir=lab, prefix="audio-") as tmp:
+            root = Path(tmp)
+            runtime = root/"runtime"/"free"
+            runtime.mkdir(parents=True)
+            shutil.copyfile(library, runtime/"SDL2.dll")
+            (root/"check.cpp").write_text(
+                f'constexpr const char sound_hash[] = "{desktop.SDL_HASH}";\n' + r"""
+#include "sound_session.hpp"
+#include <cassert>
+#include <thread>
+
+int main() {
+    auto pcm = qr::SoundOutput::samples(100);
+    assert(pcm.size() == 67200);
+    int peak = 0;
+    for (int i = 0; i < 33600; ++i) {
+        const int left = pcm[2*i], right = pcm[2*i+1];
+        peak = std::max(peak, std::abs(left));
+        if (i >= 12000) assert(!left);
+        if (i < 16800 || i >= 28800) assert(!right);
+        else assert(right == pcm[2*(i-16800)]);
+    }
+    assert(peak >= 2040 && peak <= 2048);
+    auto &session = desktop::sound;
+    const auto root = std::filesystem::current_path();
+    const auto call = [&](const std::string &text) { return session.command(root, text); };
+    auto devices = call("SOUND_LIST");
+    assert(devices.find("DEVICES\n") == 0 && devices.size() > 73);
+    auto id = devices.substr(8, 64);
+    assert(call("SOUND_OUTPUT " + id) == "READY" && !session.selected.empty());
+    assert(call("SOUND_OUTPUT bad") == "SOUND_DEVICE" && session.selected.empty());
+    assert(call("SOUND_TEST 101 -") == "SOUND_INVALID");
+    assert(call("SOUND_TEST 0 -") == "SOUND_INVALID");
+    assert(call("SOUND_TEST 7 " + std::string(64, '0')) == "SOUND_DEVICE");
+    assert(call("SOUND_TEST 50 " + id) == "PLAYING");
+    assert(call("SOUND_POLL") == "PLAYING");
+    assert(call("SOUND_STOP") == "IDLE" && call("SOUND_POLL") == "IDLE");
+    assert(call("SOUND_TEST 18 -") == "PLAYING");
+    std::string state;
+    do {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        state = call("SOUND_POLL");
+    } while (state == "PLAYING");
+    assert(state == "IDLE");
+    session.finish();
+    std::filesystem::rename(root/"runtime/free/SDL2.dll", root/"runtime/free/old.dll");
+    assert(call("SOUND_LIST") == "SOUND_DEVICE");
+    assert(call("SOUND_OUTPUT -") == "READY");
+    session.finish();
+}
+""", encoding="ascii", newline="\n")
+            subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-static", "-O1",
+                            "-DSDL_MAIN_HANDLED", "-DNOMINMAX", "-I", desktop.HERE,
+                            "-I", sdk/"SDL2-2.32.8"/"include", "check.cpp", "-o", "check.exe",
+                            "-lbcrypt", "-lz"], check=True, cwd=root, timeout=120)
+            env = dict(os.environ, SDL_AUDIODRIVER="dummy", APPDATA=tmp, USERPROFILE=tmp,
+                       LOCALAPPDATA=tmp, TMP=tmp, TEMP=tmp)
+            env.pop("SDL_AUDIO_DEVICE_NAME", None)
+            subprocess.run([root/"check.exe"], check=True, cwd=root, env=env, timeout=15)
 
     def test_free_only(self):
         desktop.project(self.work, free_only=True)
@@ -64,7 +133,7 @@ class DesktopTests(unittest.TestCase):
             env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
                        TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp,
                        QR_SLOT_TEST=str(work / "saves"))
-            for check in ("players", "slots", "campaign", "ui", "skirmish", "setup", "bindings", "controls", "calibration", "preview", "display", "video"):
+            for check in ("players", "slots", "campaign", "ui", "skirmish", "setup", "bindings", "controls", "calibration", "preview", "display", "video", "sound"):
                 script = check + "_check.gd"
                 shutil.copyfile(desktop.HERE / script, work / script)
                 result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
@@ -108,6 +177,9 @@ class Host:
     extends "res://desktop.gd"
     var cleared := 0
     var last_setup := ""
+    var output_key := ""
+    var available := true
+    var stop_count := 0
     var life := "ALIVE"
     var finalized := 0
     var simulated_close := false
@@ -123,6 +195,7 @@ class Host:
         setup.apply.connect(apply_setup)
         attach_calibration()
         attach_video()
+        attach_sound()
         setup.controls_requested.connect(show_controls)
         controls.apply.connect(apply_controls)
         controls.back.connect(return_to_setup)
@@ -139,7 +212,16 @@ class Host:
         return "READY"
 
     func control(request: String) -> String:
+        if request == "SOUND_LIST":
+            return "DEVICES" + (String.chr(10) + "b".repeat(64) + " Test speaker" if available else "")
+        if request == "SOUND_STOP":
+            stop_count += 1
+            return "IDLE"
+        if request.begins_with("SOUND_OUTPUT "):
+            output_key = request.substr(13)
+            return "READY" if output_key == "-" or (available and output_key == "b".repeat(64)) else "SOUND_DEVICE"
         if request.begins_with("SETUP "): last_setup = request
+        if request == "SETUP 30 0 90 225 1 1 0 1 24 0 1 0 9": return "READY"
         if request == "PLAYER Test Pilot" and selected == "classic": return "READY"
         if request == "PLAYER Pilot Two" and selected == "live": return "READY"
         if request == "SETUP 30 0 90 225 1 1 0 1 24 0 1 0 18": return "READY"
@@ -213,6 +295,10 @@ func run() -> void:
         first.open_startup(PackedStringArray())
         await process_frame
         double_click(first.calibration, Vector2(820, 443))
+        if first.setup.visible or not first.sound.visible or first.sound.draft() != {"master": 100, "device": ""}:
+            quit(47)
+            return
+        first.sound._activate("back")
         if first.calibration.visible or first.welcoming or not first.setup.visible or not first.last_setup.is_empty() or not first.Slots.is_fresh(clean, first.supported):
             quit(35)
             return
@@ -302,6 +388,51 @@ func run() -> void:
     draft.fov = 103
     draft.volume = 45
     probe.setup._draft = draft.duplicate()
+    probe.setup._activate("audio")
+    if probe.setup.visible or not probe.sound.visible or probe.audio_effects != 45:
+        quit(48)
+        return
+    probe.sound._activate("device")
+    probe.sound._adjust("master", -50)
+    probe.available = false
+    probe.sound._activate("refresh")
+    if probe.sound.draft() != {"master": 50, "device": "b".repeat(64)} or "apply" in probe.sound._actions:
+        quit(49)
+        return
+    probe.available = true
+    probe.sound._activate("refresh")
+    probe.audio_trial = probe.sound.draft()
+    root.focus_exited.emit()
+    if probe.stop_count != 1 or not probe.audio_trial.is_empty():
+        quit(50)
+        return
+    probe.available = false
+    probe.sound._activate("apply")
+    if not probe.sound.visible or probe.sound._message.is_empty():
+        quit(51)
+        return
+    probe.available = true
+    probe.save_folder = ""
+    probe.sound._activate("apply")
+    if not probe.sound.visible or probe.sound.draft().master != 50 or probe.audio_bank._current != "":
+        quit(55)
+        return
+    probe.save_folder = folder
+    probe.sound._activate("apply")
+    if probe.sound.visible or not probe.setup.visible or probe.setup._draft != draft:
+        quit(52)
+        return
+    probe.output_key = ""
+    if not probe.prepare_player() or not probe.last_setup.ends_with(" 9") or not probe.route_sound() or probe.output_key != "b".repeat(64):
+        quit(53)
+        return
+    probe.setup._activate("audio")
+    probe.sound._adjust("master", 50)
+    probe.sound._activate("device")
+    probe.sound._activate("apply")
+    if not probe.prepare_player() or probe.match_output != "-" or not probe.last_setup.ends_with(" 18"):
+        quit(54)
+        return
     var output := TestWindow.new()
     probe.display_session.platform = output
     probe.display_session.open(folder, false, Time.get_ticks_msec())
@@ -459,9 +590,14 @@ func run() -> void:
         quit(15)
         return
     probe.show_setup("live", "faithful")
-    if probe.menu.visible or not probe.setup.visible or probe.setup._actions != ["cancel", "controls"]:
+    if probe.menu.visible or not probe.setup.visible or probe.setup._actions != ["cancel", "controls", "audio", "video"]:
         quit(16)
         return
+    probe.setup._activate("audio")
+    if not probe.sound.visible or probe.audio_effects != probe.Preferences.DEFAULTS.volume:
+        quit(56)
+        return
+    probe.sound._activate("back")
     probe.setup._activate("controls")
     if not probe.controls.visible or probe.controls._draft != probe.Bindings.defaults():
         quit(25)

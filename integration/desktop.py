@@ -15,6 +15,7 @@ from play import select_build, project_files
 TEMPLATES = "Godot_v4.8-stable_export_templates.tpz"
 TEMPLATE_HASH = "b8469c093e25fab3b78c8e3e12474cd962550116ba363eac7bb83adc9c730c78"
 NAMES = ("classic", "free", "live")
+SDL_HASH = "490fd069834f308c7ec168f0c29de8d20e1b4914e14de690414874a8697296fb"
 
 
 def digest(path):
@@ -187,7 +188,7 @@ def project(work, free_only=False):
     for name in project_files("native", "native.gd"):
         if name not in ("project.godot", "native.gd"):
             shutil.copyfile(HERE / name, work / name)
-    for name in ("front.gd", "desktop.gd", "campaign.gd", "skirmish.gd", "players.gd", "slots.gd", "preferences.gd", "setup.gd", "bindings.gd", "controls.gd", "display.gd", "video.gd", "video_session.gd", "video_platform.gd", "calibration.gd", "arena_menu.gd", "preview.gd", "profile.gd", "player.tscn"):
+    for name in ("front.gd", "desktop.gd", "campaign.gd", "skirmish.gd", "players.gd", "slots.gd", "preferences.gd", "setup.gd", "bindings.gd", "controls.gd", "display.gd", "video.gd", "video_session.gd", "video_platform.gd", "sound.gd", "calibration.gd", "arena_menu.gd", "preview.gd", "profile.gd", "player.tscn"):
         shutil.copyfile(HERE / name, work / name)
     shutil.copyfile(ROOT/"tests"/"lighting.gdshader", work/"lighting.gdshader")
     match_source = match_adapter((HERE/"native.gd").read_text(encoding="utf-8"))
@@ -221,7 +222,7 @@ def main():
     out = external("QUADRAY_DESKTOP")
     require(not lab.is_relative_to(out) and not out.is_relative_to(lab) and not any(out.iterdir()),
             "Use an empty external desktop target separate from the lab.")
-    source(lab, "ioq3")
+    headers = source(lab, "ioq3")/"code"/"thirdparty"/"SDL2-2.32.8"/"include"
     builds = {}
     for mode in (("free",) if args.free_only else NAMES):
         builds[mode] = select_build(lab, mode, "native")
@@ -241,13 +242,18 @@ def main():
     with tempfile.TemporaryDirectory(dir=lab, prefix="pack-") as tmp:
         work = Path(tmp)
         literals = ", ".join('"' + value + '"' for value in manifest_hashes)
-        (work/"runtime_hashes.h").write_text("constexpr const char *runtime_hashes[] = {" +
-                                            literals + "};\n", encoding="ascii")
+        sound_hash = digest(out/"runtime"/"free"/"SDL2.dll")
+        require(sound_hash == SDL_HASH and
+                all(digest(out/"runtime"/name/"SDL2.dll") == sound_hash for name in builds),
+                "Menu and match audio require the same SDL runtime.")
+        (work/"runtime_hashes.h").write_text(
+            "constexpr const char *runtime_hashes[] = {" + literals + "};\n" +
+            f'constexpr const char sound_hash[] = "{sound_hash}";\n', encoding="ascii")
         require("4.8.stable.official."+PINS["godot"][1][:9] in run(editor, "--version", cwd=work, quiet=True),
                 "Unexpected editor.")
         run(editor, "--headless", "--dump-gdextension-interface", cwd=work, quiet=True)
         run("g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-static", "-O2",
-            "-DQR_DESKTOP", "-I.", "-shared", HERE/"native.cpp", "-o", "native.dll",
+            "-DQR_DESKTOP", "-DSDL_MAIN_HANDLED", "-I.", "-I", headers, "-shared", HERE/"native.cpp", "-o", "native.dll",
             "-lwinmm", "-lbcrypt", "-lz", cwd=work)
         shutil.copyfile(work/"native.dll", out/"native.dll")
         scene = work/"project"

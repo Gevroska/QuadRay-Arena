@@ -26,6 +26,8 @@ func _initialize() -> void:
     _binding_banks()
     _display_banks()
     _display_discovery()
+    _audio_banks()
+    _audio_discovery()
     if not failed:
         print("QR_SLOTS_OK")
     quit(1 if failed else 0)
@@ -69,7 +71,8 @@ func _discovery() -> void:
     var profile := Profile.new()
     _check(profile.open_setup(root, "live", 7) == OK, "discovery setup")
     for name in ["session.log", "runtime.json", "profile-free-0.a.json.log", "profile-live-8.a.json",
-            "display-free-0.a.json", "display.a.json.log", "display.c.json"]:
+            "display-free-0.a.json", "display.a.json.log", "display.c.json",
+            "audio-free-0.a.json", "audio.a.json.log", "audio.c.json"]:
         _check(profile._write_new(name, "{}") == OK, "unrelated file")
     _check(Slots.is_fresh(root, ALL), "ignore unrelated files")
     _check(profile.save() == OK and not Slots.is_fresh(root, ALL), "setup alone in last slot")
@@ -293,6 +296,83 @@ func _display_discovery() -> void:
     _check(directory.make_dir_recursive("obstructed/display.b.json") == OK
             and not Slots.is_fresh(blocked, ALL) and profile.open_display(blocked) == ERR_FILE_BAD_PATH
             and profile.save() == ERR_UNCONFIGURED, "obstructed display bank")
+
+func _audio_banks() -> void:
+    var root := folder.path_join("sound")
+    var profile := Profile.new()
+    _check(profile.open_audio("relative") == ERR_INVALID_PARAMETER
+            and profile.save() == ERR_UNCONFIGURED, "reject relative audio root")
+    _check(directory.make_dir("sound") == OK and profile.open_audio(root) == OK, "open audio")
+    _check(profile._current == "" and not profile.recovered and profile.settings == {"device": "", "master": 100},
+            "audio defaults")
+    _check(not profile.is_unlocked(0) and profile.record(0, 1, 1, Profile.EMPTY) == ERR_INVALID_PARAMETER,
+            "no audio career")
+    var key := "0123456789abcdef".repeat(4)
+    for device in [null, 1, true, "Speakers", "../output", key.left(63), key + "0", key.to_upper(),
+            key.left(63) + "g", key.left(63) + " "]:
+        profile.settings.device = device
+        _check(profile.save() == ERR_INVALID_DATA, "reject invalid audio device")
+    profile.settings.device = key
+    for level in [null, true, -1, 101, 42.0, 0.5, "12"]:
+        profile.settings.master = level
+        _check(profile.save() == ERR_INVALID_DATA, "reject invalid master volume")
+    for malformed in [{"master": 100}, {"device": ""}, {"master": 100, "device": "", "label": ""}]:
+        profile.settings = malformed
+        _check(profile.save() == ERR_INVALID_DATA, "strict audio schema")
+    _check(DirAccess.get_files_at(root).is_empty() and Slots.is_fresh(root, ALL), "no rejected audio writes")
+
+    var selected := {"device": key, "master": 0}
+    profile.settings = selected.duplicate()
+    _check(profile.save() == OK and profile._current == "audio.a.json", "first audio bank")
+    _check(Slots.latest(root, ALL) == {}, "audio does not select a player")
+    for mode in ALL:
+        _check(not Slots.is_fresh(root, [mode]), "audio alone counts across modes")
+        for row in Slots.entries(root, mode):
+            _check(row.available and not row.used, "audio leaves slots empty")
+    var stale := Profile.new()
+    _check(stale.open_audio(root) == OK and stale.settings == selected and stale.settings.master is int,
+            "restore device and integer mute")
+    profile.settings = Profile.AUDIO_DEFAULTS.duplicate()
+    _check(profile.save() == OK and profile._current == "audio.b.json" and stale.save() == ERR_BUSY,
+            "second audio bank rejects stale writer")
+    _check(profile.open_audio(root) == OK and profile.settings == Profile.AUDIO_DEFAULTS and not profile.recovered,
+            "restore system default")
+    # Even with a correct digest a malformed device must not reach the host.
+    var bank := profile._current
+    var bad := profile._progress.duplicate(true)
+    bad.settings.device = key.to_upper()
+    _check(directory.rename("sound/" + bank, "sound/" + bank + ".original") == OK
+            and profile._write_new(bank, profile._encode(bad)) == OK, "damage newest audio bank")
+    _check(profile.open_audio(root) == OK and profile.recovered and profile.settings == selected,
+            "recover earlier audio bank")
+    _check(profile.save() == OK and not profile.recovered, "repair audio")
+    _check(Slots.choose(root, "classic", 1, "Pilot", "faithful") == OK, "select with audio")
+    _check(profile.open_setup(root, "classic", 1) == OK, "open independent setup")
+    profile.settings.volume = 12
+    _check(profile.save() == OK and profile.open_display(root) == OK and profile.save() == OK,
+            "independent setup and display")
+    _check(profile.open_audio(root) == OK and not profile.recovered and profile.settings == selected,
+            "shared audio survives player and display changes")
+    profile.settings.master = 55
+    _check(profile.save() == OK and Slots.latest(root, ALL).get("name") == "Pilot"
+            and profile.open_setup(root, "classic", 1) == OK and profile.settings.volume == 12
+            and profile.open_display(root) == OK and profile._current == "display.a.json",
+            "audio leaves player, setup and display intact")
+
+func _audio_discovery() -> void:
+    var profile := Profile.new()
+    for name in ["audio.a.json", "AUDIO.B.JSON.DAMAGED-1", "audio.a.json.tmp-0"]:
+        var root := folder.path_join(name)
+        _check(directory.make_dir(name) == OK and profile.open_audio(root) == OK
+                and profile._write_new(name, "{") == OK, "audio damage fixture")
+        _check(not Slots.is_fresh(root, ["free"]), "audio damage or residue alone")
+        if name == "audio.a.json":
+            _check(profile.open_audio(root) == ERR_FILE_CORRUPT and profile.save() == ERR_UNCONFIGURED,
+                    "no reset on sole corrupt audio bank")
+    var blocked := folder.path_join("blocked")
+    _check(directory.make_dir_recursive("blocked/audio.b.json") == OK
+            and not Slots.is_fresh(blocked, ALL) and profile.open_audio(blocked) == ERR_FILE_BAD_PATH
+            and profile.save() == ERR_UNCONFIGURED, "obstructed audio bank")
 
 func _exhaustion() -> void:
     var profile := Profile.new()

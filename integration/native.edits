@@ -213,3 +213,22 @@
 +    const qboolean paused=SV_CheckPaused();
 +    if (controls) InterlockedExchange(&controls->pause_applied,paused && requested);
 +    if (paused) {
+@@ sdl/sdl_snd.c 1 0
++#include "play_bus.h"
+@@ sdl/sdl_snd.c 246 1
++    // Desktop audio v1. The launch snapshot is immutable. No device name
++    // enters an environment string, console variable or diagnostic.
++    QRDesktopBus *audio = getenv("QR_DESKTOP") ? (QRDesktopBus *)qr_connect() : NULL;
++    if (getenv("QR_DESKTOP") && (!audio || !memchr(audio->output, 0, sizeof(audio->output)))) {
++        if (audio) UnmapViewOfFile(audio);
++        SDL_QuitSubSystem(SDL_INIT_AUDIO);
++        return qfalse;
++    }
++    const char *target = audio && audio->output[0] ? audio->output : NULL;
++    sdlPlaybackDevice = SDL_OpenAudioDevice(target, 0, &desired, &obtained, SDL_AUDIO_ALLOW_ANY_CHANGE);
++    if (audio) {
++        InterlockedExchange(&audio->sound_ready, sdlPlaybackDevice ? 1 : -1);
++        UnmapViewOfFile(audio);
++    }
+@@ sdl/sdl_snd.c 249 1
++        Com_Printf("Playback device unavailable.\n");

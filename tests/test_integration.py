@@ -306,7 +306,66 @@ int main(void) {
 """
 
 
-class PauseTests(unittest.TestCase):
+class DesktopControlTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("QUADRAY_LAB") and shutil.which("gcc"),
+                         "Needs gcc and an external lab")
+    def test_engine_playback_selection(self):
+        recipe = (build.HERE/"native.edits").read_text(encoding="utf-8")
+        hunk = recipe.split("@@ sdl/sdl_snd.c 246 1\n")[1].split("\n@@", 1)[0]
+        code = "\n".join(line.removeprefix("+") for line in hunk.splitlines())
+        harness = r"""
+#include <assert.h>
+#include <string.h>
+typedef struct { int sound_ready; char output[1025]; } QRDesktopBus;
+static QRDesktopBus bus;
+static int available = 1, desktop = 1, opened, unmapped, stopped, expect_default, result = 5;
+#define SDL_INIT_AUDIO 8
+#define SDL_AUDIO_ALLOW_ANY_CHANGE 15
+#define qfalse 0
+#define getenv(k) (desktop ? "1" : NULL)
+#define qr_connect() (available ? &bus : NULL)
+#define InterlockedExchange(p, v) (*(p) = (v))
+#define UnmapViewOfFile(p) (unmapped++)
+#define SDL_QuitSubSystem(k) (stopped++)
+static int SDL_OpenAudioDevice(const char *target, int capture, int *spec, int *out, int flags) {
+    assert(!capture && spec != out && flags == SDL_AUDIO_ALLOW_ANY_CHANGE);
+    if (expect_default) assert(!target);
+    else assert(target && !strcmp(target, "Test \xc3\xa9"));
+    opened++;
+    return result;
+}
+
+static int init(void) {
+    int sdlPlaybackDevice, desired, obtained;
+    // ROUTE
+    return sdlPlaybackDevice;
+}
+
+int main(void) {
+    strcpy(bus.output, "Test \xc3\xa9");
+    assert(init() == 5 && opened == 1 && unmapped == 1 && bus.sound_ready == 1);
+    result = 0;
+    assert(init() == 0 && opened == 2 && unmapped == 2 && bus.sound_ready == -1);
+    result = 5;
+    expect_default = 1;
+    bus.output[0] = 0;
+    assert(init() == 5 && bus.sound_ready == 1 && unmapped == 3);
+    memset(bus.output, 'x', sizeof(bus.output));
+    assert(!init() && unmapped == 4 && stopped == 1);
+    available = 0;
+    assert(!init() && unmapped == 4 && stopped == 2 && opened == 3);
+    desktop = 0;
+    assert(init() == 5 && unmapped == 4 && opened == 4);
+}
+"""
+        with tempfile.TemporaryDirectory(dir=build.external("QUADRAY_LAB"), prefix="output-") as tmp:
+            work = Path(tmp)
+            env = dict(os.environ, TEMP=tmp, TMP=tmp, TMPDIR=tmp)
+            (work/"route.c").write_text(harness.replace("// ROUTE", code), encoding="ascii", newline="\n")
+            subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "route.c", "-o", "route.exe"],
+                           cwd=work, env=env, check=True, timeout=90)
+            subprocess.run([work/"route.exe"], check=True, cwd=work, env=env, timeout=10)
+
     @unittest.skipUnless(os.environ.get("QUADRAY_LAB") and shutil.which("gcc"),
                          "Needs gcc and an external lab")
     def test_offline_server_pause(self):

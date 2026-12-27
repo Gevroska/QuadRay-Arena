@@ -12,6 +12,7 @@ const FRAGS := 4
 const MIN_FRAGS := -LIMIT - 1
 const EMPTY := [0, 0, 0, 0, 0, 0]
 const DEFAULTS := {"name": "Player", "preset": "faithful"}
+const AUDIO_DEFAULTS := {"device": "", "master": 100}
 
 var settings: Dictionary = DEFAULTS.duplicate()
 var last_stage: int:
@@ -23,7 +24,7 @@ var recovered: bool:
 
 const Bindings := preload("res://bindings.gd")
 const Display := preload("res://display.gd")
-enum Bank { PROFILE, SETUP, BINDINGS, DISPLAY }
+enum Bank { PROFILE, SETUP, BINDINGS, DISPLAY, AUDIO }
 var _bank := Bank.PROFILE
 var _dir: DirAccess
 var _prefix := ""
@@ -57,6 +58,18 @@ static func _valid_settings(value: Variant) -> bool:
         if ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _.-":
             return false
     return true
+
+static func _valid_optional_hash(value: Variant) -> bool:
+    if not value is String or (value != "" and value.length() != 64):
+        return false
+    for ch in value:
+        if ch not in "0123456789abcdef":
+            return false
+    return true
+
+static func _valid_audio(values: Dictionary) -> bool:
+    return (values.size() == AUDIO_DEFAULTS.size() and _valid_optional_hash(values.get("device"))
+            and values.get("master") is int and values.master >= 0 and values.master <= 100)
 
 static func _integer(value: Variant, low: int, high: int) -> bool:
     # Godot parses JSON numbers as doubles. Convert only after bounding them.
@@ -172,6 +185,10 @@ func _valid_setup(data: Dictionary) -> bool:
             if not _integer(values.get(key), -1, LIMIT): return false
             values[key] = int(values[key])
         return Display.valid(values)
+    if _bank == Bank.AUDIO:
+        if not _integer(values.get("master"), 0, 100): return false
+        values.master = int(values.master)
+        return _valid_audio(values)
     for key in Preferences.DEFAULTS:
         var limits: Array = Preferences.LIMITS[key]
         if not _integer(values.get(key), limits[0], limits[1]): return false
@@ -232,6 +249,10 @@ func open_bindings(folder: String, mode: String, slot: int) -> Error:
 func open_display(folder: String) -> Error:
     return _open(folder, "", -1, "", Bank.DISPLAY)
 
+# Audio v1 is global. The host supplies an opaque hash or "" for system default.
+func open_audio(folder: String) -> Error:
+    return _open(folder, "", -1, "", Bank.AUDIO)
+
 func _open(folder: String, mode: String, slot: int, version_key: String, bank: Bank) -> Error:
     _bank = bank
     _dir = null
@@ -241,22 +262,22 @@ func _open(folder: String, mode: String, slot: int, version_key: String, bank: B
         Bank.SETUP: settings = Preferences.DEFAULTS.duplicate()
         Bank.BINDINGS: settings = {"keys": Bindings.defaults()}
         Bank.DISPLAY: settings = Display.DEFAULTS.duplicate()
+        Bank.AUDIO: settings = AUDIO_DEFAULTS.duplicate()
     _current = ""
     _damaged = ""
     if not _valid_root(folder):
         return ERR_INVALID_PARAMETER
-    if bank != Bank.DISPLAY and (mode not in ["classic", "free", "live"] or slot < 0 or slot > 7):
+    if bank not in [Bank.DISPLAY, Bank.AUDIO] and (mode not in ["classic", "free", "live"] or slot < 0 or slot > 7):
         return ERR_INVALID_PARAMETER
-    if version_key != "" and version_key.length() != 64:
+    if not _valid_optional_hash(version_key):
         return ERR_INVALID_PARAMETER
-    for ch in version_key:
-        if ch not in "0123456789abcdef":
-            return ERR_INVALID_PARAMETER
     _dir = DirAccess.open(folder)
     if _dir == null:
         return DirAccess.get_open_error()
     if bank == Bank.DISPLAY:
         _prefix = "display"
+    elif bank == Bank.AUDIO:
+        _prefix = "audio"
     else:
         _prefix = "%s-%s-%d" % [["profile", "setup", "bindings"][bank], mode, slot]
         if version_key != "":
@@ -341,6 +362,7 @@ func _commit(next: Dictionary) -> Error:
         Bank.PROFILE: valid = _valid_settings(settings)
         Bank.SETUP: valid = Preferences.valid(settings)
         Bank.DISPLAY: valid = Display.valid(settings)
+        Bank.AUDIO: valid = _valid_audio(settings)
         Bank.BINDINGS:
             valid = settings.size() == 1 and settings.get("keys") is Array and Bindings.valid(settings["keys"])
     if not valid or next.generation >= LIMIT:

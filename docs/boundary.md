@@ -83,7 +83,7 @@ Each campaign match allocates a fresh QRCampaignBus. Its QRBus prefix retains th
 
 ## Desktop pause control v1
 
-The Windows player allocates the same extended mapping for every offline match. The existing native scene and campaign regions precede a 32-bit version word (0x51524401), a signed 32-bit request and a signed 32-bit acknowledgement. Each starts at zero except the version. Reject unpaired builds. Developer scene transfers retain their original layout.
+The Windows player allocates the same extended mapping for every offline match. The existing native scene and campaign regions precede a 32-bit version word (0x51524402), a signed 32-bit pause request and a signed 32-bit pause acknowledgement. Desktop mapping v2 appends the audio fields described below. The host initializes both pause fields to zero. Reject unpaired builds. Developer scene transfers retain their original layout.
 
 The Godot owner thread sends PAUSE 1 or PAUSE 0 while a simulation is live. A READY reply acknowledges delivery only. The server checks for exactly one active loopback player, no other connected human and disabled networking before requesting its built-in pause. Bot connections do not prevent pausing. The engine retains the final decision. Only the server updates the applied flag. Both sides exchange the control words with interlocked operations. PAUSE_STATUS returns PAUSED or RUNNING followed by the last observed simulation time in milliseconds. Use that time for diagnostics only. A paused server keeps its simulation time stationary. The Godot menu, rendering and control transport remain live. Resume, restart and teardown clear the request. Release the engine pause only if the desktop set it and its modification counter is unchanged. Each match gets a fresh mapping.
 
@@ -115,6 +115,16 @@ The owner thread sends PLAYER and then SETUP before a direct launch or when open
 
 Store the draft only on Apply. Use a separate pair of versioned setup banks for each mode and slot under the private state root. Each bank carries its own generation, settings, version, profile identity and digest. Use the same validation, stale writer checks and recovery procedure as player saves. Setup does not change career generations or the selected player. New matches read the saved values. A fresh slot starts with the defaults above. When setup cannot be read, use defaults for play and keep the settings editor read-only. Report recovery or unreadable settings on the Setup screen.
 
+## Desktop audio v1
+
+The Godot owner thread manages the menu test and output selection. Load only the verified Windows x64 SDL2 library in the Free runtime directory. All three profiles must package the same digest. The menu and the child simulation own independent instances. Open playback only. Treat enumeration as a snapshot and reject ambiguous labels. Keep names in local memory. Save only a lowercase SHA-256 digest of the selected UTF-8 name or an empty string for system default, plus master volume as an integer percentage from 0 to 100. Both values use a shared pair of private audio banks.
+
+SOUND_LIST returns DEVICES followed by a line per output, with a 64-digit key, a space and its display label. SOUND_TEST accepts an integer level from 1 to 100 and an output key. A single dash means system default. Queue a left pulse then a right pulse with a silent tail, in signed 16-bit stereo at 48 kHz. SOUND_POLL reports PLAYING until the queue drains, then IDLE. Close the device on error, focus loss, draft change, SOUND_STOP, page exit or teardown. No playback is triggered by opening the page. A completed queue cannot establish what the player heard.
+
+PLAYER clears the previous output selection. SOUND_OUTPUT resolves a key against a fresh enumeration before launch. The worker receives a copy of the validated label. Before resuming the child, write a signed 32-bit output acknowledgement initialized to zero and a 1025-byte NUL-terminated UTF-8 field in the private mapping. An empty field requests the system default. The child supplies the name directly to SDL and publishes 1 on open or −1 on rejection. Require success for a selected device before accepting the match. Default output failure permits silent play. SOUND_STATUS distinguishes SELECTED, DEFAULT and NO_OUTPUT without disclosing a name.
+
+Multiply the player's effects percentage by the shared master percentage and round the product divided by 100 to the nearest whole percentage. Preserve zero as mute and use at least 1 for a positive product. Send the scaled value only in the match setup snapshot. Preserve the player's saved effects value. The original engine mixer still owns gameplay sounds. The menu check and volume controls never supply gameplay timestamps or advance the simulation.
+
 ## Display settings v1
 
 The Godot owner thread manages the main window across all profiles. The launcher requests fullscreen except for `--safe-video`, which requests a 960 × 540 window before scripts run and skips the saved display choice. The packed project defaults to a window for recovery. Automated gameplay checks use the standard fullscreen path without loading or saving display preferences.
@@ -133,7 +143,7 @@ The menu decodes the selected image on demand with a maximum of 1024 pixels per 
 
 ## Input calibration v1
 
-The Godot owner thread checks the validated state directory on ordinary startup. Look only at direct entry names for supported modes and slots. Any player, campaign, setup, binding or shared display bank suppresses the welcome page, including damaged banks, retained backups and interrupted writes. Skip the welcome page on discovery failure or an automated launch. Skipping calibration does not save a player or change the selection.
+The Godot owner thread checks the validated state directory on ordinary startup. Look only at direct entry names for supported modes and slots. Any player, campaign, setup, binding, audio or display bank suppresses the welcome page, including damaged banks, retained backups and interrupted writes. Skip the welcome page on discovery failure or an automated launch. Skipping calibration does not save a player or change the selection.
 
 A calibration session copies the Setup draft and the selected player's binding map into a separate router. Start captures the mouse. Escape, focus loss, hiding the panel or leaving the scene drops held actions and releases capture. The exercise works in a flat 960 × 540 design space and counts individual attack presses. It sends no engine input, starts no match and records no input history. Returning from the panel can update sensitivity and inversion only. Apply in Setup performs the existing validated save.
 

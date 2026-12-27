@@ -288,6 +288,7 @@ inline std::string standings(bool finish) {
 struct StageRequest {
     int index = -1, skill = 0;
     std::string map, verified, player, setup;
+    std::string output;
     qr::Skirmish rules{};
     std::vector<std::string> names, characters;
 };
@@ -355,7 +356,10 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
                                                       0, 0, size));
     if (!session->data) throw Fault("MEMORY");
     session->data->magic = QR_MAGIC;
-    reinterpret_cast<QRDesktopBus *>(session->data)->version = QR_DESKTOP_CONTROLS;
+    auto &controls = *reinterpret_cast<QRDesktopBus *>(session->data);
+    controls.version = QR_DESKTOP_CONTROLS;
+    if (stage.output.size() >= sizeof(controls.output)) throw Fault("SOUND_DEVICE");
+    std::memcpy(controls.output, stage.output.c_str(), stage.output.size() + 1);
     if (custom) {
         auto &info = *reinterpret_cast<QRCampaignBus *>(session->data);
         info.count = static_cast<LONG>(stage.rules.bots.size());

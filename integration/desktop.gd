@@ -11,6 +11,12 @@ const Preferences := preload("res://preferences.gd")
 var setup := preload("res://setup.gd").new()
 var calibration := preload("res://calibration.gd").new()
 var welcoming := false
+var sound := preload("res://sound.gd").new()
+var audio_bank := preload("res://profile.gd").new()
+var audio_effects := 0
+var audio_welcome := false
+var audio_trial: Dictionary = {}
+var match_output := "-"
 var video := preload("res://video.gd").new()
 var display_session := preload("res://video_session.gd").new(preload("res://video_platform.gd").new())
 var video_focus_lost := false
@@ -151,6 +157,7 @@ func next_skirmish_check() -> void:
 
 func play_skirmish(request: String) -> void:
     if active or retiring or connecting or reading_catalog or saving or not selecting_roster: return
+    if not route_sound(): return
     match_request = request
     epoch = 0
     after_epoch = 0
@@ -251,6 +258,7 @@ func home() -> void:
     controls.hide()
     calibration.hide()
     welcoming = false
+    if sound.visible: close_sound()
     if video.visible: close_video()
     setup.hide()
     players.hide()
@@ -265,6 +273,7 @@ func play_stage(index: int, difficulty: int) -> void:
     if index < 0 or index >= records.size() or not profile.is_unlocked(index) or difficulty not in range(1, 6):
         fault("STAGE_INVALID")
         return
+    if not route_sound(): return
     stage = index
     skill = difficulty
     close_after_save = false
@@ -379,6 +388,7 @@ func _ready() -> void:
     setup.controls_requested.connect(show_controls)
     attach_calibration()
     attach_video()
+    attach_sound()
     add_child(controls)
     controls.hide()
     controls.back.connect(return_to_setup)
@@ -565,6 +575,123 @@ func apply_setup(values: Dictionary) -> void:
         return
     home()
 
+# Audio v1. A page owns its private draft. Only an explicit test starts
+# the short stereo cue. The engine keeps ownership of the gameplay mixer.
+func attach_sound() -> void:
+    add_child(sound)
+    sound.hide()
+    setup.audio_requested.connect(show_sound)
+    sound.back.connect(close_sound)
+    sound.refresh.connect(refresh_sound)
+    sound.test.connect(test_sound)
+    sound.apply.connect(apply_sound)
+    get_window().focus_exited.connect(stop_sound)
+
+func show_sound(first_run := false) -> void:
+    if not setup.visible or active or retiring or connecting or reading_catalog or testing: return
+    var draft := setup.calibration_draft()
+    if not Preferences.valid(draft):
+        if not draft.is_empty() or "audio" not in setup._actions: return
+        draft = Preferences.DEFAULTS.duplicate()
+    audio_effects = draft.volume
+    audio_welcome = first_run
+    setup.hide()
+    sound.show()
+    if (save_folder.is_empty() or save_folder != state or initialize_storage() != "READY"
+            or audio_bank.open_audio(state) != OK):
+        sound.show_sound({}, [], audio_effects, first_run)
+        sound.show_message("Audio settings unreadable. Restore a backup before saving. Matches will be muted.")
+        return
+    list_sound(audio_bank.settings)
+    if audio_bank.recovered:
+        sound.show_message("Recovered earlier audio settings. Check the output before applying.")
+
+func list_sound(values: Dictionary) -> void:
+    var devices := []
+    var reply := control("SOUND_LIST")
+    var rows := reply.split("\n")
+    if rows[0] == "DEVICES":
+        for i in range(1, rows.size()):
+            var row := rows[i]
+            if row.length() > 65 and row[64] == " ":
+                devices.append({"key": row.left(64), "label": row.substr(65)})
+    sound.show_sound(values, devices, audio_effects, audio_welcome)
+    if devices.is_empty():
+        sound.show_message("No outputs listed. Check your sound device, then refresh or try System default.")
+
+func refresh_sound() -> void:
+    if not sound.visible: return
+    stop_sound()
+    list_sound(sound.draft())
+
+func close_sound() -> void:
+    if not sound.visible: return
+    stop_sound()
+    sound.hide()
+    sound.show_sound({}, [], 0, false)
+    setup.show()
+
+func stop_sound() -> void:
+    if audio_trial.is_empty(): return
+    audio_trial = {}
+    control("SOUND_STOP")
+    sound.silence()
+
+func sound_token(values: Dictionary) -> String:
+    return "-" if values.device.is_empty() else values.device
+
+func sound_level(effects: int, master: int) -> int:
+    if effects == 0 or master == 0: return 0
+    return maxi(1, roundi(effects * master / 100.0))
+
+func test_sound(values: Dictionary) -> void:
+    if not sound.visible or values != sound.draft() or not audio_trial.is_empty(): return
+    var level := sound_level(audio_effects, values.master)
+    if level <= 0 or not get_window().has_focus():
+        sound.silence()
+        sound.show_message("Focus the game and turn up both levels to test.")
+        return
+    var reply := control("SOUND_TEST %d %s" % [level, sound_token(values)])
+    if reply == "PLAYING":
+        audio_trial = values.duplicate()
+    else:
+        sound.silence()
+        sound.show_message("Could not start playback. Check the device or refresh the list.")
+
+func update_sound() -> void:
+    if audio_trial.is_empty(): return
+    if not sound.visible or audio_trial != sound.draft():
+        stop_sound()
+        return
+    var reply := control("SOUND_POLL")
+    if reply == "PLAYING": return
+    audio_trial = {}
+    sound.silence()
+    if reply != "IDLE": sound.show_message("Playback stopped. Check the output and retry.")
+
+func apply_sound(values: Dictionary) -> void:
+    if not sound.visible or values != sound.draft(): return
+    stop_sound()
+    if save_folder.is_empty() or save_folder != state or initialize_storage() != "READY":
+        sound.show_message("This save folder is no longer available. Reopen with a private folder.")
+        return
+    if control("SOUND_OUTPUT " + sound_token(values)) != "READY":
+        sound.show_message("That output is unavailable. Refresh the list or select System default.")
+        return
+    audio_bank.settings = values.duplicate()
+    if audio_bank.save() != OK:
+        sound.show_message("Could not save audio. Check the folder or reopen to load newer settings.")
+        return
+    close_sound()
+
+# Only copy a validated device into the child at match launch. Recheck a
+# named output after arena browsing, since a headset can disappear meanwhile.
+func route_sound() -> bool:
+    if testing or match_output == "-": return true
+    if control("SOUND_OUTPUT " + match_output) == "READY": return true
+    fault("SOUND_DEVICE")
+    return false
+
 func attach_video() -> void:
     add_child(video)
     video.hide()
@@ -669,9 +796,11 @@ func cancel_calibration() -> void:
 func review_calibration(values: Dictionary) -> void:
     if not calibration.visible: return
     calibration.hide()
+    var first_run := welcoming
     welcoming = false
     setup.accept_calibration(values)
     setup.show()
+    if first_run: show_sound(true)
 
 func show_controls() -> void:
     if not setup.visible or active or retiring or connecting or reading_catalog or testing: return
@@ -728,6 +857,14 @@ func prepare_player() -> bool:
         if test_skirmish and (values.fov != 103 or values.volume != 7):
             fault("SETUP_INVALID")
             return false
+    match_output = "-"
+    if not testing:
+        values = values.duplicate()
+        if audio_bank.open_audio(save_folder) == OK:
+            match_output = sound_token(audio_bank.settings)
+            values.volume = sound_level(values.volume, audio_bank.settings.master)
+        else:
+            values.volume = 0
     if control(Preferences.request(values)) != "READY":
         fault("SETUP_INVALID")
         return false
@@ -752,7 +889,7 @@ func start(mode: String, graphics: String, folder := "") -> void:
     if answer != "READY":
         fault(answer)
         return
-    if not prepare_player(): return
+    if not prepare_player() or not route_sound(): return
     epoch = 0
     ended = false
     after_epoch = 0
@@ -806,6 +943,7 @@ func training_input() -> void:
 
 func _process(_delta: float) -> void:
     update_video()
+    update_sound()
     if retiring: return
     if reading_catalog:
         poll_catalog()
@@ -845,6 +983,7 @@ func _process(_delta: float) -> void:
         menu.hide()
         active.suspended = false
         if testing:
+            print("QR_DESKTOP_AUDIO ", control("SOUND_STATUS"))
             active.training_test = test_campaign
             active.binding_test = test_skirmish
             active.live_test = selected == "live"
@@ -1004,6 +1143,8 @@ func fault(code: String) -> void:
         message = "Select your trusted local installation. Check the original files before accepting a new selection."
     elif code in ["STATE_WRITE", "PROFILE_READ", "ROOT_UNSAFE"]:
         message = "Check your save directory, free space and write permissions. Preserve any damaged profiles for recovery."
+    elif code == "SOUND_DEVICE":
+        message = "Reconnect your audio output or choose System default in Setup / Audio before playing."
     elif code == "TIMEOUT" and (reading_catalog or not active):
         message = "Checking the local files took too long. Check your storage and retry."
     elif code.begins_with("VIEW_") or code == "TIMEOUT":
@@ -1067,6 +1208,7 @@ func leave(success := false) -> void:
         else: home()
 
 func shutdown() -> void:
+    if sound.visible: close_sound()
     if video.visible: close_video()
     if saving:
         if retiring: close_after_save = true
