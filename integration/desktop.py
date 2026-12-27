@@ -126,6 +126,8 @@ func quit(code: int) -> void:
         if tick == 0:
             emit_packet(1, 1, 1)
             emit_packet(1, 8, 1)
+        if tick in [6, 18, 30]: emit_packet(1, 5, 1)
+        if tick in [9, 21, 33]: emit_packet(1, 5, 0)
         if tick == 79: emit_packet(3, 0, 0)
         tick += 1
         return

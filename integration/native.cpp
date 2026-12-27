@@ -149,6 +149,8 @@ std::string session_control(const std::string &request) {
         return "IDLE";
     }
     if (stopping.valid()) return "STOPPING";
+    if (request == "TRAINING_LIFE" && game && game->stage == 0 && bus && bus->connected)
+        return bus->human_health > 0 ? "ALIVE" : "DEAD";
     if (request == "RESULT" || request == "FINALIZE") return standings(request == "FINALIZE");
     if (scanning.valid()) {
         if (request != "CATALOG_STATUS") return "BUSY";

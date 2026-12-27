@@ -40,6 +40,8 @@ var result := {}
 var saving := false
 var test_campaign := false
 var quick_campaign := false
+var was_dead := false
+var respawn_at := 0
 var save_folder := ""
 var version_key := ""
 var close_after_save := false
@@ -336,6 +338,27 @@ func open_match() -> void:
     move_child(active, 0)
     menu.show_loading("Entering the arena…")
 
+# Only used by the offline training check. A respawn restores the camera
+# direction. Restart the walking pattern at that boundary, never the game.
+func training_input() -> void:
+    var life := control("TRAINING_LIFE")
+    if life == "DEAD":
+        if not was_dead:
+            was_dead = true
+            active.suspended = true
+            active.emit_packet(3, 0, 0)
+            respawn_at = Time.get_ticks_msec() + 1800
+        elif Time.get_ticks_msec() >= respawn_at:
+            active.emit_packet(1, 8, 0)
+            active.emit_packet(1, 8, 1)
+            respawn_at = Time.get_ticks_msec() + 400
+    elif life == "ALIVE" and was_dead:
+        was_dead = false
+        active.emit_packet(3, 0, 0)
+        active.entered = false
+        active.tick = 0
+        active.suspended = false
+
 func _process(_delta: float) -> void:
     if retiring: return
     if reading_catalog:
@@ -392,6 +415,7 @@ func _process(_delta: float) -> void:
             active.capture()
         print("QR_DESKTOP_READY ", selected)
     if testing:
+        if test_campaign and not quick_campaign: training_input()
         if int(fields[9]) or int(fields[10]):
             fault("INPUT_DELIVERY")
         elif active.frames >= 100 and int(fields[3]) > 0 and int(fields[4]) > 0 and int(fields[5]) > 0:

@@ -56,8 +56,15 @@ class DesktopTests(unittest.TestCase):
             (work / "transitions.gd").write_text("""# SPDX-License-Identifier: GPL-2.0-or-later
 extends SceneTree
 
+class TrainingPlayer:
+    extends "res://match.gd"
+    var packets := []
+    func emit_packet(kind: int, a: int, b: int) -> void:
+        packets.append([kind, a, b])
+
 class Host:
     extends "res://desktop.gd"
+    var life := "ALIVE"
     var finalized := 0
     var simulated_close := false
 
@@ -70,6 +77,7 @@ class Host:
         connecting = true
 
     func control(request: String) -> String:
+        if request == "TRAINING_LIFE": return life
         if request == "STATUS": return "ENGINE_EXIT"
         if request == "FINALIZE":
             finalized += 1
@@ -106,6 +114,37 @@ func run() -> void:
             return
         host.free()
         slot += 1
+    var probe := Host.new()
+    root.add_child(probe)
+    var player := TrainingPlayer.new()
+    probe.active = player
+    player.entered = true
+    player.tick = 55
+    probe.life = "DEAD"
+    probe.training_input()
+    probe.training_input()
+    if not player.suspended or player.packets != [[3, 0, 0]]:
+        quit(4)
+        return
+    probe.respawn_at = 0
+    probe.training_input()
+    probe.life = "ALIVE"
+    probe.training_input()
+    probe.training_input()
+    if player.suspended or player.entered or player.tick != 0 or player.packets != [[3, 0, 0], [1, 8, 0], [1, 8, 1], [3, 0, 0]]:
+        quit(5)
+        return
+    player.training_test = true
+    player.packets.clear()
+    player.exercise()
+    player.origin = Time.get_ticks_usec() - 1500000
+    for i in 9:
+        player.exercise()
+    if not player.entered or player.tick != 10 or player.packets != [[1, 1, 1], [1, 8, 1], [1, 5, 1], [1, 5, 0]]:
+        quit(6)
+        return
+    player.free()
+    probe.free()
     print("QR_TRANSITIONS_OK")
     quit(0)
 """, encoding="ascii", newline="\n")
