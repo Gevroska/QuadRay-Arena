@@ -178,6 +178,7 @@ std::string session_control(const std::string &request) {
     using namespace desktop;
     using namespace std::chrono_literals;
     if (std::this_thread::get_id() != owner) return "THREAD";
+    if (request == "SERVER_INFO") return server_info(bus);
     if (request == "WINDOW") {
         std::wstring name = L"Local\\QuadRayWindow" + std::to_wstring(GetCurrentProcessId());
         auto event = OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str());

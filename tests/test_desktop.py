@@ -224,6 +224,7 @@ class Host:
             checks += 1
             checked_mode = int(request.substr(8, 1))
             return "CHECKING"
+        if request == "SERVER_INFO": return reply
         if request == "CONTENT_STATUS":
             return reply if reply != "" else "VERIFIED %d" % checked_mode
         if request == "CONTENT_DISCARD": return "READY"
@@ -301,6 +302,69 @@ func run() -> void:
             first.supported = ["free"]
             first.selected = "free"
             first.menu.free_only = true
+        first.epoch = 3
+        var quick := "SERVER 1 3 quick deck 0 3 0 0 4 0 0 0"
+        if first.server_rows(quick) != ["Launch rules\\tFree for all", "Arena\\tdeck",
+                "Frag limit\\t3", "Time limit\\tNone", "Slots\\t4"]:
+            quit(75)
+            return
+        first.stage = 1
+        first.skill = 4
+        var single := "SERVER 1 3 campaign deck 2 20 15 0 8 5 4 0"
+        if first.server_rows(single) != ["Game type\\tCampaign", "Arena\\tdeck", "Frag limit\\t20",
+                "Time limit\\t15 min", "Opponents\\t5", "Skill\\t4 / 5"]:
+            quit(76)
+            return
+        for bad in [quick, "SERVER_UNAVAILABLE", single + " ", single.replace("1 3", "1 4"),
+                single.replace("deck", "../deck"), single.replace("deck", "a".repeat(49)),
+                single.replace("20", "-1"), single.replace("20", "0002"), single.replace("20", "10000"),
+                single.replace("5 4 0", "5 2 0"), single.replace("8 5", "5 5")]:
+            if not first.server_rows(bad).is_empty():
+                quit(77)
+                return
+        first.stage = -1
+        first.selecting_roster = true
+        var teams := "SERVER 1 3 skirmish yard-b 4 0 5 3 8 5 0 1"
+        if first.server_rows(teams) != ["Game type\\tCapture the flag", "Arena\\tyard-b",
+                "Capture limit\\t3", "Time limit\\t5 min", "Bots\\t5", "Slots\\t8", "Friendly fire\\tOn"]:
+            quit(78)
+            return
+        for bad in [teams.replace("8 5", "64 5"), teams.replace("5 3 8", "5 100 8"),
+                teams.replace("5 3 8", "0 0 8"), teams.replace("5 3 8", "1000 3 8"),
+                teams.replace("yard-b", "yard--b")]:
+            if not first.server_rows(bad).is_empty():
+                quit(79)
+                return
+        for confirmation in [false, true]:
+            if confirmation: first.menu.show_confirmation("leave")
+            else: first.menu.show_pause()
+            first.panel_epoch = 0
+            first.epoch = 3
+            first.reply = teams
+            first.update_server_panel(3)
+            if not first.panel_valid or first.menu._match_rows.size() != 7:
+                quit(80)
+                return
+            first.update_server_panel(0)
+            if first.panel_valid or not first.menu._match_rows.is_empty():
+                quit(81)
+                return
+            first.epoch = 4
+            first.reply = teams.replace("1 3", "1 4").replace("yard-b", "yard-c")
+            first.update_server_panel(4)
+            if not first.panel_valid or first.menu._match_rows[1][1] != "yard-c":
+                quit(82)
+                return
+            first.epoch = 5
+            first.update_server_panel(5)
+            if first.panel_valid or not first.menu._match_rows.is_empty():
+                quit(83)
+                return
+            first.clear_pause()
+        first.reply = ""
+        first.selecting_roster = false
+        first.epoch = 0
+        first.skill = 1
         first.open_startup(PackedStringArray(["--menu-test"]))
         if first.calibration.visible or not first.menu.visible:
             quit(32)

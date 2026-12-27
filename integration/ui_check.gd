@@ -46,6 +46,57 @@ func _click(x: int, y: int) -> void:
     _mouse(Vector2(x, y), true)
     _mouse(Vector2(x, y), false)
 
+func _has_text(image: Image, box: Rect2i) -> bool:
+    for y in range(box.position.y, box.end.y):
+        for x in range(box.position.x, box.end.x):
+            if image.get_pixel(x, y).r > 0.6:
+                return true
+    return false
+
+func _check_server_panel(rendered: bool) -> void:
+    var rows: Array[String] = [
+        "Map\t" + "W".repeat(48), "Mode\tPractice", "Players\t4 / 8",
+        "Time limit\t10 minutes", "Score limit\t20", "Bots\t3", "Skill\tMedium",
+    ]
+    for action in ["", "restart"]:
+        menu.set_match_info(rows)
+        if action.is_empty():
+            menu.show_pause()
+        else:
+            menu.show_confirmation(action)
+        await process_frame
+        await process_frame
+        _click(716, 220)
+        _check(events.is_empty() and menu._focus == "resume", "server panel is read-only")
+        _check(menu._match_rows.size() == 7 and menu._pause_status() == RUNNING,
+                "server panel preserves live status")
+        if rendered:
+            var image := stage.get_texture().get_image()
+            if image == null or image.get_size() != stage.size:
+                _check(false, "server panel readback")
+            else:
+                _check(_has_text(image, Rect2i(532, 68, 160, 32)), "server heading")
+                _check(_has_text(image, Rect2i(682, 114, 218, 34)), "server first value")
+                _check(not _has_text(image, Rect2i(904, 114, 50, 34)), "server value margin")
+                _check(_has_text(image, Rect2i(682, 342, 218, 34)), "server last value")
+                _check(_has_text(image, Rect2i(512, 404, 408, 32)), "profile caption")
+    rows.clear()
+    if menu._match_rows.size() == 7:
+        var value := menu._match_rows[0][1]
+        _check(value.ends_with("…") and ThemeDB.fallback_font.get_string_size(value,
+                HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= 218, "long map fits with ellipsis")
+    else:
+        _check(false, "server snapshot ownership")
+    menu.set_match_info([])
+    _check(menu._match_rows.is_empty(), "empty snapshot clears panel")
+    menu.set_match_info(["Mode\tPractice"])
+    menu.show_loading("Preparing match")
+    menu.show_pause()
+    _check(menu._match_rows.is_empty(), "new match discards old server")
+    menu.set_match_info(["Mode\tPractice"])
+    menu.show_home("classic", "enhanced")
+    _check(menu._match_rows.is_empty(), "home discards old server")
+
 func _run() -> void:
     stage.size = Vector2i(960, 540)
     stage.render_target_update_mode = SubViewport.UPDATE_ALWAYS
@@ -191,7 +242,7 @@ func _run() -> void:
     menu.show_loading("Preparing match")
     _mouse(Vector2(410, 413), false)
     _check(events.is_empty(), "mouse release after page change")
-    menu.show_home("classic", "enhanced")
+    await _check_server_panel(rendered)
     _mouse(Vector2(410, 390), true)
     menu.show_pause()
     _check(menu._pause_status() == RUNNING, "opening the menu does not imply a pause")

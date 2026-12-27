@@ -91,6 +91,18 @@ The Windows player allocates the same extended mapping for every offline match. 
 
 The Godot owner thread sends PAUSE 1 or PAUSE 0 while a simulation is live. A READY reply acknowledges delivery only. The server checks for exactly one active loopback player, no other connected human and disabled networking before requesting its built-in pause. Bot connections do not prevent pausing. The engine retains the final decision. Only the server updates the applied flag. Both sides exchange the control words with interlocked operations. PAUSE_STATUS returns PAUSED or RUNNING followed by the last observed simulation time in milliseconds. Use that time for diagnostics only. A paused server keeps its simulation time stationary. The Godot menu, rendering and control transport remain live. Resume, restart and teardown clear the request. Release the engine pause only if the desktop set it and its modification counter is unchanged. Each match gets a fresh mapping.
 
+## Local server information v1
+
+On opening the match menu or a confirmation, the Godot owner thread sends `SERVER_INFO`. The native host borrows the active mapping for the call and returns a space-delimited snapshot in this order.
+
+```text
+SERVER 1 epoch kind map rule frags minutes captures slots bots skill friendly
+```
+
+All numbers are unsigned decimal text. The epoch must match the positive server generation displayed by the client. A disconnected, rejected or changing session returns `SERVER_UNAVAILABLE`. The menu discards invalid replies and clears its copy on disconnect, epoch change, resume or leaving the match. A matching camera frame permits a fresh snapshot after reconnection. A missing snapshot never blocks a pause or changes match state.
+
+For `campaign` and `skirmish`, the server rules must match the selected catalog entry and request. The map is a validated identifier of at most 48 ASCII characters. Rules 0 through 4 denote free for all, duel, campaign, team deathmatch and capture the flag. Zero disables a limit. Slots include the local player. Campaign reports scheduled opponents and skill 1 through 5, even while bots spawn. Skirmish reports the verified bot count and uses a zero skill field because each bot has its own skill. Friendly fire uses 0 or 1. For `quick`, show only the launch settings. The zero bot count in that reply means unknown. No user names, addresses, paths, server strings or commands cross this interface.
+
 ## Local player selection v1
 
 The owner thread selects a slot from zero through seven per content mode. Unversioned profile banks store the display label and graphics preset. A separate pair of banks stores each versioned career for that slot. Changing the label preserves stage progress and awards. The default slot remains zero. An unavailable profile is never replaced with an empty one. The menu uses the last valid bank's modification time and breaks ties by generation. Ordinary menu saves advance the generation across slots. To prevent a nearly exhausted slot from exhausting other counters, generations at or above 2^30 no longer participate in that sequence. Use fixed mode and slot ordering for remaining ties.

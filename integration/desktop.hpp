@@ -15,7 +15,9 @@
 #include <atomic>
 #include <fstream>
 #include <future>
+#include <locale>
 #include <sstream>
+#include <string_view>
 #include <map>
 #include <memory>
 #include <vector>
@@ -108,6 +110,12 @@ inline bool valid_player(const std::string &name) {
                std::string::npos;
 }
 
+// Shared by the command line, local configuration and quick match summary.
+namespace launch_defaults {
+inline constexpr int rule = 0, frags = 3, minutes = 0, slots = 4;
+inline constexpr std::string_view maps[] = {"", "q3dm1", "relay", "campgrounds"};
+}
+
 inline void settings(const fs::path &file, int mode, const qr::Skirmish &rules,
                      const std::string &player, const std::string &setup) {
     if (!valid_player(player)) throw Fault("PLAYER_INVALID");
@@ -116,7 +124,8 @@ inline void settings(const fs::path &file, int mode, const qr::Skirmish &rules,
     catch (const std::invalid_argument &) { throw Fault("SETUP_INVALID"); }
     std::ofstream out(file);
     out << "set s_musicvolume 0\n"
-           "set s_muteWhenUnfocused 0\nset s_muteWhenMinimized 0\nset timelimit 0\nset fraglimit 3\n"
+           "set s_muteWhenUnfocused 0\nset s_muteWhenMinimized 0\nset timelimit " << launch_defaults::minutes
+        << "\nset fraglimit " << launch_defaults::frags << "\n"
            "set g_doWarmup 0\nset g_gravity 800\nset g_speed 320\nset pmove_fixed 0\nset pmove_msec 8\n"
            "set name \"" << player << "\"\nbind w +forward\nbind a +moveleft\nbind s +back\nbind d +moveright\n"
            "bind SPACE +moveup\nbind CTRL +movedown\nbind SHIFT +speed\nbind MOUSE1 +attack\n"
@@ -314,6 +323,57 @@ inline bool campaign_rules(bool require_roster = true) {
            qr::catalog_detail::lower(session->map) == qr::catalog_detail::lower(expected.map);
 }
 
+// SERVER_INFO v1. The owner thread borrows the active mapping only for this
+// call. The child clears connected and advances epoch before replacing rules.
+inline std::string server_info(const QRBus *bus) {
+    constexpr auto unavailable = "SERVER_UNAVAILABLE";
+    if (!game || !bus || game->data != bus || bus->magic != QR_MAGIC ||
+        game->mode < 1 || game->mode > 3) return unavailable;
+    const auto &controls = *reinterpret_cast<const QRDesktopBus *>(bus);
+    const auto &info = controls.campaign;
+    const LONG epoch = bus->epoch;
+    const auto active = [&] {
+        return game->live() && !bus->shutdown && bus->connected == 1 && bus->displayed > 0 &&
+               !info.rejected && bus->epoch == epoch;
+    };
+    if (controls.version != QR_DESKTOP_CONTROLS || epoch <= 0 || !active()) return unavailable;
+    std::atomic_thread_fence(std::memory_order_acquire);
+
+    const bool single = game->stage >= 0;
+    const bool custom = !game->rules.bots.empty();
+    const bool observed = single || custom;
+    std::string_view map = launch_defaults::maps[game->mode];
+    if (observed && game->mode != 1) return unavailable;
+    if (single) {
+        if (custom || !campaign_rules(false) || info.slots <= info.count || info.slots > 64 ||
+            info.skill < 1 || info.skill > 5) return unavailable;
+        // Report scheduled opponents while the VM staggers their spawns.
+        map = campaign.stages[game->stage].map;
+    } else if (custom) {
+        const auto index = static_cast<size_t>(game->rules.arena);
+        if (index >= campaign.roster.arenas.size() || !skirmish_rules() ||
+            info.bot_count != info.count) return unavailable;
+        map = campaign.roster.arenas[index].map;
+    }
+    // Only the validated catalog spelling or a built-in identifier may leave
+    // the adapter. Quick matches publish no observed rules or roster.
+    if (!(custom ? qr::catalog_detail::skirmish_map(map) : qr::catalog_detail::identifier(map)))
+        return unavailable;
+    std::ostringstream s;
+    s.imbue(std::locale::classic());
+    s << "SERVER 1 " << epoch << (single ? " campaign " : custom ? " skirmish " : " quick ")
+      << map << ' ' << (observed ? info.rules : launch_defaults::rule)
+      << ' ' << (observed ? info.frags : launch_defaults::frags)
+      << ' ' << (observed ? info.minutes : launch_defaults::minutes)
+      << ' ' << (custom ? info.captures : 0)
+      << ' ' << (observed ? info.slots : launch_defaults::slots)
+      << ' ' << (single ? info.count : custom ? info.bot_count : 0)
+      << ' ' << (single ? info.skill : 0) << ' ' << (custom ? info.friendly : 0);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    if (!s || !active()) return unavailable;
+    return s.str();
+}
+
 // Owner thread only. Bind the first displayed campaign frame to this
 // server epoch even when its installation can be committed immediately.
 inline bool accept_campaign_frame() {
@@ -368,7 +428,6 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     if (mode < 1 || mode > 3) throw Fault("INPUT_MODE");
     const wchar_t *names[] = {L"", L"classic", L"free", L"live"};
     const wchar_t *games[] = {L"", L"baseq3", L"relay", L"local47"};
-    const wchar_t *maps[] = {L"", L"q3dm1", L"relay", L"campgrounds"};
     auto source = install() / L"runtime" / names[mode];
     qr::safe_root(root);
     const auto hashes = check_runtime(install(), mode, runtime_hashes, false);
@@ -467,15 +526,20 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
         L" +set r_swapInterval 0 +set cl_renderer opengl1 +set s_initsound 1"
         L" +set vm_game 2 +set vm_cgame 2 +set vm_ui 2 +set com_maxfps 85"
         L" +set com_maxfpsUnfocused 85 +set com_maxfpsMinimized 85 +set cl_maxpackets 30"
-        L" +set sv_fps 20 +set g_gametype 0 +set fraglimit 3 +set sv_maxclients 4 +set bot_enable 1"
-        L" +exec local.cfg";
+        L" +set sv_fps 20 +set g_gametype " + std::to_wstring(launch_defaults::rule) +
+        L" +set fraglimit " + std::to_wstring(launch_defaults::frags) +
+        L" +set sv_maxclients " + std::to_wstring(launch_defaults::slots) +
+        L" +set bot_enable 1 +exec local.cfg";
     if (single) {
         // Only a validated catalog identifier reaches the engine console.
         cmd += L" +set g_spSkill " + std::to_wstring(stage.skill) + L" +spmap " +
                std::wstring(stage.map.begin(), stage.map.end());
     } else if (custom) {
         cmd += L" +map " + std::wstring(stage.map.begin(), stage.map.end());
-    } else cmd += std::wstring(L" +map ") + maps[mode];
+    } else {
+        const auto map = launch_defaults::maps[mode];
+        cmd += L" +map " + std::wstring(map.begin(), map.end());
+    }
     session->job = CreateJobObjectW(nullptr, nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION policy{};
     policy.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;

@@ -84,6 +84,9 @@ var arenas := []
 var bots := []
 var test_skirmish := false
 var pause_requested := false
+# -1 outside the menu, 0 awaiting a matching frame, otherwise sampled once.
+var panel_epoch := -1
+var panel_valid := false
 enum PauseCheck { START, REQUESTED, HELD, RESUMING, DONE }
 var pause_check := PauseCheck.START
 var pause_clock := 0
@@ -1121,6 +1124,7 @@ func _process(_delta: float) -> void:
     if (testing or not ready_for_play) and Time.get_ticks_msec() > deadline:
         fault("TIMEOUT")
         return
+    if status in ["CHECKING", "CONNECTING"]: update_server_panel(0)
     if status == "CHECKING": return
     if status != "CONNECTING" and not status.begins_with("ACTIVE "):
         fault(status)
@@ -1134,7 +1138,10 @@ func _process(_delta: float) -> void:
         fault("STATUS_FORMAT")
         return
     epoch = int(fields[1])
-    if epoch <= after_epoch or active.frames <= minimum_frame or active.camera_epoch != epoch: return
+    if epoch <= after_epoch or active.frames <= minimum_frame or active.camera_epoch != epoch:
+        update_server_panel(0)
+        return
+    update_server_panel(epoch)
     if not ready_for_play:
         var answer := control("ACCEPT")
         if answer != "READY":
@@ -1186,9 +1193,78 @@ func _process(_delta: float) -> void:
             passed += 1
             leave(true)
 
+# Local server v1. Sample on menu entry and after a new synchronized frame
+# following reconnection or an epoch change. Never display raw replies.
+func server_rows(reply: String) -> Array[String]:
+    if epoch <= 0 or reply.length() > 160: return []
+    var data := reply.split(" ")
+    var kind := "campaign" if stage >= 0 else ("skirmish" if selecting_roster else "quick")
+    if data.size() != 13 or data[0] != "SERVER" or data[1] != "1" or data[2] != str(epoch) or data[3] != kind:
+        return []
+    var arena := data[4]
+    if arena.is_empty() or arena.length() > 48: return []
+    if "-" in arena and (kind != "skirmish" or arena.begins_with("-") or arena.ends_with("-") or "--" in arena):
+        return []
+    for c in arena:
+        if c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-": return []
+    for i in range(5, 13):
+        if not data[i].is_valid_int() or data[i] != str(int(data[i])) or int(data[i]) < 0 or int(data[i]) > 9999:
+            return []
+    var rule := int(data[5])
+    var slots := int(data[9])
+    var count := int(data[10])
+    var level := int(data[11])
+    if rule > 4 or slots < 2 or slots > 64 or count >= slots or data[12] not in ["0", "1"]:
+        return []
+    if (rule == 2) != (kind == "campaign") or (rule != 4 and data[8] != "0") or (rule == 4 and data[6] != "0"):
+        return []
+    if rule < 3 and data[12] != "0": return []
+    if kind == "campaign":
+        if level != skill or level < 1 or level > 5 or count < 1 or count > 7: return []
+    elif level != 0:
+        return []
+    if kind == "quick" and (rule != 0 or count != 0): return []
+    if kind == "skirmish":
+        if count < 1 or count > 11 or slots > 12 or int(data[6]) > 999 or int(data[7]) > 999 or int(data[8]) > 99:
+            return []
+        if data[6] == "0" and data[7] == "0" and data[8] == "0": return []
+    var modes := ["Free for all", "Duel", "Campaign", "Team deathmatch", "Capture the flag"]
+    var rows: Array[String] = [
+        ("Launch rules" if kind == "quick" else "Game type") + "\t" + modes[rule],
+        "Arena\t" + arena,
+        ("Capture limit\t" if rule == 4 else "Frag limit\t") + limit_label(data[8 if rule == 4 else 6]),
+        "Time limit\t" + limit_label(data[7], " min")
+    ]
+    if kind == "quick":
+        rows.append("Slots\t" + data[9])
+    elif kind == "campaign":
+        rows.append("Opponents\t" + data[10])
+        rows.append("Skill\t" + data[11] + " / 5")
+    else:
+        rows.append("Bots\t" + data[10])
+        rows.append("Slots\t" + data[9])
+        if rule >= 3: rows.append("Friendly fire\t" + ("On" if data[12] == "1" else "Off"))
+    return rows
+
+func limit_label(value: String, units := "") -> String:
+    return "None" if value == "0" else value + units
+
 # The server owns the decision. Keep polling while the desktop menu is open,
 # including confirmations. Never pause or scale the Godot scene tree.
+func update_server_panel(displayed: int) -> void:
+    if panel_epoch < 0 or panel_epoch == displayed: return
+    panel_epoch = displayed
+    var rows: Array[String] = []
+    if displayed > 0: rows = server_rows(control("SERVER_INFO"))
+    panel_valid = not rows.is_empty()
+    menu.set_match_info(rows)
+    if testing and panel_valid: print("QR_SERVER_INFO_OK ", selected)
+
 func request_pause() -> void:
+    panel_epoch = 0
+    panel_valid = false
+    menu.set_match_info([])
+    if active and active.camera_epoch == epoch: update_server_panel(epoch)
     pause_requested = control("PAUSE 1") == "READY"
     menu.set_paused(pause_requested and control("PAUSE_STATUS").begins_with("PAUSED "))
 
@@ -1196,6 +1272,9 @@ func clear_pause() -> void:
     if pause_requested: control("PAUSE 0")
     pause_requested = false
     menu.set_paused(false)
+    panel_epoch = -1
+    panel_valid = false
+    menu.set_match_info([])
 
 # Automated offline launch checks use the same path as the player's menu.
 # Require an acknowledged hold and at least two fresh server ticks on resume.
@@ -1208,6 +1287,7 @@ func verify_pause() -> bool:
         active.router.reset()
         active.emit_packet(3, 0, 0)
         open_menu()
+        if not panel_valid: fault("SERVER_INFO_INVALID")
         return false
     var report := control("PAUSE_STATUS").split(" ")
     if report.size() != 2 or not report[1].is_valid_int() or epoch != pause_epoch:

@@ -48,6 +48,7 @@ var _focus := ""
 var _held := ""
 var _confirmation := ""
 var _paused := false
+var _match_rows: Array[PackedStringArray] = []
 var _code := ""
 var _lines: Array[String] = []
 var _scroll := 0
@@ -76,6 +77,8 @@ func _release() -> void:
 
 func _begin(page: Page) -> void:
     _page = page
+    if page not in [Page.PAUSE, Page.CONFIRM]:
+        _match_rows.clear()
     _confirmation = ""
     _actions.clear()
     _bounds.clear()
@@ -145,6 +148,31 @@ func set_paused(applied: bool) -> void:
 
 func _pause_status() -> String:
     return "Match paused." if _paused else "Gameplay continues while this menu is open."
+
+# Copy the host's display snapshot before opening either match page.
+# An empty snapshot restores the seal. Ignore malformed or excess rows.
+func set_match_info(rows: Array[String]) -> void:
+    _match_rows.clear()
+    for i in mini(7, rows.size()):
+        var fields := rows[i].split("\t")
+        if fields.size() != 2 or fields[0].is_empty() or fields[1].is_empty():
+            continue
+        if "\n" in rows[i] or "\r" in rows[i]:
+            continue
+        fields[0] = _fit_field(fields[0].left(14), 132)
+        fields[1] = _fit_field(fields[1].left(48), 218)
+        _match_rows.append(fields)
+    queue_redraw()
+
+func _fit_field(value: String, width: float) -> String:
+    var font := ThemeDB.fallback_font
+    if font.get_string_size(value, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= width:
+        return value
+    for length in range(value.length() - 1, -1, -1):
+        var shortened := value.left(length) + "…"
+        if font.get_string_size(shortened, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= width:
+            return shortened
+    return ""
 
 func show_pause() -> void:
     _begin(Page.PAUSE)
@@ -498,12 +526,32 @@ func _masthead() -> void:
     for i in 5:
         _text(Vector2(194 + i * 30, 137), "ARENA"[i], 18, BONE, 20, true, true)
 
+func _server_panel() -> void:
+    var height := 70 + 38 * _match_rows.size()
+    var top := 224 - height * 0.5
+    _gradient(Rect2(512, top, 408, height), Color("26272e"), Color("13141a"))
+    draw_rect(Rect2(512, top, 408, height), Color("585961"), false, 1)
+    draw_rect(Rect2(512, top, 81, 3), RED)
+    _text(Vector2(532, top + 36), "Local server", 22, FIRE, 320, false, true)
+    for i in 3:
+        var y := top + 19 + i * 8
+        draw_rect(Rect2(878, y, 22, 5), STEEL)
+        draw_rect(Rect2(881, y + 1, 3, 3), INK)
+    for i in _match_rows.size():
+        var y := top + 56 + i * 38
+        draw_line(Vector2(532, y), Vector2(900, y), Color("45454d"), 1)
+        _text(Vector2(532, y + 25), _match_rows[i][0], 16, STEEL, 132)
+        _text(Vector2(682, y + 25), _match_rows[i][1], 16, BONE, 218)
+
 func _draw() -> void:
     _gradient(Rect2(Vector2.ZERO, size), Color("191920"), INK)
     draw_set_transform(_origin(), 0, Vector2.ONE * _zoom())
-    var center := Vector2(716, 220)
-    _horizon(center)
-    _seal(center)
+    if _page in [Page.PAUSE, Page.CONFIRM] and not _match_rows.is_empty():
+        _server_panel()
+    else:
+        var center := Vector2(716, 220)
+        _horizon(center)
+        _seal(center)
     _masthead()
     _text(Vector2(512, 427), LABEL[_profile].to_upper() + "   /   " + LABEL[_preset].to_upper(),
             16, BONE, 408, true, true)
