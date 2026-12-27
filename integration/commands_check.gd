@@ -47,9 +47,12 @@ func _check(condition: bool, description: String) -> void:
 
 func _reject(line: String) -> void:
     var before := console.draft()
+    var keys := console._keys.duplicate()
+    var saved := console._saved_keys.duplicate()
     var result := console.execute(line)
     _check(result.size() == 1 and result[0].begins_with("Error: ")
-            and console.draft() == before, "invalid line leaves draft intact")
+            and console.draft() == before and console._keys == keys
+            and console._saved_keys == saved, "rejected command leaves drafts intact")
 
 func _snapshots() -> void:
     var values := Preferences.DEFAULTS.duplicate()
@@ -66,6 +69,8 @@ func _snapshots() -> void:
             and console.execute("bind mouse1") == PackedStringArray(["Mouse1 = Attack"])
             and console.execute("bindlist").size() == 24, "copied primary and alternate controls")
     _reject("bind W Jump")
+    _reject("bind F +attack")
+    _reject("unbind W")
     _reject("bind ;")
     console.close()
     _check(console.draft().is_empty() and console.complete("").is_empty(), "closed")
@@ -136,9 +141,10 @@ func _completion() -> void:
     var options := console.complete("")
     var ordered := options.duplicate()
     ordered.sort()
-    _check(options == ordered and options.size() == Preferences.DEFAULTS.size() + 13, "sorted names")
+    _check(options == ordered and options.size() == Preferences.DEFAULTS.size() + 17, "sorted names")
     var help := " ".join(console.execute("help"))
-    for action in ["clear", "done", "cancel", "configs", "exec", "writeconfig", "deleteconfig"]:
+    for action in ["clear", "done", "cancel", "configs", "exec", "writeconfig", "deleteconfig",
+            "bindactions", "unbind", "savebinds", "discardbinds"]:
         _check(action in options and help.contains(action), "view action " + action)
     _check(console.complete("/Set CG_z") == PackedStringArray(["/set cg_zoomFov"])
             and console.complete("\\reset cg_f") == PackedStringArray(["\\reset cg_fov"])
@@ -147,6 +153,93 @@ func _completion() -> void:
             "whole-line replacements")
     _check(console.complete("set cg_fov 9").is_empty() and console.complete("bind ;").is_empty()
             and console.complete("help\n").is_empty(), "no invalid completions")
+
+func _binding_syntax() -> void:
+    var saves: Array[Array] = []
+    var persist := func(keys: Array) -> bool:
+        saves.append(keys)
+        return true
+    _check(console.open(Preferences.DEFAULTS, [], Callable(), persist), "no controls")
+    _reject("bind J +attack")
+    _reject("savebinds")
+    _check(console.open(Preferences.DEFAULTS, Bindings.defaults(), Callable(), persist), "controls")
+    _check(console.execute("bindactions") == PackedStringArray(Bindings.action_words().keys()),
+            "list supported action words")
+    _check(console.complete("bind mouse").size() == 5
+            and console.complete("unbind mouse").size() == 2
+            and console.complete("/BIND  j  +At") == PackedStringArray(["/bind J +attack"])
+            and console.complete("bind wheelup ").size() == 11
+            and console.complete("bind wheelup +").is_empty(), "key and action completion")
+    for line in ["bind J +attack r", "bind J +attack primary ", "bind unknown +", "bind J ++",
+            "unbind W ", "bind J weapon1 replace ", "savebinds "]:
+        _check(console.complete(line).is_empty(), "no invalid or replacement completions")
+    for line in ["bind", "bindactions x", "bind unknown +attack", "bind J +", "bind J +1",
+            "bind J ++attack", "bind J +attack+", "bind J +attack;quit", "bind J +exec",
+            "bind J +attack\nunbind W", "bind J attack", "bind J weapon 1", "bind J weapon10",
+            "bind J +attack second", "bind J +attack replace primary", "bind J +attack replace x",
+            "bind J +attack primary replace x", "bind J +attack replace replace", "unbind",
+            "unbind J", "unbind W replace", "bind WheelUp +attack primary replace",
+            "savebinds now", "discardbinds now", "+attack", "set cg_fov +90", "s_volume 0.+1"]:
+        _reject(line)
+    _check(not console.has_binding_edits() and saves.is_empty(), "syntax failures never save")
+
+func _binding_edits() -> void:
+    var saves: Array[Array] = []
+    var persist := func(keys: Array) -> bool:
+        saves.append(keys.duplicate())
+        keys.clear()
+        return saves.size() > 1
+    var original := Bindings.defaults()
+    _check(console.open(Preferences.DEFAULTS, original, Callable(), persist), "editable controls")
+    original.clear()
+    console.execute("cg_fov 103")
+    console.execute("bind W +forward")
+    console.execute("savebinds")
+    _check(not console.has_binding_edits() and saves.is_empty(), "unchanged controls")
+    console.execute("/BIND J +ATTACK")
+    console.execute("bind J +attack")
+    _check(console.has_binding_edits() and console._keys[15] == KEY_J
+            and console.execute("bind J") == PackedStringArray(["J = Attack"]), "first free slot")
+    _check("Mouse1 = Attack (primary)" in console.execute("bindlist"), "show primary binding")
+    console.execute("unbind Mouse1")
+    var rows := console.execute("bindlist")
+    _check("J = Attack (alternate)" in rows and "J = Attack (primary)" not in rows,
+            "distinguish a lone alternate from a primary")
+    console.execute("bind Mouse1 +attack primary")
+    _reject("bind K +attack replace")
+    _reject("bind K +attack alternate")
+    _reject("bind J +attack primary")
+    _reject("bind J +zoom")
+    _reject("savebinds")
+    _check(saves.size() == 1 and saves[0] == console._keys and console.has_binding_edits(),
+            "failed save retains detached draft")
+    console.execute("discardbinds")
+    _check(console._keys == Bindings.defaults() and not console.has_binding_edits(),
+            "discard after failure restores original")
+    console.execute("bind J +attack")
+    console.execute("bind J +zoom replace")
+    console.execute("bind Semicolon +zoom alternate replace")
+    console.execute("bind WheelDown weapon1 primary replace")
+    console.execute("unbind W")
+    console.execute("bind Up +forward")
+    var expected := Bindings.defaults()
+    expected[0] = KEY_UP
+    expected[17] = KEY_SEMICOLON
+    expected[20] = 0
+    expected[22] = -MOUSE_BUTTON_WHEEL_DOWN
+    console.execute("savebinds")
+    _check(saves.size() == 2 and saves[1] == expected and Bindings.valid(saves[1])
+            and console._keys == expected and not console.has_binding_edits(), "save moved keys")
+    console.execute("unbind Up")
+    console.execute("discardbinds")
+    _check(console._keys == expected and console.draft().fov == 103, "discard to last save only")
+    console.execute("unbind Up")
+    console.close()
+    _check(not console.has_binding_edits() and not console._save_keys.is_valid()
+            and console._keys.is_empty() and console._saved_keys.is_empty(), "forget control drafts")
+    _check(console.open(Preferences.DEFAULTS, Bindings.defaults()), "new read-only session")
+    _reject("savebinds")
+    _check(saves.size() == 2 and not console.has_binding_edits(), "no implicit save")
 
 func _configs() -> void:
     var bank := MemoryBank.new()
@@ -231,6 +324,8 @@ func _initialize() -> void:
     _settings()
     _syntax()
     _completion()
+    _binding_syntax()
+    _binding_edits()
     _configs()
     _config_failures()
     if not failed:

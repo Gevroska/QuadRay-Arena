@@ -23,6 +23,20 @@ const NAMES := {
     -MOUSE_BUTTON_XBUTTON2: "Mouse 5", -MOUSE_BUTTON_WHEEL_UP: "Wheel Up",
     -MOUSE_BUTTON_WHEEL_DOWN: "Wheel Down"
 }
+# Console vocabulary v1. Spell punctuation out and keep action IDs explicit.
+const KEY_WORDS := {
+    KEY_MINUS: "Minus", KEY_EQUAL: "Equal", KEY_BRACKETLEFT: "LeftBracket",
+    KEY_BRACKETRIGHT: "RightBracket", KEY_COMMA: "Comma", KEY_PERIOD: "Period",
+    KEY_SLASH: "Slash", KEY_BACKSLASH: "Backslash", KEY_SEMICOLON: "Semicolon",
+    KEY_APOSTROPHE: "Apostrophe"
+}
+const ACTION_WORDS := {
+    "+forward": 1, "+moveleft": 2, "+back": 3, "+moveright": 4,
+    "+moveup": 5, "+movedown": 6, "+speed": 7, "+attack": 8, "+zoom": 9,
+    "weapnext": 10, "weapprev": 11, "weapon1": 12, "weapon2": 13, "weapon3": 14,
+    "weapon4": 15, "weapon5": 16, "weapon6": 17, "weapon7": 18, "weapon8": 19,
+    "weapon9": 20, "+scores": 21, "enter": 22, "+button2": 23
+}
 
 var _values := defaults()
 var _held: Dictionary[Vector2i, int] = {}
@@ -57,6 +71,27 @@ static func label(value: int) -> String:
     if _keypad(value):
         return "Pad %d" % (value - KEY_KP_0)
     return NAMES.get(value, "")
+
+static func key_word(code: int) -> String:
+    if code == 0:
+        return ""
+    return KEY_WORDS.get(code, label(code).replace(" ", ""))
+
+# Callers own each lookup table. Key and action names occupy separate positions.
+static func key_words() -> Dictionary:
+    var words := {}
+    for value in range(KEY_A, KEY_Z + 1):
+        words[key_word(value)] = value
+    for value in range(KEY_0, KEY_9 + 1):
+        words[key_word(value)] = value
+    for value in range(KEY_KP_0, KEY_KP_9 + 1):
+        words[key_word(value)] = value
+    for value in NAMES:
+        words[key_word(value)] = value
+    return words
+
+static func action_words() -> Dictionary:
+    return ACTION_WORDS.duplicate()
 
 static func allowed(action: int, value: int) -> bool:
     if action < 1 or action >= TITLES.size():

@@ -13,7 +13,9 @@ var command_panel := preload("res://console.gd").new()
 var console_mode := ""
 var console_slot := -1
 var console_root := ""
-var console_bank: RefCounted
+const Profile := preload("res://profile.gd")
+var console_bank: Profile
+var console_keys: Profile
 var calibration := preload("res://calibration.gd").new()
 var welcoming := false
 var sound := preload("res://sound.gd").new()
@@ -844,27 +846,41 @@ func show_console() -> void:
     console_mode = selected
     console_slot = player_slots[selected]
     console_root = save_folder
-    var bank := preload("res://profile.gd").new()
+    var bank := Profile.new()
+    console_keys = null
     if (not save_folder.is_empty() and save_folder == state and initialize_storage() == "READY"
             and bank.open_bindings(save_folder, selected, console_slot) == OK):
         keys = bank.settings["keys"].duplicate()
+        console_keys = bank
     setup.hide()
-    command_panel.show_console(selected, values, keys, console_configs)
+    command_panel.show_console(selected, values, keys, console_configs, save_console_keys,
+            console_keys != null and console_keys.recovered)
     command_panel.show()
 
 func same_console_owner() -> bool:
     return (console_mode == selected and console_slot == player_slots.get(selected, -1)
             and save_folder == console_root and save_folder == state)
 
-# One lazy snapshot per console visit. Recheck ownership and storage before
-# each operation, retaining the generation for stale writer detection.
+# Keep the original generation for each bank until close. A stale
+# console must never write through a newly selected player's handle.
+func console_storage_ready() -> bool:
+    return (command_panel.visible and same_console_owner() and not active and not connecting
+            and not retiring and not testing and not saving and not reading_catalog and not now_closing
+            and not save_folder.is_empty() and initialize_storage() == "READY")
+
+func save_console_keys(keys: Array) -> bool:
+    if console_keys == null or not Bindings.valid(keys) or not console_storage_ready():
+        return false
+    var previous := console_keys.settings
+    console_keys.settings = {"keys": keys.duplicate()}
+    if console_keys.save() == OK: return true
+    console_keys.settings = previous
+    return false
+
 func console_configs() -> RefCounted:
-    if (not command_panel.visible or not same_console_owner() or active or connecting
-            or retiring or testing or saving or reading_catalog or now_closing
-            or save_folder.is_empty() or initialize_storage() != "READY"):
-        return null
+    if not console_storage_ready(): return null
     if console_bank == null:
-        var bank := preload("res://profile.gd").new()
+        var bank := Profile.new()
         if bank.open_configs(console_root, console_mode, console_slot) != OK: return null
         console_bank = bank
     return console_bank
@@ -872,6 +888,7 @@ func console_configs() -> RefCounted:
 func close_console() -> void:
     command_panel.hide()
     console_bank = null
+    console_keys = null
     console_mode = ""
     console_slot = -1
     console_root = ""

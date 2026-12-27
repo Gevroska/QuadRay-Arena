@@ -198,6 +198,28 @@ func _pointer() -> void:
     _key(KEY_ESCAPE)
     _check(cancelled == 4, "exit invalid draft")
 
+func _bindings() -> void:
+    var saves: Array[Array] = []
+    var persist := func(keys: Array) -> bool:
+        saves.append(keys.duplicate())
+        return true
+    panel.show_console("classic", Preferences.DEFAULTS, Bindings.defaults(), Callable(), persist, true)
+    _check(" ".join(panel._lines).contains("earlier controls"), "recovery warning")
+    _run_line("bind J +attack")
+    _run_line("done")
+    _mouse(840, 440, true)
+    _mouse(840, 440, false)
+    _check(panel._commands.has_binding_edits() and accepted.size() == 1 and saves.is_empty(),
+            "typed and clicked Done keep pending controls")
+    _run_line("discardbinds")
+    _check(not panel._commands.has_binding_edits() and saves.is_empty(), "discard without saving")
+    _run_line("bind J +attack")
+    _run_line("savebinds")
+    _run_line("unbind J")
+    _key(KEY_ESCAPE)
+    _check(saves.size() == 1 and saves[0][15] == KEY_J and cancelled == 5 and _empty(),
+            "save only confirmed changes across Escape")
+
 func _run() -> void:
     viewport.size = Vector2i(960, 540)
     viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
@@ -213,6 +235,7 @@ func _run() -> void:
     _keyboard()
     await _limits()
     _pointer()
+    _bindings()
     viewport.size = Vector2i(1600, 720)
     panel.show_console("free", Preferences.DEFAULTS, [])
     panel.show()

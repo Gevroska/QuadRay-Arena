@@ -757,7 +757,13 @@ func run() -> void:
     if probe.console_bank == null:
         quit(135)
         return
+    command_line("bind J +attack")
     probe.player_slots.classic = 3
+    command_line("savebinds")
+    if (not probe.command_panel._commands.has_binding_edits() or not probe.console_keys._current.is_empty()
+            or not probe.command_panel._lines.back().begins_with("Error:")):
+        quit(142)
+        return
     command_line("writeconfig blocked")
     if not probe.command_panel._lines.back().begins_with("Error:") or not probe.console_bank.settings.is_empty():
         quit(136)
@@ -918,6 +924,15 @@ func run() -> void:
     if probe.command_panel._lines.back() != "J = Attack":
         quit(134)
         return
+    command_line("bind K +attack")
+    if stored.open_bindings(folder, "classic", 4) != OK or stored.save() != OK:
+        quit(143)
+        return
+    command_line("savebinds")
+    if (not probe.command_panel._commands.has_binding_edits() or probe.console_keys.settings["keys"] != custom
+            or not probe.command_panel._lines.back().begins_with("Error:")):
+        quit(144)
+        return
     command_line("cg_fov 112")
     command_line("writeconfig duel")
     command_line("cg_fov 103")
@@ -929,10 +944,18 @@ func run() -> void:
     if not probe.setup.visible or probe.setup._draft.fov != 90 or probe.command_panel.visible:
         quit(131)
         return
-    if probe.console_bank != null or probe.console_configs() != null:
+    if (probe.console_bank != null or probe.console_configs() != null or probe.console_keys != null
+            or probe.save_console_keys(custom)):
         quit(138)
         return
     probe.setup._activate("console")
+    command_line("bind K +attack")
+    command_line("savebinds")
+    custom[15] = KEY_K
+    if (probe.command_panel._commands.has_binding_edits() or stored.open_bindings(folder, "classic", 4) != OK
+            or stored.settings["keys"] != custom or probe.match_keys == custom):
+        quit(145)
+        return
     command_line("exec DUEL")
     if probe.command_panel._commands.draft().fov != 112 or probe.setup._draft.fov != 90:
         quit(139)

@@ -28,16 +28,21 @@ var _problem := ""
 func _init() -> void:
     _begin(Page.HOME)
 
-func show_console(mode: String, values: Dictionary, keys: Array, configs: Callable = Callable()) -> void:
+func show_console(mode: String, values: Dictionary, keys: Array, configs: Callable = Callable(),
+        save_keys: Callable = Callable(), recovered_keys := false) -> void:
     _close()
     _add("cancel", 674, 420, 110, 46)
-    if mode not in PROFILES or not _commands.open(values, keys, configs):
+    if mode not in PROFILES or not _commands.open(values, keys, configs, save_keys):
         _lines.append("Settings unavailable. Cancel to return to Setup.")
         return
     _profile = mode
     _add("done", 794, 420, 114, 46)
     _lines.append("Type help for commands, list for settings or bindlist for controls.")
     _lines.append("Try cg_fov to check your view or cg_fov 103 to change it.")
+    if recovered_keys:
+        _lines.append("Using earlier controls after a damaged save. Check bindlist before editing.")
+    if save_keys.is_valid() and not keys.is_empty():
+        _lines.append("Try bind J +attack for a second fire key. Use savebinds to keep changes.")
     if configs.is_valid():
         _lines.append("writeconfig duel saves a copy now. Use configs to list copies or exec duel to load one.")
 
@@ -62,6 +67,9 @@ func _activate(action: String) -> void:
         _close()
         back.emit()
     elif action == "done":
+        if _commands.has_binding_edits():
+            _append("Error: Use savebinds or discardbinds before leaving with Done.")
+            return
         var values := _commands.draft()
         if not Preferences.valid(values):
             _append("Error: Invalid settings. Cancel to return to Setup.")
@@ -246,6 +254,8 @@ func _draw() -> void:
     if "done" in _actions:
         _draw_entry()
         var status := "Done returns changes to Setup. Choose Apply there to save."
+        if _commands.has_binding_edits():
+            status = "Unsaved controls. Use savebinds or discardbinds before Done."
         if _matches.size() > 1:
             status = "Match %d of %d    /    Tab for next, Shift + Tab for previous" % [
                     _choice + 1, _matches.size()]

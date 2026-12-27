@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 extends RefCounted
 
-# Setup console v1. The owner thread keeps one private draft per open page.
-# Only Done in the view may return a copy to Setup. Nothing runs in the engine.
+# The owner thread keeps separate Setup and binding drafts for one visit.
+# Done returns settings to Setup. Only savebinds sends codes to the owner.
 const Preferences := preload("res://preferences.gd")
 const Bindings := preload("res://bindings.gd")
 const Profile := preload("res://profile.gd")
@@ -23,21 +23,18 @@ const FIELDS := {
     "color1": "rail_core", "color2": "rail_rings"
 }
 const PLACES := {"sensitivity": 1, "zoom_fov": 1, "volume": 2}
-const COMMANDS := ["help", "list", "bindlist", "bind", "set", "reset", "clear", "done", "cancel"]
+const COMMANDS := ["help", "list", "bindlist", "bindactions", "bind", "unbind", "savebinds",
+        "discardbinds", "set", "reset", "clear", "done", "cancel"]
 const CONFIG_COMMANDS := ["configs", "writeconfig", "deleteconfig", "exec"]
-const ALLOWED := " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_."
-# Keep punctuation out of the input grammar, even when it is a bound key.
-const KEY_WORDS := {
-    KEY_MINUS: "Minus", KEY_EQUAL: "Equal", KEY_BRACKETLEFT: "LeftBracket",
-    KEY_BRACKETRIGHT: "RightBracket", KEY_COMMA: "Comma", KEY_PERIOD: "Period",
-    KEY_SLASH: "Slash", KEY_BACKSLASH: "Backslash", KEY_SEMICOLON: "Semicolon",
-    KEY_APOSTROPHE: "Apostrophe"
-}
+const ALLOWED := " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.+"
 const HELP := [
     "list shows the Setup draft. Type a setting name to see its range.",
     "Use set <name> <value>, <name> <value> or reset <name>.",
     "Try sensitivity 3.5, cg_zoomFov 22.5 or s_volume 0.18.",
-    "bindlist shows controls, including defaults for new players. Try bind Mouse1.",
+    "bindlist shows controls. Try bind Mouse1. bindactions lists available actions.",
+    "Use bind <key> <action> [primary|alternate] [replace] or unbind <key>.",
+    "Try bind F +attack. Add replace to move a key or overwrite a slot.",
+    "savebinds saves controls now. discardbinds undoes unsaved control edits.",
     "configs lists saved Setup snapshots. exec <name> replaces the draft only.",
     "Names ignore case. Start with a letter. Use up to 24 letters, digits or underscores.",
     "writeconfig <name> saves the draft now. Add replace to overwrite a snapshot.",
@@ -48,22 +45,32 @@ const HELP := [
 
 var _values: Dictionary = {}
 var _keys: Array = []
+var _saved_keys: Array = []
+var _save_keys := Callable()
 var _configs := Callable()
 
-func open(values: Dictionary, keys: Array, configs: Callable = Callable()) -> bool:
+func open(values: Dictionary, keys: Array, configs: Callable = Callable(),
+        save_keys: Callable = Callable()) -> bool:
     close()
     if not Preferences.valid(values):
         return false
     _values = values.duplicate(true)
     _configs = configs
     if Bindings.valid(keys):
-        _keys = keys.duplicate(true)
+        _keys = keys.duplicate()
+        _saved_keys = keys.duplicate()
+        _save_keys = save_keys
     return true
 
 func close() -> void:
     _values = {}
     _keys = []
+    _saved_keys = []
+    _save_keys = Callable()
     _configs = Callable()
+
+func has_binding_edits() -> bool:
+    return _keys != _saved_keys
 
 func draft() -> Dictionary:
     return _values.duplicate(true)
@@ -76,6 +83,11 @@ static func _valid_line(line: String) -> bool:
             continue
         if not ALLOWED.contains(line[i]):
             return false
+    # Allow a partial action during completion. Execution requires an exact token.
+    if line.contains("+"):
+        var words := line.lstrip("/\\").to_lower().split(" ", false)
+        return words.size() >= 3 and words[0] == "bind" and words[2].begins_with("+") \
+                and line.count("+") == 1
     return true
 
 static func _display(field: String, value: int) -> String:
@@ -111,8 +123,12 @@ func _describe(setting: String) -> String:
             _display(field, bounds[0]), _display(field, bounds[1]),
             _display(field, Preferences.DEFAULTS[field])]
 
-static func _key_name(code: int) -> String:
-    return KEY_WORDS.get(code, Bindings.label(code).replace(" ", ""))
+static func _key_code(word: String) -> int:
+    var keys := Bindings.key_words()
+    for token in keys:
+        if token.to_lower() == word:
+            return keys[token]
+    return 0
 
 func _bindings(key: String) -> PackedStringArray:
     if _keys.is_empty():
@@ -121,12 +137,74 @@ func _bindings(key: String) -> PackedStringArray:
     for slot in _keys.size():
         if _keys[slot] == 0:
             continue
-        var label := _key_name(_keys[slot])
+        var label := Bindings.key_word(_keys[slot])
         if key.is_empty() or key == label.to_lower():
-            output.append("%s = %s" % [label, Bindings.title(1 + (slot >> 1))])
+            var row := "%s = %s" % [label, Bindings.title(1 + (slot >> 1))]
+            if key.is_empty():
+                row += " (primary)" if slot % 2 == 0 else " (alternate)"
+            output.append(row)
     if output.is_empty():
         output.append("No keys bound." if key.is_empty() else "Error: No matching bound key.")
     return output
+
+func _bind(words: PackedStringArray, code: int, source: int) -> String:
+    var replace := words[-1] == "replace"
+    var count := words.size() - int(replace)
+    if count < 3 or count > 4 or (count == 4 and words[3] not in ["primary", "alternate"]):
+        return "Error: Use bind <key> <action> [primary|alternate] [replace]."
+    var action: int = Bindings.action_words().get(words[2], 0)
+    if action == 0:
+        return "Error: Unknown action. Use bindactions to list actions."
+    if not Bindings.allowed(action, code):
+        return "Error: Wheel inputs are only available for weapon selection."
+    var target := (action - 1) * 2
+    if count == 4:
+        target += int(words[3] == "alternate")
+    elif source in [target, target + 1]:
+        return "Key already bound."
+    elif _keys[target] != 0:
+        target += 1
+        if _keys[target] != 0:
+            return "Error: Both slots are full. Choose primary or alternate and add replace."
+    if source == target:
+        return "Key already bound."
+    if not replace and (source >= 0 or _keys[target] != 0):
+        return "Error: Add replace to move a key or overwrite a slot."
+    if source >= 0:
+        _keys[source] = 0
+    _keys[target] = code
+    return "Bound %s to %s." % [Bindings.key_word(code), Bindings.title(action)]
+
+func _edit_bindings(words: PackedStringArray) -> String:
+    if _keys.is_empty() or not _save_keys.is_valid():
+        return "Error: Control editing unavailable."
+    if words[0] in ["savebinds", "discardbinds"]:
+        if words.size() != 1:
+            return "Error: Use savebinds or discardbinds without arguments."
+        if not has_binding_edits():
+            return "No unsaved control edits."
+        if words[0] == "discardbinds":
+            _keys = _saved_keys.duplicate()
+            return "Control edits discarded."
+        if not Bindings.valid(_keys):
+            return "Error: Invalid controls. Use discardbinds."
+        var saved: Variant = _save_keys.call(_keys.duplicate())
+        if not saved is bool or not saved:
+            return "Error: Save failed. If retry fails, reopen the console and redo your edits."
+        _saved_keys = _keys.duplicate()
+        return "Controls saved. Cancel will not undo this write."
+    if words.size() < 2:
+        return "Error: Specify a key. Type help for commands."
+    var code := _key_code(words[1])
+    if code == 0:
+        return "Error: Unknown key."
+    var source := _keys.find(code)
+    if words[0] == "bind":
+        return _bind(words, code, source)
+    if words.size() != 2 or source < 0:
+        return "Error: Use unbind <key> with a bound key."
+    _keys[source] = 0
+    return "Unbound %s." % Bindings.key_word(code)
 
 # Ask the owner for the current player and mode on each operation, including
 # completion. Never retain a bank across commands or after closing the page.
@@ -223,9 +301,13 @@ func execute(line: String) -> PackedStringArray:
         "bindlist":
             if words.size() == 1:
                 return _bindings("")
-        "bind":
-            if words.size() == 2:
+        "bindactions":
+            if words.size() == 1:
+                return PackedStringArray(Bindings.action_words().keys())
+        "bind", "unbind", "savebinds", "discardbinds":
+            if verb == "bind" and words.size() == 2:
                 return _bindings(words[1])
+            return PackedStringArray([_edit_bindings(words)])
         "set", "reset":
             if words.size() != (3 if verb == "set" else 2):
                 return PackedStringArray(["Error: Use set <name> <value> or reset <name>."])
@@ -264,11 +346,25 @@ func complete(line: String) -> PackedStringArray:
             if bank == null:
                 return output
             names = bank.settings.keys()
-        elif verb == "bind":
+        elif verb == "bind" and _save_keys.is_valid():
+            names = Bindings.key_words().keys()
+            if " " in partial:
+                var key := partial.get_slice(" ", 0)
+                var code := _key_code(key)
+                if code == 0:
+                    return output
+                prefix += Bindings.key_word(code) + " "
+                partial = partial.substr(key.length()).lstrip(" ")
+                var actions := Bindings.action_words()
+                names = []
+                for token in actions:
+                    if Bindings.allowed(actions[token], code):
+                        names.append(token)
+        elif verb == "bind" or (verb == "unbind" and _save_keys.is_valid()):
             names = []
-            for code in _keys:
-                if code != 0:
-                    names.append(_key_name(code))
+            for bound in _keys:
+                if bound != 0:
+                    names.append(Bindings.key_word(bound))
         elif verb not in ["set", "reset"]:
             return output
     else:

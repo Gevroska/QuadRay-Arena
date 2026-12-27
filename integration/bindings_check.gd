@@ -57,6 +57,64 @@ func _protocol() -> void:
         _check(router.route(up).is_empty(), name + " redundant release")
     _check(Bindings.title(22) == "Engine Enter" and Bindings.title(23) == "Use item", "last actions")
 
+func _safe_words(words: Dictionary, actions: bool) -> void:
+    var seen := {}
+    for word: String in words:
+        var folded := word.to_lower()
+        _check(not seen.has(folded), "unique folded word " + word)
+        seen[folded] = true
+        var token := folded.trim_prefix("+") if actions else folded
+        _check(not token.is_empty(), "nonempty word")
+        for character in token:
+            _check("abcdefghijklmnopqrstuvwxyz0123456789".contains(character), "safe word " + word)
+
+func _key_words() -> void:
+    var expected := {
+        "Up": KEY_UP, "Down": KEY_DOWN, "Left": KEY_LEFT, "Right": KEY_RIGHT,
+        "Space": KEY_SPACE, "Shift": KEY_SHIFT, "Ctrl": KEY_CTRL, "Alt": KEY_ALT,
+        "Tab": KEY_TAB, "Enter": KEY_ENTER, "PadEnter": KEY_KP_ENTER,
+        "Home": KEY_HOME, "End": KEY_END, "PageUp": KEY_PAGEUP, "PageDown": KEY_PAGEDOWN,
+        "Minus": KEY_MINUS, "Equal": KEY_EQUAL, "LeftBracket": KEY_BRACKETLEFT,
+        "RightBracket": KEY_BRACKETRIGHT, "Comma": KEY_COMMA, "Period": KEY_PERIOD,
+        "Slash": KEY_SLASH, "Backslash": KEY_BACKSLASH, "Semicolon": KEY_SEMICOLON,
+        "Apostrophe": KEY_APOSTROPHE,
+        "Mouse1": -MOUSE_BUTTON_LEFT, "Mouse2": -MOUSE_BUTTON_RIGHT,
+        "Mouse3": -MOUSE_BUTTON_MIDDLE, "Mouse4": -MOUSE_BUTTON_XBUTTON1,
+        "Mouse5": -MOUSE_BUTTON_XBUTTON2, "WheelUp": -MOUSE_BUTTON_WHEEL_UP,
+        "WheelDown": -MOUSE_BUTTON_WHEEL_DOWN
+    }
+    for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":
+        expected[letter] = letter.unicode_at(0)
+    for digit in 10:
+        expected["Pad%d" % digit] = KEY_KP_0 + digit
+    var words := Bindings.key_words()
+    _safe_words(words, false)
+    _check(words == expected, "complete physical key vocabulary")
+    for word in expected:
+        var value: int = expected[word]
+        _check(Bindings.allowed(10, value) and Bindings.key_word(value) == word, "key " + word)
+    for invalid in [0, KEY_ESCAPE, KEY_F1, KEY_MASK_CTRL | KEY_W, -MOUSE_BUTTON_WHEEL_LEFT, -1234]:
+        _check(Bindings.key_word(invalid).is_empty(), "no word for " + str(invalid))
+    words.clear()
+    _check(Bindings.key_words() == expected, "independent key words")
+
+func _action_words() -> void:
+    var expected := ["+forward", "+moveleft", "+back", "+moveright", "+moveup", "+movedown",
+        "+speed", "+attack", "+zoom", "weapnext", "weapprev", "weapon1", "weapon2",
+        "weapon3", "weapon4", "weapon5", "weapon6", "weapon7", "weapon8", "weapon9",
+        "+scores", "enter", "+button2"]
+    var words := Bindings.action_words()
+    _safe_words(words, true)
+    _check(words.size() == expected.size() and words.size() == Bindings.TITLES.size() - 1,
+            "complete action vocabulary")
+    for i in expected.size():
+        _check(words.get(expected[i]) == i + 1, "action " + expected[i])
+    for invalid in [-1, 0, 24]:
+        _check(words.find_key(invalid) == null and Bindings.title(invalid).is_empty(),
+                "unknown action " + str(invalid))
+    words.clear()
+    _check(Bindings.action_words().size() == expected.size(), "independent action words")
+
 func _validation() -> void:
     var values := Bindings.defaults()
     values.fill(0)
@@ -144,6 +202,8 @@ func _holds() -> void:
 
 func _initialize() -> void:
     _protocol()
+    _key_words()
+    _action_words()
     _validation()
     _wheel()
     _layout()

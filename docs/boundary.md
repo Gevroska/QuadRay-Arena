@@ -87,11 +87,17 @@ Each campaign match allocates a fresh QRCampaignBus. Its QRBus prefix retains th
 
 ## Setup console v1
 
-The Setup page opens an in-memory console for the selected mode and player. Only the Godot owner thread operates it. Opening copies the current Setup draft and the player's control bindings. A player with no saved controls uses the same default bindings as a new match. An unreadable binding bank disables queries without resetting it. The console clears input, output, history and in-memory drafts when it closes. History never crosses player or mode boundaries.
+The Setup page opens an in-memory console for the selected mode and player. Only the Godot owner thread operates it. Opening copies the current Setup draft and the player's control bindings. A player with no saved controls uses the same default bindings as a new match. An unreadable binding bank disables binding queries and edits without resetting it. The console clears input, output, history and in-memory drafts when it closes. History never crosses player or mode boundaries.
 
 Run one local command per line, up to 96 printable ASCII characters. Accept a leading slash or backslash. Reject command chaining, embedded controls, paths, command substitution, unknown names and invalid numeric values. Do not execute text in the engine, file system or shell. Only known settings may change. The console displays the Setup draft, which can differ from the configuration used by a running game.
 
 Use Tab for completion and Up or Down to recall lines. Escape cancels the console draft. Done returns a validated copy to Setup. Only Apply in Setup makes the draft active for future matches. A stale page or invalid result cannot write a different player's settings. The existing numeric Setup protocol remains unchanged.
+
+### Console controls v1
+
+Commands use the same 23 numeric actions as Controls. A key name identifies a physical position. Use `bindactions` to see the action tokens. A plus sign is part of a recognized action such as `+attack`. No command string is sent to the game. A wheel pulse is valid only for weapon selection.
+
+Each console visit starts with a detached copy of the selected player's controls. `bind` and `unbind` edit this copy. An occupied key or slot requires explicit replacement. `savebinds` checks the current page, owner, root and original save generation before writing a separate binding bank. On failure the draft stays open. `discardbinds` restores the last saved copy. Done requires a clean binding draft. Escape cancels unsaved edits. Applied controls take effect on the next launch of a match and remain independent of numeric Setup copies.
 
 ### Named Setup copies v1
 
