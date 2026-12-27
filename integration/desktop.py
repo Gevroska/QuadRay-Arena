@@ -90,6 +90,7 @@ func quit(code: int) -> void:
     edit("func _initialize() -> void:", "func _ready() -> void:\n    root = get_window()")
     edit("func _finalize() -> void:", "func retire() -> void:\n    set_process(false)")
     edit("root.add_child(screen)", "add_child(screen)")
+    edit("renderer.init.bind(completed)", "renderer.init.bind(completed, root.size)")
     edit('if GDExtensionManager.load_extension("res://native.gdextension") != GDExtensionManager.LOAD_STATUS_OK or not ClassDB.class_exists("ArenaTransport"):',
          'if not ClassDB.class_exists("ArenaTransport"):')
     edit('set_mode(OS.get_environment("QR_PRESET"))', 'set_mode(selected)')

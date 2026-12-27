@@ -26,20 +26,35 @@ func fail(reason: String) -> void:
     print("QR_NATIVE_FAIL ",reason)
     callback.call_deferred(RID(),-1)
 
-func init(cb: Callable) -> void:
-    callback = cb
-    rd = RenderingServer.get_rendering_device()
-    var source := RDShaderSource.new()
-    source.source_vertex = FileAccess.get_file_as_string("res://scene.vert")
-    source.source_fragment = FileAccess.get_file_as_string("res://scene.frag")
-    var code := rd.shader_compile_spirv_from_source(source)
-    if code.compile_error_vertex != "" or code.compile_error_fragment != "":
-        fail(code.compile_error_vertex+code.compile_error_fragment)
-        return
-    shader = rd.shader_create_from_spirv(code)
+# Scene size v1. The owner snapshots the physical window at match start.
+# The render thread owns all attachments until this renderer retires.
+var extent := Vector2i.ZERO
+
+static func scene_extent(window_pixels: Vector2i) -> Vector2i:
+    var scale := clampi(mini(window_pixels.x / 16, window_pixels.y / 9), 60, 240)
+    return Vector2i(16, 9) * scale
+
+static func allocation_sizes(window_pixels: Vector2i) -> Array[Vector2i]:
+    var sizes: Array[Vector2i] = [scene_extent(window_pixels)]
+    for width: int in [2560, 1920, 1280, 960]:
+        if width < sizes.back().x:
+            sizes.append(Vector2i(width, width * 9 / 16))
+    return sizes
+
+func _free_targets() -> void:
+    for rid: RID in [fb, mask, distance_tex, zbuffer, target]:
+        if rid.is_valid(): rd.free_rid(rid)
+    fb = RID()
+    mask = RID()
+    distance_tex = RID()
+    zbuffer = RID()
+    target = RID()
+    extent = Vector2i.ZERO
+
+func _allocate_targets(size: Vector2i) -> bool:
     var fmt := RDTextureFormat.new()
-    fmt.width = 960
-    fmt.height = 540
+    fmt.width = size.x
+    fmt.height = size.y
     fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
     fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
     target = rd.texture_create(fmt,RDTextureView.new())
@@ -51,15 +66,46 @@ func init(cb: Callable) -> void:
     fmt.format = RenderingDevice.DATA_FORMAT_D32_SFLOAT
     fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
     zbuffer = rd.texture_create(fmt,RDTextureView.new())
+    for image: RID in [target, distance_tex, mask, zbuffer]:
+        if not image.is_valid(): return false
     fb = rd.framebuffer_create([target,distance_tex,zbuffer])
+    return fb.is_valid()
+
+# Standalone comparison and capture probes retain their reference size.
+func init(cb: Callable, window_pixels := Vector2i(960, 540)) -> void:
+    callback = cb
+    rd = RenderingServer.get_rendering_device()
+    var source := RDShaderSource.new()
+    source.source_vertex = FileAccess.get_file_as_string("res://scene.vert")
+    source.source_fragment = FileAccess.get_file_as_string("res://scene.frag")
+    var code := rd.shader_compile_spirv_from_source(source)
+    if code.compile_error_vertex != "" or code.compile_error_fragment != "":
+        fail(code.compile_error_vertex+code.compile_error_fragment)
+        return
+    shader = rd.shader_create_from_spirv(code)
+    if not shader.is_valid():
+        fail("shader")
+        return
+    for size in allocation_sizes(window_pixels):
+        if _allocate_targets(size):
+            extent = size
+            break
+        _free_targets()
+    if not fb.is_valid():
+        fail("framebuffer")
+        return
+    print("QR_NATIVE_TARGET ", extent.x, "x", extent.y, " fallback=", extent != scene_extent(window_pixels))
     mesh = rd.storage_buffer_create(16777216)
+    if not mesh.is_valid():
+        fail("geometry buffer")
+        return
     var attr := RDUniform.new()
     attr.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
     attr.binding = 0
     attr.add_id(mesh)
     mesh_set = rd.uniform_set_create([attr],shader,2)
-    if not fb.is_valid() or not mesh_set.is_valid():
-        fail("framebuffer")
+    if not mesh_set.is_valid():
+        fail("geometry binding")
         return
     pipelines.init(rd,shader,rd.framebuffer_get_format(fb))
     callback.call_deferred(target,0)
@@ -106,7 +152,7 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String) -> void:
     var start := Time.get_ticks_usec()
     if mode == "rt" and rt == null:
         rt = preload("res://native_trace.gd").new()
-        if not rt.start(distance_tex,mask):
+        if not rt.start(distance_tex,mask,extent):
             rt.close()
             rt = null
             fail("ray initialization")
@@ -175,6 +221,7 @@ func close() -> void:
     for id in images:
         for i in [1,2,0]: rd.free_rid(images[id][i])
     for key in samplers: rd.free_rid(samplers[key])
-    for rid: RID in [mesh_set,mesh,fb,mask,distance_tex,zbuffer,target,shader]:
+    _free_targets()
+    for rid: RID in [mesh_set,mesh,shader]:
         if rid.is_valid(): rd.free_rid(rid)
     callback = Callable()

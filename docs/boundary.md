@@ -107,6 +107,14 @@ Each mode and player slot has room for 16 names of up to 24 characters. Start wi
 
 The host checks the active page, mode, slot and storage root for each operation. It opens the bank on first use and retains its generation until close. On a stale write, reopen the console to read the current copies. Failure to open the bank leaves ordinary Setup editing available.
 
+## Native scene size v1
+
+The desktop snapshots the physical window size on the Godot owner thread at match creation. It passes a copy to the render thread. A 16 by 9 grid uses the largest whole multiplier fitting both axes, clamped to 60 through 240. This retains the camera projection and centered aspect ratio, including on ultrawide displays. A window resize during play scales the current scene until the next match.
+
+The renderer allocates matching color, distance, depth and shadow images. On a recoverable attachment or framebuffer failure it releases the partial set and tries smaller sizes in descending order, using 1440p, 1080p, 720p and 540p as applicable. It reports the actual size. Exhausting the list fails initialization. The desktop retains its saved display choice.
+
+The 960 × 540 viewport in the draw packet defines the source coordinate system. The vertex shader maps it to normalized clip coordinates. The Vulkan framebuffer determines the raster size. Ray dispatch and shadow lookup use the same extent as scene distance. The display, sampling rate and dispatch dimensions cannot modify input timestamps, gameplay or the simulation clock. The standalone inspection tools keep their original capture dimensions.
+
 ## Desktop pause control v1
 
 The Windows player allocates the same extended mapping for every offline match. The existing native scene and campaign regions precede a 32-bit version word (0x51524404), a signed 32-bit pause request and a signed 32-bit pause acknowledgement. Desktop mapping v4 retains the audio fields from v2 and the side fields from v3. It appends two team order fields. The host initializes both pause fields to zero. Reject unpaired builds. Developer scene transfers retain their original layout.

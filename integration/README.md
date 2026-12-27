@@ -85,7 +85,7 @@ Open **Setup → Audio** to choose System default or a named output and set mast
 
 After changing devices, use **Refresh devices**. If the saved device disappears or changes name, reconnect it or choose another output before starting a match. To change the output during a match, leave the arena first. If both audio saves are unreadable, matches use muted effects until you restore a backup.
 
-In **Setup → Video**, choose a monitor, display mode, frame limit and vertical sync. Borderless (the default) and Exclusive both use the Windows desktop dimensions in fullscreen. Exclusive requests Godot's exclusive fullscreen mode. Windowed offers client sizes that fit the work area. Windows controls the refresh rate. These choices affect presentation. Matches still use an internal 960 × 540 image centered at its original aspect ratio.
+In **Setup → Video**, choose a monitor, display mode, frame limit and vertical sync. Borderless (the default) and Exclusive both use the Windows desktop dimensions in fullscreen. Exclusive requests Godot's exclusive fullscreen mode. Windowed offers client sizes that fit the work area. Windows controls the refresh rate. At match start, the desktop renderer fits a 16:9 scene to the window, from 960 × 540 up to 3840 × 2160. Changing the window size during play scales the existing image. Start a new match to allocate a new target. If allocation fails, the renderer tries smaller targets.
 
 Select **Preview** to try a change. Choose **Keep** within 15 seconds to save it for all players and modes. Escape, losing focus or waiting out the timer restores the previous settings. The confirmation starts on **Revert**. Video changes save separately from the other Setup fields.
 
@@ -122,7 +122,7 @@ Choose a mode, renderer and preset, then press **Start match**. The first Vulkan
 
 **Native** uses the Godot Vulkan RenderingDevice for geometry, model and effect passes, materials, lighting and HUD. The simulation process prepares animated vertices and uses a hidden GL context for legacy state queries. No legacy scene framebuffer or depth image enters the native transport. **Comparison** displays the earlier framebuffer output. Its Classic Faithful option uses the dedicated baseline without graphics hotkeys.
 
-Faithful is the default recovery path. Enhanced adds screen-space effects. RT uses hardware rays for dynamic shadows from eligible visible meshes. A denied capability selects Faithful. If device or pipeline creation fails, restart in Faithful. Vulkan is still required. This is a fixed 960 × 540 prototype. It does not include full path tracing, vendor upscalers, generated frames or online play. Special shader stages, material fidelity and some Live sounds remain incomplete.
+Faithful is the default recovery path. Enhanced adds screen-space effects. RT uses hardware rays for dynamic shadows from eligible visible meshes. A denied capability selects Faithful. If device or pipeline creation fails, restart in Faithful. Vulkan is still required. The standalone comparison and capture probes retain their 960 × 540 reference size. This build does not include full path tracing, vendor upscalers, generated frames or online play. Special shader stages, material fidelity and some Live sounds remain incomplete.
 
 ## Optional read-only profiles
 

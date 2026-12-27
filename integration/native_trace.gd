@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 extends RefCounted
 
-# The render thread issues dynamic shadow commands on the shared RenderingDevice.
-# Keep the producer's CPU geometry alive until the upload has completed.
-const WIDTH := 960
-const HEIGHT := 540
-const PIXELS := WIDTH * HEIGHT
-const BYTE_COUNT := PIXELS * 4
+# Start, dispatch and close on the render thread. The renderer owns the two
+# textures and keeps them at the same extent until after close().
 const CAPACITY := 12288 * 36
+var mask_extent := Vector2i.ZERO
+var generation := 0
+var readback_failed := false
 var vertices_id: RID
 var camera: RID
 var dispatches := 0
@@ -31,20 +30,49 @@ func supported(device: RenderingDevice) -> bool:
     return (device.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE)
         and device.has_feature(RenderingDevice.SUPPORTS_BUFFER_DEVICE_ADDRESS))
 
-var source_depth: RID
-var mask: RID
-func start(depth: RID, target: RID) -> bool:
-    source_depth = depth
-    mask = target
+func matches_extent(fmt: RDTextureFormat, extent: Vector2i) -> bool:
+    return (fmt != null and fmt.texture_type == RenderingDevice.TEXTURE_TYPE_2D
+        and fmt.samples == RenderingDevice.TEXTURE_SAMPLES_1
+        and Vector2i(fmt.width, fmt.height) == extent)
+
+func start(depth: RID, target: RID, extent: Vector2i) -> bool:
+    if rd != null:
+        return failed("already_started")
+    if (extent.x < 16 * 60 or extent.x > 16 * 240 or extent.x % 16 != 0
+            or extent.y * 16 != extent.x * 9):
+        return failed("extent")
     var main := RenderingServer.get_rendering_device()
     if OS.get_environment("QR_DENY") == "1" or not main or not supported(main):
         return false
+    if not main.texture_is_valid(depth) or not main.texture_is_valid(target):
+        return failed("textures")
+    var distance_format := main.texture_get_format(depth)
+    var mask_format := main.texture_get_format(target)
+    if not matches_extent(distance_format, extent) or not matches_extent(mask_format, extent):
+        return failed("texture_extent")
+    if (distance_format.format != RenderingDevice.DATA_FORMAT_R32_SFLOAT
+            or mask_format.format != RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+            or (distance_format.usage_bits & RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT) == 0
+            or (mask_format.usage_bits & RenderingDevice.TEXTURE_USAGE_STORAGE_BIT) == 0):
+        return failed("texture_format")
     rd = main
-    return rd != null and supported(rd) and setup()
+    if not setup(depth, target):
+        close()
+        return false
+    mask_extent = extent
+    return true
 
 func close() -> void:
     if rd == null:
         return
+    # Invalidate queued readbacks before releasing the counter, even on restart.
+    generation += 1
+    readback_failed = false
+    mask_extent = Vector2i.ZERO
+    dispatches = 0
+    illuminated = 0
+    last_hits = 0
+    max_hits = 0
     var passed := true
     resources.reverse()
     for handle in resources:
@@ -56,6 +84,7 @@ func close() -> void:
     if not passed:
         printerr("QR_RAY_ERROR cleanup")
     resources.clear()
+    hit_range = 0
     rd = null
 
 func own(handle: RID) -> RID:
@@ -67,7 +96,7 @@ func failed(stage: String) -> bool:
     printerr("QR_RAY_ERROR ", stage)
     return false
 
-func setup() -> bool:
+func setup(source_depth: RID, mask: RID) -> bool:
     var source := RDShaderSource.new()
     var code := FileAccess.get_file_as_string("res://native_trace.glsl")
     if not code.contains("#define QR_RAYGEN"):
@@ -140,7 +169,10 @@ func setup() -> bool:
     depth.binding = 3
     depth.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
     var state := RDSamplerState.new()
-    depth.add_id(own(rd.sampler_create(state)))
+    var sampler := own(rd.sampler_create(state))
+    if not sampler.is_valid():
+        return failed("sampler")
+    depth.add_id(sampler)
     depth.add_id(source_depth)
     var target := RDUniform.new()
     target.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
@@ -153,6 +185,8 @@ func setup() -> bool:
     return true
 
 func cast_frame(data: PackedByteArray, n: int) -> bool:
+    if rd == null or n <= 0 or n > CAPACITY / 12 or n % 3 != 0 or data.size() < 64 + n * 12:
+        return failed("frame")
     var geo := data.slice(64, 64+n*12)
     geo.resize(CAPACITY)
     if rd.buffer_update(vertices_id, 0, CAPACITY, geo) != OK or rd.blas_build(blas) != OK:
@@ -171,18 +205,29 @@ func cast_frame(data: PackedByteArray, n: int) -> bool:
         failed("scene")
         return false
     var commands := rd.raytracing_list_begin()
+    if commands == RenderingDevice.INVALID_ID:
+        return failed("ray_list")
     rd.raytracing_list_bind_raytracing_pipeline(commands, pipeline)
     rd.raytracing_list_bind_uniform_set(commands, bindings, 0)
-    rd.raytracing_list_trace_rays(commands, 0, sbt, WIDTH, HEIGHT, 1)
+    rd.raytracing_list_trace_rays(commands, 0, sbt, mask_extent.x, mask_extent.y, 1)
     rd.raytracing_list_end()
     dispatches += 1
-    if dispatches % 20 == 1:
-        rd.buffer_get_data_async(output, count_hits, 0, 4)
+    if not readback_failed and dispatches % 20 == 1:
+        # Retain this receiver until the callback runs, even if close() runs first.
+        var readback := count_hits.bind(generation, self)
+        if rd.buffer_get_data_async(output, readback, 0, 4) != OK:
+            # The hit count is diagnostic. The shader already wrote the shadow mask.
+            readback_failed = true
+            printerr("QR_RAY_ERROR hit_readback")
     return true
 
-func count_hits(bytes: PackedByteArray) -> void:
-    if bytes.size()!=4: return
-    last_hits = bytes.decode_u32(0)
-    if last_hits > PIXELS: return
-    max_hits = maxi(last_hits,max_hits)
-    if last_hits > 0: illuminated += 1
+func count_hits(bytes: PackedByteArray, requested_generation: int, _receiver: RefCounted) -> void:
+    if requested_generation != generation or rd == null or bytes.size() != 4:
+        return
+    var hits := bytes.decode_u32(0)
+    if hits > mask_extent.x * mask_extent.y:
+        return
+    last_hits = hits
+    max_hits = maxi(hits, max_hits)
+    if hits > 0:
+        illuminated += 1

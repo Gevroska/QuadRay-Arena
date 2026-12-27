@@ -15,7 +15,7 @@ void main() {
     float z=texelFetch(depth_map,ivec2(p),0).r;
     imageStore(mask,ivec2(p),vec4(0.));
     if(z<=0.)return;
-    vec2 uv=(vec2(p)+0.5)/vec2(960.,540.)*2.-1.;
+    vec2 uv=(vec2(p)+0.5)/vec2(gl_LaunchSizeEXT.xy)*2.-1.;
     vec3 loc=unpack3(0)+z*(unpack3(3)-uv.x*v[12]*unpack3(6)-uv.y*v[13]*unpack3(9));
     vec3 key=normalize(vec3(-0.45,0.26,1.0));
     blocked=0u;

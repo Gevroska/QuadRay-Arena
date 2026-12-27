@@ -1329,9 +1329,63 @@ func run() -> void:
             self.assertEqual(result.returncode, 0, "transition check")
             self.assertTrue("ERROR:" not in log and "QR_TRANSITIONS_OK" in log, "transition check")
 
+    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
+                         "Needs the external Godot editor and lab")
+    def test_native_scene_extents(self):
+        lab = desktop.external("QUADRAY_LAB")
+        with tempfile.TemporaryDirectory(dir=lab, prefix="extents-") as tmp:
+            work = Path(tmp)
+            desktop.project(work)
+            (work / "extents.gd").write_text("""# SPDX-License-Identifier: GPL-2.0-or-later
+extends SceneTree
+
+const Renderer = preload("res://native_render.gd")
+
+func _initialize() -> void:
+    # Each list gives the exact ordered allocation attempts in 16 x 9 pixel units.
+    # Include every fallback boundary so a repeated preferred size fails the check.
+    var cases := [
+        [Vector2i.ZERO, [60]],
+        [Vector2i(-1, 1080), [60]],
+        [Vector2i(1920, -1), [60]],
+        [Vector2i(320, 180), [60]],
+        [Vector2i(960, 540), [60]],
+        [Vector2i(1080, 1920), [67, 60]],
+        [Vector2i(1280, 720), [80, 60]],
+        [Vector2i(1600, 1200), [100, 80, 60]],
+        [Vector2i(1919, 1081), [119, 80, 60]],
+        [Vector2i(1921, 1079), [119, 80, 60]],
+        [Vector2i(1920, 1080), [120, 80, 60]],
+        [Vector2i(2560, 1440), [160, 120, 80, 60]],
+        [Vector2i(3440, 1440), [160, 120, 80, 60]],
+        [Vector2i(3840, 2160), [240, 160, 120, 80, 60]],
+        [Vector2i(7680, 4320), [240, 160, 120, 80, 60]],
+    ]
+    for i in cases.size():
+        var pixels: Vector2i = cases[i][0]
+        var expected: Array[Vector2i] = []
+        for units: int in cases[i][1]:
+            expected.append(Vector2i(16, 9) * units)
+        if Renderer.scene_extent(pixels) != expected[0] or Renderer.allocation_sizes(pixels) != expected:
+            quit(i + 1)
+            return
+    print("QR_EXTENTS_OK")
+    quit(0)
+""", encoding="ascii", newline="\n")
+            env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
+                       TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp)
+            result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
+                                     "--path", ".", "--script", "extents.gd", "--log-file", "test.log"],
+                                    cwd=work, env=env, capture_output=True, timeout=30)
+            log = (work / "test.log").read_text(encoding="utf-8")
+            self.assertEqual(result.returncode, 0, "scene extent case (one-based)")
+            self.assertTrue("ERROR:" not in log and "QR_EXTENTS_OK" in log, "scene extents")
+
     def test_child_window_contract(self):
         text = (desktop.HERE/"native.gd").read_text(encoding="utf-8")
         adapted = desktop.match_adapter(text)
+        self.assertIn("renderer.init.bind(completed)", text)
+        self.assertIn("renderer.init.bind(completed, root.size)", adapted)
         for marker in ("extends Node", "menu_requested", "restart_requested",
                        "func retire()", "live_test", "step()", "router.route(event)", "router.reset()"):
             self.assertIn(marker, adapted)

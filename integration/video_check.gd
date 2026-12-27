@@ -48,6 +48,7 @@ func _click(x: int, y: int, double := false) -> void:
 func _welcome() -> void:
     menu.show_video(Display.DEFAULTS, SCREENS, "", true)
     await process_frame
+    _check(menu._scene_size() == "1920 × 1080", "scene target follows the primary monitor")
     _check("STEP 3 OF 3" in menu._heading() and menu._button_title("cancel") == "Back to Setup"
             and "Keep" in menu._status(), "welcome video step and save action")
     _check("unsaved" in Video.WELCOME_HINT and "input" in Video.WELCOME_HINT
@@ -78,6 +79,7 @@ func _welcome() -> void:
     _check(decisions == ["back"] and previews.is_empty(), "return to Setup by pointer")
     decisions.clear()
     menu.show_video({}, [], "Display unavailable.", true)
+    _check(menu._scene_size() == "Unavailable", "no forecast for an unknown monitor")
     _key(KEY_ENTER)
     _check(decisions == ["back"] and previews.is_empty(), "unavailable display can return to Setup")
     decisions.clear()
@@ -111,6 +113,7 @@ func _choices() -> void:
     _check(menu._draft.sync == 0 and menu._draft.fps == Display.CAPS[-1], "sync and reverse cap")
     _click(536, 171)
     _check(menu._draft.mode == 2 and menu._window_size() == Vector2i(960, 540), "windowed")
+    _check(menu._scene_size() == "960 × 540", "windowed target uses the client size")
     _click(536, 116)
     _check(menu._screen == 0 and menu._sizes == [Vector2i(640, 360), Vector2i(800, 450)]
             and menu._window_size() == Vector2i(640, 360), "switch to smaller monitor")

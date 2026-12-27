@@ -261,6 +261,11 @@ func _button(action: String, box: Rect2) -> void:
     _text(Vector2(box.position.x, box.get_center().y + 6), _button_title(action), 17,
             INK if primary else (BONE if enabled else STEEL), box.size.x, true, true)
 
+func _scene_size() -> String:
+    if _screen < 0 or not Display.supports(_draft, _screens): return "Unavailable"
+    var pixels: Vector2i = _window_size() if _draft.mode == WINDOWED else _screens[_screen].size
+    return _dimensions(preload("res://native_render.gd").scene_extent(pixels))
+
 func _draw_details() -> void:
     var label := "MONITOR UNAVAILABLE"
     var desktop := "Select a monitor"
@@ -278,8 +283,8 @@ func _draw_details() -> void:
     _text(Vector2(606, 193), rate, 18, BONE, 282)
     _text(Vector2(606, 225), "Windows sets the refresh rate.", 16, STEEL, 282)
     draw_line(Vector2(606, 249), Vector2(888, 249), Color("584148"), 1)
-    _text(Vector2(606, 280), "INTERNAL RESOLUTION", 14, FIRE, 282, false, true)
-    _text(Vector2(606, 319), "960 × 540    /    Fixed", 21, BONE, 282, false, true)
+    _text(Vector2(606, 280), "MATCH TARGET    /    AUTO", 14, FIRE, 282, false, true)
+    _text(Vector2(606, 319), _scene_size(), 21, BONE, 282, false, true)
 
 func _status() -> String:
     if _pending: return "Waiting for display…"
