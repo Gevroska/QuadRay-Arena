@@ -275,6 +275,21 @@ func home() -> void:
     menu.show_home(selected, preset)
     menu.show()
 
+# Invoked synchronously by the catalog confirmation. Recheck the active
+# catalog and career before committing a new generation in the open bank.
+func reset_campaign() -> void:
+    if (not campaign.visible or active or retiring or connecting or reading_catalog or saving
+            or selecting_roster or now_closing or testing or checking_content or picker
+            or selected != "classic" or records.size() != 26 or not loaded
+            or not profile.matches_career(save_folder, player_slots.classic, version_key)
+            or control("CATALOG_KEY") != version_key or profile.reset_career() != OK):
+        campaign.show_reset_failure()
+        return
+    stage = -1
+    skill = 1
+    result.clear()
+    campaign.resume_catalog(records, profile)
+
 func play_stage(index: int, difficulty: int) -> void:
     if active or retiring or connecting or reading_catalog or saving: return
     if index < 0 or index >= records.size() or not profile.is_unlocked(index) or difficulty not in range(1, 6):
@@ -414,6 +429,7 @@ func _ready() -> void:
     campaign.back.connect(home)
     campaign.play.connect(play_stage)
     campaign.retry_save.connect(save_result)
+    campaign.reset_requested.connect(reset_campaign)
     campaign.discard_and_quit.connect(func():
         if saving and not retiring:
             saving = false

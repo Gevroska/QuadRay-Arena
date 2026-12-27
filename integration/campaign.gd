@@ -7,6 +7,8 @@ signal play(stage: int, skill: int)
 signal back()
 signal retry_save()
 signal discard_and_quit()
+# The host replies with resume_catalog on success or show_reset_failure on error.
+signal reset_requested()
 
 const Profile := preload("res://profile.gd")
 const TIERS := [0, 1, 5, 9, 13, 17, 21, 25, 26]
@@ -20,6 +22,8 @@ var _tier := 0
 var _next_stage := -1
 var _result: Dictionary = {}
 var _pending := false
+var _reset_pending := false
+var _reset_failed := false
 
 func _init() -> void:
     _begin(Page.HOME)
@@ -29,6 +33,7 @@ func _init() -> void:
 func resume_catalog(records: Array, progress: RefCounted) -> void:
     if _pending:
         return
+    _reset_pending = false
     var career := progress as Profile
     if career == null:
         show_catalog(records, null, 0, 1)
@@ -41,7 +46,7 @@ func resume_catalog(records: Array, progress: RefCounted) -> void:
     show_catalog(records, career, stage, career.last_skill)
 
 func show_catalog(records: Array, progress: RefCounted, stage: int, skill: int) -> void:
-    if _pending:
+    if _pending or _reset_pending:
         return
     clear_preview()
     _records = records
@@ -54,6 +59,7 @@ func show_catalog(records: Array, progress: RefCounted, stage: int, skill: int) 
 
 func _catalog() -> void:
     _begin(Page.HOME)
+    _reset_failed = false
     if _progress == null or _records.size() != Profile.STAGES:
         _add("back", 52, 420, 160, 46)
         _focus = "back"
@@ -71,12 +77,16 @@ func _catalog() -> void:
     else:
         _focus = "tier%d" % _tier
     _add("back", 264, 420, 160, 46)
+    if _progress.has_career_results():
+        _add("reset", 260, 14, 164, 42)
     _select_preview(_stage)
     if _preview != null:
         # Match the second row's center so vertical navigation stays in the list.
         _add("preview", 730, 144, 178, 137)
 
 func show_result(result: Dictionary, progress: RefCounted, saved: bool) -> void:
+    if _reset_pending:
+        return
     clear_preview()
     _begin(Page.HOME)
     _result = result.duplicate(true)
@@ -107,8 +117,37 @@ func confirm_unsaved_exit() -> void:
     _add("discard", 236, 420, 188, 46)
     _focus = "keep"
 
+func _confirm_reset() -> void:
+    _begin(Page.HOME)
+    # Neither button overlaps any catalog action, even after a synchronous reply.
+    _add("keep", 458, 420, 206, 46)
+    _add("confirm_reset", 680, 420, 228, 46)
+    _focus = "keep"
+
+func _return_from_reset() -> void:
+    _catalog()
+    if "reset" in _actions:
+        _focus = "reset"
+
+func show_reset_failure() -> void:
+    if not _reset_pending:
+        return
+    # The bank on disk may have advanced. Leave the old career read-only
+    # until the owner loads the current catalog and slot again.
+    _reset_pending = false
+    _reset_failed = true
+    clear_preview()
+    _begin(Page.HOME)
+    _add("back", 52, 420, 204, 46)
+    _focus = "back"
+
+func _reset_input() -> void:
+    if "confirm_reset" in _actions:
+        _focus = "keep"
+    super._reset_input()
+
 func _activate(action: String) -> void:
-    if action not in _actions:
+    if _expanded or action not in _actions:
         return
     if _pending:
         if action == "keep":
@@ -126,7 +165,15 @@ func _activate(action: String) -> void:
             _release()
             retry_save.emit()
         return
-    if action == "preview":
+    if action == "reset":
+        _confirm_reset()
+    elif action == "keep":
+        _return_from_reset()
+    elif action == "confirm_reset":
+        _begin(Page.HOME)
+        _reset_pending = true
+        reset_requested.emit()
+    elif action == "preview":
         _toggle_preview()
     elif action == "back":
         if _result.is_empty() or _records.is_empty():
@@ -152,6 +199,9 @@ func _activate(action: String) -> void:
         queue_redraw()
 
 func _menu_input(event: InputEventKey) -> void:
+    if event.echo and "confirm_reset" in _actions:
+        get_viewport().set_input_as_handled()
+        return
     if event.keycode == KEY_ESCAPE:
         get_viewport().set_input_as_handled()
         _release()
@@ -213,6 +263,8 @@ func _draw_catalog() -> void:
         _text(Vector2(52, 144), "Campaign unavailable.", 19, BONE, 600)
         _button("back", "Back")
         return
+    if "reset" in _actions:
+        _button("reset", "Reset progress")
     var wins := 0
     for i in TIERS.size() - 1:
         var count := 0
@@ -282,6 +334,17 @@ func _draw_details() -> void:
         tip = "Win the final to complete the campaign."
     _text(Vector2(458, 448), tip, 15, STEEL, 450)
 
+func _draw_reset() -> void:
+    _text(Vector2(52, 50), "RESET CAMPAIGN PROGRESS?", 30, BONE, 856, false, true)
+    _text(Vector2(52, 128), "CLASSIC     /     SLOT %02d" % (_progress.career_slot + 1), 15, FIRE, 856, false, true)
+    _text(Vector2(52, 164), _progress.settings.name, 24, BONE, 856, false, true)
+    _text(Vector2(52, 225), "This clears all stage results, unlocks and awards across all five skill levels.", 18, BONE, 856)
+    _text(Vector2(52, 258), "Only this player on this content version will start over at Training.", 18, BONE, 856)
+    _text(Vector2(52, 291), "Your settings will stay the same.", 18, STEEL, 856)
+    _text(Vector2(52, 356), "There is no undo in the campaign menu.", 18, FIRE, 856, false, true)
+    _button("keep", "Keep progress")
+    _button("confirm_reset", "Reset progress")
+
 func _draw_result() -> void:
     var heading := "VICTORY" if _result.rank == 1 else "DEFEAT"
     _text(Vector2(52, 50), heading, 30, BONE, 372, false, true)
@@ -337,19 +400,31 @@ func _draw_result() -> void:
 func _draw() -> void:
     _gradient(Rect2(Vector2.ZERO, size), Color("191920"), INK)
     draw_set_transform(_origin(), 0, Vector2.ONE * _zoom())
+    if _reset_failed:
+        _text(Vector2(52, 50), "PROGRESS NOT RESET", 30, FIRE, 856, false, true)
+        _text(Vector2(52, 165), "The save may have changed or could not be written.", 18, BONE, 856)
+        _text(Vector2(52, 202), "Reopen Campaign to load the latest progress before playing.", 18, BONE, 856)
+        _button("back", "Back to menu")
+        return
+    if _reset_pending:
+        _text(Vector2(52, 270), "Resetting campaign progress…", 20, BONE, 856, true)
+        return
     if _actions.is_empty() and not _pending:
         return
     if _expanded:
         _draw_expanded(_records[_stage].title)
         return
-    if _result.is_empty():
+    if "confirm_reset" in _actions:
+        _draw_reset()
+    elif _result.is_empty():
         _draw_catalog()
     else:
         _draw_result()
     draw_line(Vector2(52, 484), Vector2(908, 484), Color("4a3836"), 1)
     draw_line(Vector2(52, 484), Vector2(133, 484), RED, 3)
     var hint := "ENTER    Retry save" if _pending else "ESC    Back       TAB    Navigate       ENTER    Select"
-    if "keep" in _actions: hint = "ESC    Keep result      TAB    Navigate"
+    if "confirm_reset" in _actions: hint = "ESC    Keep progress      TAB    Navigate"
+    elif "keep" in _actions: hint = "ESC    Keep result      TAB    Navigate"
     elif _pending: hint = "ENTER    Retry save      Alt+F4    Quit options"
     _text(Vector2(52, 516), hint, 15, STEEL, 405)
     if _count() > _capacity():

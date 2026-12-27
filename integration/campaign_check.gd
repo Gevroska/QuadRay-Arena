@@ -123,18 +123,98 @@ func _key(code: Key, echo := false) -> void:
         event.echo = echo
         viewport.push_input(event, true)
 
-func _mouse(x: int, y: int, down: bool) -> void:
+func _mouse(x: int, y: int, down: bool, double_click := false) -> void:
     var event := InputEventMouseButton.new()
     event.position = Vector2(x, y)
     event.global_position = event.position
     event.button_index = MOUSE_BUTTON_LEFT
     event.button_mask = MOUSE_BUTTON_MASK_LEFT if down else 0
     event.pressed = down
+    event.double_click = double_click
     viewport.push_input(event, true)
 
 func _click(x: int, y: int) -> void:
     _mouse(x, y, true)
     _mouse(x, y, false)
+
+func _check_reset() -> void:
+    _reopen(0, 1, "empty reset slot", 6)
+    _click(340, 35)
+    _check("reset" not in menu._actions and "confirm_reset" not in menu._actions
+            and events.is_empty(), "empty career cannot reset")
+    progress.settings.name = "Reset Pilot"
+    _win(0, 4)
+    menu.resume_catalog([], progress)
+    _check(menu._actions == ["back"], "missing catalog cannot reset")
+
+    var texture := ImageTexture.create_from_image(Image.create_empty(32, 16, false, Image.FORMAT_RGB8))
+    menu.preview_source = func(_index: int) -> Texture2D: return texture
+    menu.resume_catalog(records, progress)
+    _key(KEY_P)
+    _click(340, 35)
+    _key(KEY_TAB)
+    _check(menu._expanded and menu._focus == "play" and events.is_empty(), "preview blocks reset")
+    _key(KEY_ESCAPE)
+    _key(KEY_TAB)
+    _key(KEY_TAB)
+    _check(menu._focus == "reset", "keyboard reaches reset")
+    _key(KEY_ENTER)
+    _key(KEY_TAB, true)
+    await process_frame
+    _check(menu._actions == ["keep", "confirm_reset"] and menu._focus == "keep"
+            and events.is_empty(), "keep career by default")
+    _key(KEY_ENTER)
+    _check(menu._focus == "reset" and menu._stage == 1 and menu._skill == 4
+            and events.is_empty(), "second Enter keeps career")
+    _click(340, 35)
+    _click(340, 35)
+    _check(menu._focus == "keep" and events.is_empty(), "second reset click cannot approve")
+    _key(KEY_TAB)
+    _key(KEY_SPACE, true)
+    _check(menu._focus == "confirm_reset" and events.is_empty(), "ignore repeated approval key")
+    menu.hide()
+    menu.show()
+    _check(menu._focus == "keep", "visibility change restores safe default")
+    _key(KEY_TAB)
+    _key(KEY_ESCAPE)
+    _check(menu._focus == "reset" and events.is_empty(), "escape cancels reset only")
+    _key(KEY_ENTER)
+    _key(KEY_TAB)
+    _key(KEY_ENTER)
+    _key(KEY_ENTER)
+    _key(KEY_ESCAPE)
+    _click(790, 445)
+    _expect("reset")
+    menu.show_catalog(records, progress, 0, 1)
+    await process_frame
+    _check(menu._reset_pending and menu._actions.is_empty() and progress.best_rank(0, 4) == 1,
+            "wait for host to reset")
+
+    # Simulate the host declining the write. A retry needs fresh approval.
+    menu.show_reset_failure()
+    await process_frame
+    _check(menu._reset_failed and menu._focus == "back" and menu._actions == ["back"]
+            and progress.best_rank(0, 4) == 1, "failure preserves career and blocks stale play")
+    _key(KEY_ESCAPE)
+    _expect("back")
+    _reopen(1, 4, "fresh approval after failure", 6)
+    _click(340, 35)
+    _mouse(790, 445, true, true)
+    _mouse(790, 445, false)
+    _check(menu._focus == "keep" and events.is_empty(), "ignore carried double click")
+    _click(790, 445)
+    _click(790, 445)
+    _expect("reset")
+    _check(progress.reset_career() == OK, "host commits reset")
+    menu.resume_catalog(records, progress)
+    _click(790, 445)
+    _selection(0, 1, "reset returns to training")
+    _check(not menu._reset_failed and "reset" not in menu._actions and not progress.is_unlocked(1),
+            "reset clears error and relocks first tier")
+    menu.preview_source = Callable()
+    _reopen(0, 1, "reset persists", 6)
+    _check(not progress.has_career_results() and progress.medal_totals() == Profile.EMPTY
+            and progress.settings.name == "Reset Pilot", "reset clears results and retains player")
 
 func _check_previews() -> void:
     var image := Image.create_empty(32, 16, false, Image.FORMAT_RGB8)
@@ -190,6 +270,7 @@ func _run() -> void:
     menu.play.connect(func(stage: int, skill: int) -> void: events.append("%d/%d" % [stage, skill]))
     menu.back.connect(func() -> void: events.append("back"))
     menu.retry_save.connect(func() -> void: events.append("retry"))
+    menu.reset_requested.connect(func() -> void: events.append("reset"))
     menu.discard_and_quit.connect(func() -> void: events.append("discard"))
     for i in 26:
         var opponents := ["Opponent"]
@@ -202,11 +283,12 @@ func _run() -> void:
         record.make_read_only()
         records.append(record)
     records.make_read_only()
-    _reopen(0, 1, "fresh career begins with training")
-    progress.settings.name = "Test Pilot"
     await process_frame
     await process_frame
     _check(menu.size == Vector2(960, 540), "fill host")
+    await _check_reset()
+    _reopen(0, 1, "fresh career begins with training")
+    progress.settings.name = "Test Pilot"
     await _check_previews()
     _key(KEY_ENTER)
     _expect("0/1")
@@ -264,7 +346,7 @@ func _run() -> void:
     _check(progress.record(0, 5, result.rank, result.awards) == OK, "save loss")
     menu.show_result(result, progress, true)
     await process_frame
-    _check("next" not in menu._actions, "no next arena after a loss")
+    _check("next" not in menu._actions and "reset" not in menu._actions, "saved loss actions")
     _key(KEY_KP_ENTER)
     _expect("0/5")
     _key(KEY_ESCAPE)
@@ -273,6 +355,7 @@ func _run() -> void:
     _key(KEY_ESCAPE)
     _expect("back")
     _reopen(0, 5, "loss retains training and difficulty")
+    _check("reset" in menu._actions, "a loss alone enables reset")
     _check(progress.settings.name == "Test Pilot" and progress.best_rank(0, 5) == 2
             and progress.best_awards(0, 5) == result.awards, "reopen player and signed bests")
 
@@ -282,6 +365,7 @@ func _run() -> void:
     result.board = [{"place": 1, "score": 1, "player": true, "slot": 0}]
     result.new_tier = 1
     menu.show_result(result, progress, false)
+    _click(340, 35)
     _check(menu._actions == ["retry"] and menu._unlock_notice().is_empty(), "unsaved victory cannot advance")
     _win(0, 5)
     menu.show_result(result, progress, true)

@@ -97,6 +97,12 @@ The owner thread selects a slot from zero through seven per content mode. Unvers
 
 After root validation and before starting a match, send PLAYER followed by a space and a label of 1 through 31 ASCII characters. Allow letters, digits, internal spaces, periods, underscores and hyphens. The native host repeats validation and copies the label by value into the worker request. Only that bounded value can become the quoted name in the disposable local configuration. Reject controls, delimiters, invalid characters and attempts to change the player during a match. Keep labels out of host status messages and source control. The local game module can include names in its private engine and match logs. Keep all logs in the private state directory.
 
+### Classic career reset v1
+
+The campaign catalog offers reset only after a recorded result, including a loss. The confirmation identifies the current player and slot. Default to keeping progress on entry or focus loss. Escape cancels. An explicit confirmation emits one request on the Godot owner thread. The host checks that the game is idle, the open versioned career belongs to the selected slot and state directory, and the native catalog key is unchanged.
+
+Commit an empty set of 130 result rows, zero medal totals, stage zero and skill one through the existing bank writer. Preserve the active player settings. The previous bank remains available for corruption recovery until a later save replaces it. A failed reset keeps the in-memory results and requires a fresh catalog and save read before play or another confirmation. Keep other slots, content versions, player preferences and original game files untouched.
+
 ## Player setup v1
 
 The owner thread sends PLAYER and then SETUP before a direct launch or when opening a roster or campaign. Subsequent matches and restarts in that selection reuse the same snapshot. A new player or state root clears the previous selection of settings. SETUP takes 13 unsigned ASCII decimal integers separated by single spaces. The payload after the first space is at most 128 bytes. Reject missing, extra or invalid fields as a unit with SETUP_INVALID. The host copies validated settings into the match request by value and checks them again when writing the disposable local configuration. No saved string becomes a command.

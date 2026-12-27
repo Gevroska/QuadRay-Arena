@@ -26,6 +26,9 @@ const Bindings := preload("res://bindings.gd")
 const Display := preload("res://display.gd")
 enum Bank { PROFILE, SETUP, BINDINGS, DISPLAY, AUDIO }
 var _bank := Bank.PROFILE
+var _career_slot := -1
+var career_slot: int:
+    get: return _career_slot
 var _dir: DirAccess
 var _prefix := ""
 var _progress := {}
@@ -104,6 +107,15 @@ func is_unlocked(stage: int) -> bool:
 
 func is_complete() -> bool:
     return _bank == Bank.PROFILE and _dir != null and _won(_progress.rows, STAGES - 1)
+
+func matches_career(folder: String, slot: int, version_key: String) -> bool:
+    return (slot >= 0 and slot == _career_slot and _dir != null and _valid_root(folder)
+            and _dir.get_current_dir().replace("\\", "/") == folder.replace("\\", "/")
+            and _prefix == "profile-classic-%d-%s" % [slot, version_key])
+
+func has_career_results() -> bool:
+    # A validated nonempty history always points to a played row, even after a loss.
+    return _career_slot >= 0 and best_rank(last_stage, last_skill) != 0
 
 # A missing result has rank zero. Awards are independent personal bests.
 func best_rank(stage: int, skill: int) -> int:
@@ -255,6 +267,7 @@ func open_audio(folder: String) -> Error:
 
 func _open(folder: String, mode: String, slot: int, version_key: String, bank: Bank) -> Error:
     _bank = bank
+    _career_slot = -1
     _dir = null
     _progress = {}
     match _bank:
@@ -287,7 +300,16 @@ func _open(folder: String, mode: String, slot: int, version_key: String, bank: B
         _dir = null
         _progress = {}
         _damaged = ""
+    elif bank == Bank.PROFILE and mode == "classic" and version_key != "":
+        _career_slot = slot
     return status
+
+static func _empty_profile(generation: int) -> Dictionary:
+    var rows := []
+    for i in STAGES * SKILLS:
+        rows.append([])
+    return {"generation": generation, "rows": rows, "medals": EMPTY.duplicate(),
+            "last_stage": 0, "last_skill": 1, "settings": DEFAULTS.duplicate()}
 
 func _load_banks() -> Error:
     for suffix in [".a.json", ".b.json"]:
@@ -312,11 +334,7 @@ func _load_banks() -> Error:
         if _bank != Bank.PROFILE:
             _progress = {"generation": 0, "settings": settings.duplicate(true)}
             return OK
-        var rows := []
-        for i in STAGES * SKILLS:
-            rows.append([])
-        _progress = {"generation": 0, "rows": rows, "medals": EMPTY.duplicate(),
-                     "last_stage": 0, "last_skill": 1, "settings": DEFAULTS.duplicate()}
+        _progress = _empty_profile(0)
     settings = _progress.settings.duplicate(true)
     return OK
 
@@ -401,6 +419,17 @@ func save() -> Error:
     if _dir == null:
         return ERR_UNCONFIGURED
     return _commit(_progress.duplicate())
+
+# Keep the active bank for recovery. Only a successful commit advances the
+# generation and publishes empty results with the current player settings.
+func reset_career() -> Error:
+    if _dir == null:
+        return ERR_UNCONFIGURED
+    if _career_slot < 0:
+        return ERR_INVALID_PARAMETER
+    if not has_career_results():
+        return ERR_DOES_NOT_EXIST
+    return _commit(_empty_profile(_progress.generation))
 
 # Submit each completed match once. Progress changes only on a successful save.
 func record(stage: int, skill: int, rank: int, awards: Array) -> Error:

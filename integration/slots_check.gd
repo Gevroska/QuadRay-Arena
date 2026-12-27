@@ -9,6 +9,13 @@ var folder := OS.get_environment("QR_SLOT_TEST")
 var directory: DirAccess
 var failed := false
 
+class InterruptedProfile:
+    extends "res://profile.gd"
+
+    func _write_new(file_name: String, text: String) -> Error:
+        # A short scratch write must fail readback before either bank changes.
+        return super._write_new(file_name, text.left(1))
+
 func _initialize() -> void:
     if Profile._valid_root(folder):
         directory = DirAccess.open(folder)
@@ -28,6 +35,8 @@ func _initialize() -> void:
     _display_discovery()
     _audio_banks()
     _audio_discovery()
+    _career_reset()
+    _career_failures()
     if not failed:
         print("QR_SLOTS_OK")
     quit(1 if failed else 0)
@@ -384,3 +393,101 @@ func _exhaustion() -> void:
     for label in ["Next", "Next again"]:
         _check(Slots.choose(folder, "free", 2, label, "rt") == OK, "independent counter")
         _check(Slots.latest(folder, ALL).get("name") == label, "exhaustion fallback")
+
+func _bank_bytes(root: String, exclude: String = "") -> Dictionary:
+    var banks := {}
+    for file_name in DirAccess.get_files_at(root):
+        if file_name != exclude:
+            banks[file_name] = FileAccess.get_file_as_bytes(root.path_join(file_name))
+    return banks
+
+func _career_reset() -> void:
+    var root := folder.path_join("career")
+    var key := "a".repeat(64)
+    var other := key.left(63) + "b"
+    var profile := Profile.new()
+    _check(directory.make_dir("career") == OK and not profile.has_career_results()
+            and profile.reset_career() == ERR_UNCONFIGURED, "unopened career")
+    for sample in [["classic", 2, key], ["classic", 1, other], ["classic", 1, ""],
+            ["live", 1, key], ["free", 1, key]]:
+        _check(profile.open_profile(root, sample[0], sample[1], sample[2]) == OK
+                and profile.record(0, 3, 1, Profile.EMPTY) == OK
+                and not profile.matches_career(root, 1, key), "other career or player")
+        if sample[0] != "classic" or sample[2] == "":
+            _check(not profile.has_career_results() and profile.reset_career() == ERR_INVALID_PARAMETER
+                    and profile.is_unlocked(1), "only versioned Classic campaigns support reset")
+    for open_bank in [profile.open_setup.bind(root, "classic", 1), profile.open_bindings.bind(root, "classic", 1),
+            profile.open_display.bind(root), profile.open_audio.bind(root)]:
+        _check(open_bank.call() == OK and profile.save() == OK and not profile.matches_career(root, 1, key)
+                and not profile.has_career_results() and profile.reset_career() == ERR_INVALID_PARAMETER,
+                "settings banks reject reset")
+    var neighbors := _bank_bytes(root)
+    _check(profile.open_profile(root, "classic", 1, key) == OK
+            and profile.career_slot == 1 and profile.matches_career(root.replace("\\", "/"), 1, key)
+            and profile.matches_career(root.replace("/", "\\"), 1, key), "career target and separators")
+    _check(not profile.matches_career(folder, 1, key) and not profile.matches_career(root, 0, key)
+            and not profile.matches_career(root, 1, other) and not profile.matches_career(root, 1, "")
+            and not profile.matches_career("relative", 1, key), "wrong career target")
+    _check(not profile.has_career_results() and profile.reset_career() == ERR_DOES_NOT_EXIST
+            and _bank_bytes(root) == neighbors, "no write on a new career")
+    var player := {"name": "Pilot", "preset": "enhanced"}
+    profile.settings = player.duplicate()
+    _check(profile.record(0, 1, 2, Profile.EMPTY) == OK and profile.has_career_results()
+            and not profile.is_unlocked(1), "a loss without awards counts")
+    for generation in [2, 5]:
+        if generation == 5:
+            _check(profile.record(0, 3, 1, [1, 0, 0, 0, -2, 0]) == OK
+                    and profile.record(4, 5, 1, [0, 1, 2, 3, 0, 4]) == OK
+                    and profile.has_career_results() and profile.is_unlocked(4), "wins and awards")
+        var old := profile._current
+        var before := FileAccess.get_file_as_bytes(root.path_join(old))
+        _check(profile.reset_career() == OK and profile._current != old and not profile.has_career_results()
+                and profile.settings == player and profile._progress.generation == generation
+                and FileAccess.get_file_as_bytes(root.path_join(old)) == before, "reset advances one bank")
+        _check(profile.open_profile(root, "classic", 1, key) == OK and not profile.recovered
+                and profile._progress.generation == generation and profile.settings == player
+                and not profile.has_career_results() and profile.medal_totals() == Profile.EMPTY
+                and profile.last_stage == 0 and profile.last_skill == 1 and profile.is_unlocked(0)
+                and not profile.is_unlocked(1) and not profile.is_complete(), "reload reset career")
+        for row in profile._progress.rows:
+            _check(row.is_empty(), "all ranks and awards cleared")
+        var after := _bank_bytes(root, profile._current)
+        after.erase(old)
+        _check(after == neighbors and profile.reset_career() == ERR_DOES_NOT_EXIST
+                and profile._progress.generation == generation, "other banks intact and repeated reset rejected")
+    _check(profile.open_profile(root, "classic", 1, "invalid") == ERR_INVALID_PARAMETER
+            and not profile.matches_career(root, 1, key) and profile.reset_career() == ERR_UNCONFIGURED,
+            "failed open forgets previous career")
+
+func _career_failures() -> void:
+    var root := folder.path_join("career-errors")
+    var key := "b".repeat(64)
+    var profile := Profile.new()
+    var stale := Profile.new()
+    _check(directory.make_dir("career-errors") == OK and profile.open_profile(root, "classic", 0, key) == OK
+            and profile.record(0, 2, 2, Profile.EMPTY) == OK and stale.open_profile(root, "classic", 0, key) == OK
+            and profile.record(0, 4, 1, [0, 1, 0, 0, -1, 0]) == OK, "career failure fixture")
+    var expected := profile._progress.duplicate(true)
+    var before := _bank_bytes(root)
+    _check(stale.reset_career() == ERR_BUSY and stale.best_rank(0, 2) == 2 and _bank_bytes(root) == before,
+            "stale reset cannot clear newer results")
+    var interrupted := InterruptedProfile.new()
+    _check(interrupted.open_profile(root, "classic", 0, key) == OK
+            and interrupted.reset_career() == ERR_FILE_CANT_WRITE and interrupted._progress == expected,
+            "failed reset keeps in-memory progress")
+    _check(profile.open_profile(root, "classic", 0, key) == OK and profile._progress == expected
+            and not profile.recovered, "interrupted reset preserves saved progress")
+    for bank in before:
+        _check(FileAccess.get_file_as_bytes(root.path_join(bank)) == before[bank], "unchanged bank after failure")
+    var damaged := stale._current
+    _check(profile._dir.rename(damaged, damaged + ".original") == OK and profile._write_new(damaged, "{") == OK
+            and profile.reset_career() == ERR_FILE_CORRUPT and profile._progress == expected,
+            "unexpected bank damage blocks reset")
+    _check(profile.open_profile(root, "classic", 0, key) == OK and profile.recovered
+            and profile._progress == expected and profile.reset_career() == OK and not profile.recovered,
+            "validated fallback resets through normal recovery")
+    var preserved := false
+    for file_name in DirAccess.get_files_at(root):
+        if file_name.begins_with(damaged + ".damaged-"):
+            preserved = FileAccess.get_file_as_string(root.path_join(file_name)) == "{"
+    _check(preserved, "reset preserves damaged bytes")

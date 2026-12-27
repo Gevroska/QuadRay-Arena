@@ -187,6 +187,7 @@ class Host:
     var adopting := 0
     var stop_busy := false
     var checked_mode := 0
+    var catalog_key := "b".repeat(64)
     var reply := ""
 
     func _ready() -> void:
@@ -210,6 +211,7 @@ class Host:
         add_child(skirmish)
         skirmish.hide()
         add_child(campaign)
+        campaign.reset_requested.connect(reset_campaign)
         stage = 0
         ready_for_play = true
         connecting = true
@@ -243,6 +245,7 @@ class Host:
         if request == "PLAYER Pilot Two" and selected == "live": return "READY"
         if request == "SETUP 30 0 90 225 1 1 0 1 24 0 1 0 18": return "READY"
         if request == "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45" and selected == "classic": return "READY"
+        if request == "CATALOG_KEY": return catalog_key
         if request == "TRAINING_LIFE": return life
         if request == "STOP": return "IDLE"
         if request == "CLEAR_CATALOG":
@@ -450,6 +453,53 @@ func run() -> void:
             quit(12)
             return
         career.free()
+    # Only the confirmed, current Classic slot and content version can reset.
+    for scenario in ["busy", "other slot", "other version", "other catalog", "stale", "confirmed"]:
+        var current := Host.new()
+        root.add_child(current)
+        current.save_folder = folder
+        current.version_key = "b".repeat(64)
+        current.player_slots.classic = 6
+        current.loaded = true
+        current.ready_for_play = false
+        current.connecting = scenario == "busy"
+        current.stage = 25
+        current.skill = 2
+        if current.profile.open_profile(folder, "classic", 6, current.version_key) != OK or not current.profile.is_complete():
+            quit(69)
+            return
+        for index in 26:
+            current.records.append({"index": index, "title": "Arena", "map": "arena%d" % index,
+                    "opponents": ["Bot"], "fraglimit": 1, "timelimit": 0})
+        current.campaign.resume_catalog(current.records, current.profile)
+        current.campaign._activate("reset")
+        if scenario == "other slot": current.player_slots.classic = 7
+        if scenario == "other version": current.version_key = "c".repeat(64)
+        if scenario == "other catalog": current.catalog_key = "c".repeat(64)
+        if scenario == "stale":
+            var newer := preload("res://profile.gd").new()
+            if (newer.open_profile(folder, "classic", 6, current.version_key) != OK
+                    or newer.record(25, 5, 1, [1,0,0,0,2,0]) != OK):
+                quit(72)
+                return
+        current.campaign._activate("confirm_reset")
+        var reset: bool = scenario == "confirmed"
+        var disk := preload("res://profile.gd").new()
+        if (disk.open_profile(folder, "classic", 6, "b".repeat(64)) != OK
+                or disk.is_complete() == reset or disk.has_career_results() == reset
+                or current.profile.is_complete() == reset):
+            quit(70)
+            return
+        if not reset and (current.campaign._actions != ["back"] or not current.campaign._reset_failed
+                or (scenario == "stale" and disk.best_rank(25, 5) != 1)):
+            quit(73)
+            return
+        if reset and (current.stage != -1 or current.skill != 1 or current.campaign._stage != 0
+                or current.campaign._skill != 1 or current.campaign._focus != "play"
+                or current.profile.is_unlocked(1) or "reset" in current.campaign._actions):
+            quit(71)
+            return
+        current.free()
     var probe := Host.new()
     root.add_child(probe)
     probe.connecting = false
