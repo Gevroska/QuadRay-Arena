@@ -52,6 +52,7 @@ integration/arena_menu.gd integration/preview.gd integration/preview_check.gd
 integration/bindings.gd integration/bindings_check.gd integration/controls.gd integration/controls_check.gd
 integration/preferences.gd integration/preferences.hpp integration/setup.gd integration/setup_check.gd tests/test_preferences.py
 integration/calibration.gd integration/calibration_check.gd
+integration/commands.gd integration/commands_check.gd integration/console.gd integration/console_check.gd
 integration/display.gd integration/video.gd integration/video_session.gd integration/video_platform.gd
 integration/video_check.gd integration/display_check.gd
 integration/sound.gd integration/sound_check.gd integration/sound_output.hpp integration/sound_session.hpp

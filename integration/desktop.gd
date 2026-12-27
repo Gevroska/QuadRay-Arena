@@ -9,6 +9,10 @@ var menu := preload("res://front.gd").new()
 const Slots := preload("res://slots.gd")
 const Preferences := preload("res://preferences.gd")
 var setup := preload("res://setup.gd").new()
+var command_panel := preload("res://console.gd").new()
+var console_mode := ""
+var console_slot := -1
+var console_root := ""
 var calibration := preload("res://calibration.gd").new()
 var welcoming := false
 var sound := preload("res://sound.gd").new()
@@ -275,6 +279,7 @@ func home() -> void:
         return
     drop_catalog()
     controls.hide()
+    close_console()
     calibration.hide()
     welcoming = false
     if sound.visible: close_sound()
@@ -422,6 +427,7 @@ func _ready() -> void:
     setup.apply.connect(apply_setup)
     setup.controls_requested.connect(show_controls)
     attach_calibration()
+    attach_console()
     attach_video()
     attach_sound()
     add_child(controls)
@@ -818,6 +824,50 @@ func choose_player(slot: int, label: String) -> void:
     player_slots[selected] = slot
     menu.player_labels[selected] = label
     home()
+
+# Local console v1. The panel borrows no engine or storage handles. Only
+# returning a validated draft to the original Setup page can change it.
+func attach_console() -> void:
+    add_child(command_panel)
+    command_panel.hide()
+    command_panel.back.connect(return_from_console)
+    command_panel.accept.connect(return_from_console)
+    setup.console_requested.connect(show_console)
+
+func show_console() -> void:
+    if (not setup.visible or active or connecting or retiring or testing or saving or reading_catalog
+            or selected not in supported or "console" not in setup._actions): return
+    var values := setup.calibration_draft()
+    if not Preferences.valid(values): return
+    var keys := []
+    console_mode = selected
+    console_slot = player_slots[selected]
+    console_root = save_folder
+    var bank := preload("res://profile.gd").new()
+    if (not save_folder.is_empty() and save_folder == state and initialize_storage() == "READY"
+            and bank.open_bindings(save_folder, selected, console_slot) == OK):
+        keys = bank.settings["keys"].duplicate()
+    setup.hide()
+    command_panel.show_console(selected, values, keys)
+    command_panel.show()
+
+func close_console() -> void:
+    command_panel.hide()
+    console_mode = ""
+    console_slot = -1
+    console_root = ""
+
+func return_from_console(values: Dictionary = {}) -> void:
+    if not command_panel.visible: return
+    var same: bool = (console_mode == selected and console_slot == player_slots.get(selected, -1)
+            and save_folder == console_root and save_folder == state)
+    close_console()
+    if active or connecting or retiring or testing or saving or reading_catalog or now_closing: return
+    if not same:
+        home()
+        return
+    if not values.is_empty(): setup.accept_console(values)
+    setup.show()
 
 func show_setup(mode: String, graphics: String) -> void:
     if active or retiring or connecting or reading_catalog or saving or testing or mode not in supported: return
@@ -1712,6 +1762,7 @@ func leave(success := false) -> void:
         else: home()
 
 func shutdown() -> void:
+    close_console()
     if sound.visible: close_sound()
     if video.visible: close_video()
     if saving:

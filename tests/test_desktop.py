@@ -33,8 +33,8 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 36)
-        self.assertTrue({"players.gd", "appearance.gd", "pose_mesh.gd", "pose_config.gd", "pose_view.gd", "slots.gd", "setup.gd", "preferences.gd", "bindings.gd", "controls.gd", "display.gd", "video_session.gd", "video_platform.gd", "sound.gd", "content.gd", "video.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
+        self.assertEqual(len(files), 38)
+        self.assertTrue({"players.gd", "appearance.gd", "pose_mesh.gd", "pose_config.gd", "pose_view.gd", "slots.gd", "setup.gd", "commands.gd", "console.gd", "preferences.gd", "bindings.gd", "controls.gd", "display.gd", "video_session.gd", "video_platform.gd", "sound.gd", "content.gd", "video.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
         self.assertFalse(any(name.endswith("_check.gd") for name in files))
         self.assertIn("player.tscn", files)
         self.assertIn("match.gd", files)
@@ -139,7 +139,7 @@ int main() {
                        QR_SLOT_TEST=str(work / "saves"))
             for name, data in avatars.resources().items():
                 (work / Path(name).name).write_bytes(data)
-            for check in ("players", "appearance", "pose_mesh", "pose_config", "pose_view", "slots", "campaign", "ui", "skirmish", "setup", "bindings", "controls", "calibration", "preview", "display", "video", "sound", "content"):
+            for check in ("players", "appearance", "pose_mesh", "pose_config", "pose_view", "slots", "campaign", "ui", "skirmish", "setup", "commands", "console", "bindings", "controls", "calibration", "preview", "display", "video", "sound", "content"):
                 script = check + "_check.gd"
                 shutil.copyfile(desktop.HERE / script, work / script)
                 result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
@@ -216,6 +216,7 @@ class Host:
         setup.back.connect(home)
         setup.apply.connect(apply_setup)
         attach_calibration()
+        attach_console()
         attach_video()
         attach_sound()
         setup.controls_requested.connect(show_controls)
@@ -315,6 +316,19 @@ func double_click(page: Control, at: Vector2) -> void:
             click.pressed = down
             click.double_click = double and down
             root.push_input(click, true)
+
+func command_line(input: String) -> void:
+    for position in range(input.length() + 1):
+        var key := InputEventKey.new()
+        if position == input.length():
+            key.keycode = KEY_ENTER
+        else:
+            key.unicode = input.unicode_at(position)
+            key.keycode = input.to_upper().unicode_at(position) as Key
+        key.pressed = true
+        root.push_input(key, true)
+        key.pressed = false
+        root.push_input(key, true)
 
 func run() -> void:
     var folder := ProjectSettings.globalize_path("res://").trim_suffix("/")
@@ -731,6 +745,21 @@ func run() -> void:
         quit(10)
         return
     probe.show_setup("classic", "faithful")
+    probe.setup._activate("console")
+    if probe.setup.visible or not probe.command_panel.visible:
+        quit(128)
+        return
+    command_line("bind Mouse1")
+    if probe.command_panel._lines.back() != "Mouse1 = Attack":
+        quit(133)
+        return
+    probe.player_slots.classic = 3
+    probe.command_panel.accept.emit(probe.Preferences.DEFAULTS.duplicate())
+    if not probe.menu.visible or probe.setup.visible or probe.command_panel.visible:
+        quit(129)
+        return
+    probe.player_slots.classic = 4
+    probe.show_setup("classic", "faithful")
     var draft := probe.Preferences.DEFAULTS.duplicate()
     draft.sensitivity = 16
     draft.invert = 1
@@ -869,6 +898,29 @@ func run() -> void:
     probe.calibration.accept.emit(trial)
     if probe.calibration.visible or not probe.setup.visible or probe.setup._draft != draft:
         quit(40)
+        return
+    probe.setup._draft.fov = 90
+    probe.last_setup = ""
+    await process_frame
+    double_click(probe.setup, Vector2(837, 41))
+    if not probe.command_panel.visible or probe.setup.visible:
+        quit(130)
+        return
+    command_line("bind J")
+    if probe.command_panel._lines.back() != "J = Attack":
+        quit(134)
+        return
+    command_line("cg_fov 112")
+    command_line("cancel")
+    if not probe.setup.visible or probe.setup._draft.fov != 90 or probe.command_panel.visible:
+        quit(131)
+        return
+    probe.setup._activate("console")
+    command_line("cg_fov 103")
+    command_line("done")
+    if (probe.command_panel.visible or not probe.setup.visible or probe.setup._draft != draft
+            or not probe.last_setup.is_empty() or probe.setup._pending):
+        quit(132)
         return
     probe.setup._activate("apply")
     probe.last_setup = ""

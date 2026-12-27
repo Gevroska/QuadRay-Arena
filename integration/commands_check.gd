@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+extends SceneTree
+
+# Pure synthetic snapshots. No match, storage, input events or command transport.
+const Commands := preload("res://commands.gd")
+const Preferences := preload("res://preferences.gd")
+const Bindings := preload("res://bindings.gd")
+var console := Commands.new()
+var failed := false
+
+func _check(condition: bool, description: String) -> void:
+    if not condition:
+        failed = true
+        push_error("Console command check failed: " + description)
+
+func _reject(line: String) -> void:
+    var before := console.draft()
+    var result := console.execute(line)
+    _check(result.size() == 1 and result[0].begins_with("Error: ")
+            and console.draft() == before, "invalid line leaves draft intact")
+
+func _snapshots() -> void:
+    var values := Preferences.DEFAULTS.duplicate()
+    var keys := Bindings.defaults()
+    keys[1] = KEY_SEMICOLON
+    _check(console.open(values, keys), "open")
+    values.fov = 110
+    keys[0] = KEY_UP
+    var copy := console.draft()
+    copy.fov = 100
+    _check(console.draft() == Preferences.DEFAULTS, "independent draft")
+    _check(console.execute("bind w") == PackedStringArray(["W = Forward"])
+            and console.execute("bind SEMICOLON") == PackedStringArray(["Semicolon = Forward"])
+            and console.execute("bind mouse1") == PackedStringArray(["Mouse1 = Attack"])
+            and console.execute("bindlist").size() == 24, "copied primary and alternate controls")
+    _reject("bind W Jump")
+    _reject("bind ;")
+    console.close()
+    _check(console.draft().is_empty() and console.complete("").is_empty(), "closed")
+    _reject("list")
+    keys[1] = KEY_UP
+    _check(console.open(values, keys) and console.complete("bind ").is_empty(),
+            "duplicate keys disable queries")
+    _reject("bindlist")
+    _reject("bind W")
+    console.execute("cg_fov 115")
+    _check(console.draft().get("fov") == 115 and values.fov == 110, "independent settings")
+    values.fov = 131
+    _check(not console.open(values, Bindings.defaults()) and console.draft().is_empty(),
+            "invalid reopen clears prior draft")
+    _reject("help")
+    _reject("bind W")
+
+func _settings() -> void:
+    _check(console.open(Preferences.DEFAULTS, []), "settings without saved bindings")
+    _reject("bindlist")
+    var rows := console.execute("list")
+    _check(rows.size() == Preferences.DEFAULTS.size(), "one row per setting")
+    for field in Preferences.DEFAULTS:
+        var setting: Variant = Commands.FIELDS.find_key(field)
+        _check(setting is String, "covered field " + field)
+        if not setting is String:
+            continue
+        var query := console.execute(setting)
+        _check(query.size() == 1 and query[0] in rows, "query matches list")
+        var high: int = Preferences.LIMITS[field][1]
+        var maximum := {"sensitivity": "30.0", "volume": "1.00", "zoom_fov": "75.0"}
+        var changed := Preferences.DEFAULTS.duplicate()
+        changed[field] = high
+        console.execute("set %s %s" % [setting, maximum.get(field, str(high))])
+        _check(console.draft() == changed, "upper bound " + field)
+        console.execute("reset " + setting)
+        _check(console.draft() == Preferences.DEFAULTS, "reset " + field)
+    console.execute("/SET cg_zoomFov 10.1")
+    console.execute("\\SENSITIVITY 0.1")
+    console.execute("cg_drawGun 0")
+    console.execute("set s_volume 0.5")
+    console.execute("cg_fov 75")
+    var expected := Preferences.DEFAULTS.duplicate()
+    expected.merge({"zoom_fov": 101, "sensitivity": 1, "weapon": 0, "volume": 50, "fov": 75}, true)
+    _check(console.draft() == expected, "exact integer Setup units")
+    _check(" ".join(console.execute("s_volume")).begins_with("s_volume = 0.50 ")
+            and " ".join(console.execute("cg_zoomfov")).begins_with("cg_zoomFov = 10.1 "),
+            "player-facing units")
+    console.execute("s_volume 0.03")
+    _check(console.draft().get("volume") == 3, "hundredths")
+
+func _syntax() -> void:
+    for line in ["", "/", "  ", "help extra", "set", "set cg_fov", "set cg_fov 90 91",
+            "reset", "reset cg_fov 1", "cg_drawCrosshair 1", "m_pitch 1", "cg_fov 74",
+            "cg_fov 131", "cg_fov 90.0", "cg_zoomFov 9.9", "cg_zoomFov 75.1", "cg_drawGun 2",
+            "s_volume 18", "s_volume 1.01", "s_volume 0.001", "sensitivity 0", "sensitivity 30.1",
+            "cg_fov 90;list", "cg_fov 90\n", "cg_fov\t90", "cg_fov 90\r", "//cg_fov 90",
+            "exec ../file", "set cg_fov $(cmd)", "cg_fov ９０", "cg_fov 90".rpad(97)]:
+        _reject(line)
+    for token in [".5", "1.", "1.00", "-1", "+1", "01", "1e1", "1.2.3", "NaN", "9".repeat(76)]:
+        _reject("sensitivity " + token)
+    _check(not " ".join(console.execute("echo marker")).contains("marker"), "no input echo")
+    console.execute("cg_fov 90".rpad(96))
+    _check(console.draft().get("fov") == 90, "96 characters accepted")
+
+func _completion() -> void:
+    _check(console.open(Preferences.DEFAULTS, Bindings.defaults()), "open for completion")
+    var options := console.complete("")
+    var ordered := options.duplicate()
+    ordered.sort()
+    _check(options == ordered and options.size() == Preferences.DEFAULTS.size() + 9, "sorted names")
+    var help := " ".join(console.execute("help"))
+    for action in ["clear", "done", "cancel"]:
+        _check(action in options and help.contains(action), "view action " + action)
+    _check(console.complete("/Set CG_z") == PackedStringArray(["/set cg_zoomFov"])
+            and console.complete("\\reset cg_f") == PackedStringArray(["\\reset cg_fov"])
+            and console.complete("bind mouse") == PackedStringArray(["bind Mouse1", "bind Mouse2"])
+            and console.complete("set ").size() == Preferences.DEFAULTS.size(),
+            "whole-line replacements")
+    _check(console.complete("set cg_fov 9").is_empty() and console.complete("bind ;").is_empty()
+            and console.complete("help\n").is_empty(), "no invalid completions")
+
+func _initialize() -> void:
+    _snapshots()
+    _settings()
+    _syntax()
+    _completion()
+    if not failed:
+        print("QR_COMMANDS_OK")
+    quit(1 if failed else 0)

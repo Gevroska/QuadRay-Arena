@@ -9,6 +9,7 @@ var menu := Setup.new()
 var submissions: Array[Dictionary] = []
 var cancelled := 0
 var controls := 0
+var consoles := 0
 var calibrations := 0
 var videos := 0
 var audio := 0
@@ -78,6 +79,30 @@ func _hud_keyboard(changed: Dictionary) -> void:
     _key(KEY_KP_ENTER)
     _check(menu._focus == "hud" and menu._draft == changed and submissions.is_empty(),
             "Done returns without submitting")
+
+func _console() -> void:
+    menu.show_setup("classic", "Pilot", Preferences.DEFAULTS)
+    _key(KEY_QUOTELEFT, false, true)
+    _check(consoles == 0, "console shortcut ignores repeat")
+    _key(KEY_QUOTELEFT)
+    _click(850, 35)
+    _check(consoles == 2 and menu._draft == Preferences.DEFAULTS, "console pointer and shortcut")
+    var trial := menu.calibration_draft()
+    trial.fov = 110
+    menu.accept_console(trial)
+    trial.fov = 300
+    menu.accept_console(trial)
+    _check(menu._draft.fov == 110 and menu._focus == "console", "validated copy only")
+    menu._activate("hud")
+    _key(KEY_QUOTELEFT)
+    menu._activate("console")
+    _check(consoles == 2, "HUD page has no hidden commands")
+    menu.show_setup("classic", "Pilot", {})
+    menu.allow_controls()
+    _key(KEY_QUOTELEFT)
+    menu._activate("console")
+    _check(consoles == 2, "unreadable setup has no command editor")
+    menu.show_setup("classic", "Pilot", Preferences.DEFAULTS)
 
 func _keyboard() -> void:
     var original := Preferences.DEFAULTS.duplicate()
@@ -273,6 +298,7 @@ func _run() -> void:
     menu.apply.connect(func(values: Dictionary) -> void: submissions.append(values))
     menu.back.connect(func() -> void: cancelled += 1)
     menu.controls_requested.connect(func() -> void: controls += 1)
+    menu.console_requested.connect(func() -> void: consoles += 1)
     menu.video_requested.connect(func() -> void: videos += 1)
     menu.audio_requested.connect(func() -> void: audio += 1)
     menu.calibration_requested.connect(func() -> void: calibrations += 1)
@@ -280,6 +306,7 @@ func _run() -> void:
     await process_frame
     await process_frame
     _check(menu.size == Vector2(960, 540), "fill host")
+    _console()
     _keyboard()
     _limits()
     _pointer()

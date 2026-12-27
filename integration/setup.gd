@@ -5,6 +5,7 @@ extends "res://front.gd"
 # Replace the draft on entry. Give the host a separate snapshot on Apply.
 signal back()
 signal controls_requested()
+signal console_requested()
 signal calibration_requested()
 signal video_requested()
 signal audio_requested()
@@ -28,7 +29,7 @@ const TITLES := {
     "reduce_bob": "Reduce bob (pitch and roll)", "crosshair": "Show crosshair",
     "crosshair_size": "Crosshair size", "simple_items": "Simple item icons",
     "marks": "Impact marks", "fps": "Show frame rate", "volume": "Effects volume",
-    "hud": "HUD & effects", "done": "Done",
+    "hud": "HUD & effects", "done": "Done", "console": "Console",
     "crosshair_style": "Crosshair style", "health_color": "Color crosshair by health",
     "target_names": "Show target names", "timer": "Match timer", "rewards": "Show rewards",
     "attacker": "Show last attacker", "ammo_warning": "Low ammo warning",
@@ -86,6 +87,13 @@ func _layout(hud: bool, focus: String) -> void:
     _add("audio", 576, 420, 88, 46)
     _add("cancel", 674, 420, 110, 46)
     _add("apply", 794, 420, 114, 46)
+    _add("console", 784, 16, 124, 44)
+
+func accept_console(values: Dictionary) -> void:
+    if _pending or _hud or not Preferences.valid(_draft) or not Preferences.valid(values): return
+    _draft = values.duplicate()
+    _error = ""
+    _layout(false, "console")
 
 # Independent banks stay accessible if this player's setup is unreadable.
 func allow_controls() -> void:
@@ -148,6 +156,8 @@ func _activate(action: String) -> void:
             back.emit()
         "controls":
             controls_requested.emit()
+        "console":
+            if action in _actions: console_requested.emit()
         "calibrate":
             calibration_requested.emit()
         "video":
@@ -173,6 +183,10 @@ func _input(event: InputEvent) -> void:
     if event.alt_pressed or event.ctrl_pressed or event.meta_pressed:
         return
     var key: Key = event.keycode
+    if (event.physical_keycode == KEY_QUOTELEFT or key == KEY_QUOTELEFT) and "console" in _actions:
+        get_viewport().set_input_as_handled()
+        if not event.echo: _activate("console")
+        return
     if key not in [KEY_ESCAPE, KEY_ENTER, KEY_KP_ENTER, KEY_SPACE, KEY_TAB,
             KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT]:
         return
@@ -292,7 +306,7 @@ func _draw() -> void:
     _gradient(Rect2(Vector2.ZERO, size), Color("191920"), INK)
     draw_set_transform(_origin(), 0, Vector2.ONE * _zoom())
     _text(Vector2(52, 50), "HUD & EFFECTS" if _hud else "SETUP", 30, BONE, 310, false, true)
-    _text(Vector2(376, 47), _profile.to_upper() + "     /     " + _player_name, 18, FIRE, 532, false, true)
+    _text(Vector2(376, 47), _profile.to_upper() + "     /     " + _player_name, 18, FIRE, 398 if "console" in _actions else 532, false, true)
     if not _draft.is_empty():
         _text(Vector2(52, 82), "AIM & FEEDBACK" if _hud else "CONTROLS & VIEW", 14, FIRE, 414, false, true)
         _text(Vector2(494, 82), "TEAM & EFFECTS" if _hud else "DISPLAY & AUDIO", 14, FIRE, 414, false, true)

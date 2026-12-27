@@ -128,6 +128,10 @@
 !/integration/controls_check.gd
 !/integration/calibration.gd
 !/integration/calibration_check.gd
+!/integration/commands.gd
+!/integration/commands_check.gd
+!/integration/console.gd
+!/integration/console_check.gd
 !/integration/display.gd
 !/integration/video.gd
 !/integration/video_session.gd

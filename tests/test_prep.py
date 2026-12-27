@@ -173,6 +173,15 @@ class BoundaryTests(unittest.TestCase):
         for path in ("calibration.json", "calibration.gd.uid", "calibration.png", "calibration_check.gd.bak"):
             self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
 
+    def test_console_manifest(self):
+        for name in ("commands.gd", "commands_check.gd", "console.gd", "console_check.gd"):
+            guard.check("integration/" + name, b"source")
+            self.assertRaises(ValueError, guard.check, "integration/" + name, b"source", "120000")
+            self.assertRaises(ValueError, guard.check, "integration/" + name, b"PK\x03\x04fixture")
+        for path in ("console.gd.uid", "commands.gd.bak", "console-history.txt", "console.log",
+                     "autoexec.cfg", "commands.cfg", "console.json", "console_check.gd.old"):
+            self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
+
     def test_content_manifest(self):
         for path in ("integration/content.gd", "integration/content_check.gd",
                      "integration/runtime_check.hpp", "tests/test_runtime_check.py"):
