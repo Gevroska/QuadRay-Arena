@@ -236,7 +236,19 @@ const char *Info_ValueForKey(const char *info,const char *key) {
 constexpr int qtrue=1;
 const char *immediate;
 static QRDesktopBus controls{};
+bool spectator_join, permit_team;
+int team_requests;
 void SV_ExecuteClientCommand(client_t *client,const char *text,int allowed) {
+    if (client==&svs.clients[3] && spectator_join) {
+        assert(client->netchan.remoteAddress.type==NA_BOT && client->state==CS_ACTIVE);
+        assert(client->persistant[3]==3 && allowed==qtrue && !std::strcmp(text,"team blue"));
+        ++team_requests;
+        if (permit_team) {
+            client->persistant[3]=2;
+            sv.configstrings[player_info+2]="2";
+        }
+        return;
+    }
     assert(client==&svs.clients[local] && allowed==qtrue);
     assert(commands.empty() && !controls.side_request && !controls.order_dispatched);
     commands+=text;
@@ -268,8 +280,8 @@ int SV_GameCommand() {
     ++attempts;
     if (!spawn_character) return 1; // Handled, but no client joined.
     assert(svs.clients[3].state==CS_FREE);
-    svs.clients[3]={CS_ACTIVE,{NA_BOT},{"4.00",spawn_character},{0,0,0,2}};
-    sv.configstrings[player_info+2]="2";
+    svs.clients[3]={CS_ACTIVE,{NA_BOT},{"4.00",spawn_character},{0,0,0,spectator_join?3:2}};
+    sv.configstrings[player_info+2]=spectator_join?"3":"2";
     return 1;
 }
 void SV_DropClient(client_t *client,const char *) {
@@ -352,14 +364,20 @@ void check_edits() {
     tick(add);
     assert(attempts==1 && !session.rejected && controls.lineup_revision==1);
     assert(session.count==2 && session.bot_count==2 && svs.clients[3].state==CS_FREE);
+    spectator_join=true;
     spawn_character="pilot";
     tick(add);
-    assert(attempts==2 && dropped==3 && svs.clients[3].state==CS_FREE);
+    assert(attempts==2 && !team_requests && dropped==3 && svs.clients[3].state==CS_FREE);
     assert(controls.lineup_revision==1 && session.count==2 && session.bot_count==2);
     dropped=-1;
     spawn_character="scout";
     tick(add);
-    assert(attempts==3 && session.count==3 && session.bot_count==3);
+    assert(attempts==3 && team_requests==1 && dropped==3 && svs.clients[3].state==CS_FREE);
+    assert(controls.lineup_revision==1 && session.count==2 && session.bot_count==2);
+    dropped=-1;
+    permit_team=true;
+    tick(add);
+    assert(attempts==4 && team_requests==2 && session.count==3 && session.bot_count==3);
     assert(controls.lineup_revision==2 && !controls.order_team && !session.rejected);
     assert(!std::strcmp(session.bots[2].name,"Scout_2") && session.bots[2].skill==4 && session.bots[2].team==2);
     unchanged(edit(1)); // Stale revision after a successful addition.
@@ -373,6 +391,12 @@ void check_edits() {
     tick(edit(1)); // Resolve the second identical bot across the empty client slot.
     assert(dropped==3 && svs.clients[0].state==CS_ACTIVE && svs.clients[local].state==CS_ACTIVE);
     assert(controls.lineup_revision==4 && session.count==1 && session.bot_count==1 && !session.rejected);
+    // A bot already on the right team needs no follow-up command.
+    controls.edit_revision=4;
+    spectator_join=false;
+    dropped=-1;
+    tick(add);
+    assert(attempts==5 && team_requests==2 && session.count==2 && controls.lineup_revision==5);
 }
 
 int main() {

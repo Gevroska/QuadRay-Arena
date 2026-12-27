@@ -42,13 +42,15 @@
 +// Live bot edits are exclusive to the isolated local skirmish server.
 +// Resolve the whole requested lineup against actual active slots before
 +// acting. Match equal entries in slot order, even after a slot was reused.
-+static int QR_MatchesBot(int slot,int rule,const struct QRBotSpec *bot) {
++static int QR_BotIdentity(int slot,const struct QRBotSpec *bot) {
 +    const client_t *client=&svs.clients[slot];
-+    const int team=SV_GameClientNum(slot)->persistant[3];
-+    if (bot->team!=team && !(rule==1 && team==3)) return 0;
 +    if (bot->character[64] || !bot->character[0] || bot->skill<1 || bot->skill>5) return 0;
 +    if (atof(Info_ValueForKey(client->userinfo,"skill"))!=bot->skill) return 0;
 +    return !Q_stricmp(Info_ValueForKey(client->userinfo,"characterfile"),bot->character);
++}
++static int QR_MatchesBot(int slot,int rule,const struct QRBotSpec *bot) {
++    const int team=SV_GameClientNum(slot)->persistant[3];
++    return (bot->team==team || (rule==1 && team==3)) && QR_BotIdentity(slot,bot);
 +}
 +static void QR_EditBots(QRDesktopBus *controls,LONG64 request,int side) {
 +    QRCampaignBus *session=&controls->campaign;
@@ -106,6 +108,13 @@
 +            client_t *client=&svs.clients[slot];
 +            if (!(vacant&(1u<<slot)) || client->state!=CS_ACTIVE ||
 +                client->netchan.remoteAddress.type!=NA_BOT) continue;
++            // Some team games admit a replacement bot as a spectator.
++            // Request the selected side through its own client handler.
++            // The VM still decides whether it may join.
++            if (rule>=3 && SV_GameClientNum(slot)->persistant[3]==3 && QR_BotIdentity(slot,&bot)) {
++                SV_ExecuteClientCommand(client,bot.team==1 ? "team red" : "team blue",qtrue);
++                if (client->state!=CS_ACTIVE || client->netchan.remoteAddress.type!=NA_BOT) return;
++            }
 +            if (!QR_MatchesBot(slot,rule,&bot)) {
 +                SV_DropClient(client,"bot unavailable");
 +                return;
