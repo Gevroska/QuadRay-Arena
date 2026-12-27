@@ -43,6 +43,7 @@ var picker: FileDialog
 
 # Catalog indices are resolved by the native host. The menu never supplies an engine command.
 var campaign := preload("res://campaign.gd").new()
+const Preview := preload("res://preview.gd")
 var records := []
 var stage := -1
 var skill := 1
@@ -70,6 +71,33 @@ var pause_clock := 0
 var pause_until := 0
 var pause_epoch := 0
 
+# Only the owner thread may read a completed catalog and create its texture.
+# Byte arrays are short-lived. The menu holds just the current preview.
+func arena_image(index: int, roster: bool) -> Image:
+    if not loaded or selected != "classic" or roster != selecting_roster or active or reading_catalog:
+        return null
+    var data: Variant = ClassDB.class_call_static("ArenaTransport", "preview", PackedByteArray(), int(roster), index)
+    if not data is PackedByteArray: return null
+    return Preview.decode(data)
+
+func arena_texture(index: int, roster: bool) -> Texture2D:
+    var image := arena_image(index, roster)
+    return ImageTexture.create_from_image(image) if image != null else null
+
+func check_previews(count: int) -> bool:
+    var decoded := 0
+    for index in count:
+        if arena_image(index, selecting_roster) != null:
+            decoded += 1
+    print("QR_DESKTOP_PREVIEWS ", decoded, "/", count)
+    var wrong: Variant = ClassDB.class_call_static("ArenaTransport", "preview",
+            PackedByteArray(), int(not selecting_roster), 0)
+    if (decoded != count or wrong != null or arena_image(-1, selecting_roster) != null
+            or arena_image(count, selecting_roster) != null):
+        fault("PREVIEW_CHECK")
+        return false
+    return true
+
 func show_skirmish() -> void:
     menu.hide()
     skirmish.show_roster(arenas, bots)
@@ -94,6 +122,7 @@ func read_roster(reply: String) -> void:
     reading_catalog = false
     show_skirmish()
     if test_skirmish:
+        if not check_previews(arenas.size()): return
         print("QR_SKIRMISH_ROSTER arenas=", arenas.size(), " bots=", bots.size())
         next_skirmish_check.call_deferred()
 
@@ -136,6 +165,8 @@ func request_catalog(graphics: String, folder := "", roster := false) -> void:
     selected = "classic"
     preset = graphics
     menu.show_home(selected, preset)
+    campaign.clear_preview()
+    skirmish.clear_preview()
     selecting_roster = roster
     skirmish.hide()
     match_request = ""
@@ -186,6 +217,7 @@ func poll_catalog() -> void:
     campaign.resume_catalog(records, profile)
     campaign.show()
     if test_campaign:
+        if not check_previews(records.size()): return
         print("QR_CAMPAIGN_CATALOG ", records.size())
         play_stage.call_deferred(0, 1 if quick_campaign else 5)
 
@@ -194,10 +226,22 @@ func show_stages(index: int, difficulty: int) -> void:
     campaign.show_catalog(records, profile, index, difficulty)
     campaign.show()
 
+func drop_catalog() -> void:
+    campaign.clear_preview()
+    skirmish.clear_preview()
+    if loaded: control("CLEAR_CATALOG")
+    records = []
+    arenas = []
+    bots = []
+    version_key = ""
+    stage = -1
+    match_request = ""
+
 func home() -> void:
     if testing:
         shutdown()
         return
+    drop_catalog()
     setup.hide()
     controls.hide()
     players.hide()
@@ -206,7 +250,6 @@ func home() -> void:
     selecting_roster = false
     menu.show_home(selected, preset)
     menu.show()
-    stage = -1
 
 func play_stage(index: int, difficulty: int) -> void:
     if active or retiring or connecting or reading_catalog or saving: return
@@ -335,6 +378,8 @@ func _ready() -> void:
     players.back.connect(home)
     players.choose.connect(choose_player)
     menu.players_requested.connect(show_players)
+    campaign.preview_source = arena_texture.bind(false)
+    skirmish.preview_source = arena_texture.bind(true)
     add_child(campaign)
     campaign.hide()
     campaign.back.connect(home)
@@ -842,13 +887,16 @@ func fault(code: String) -> void:
     if code in ["CATALOG_INVALID", "STAGE_INVALID", "STAGE_RULES", "RESULT_INVALID", "RESULT_UNAVAILABLE"]:
         message = "The local campaign or match result could not be verified. Check your installation before retrying."
     print("QR_DESKTOP_FAIL ", code, " stage=", location)
+    var was_roster := selecting_roster
     await release_match()
+    drop_catalog()
+    selecting_roster = false
     if testing:
         get_tree().quit(1)
     else:
         campaign.hide()
         skirmish.hide()
-        menu.show_fault(code, message, was_campaign, selecting_roster)
+        menu.show_fault(code, message, was_campaign, was_roster)
         menu.show()
 
 func release_match() -> void:

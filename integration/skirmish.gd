@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-extends "res://front.gd"
+extends "res://arena_menu.gd"
 
 # Main thread only. The host owns the immutable roster and menu visibility.
 # It revalidates the decimal selection before creating a local match.
@@ -31,6 +31,7 @@ func _init() -> void:
     _begin(Page.HOME)
 
 func show_roster(arenas: Array, bots: Array) -> void:
+    clear_preview()
     if _limits.is_empty() or arenas != _arenas or bots != _bots:
         _arenas = arenas
         _bots = bots
@@ -127,8 +128,10 @@ func _layout(focus: String, offset: int) -> void:
     _steps.clear()
     _scroll = clampi(offset, 0, maxi(0, _count() - ROWS))
     if not _editing:
+        _select_preview(_arena)
         for i in RULES.size():
             _button("rule%d" % i, RULES[i], 52 + i * 216, 68, 208, 43)
+    var thumbnail := not _editing and _preview != null
     for i in mini(_count(), ROWS):
         var index := _scroll + i
         var title: String
@@ -139,7 +142,7 @@ func _layout(focus: String, offset: int) -> void:
                 title += "    /    " + TEAMS[player.team]
         else:
             title = _arenas[_matches[index]].title
-        _button("row%d" % i, title, 52, 154 + i * 42, 372, 35)
+        _button("row%d" % i, title, 52, 154 + i * 42, 208 if thumbnail else 372, 35)
     if _count() > ROWS:
         _button("previous", "Previous", 52, 364, 182, 35)
         _button("next", "Next", 242, 364, 182, 35)
@@ -166,6 +169,9 @@ func _layout(focus: String, offset: int) -> void:
             _button("edit", "Bots    /    %d" % _players.size(), 220, 420, 204, 46)
         if _problem().is_empty():
             _button("play", "PLAY", 704, 420, 204, 46)
+        if thumbnail:
+            # Align with the middle row for predictable Up / Down navigation.
+            _add("preview", 272, 174, 152, 163)
     _focus = focus if focus in _actions else "back"
 
 func _change(field: String, step: int) -> void:
@@ -201,6 +207,9 @@ func _activate(action: String) -> void:
             _arena = _matches[index]
     else:
         match action:
+            "preview":
+                _toggle_preview()
+                return
             "play":
                 if _problem().is_empty():
                     play.emit(_request())
@@ -234,23 +243,20 @@ func _activate(action: String) -> void:
                 offset = _slot
     _layout(action, offset)
 
-func _input(event: InputEvent) -> void:
-    if is_visible_in_tree() and event is InputEventKey and event.pressed:
-        if event.alt_pressed or event.ctrl_pressed or event.meta_pressed:
-            return
-        if event.keycode == KEY_ESCAPE:
-            get_viewport().set_input_as_handled()
-            _release()
-            if not event.echo:
-                _activate("back")
-            return
-        if event.keycode in [KEY_LEFT, KEY_RIGHT] and _focus in _steps:
-            get_viewport().set_input_as_handled()
-            var step := absi(_steps[_focus])
-            _change(_focus.get_slice("/", 0), -step if event.keycode == KEY_LEFT else step)
-            _layout(_focus, _scroll)
-            return
-    super._input(event)
+func _menu_input(event: InputEventKey) -> void:
+    if event.keycode == KEY_ESCAPE:
+        get_viewport().set_input_as_handled()
+        _release()
+        if not event.echo:
+            _activate("back")
+        return
+    if event.keycode in [KEY_LEFT, KEY_RIGHT] and _focus in _steps:
+        get_viewport().set_input_as_handled()
+        var step := absi(_steps[_focus])
+        _change(_focus.get_slice("/", 0), -step if event.keycode == KEY_LEFT else step)
+        _layout(_focus, _scroll)
+        return
+    super._menu_input(event)
 
 func _draw_button(action: String) -> void:
     var box := _bounds[action]
@@ -273,7 +279,10 @@ func _field(y: int, label: String, value := "") -> void:
     _text(Vector2(730, y + 23), value, 16, FIRE, 90, true, true)
 
 func _draw_options() -> void:
-    if _arena >= 0:
+    if _preview != null:
+        _text(Vector2(272, 26), _arenas[_arena].title, 17, BONE, 636, false, true)
+        _text(Vector2(272, 49), _arenas[_arena].map, 15, FIRE, 636)
+    elif _arena >= 0:
         _text(Vector2(460, 47), _arenas[_arena].map, 18, FIRE, 448, false, true)
     _text(Vector2(460, 140), "MATCH SETTINGS", 14, FIRE, 448, false, true)
     if _rule == Rule.CTF:
@@ -315,6 +324,9 @@ func _draw() -> void:
     draw_set_transform(_origin(), 0, Vector2.ONE * _zoom())
     if _actions.is_empty():
         return
+    if _expanded:
+        _draw_expanded(_arenas[_arena].title)
+        return
     _text(Vector2(52, 50), "BOTS" if _editing else "SKIRMISH", 30, BONE, 372, false, true)
     var heading := "LINEUP" if _editing else "ARENAS"
     if _count() > 0:
@@ -325,7 +337,10 @@ func _draw() -> void:
     else:
         _draw_options()
     for action in _actions:
-        _draw_button(action)
+        if action == "preview":
+            _draw_preview()
+        else:
+            _draw_button(action)
     draw_line(Vector2(52, 484), Vector2(908, 484), Color("4a3836"), 1)
     draw_line(Vector2(52, 484), Vector2(133, 484), RED, 3)
     _text(Vector2(52, 516), "ESC    Back       TAB    Navigate       ENTER    Select", 15, STEEL, 405)

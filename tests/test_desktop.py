@@ -32,8 +32,8 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 23)
-        self.assertTrue({"players.gd", "slots.gd", "setup.gd", "preferences.gd", "bindings.gd", "controls.gd"}.issubset(files))
+        self.assertEqual(len(files), 25)
+        self.assertTrue({"players.gd", "slots.gd", "setup.gd", "preferences.gd", "bindings.gd", "controls.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
         self.assertFalse(any(name.endswith("_check.gd") for name in files))
         self.assertIn("player.tscn", files)
         self.assertIn("match.gd", files)
@@ -59,7 +59,7 @@ class DesktopTests(unittest.TestCase):
             env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
                        TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp,
                        QR_SLOT_TEST=str(work / "saves"))
-            for check in ("players", "slots", "campaign", "ui", "skirmish", "setup", "bindings", "controls"):
+            for check in ("players", "slots", "campaign", "ui", "skirmish", "setup", "bindings", "controls", "preview"):
                 script = check + "_check.gd"
                 shutil.copyfile(desktop.HERE / script, work / script)
                 result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
@@ -87,6 +87,7 @@ class TrainingPlayer:
 
 class Host:
     extends "res://desktop.gd"
+    var cleared := 0
     var last_setup := ""
     var life := "ALIVE"
     var finalized := 0
@@ -122,6 +123,10 @@ class Host:
         if request == "SETUP 30 0 90 225 1 1 0 1 24 0 1 0 18": return "READY"
         if request == "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45" and selected == "classic": return "READY"
         if request == "TRAINING_LIFE": return life
+        if request == "STOP": return "IDLE"
+        if request == "CLEAR_CATALOG":
+            cleared += 1
+            return "READY"
         if request == "STATUS": return "ENGINE_EXIT"
         if request == "FINALIZE":
             finalized += 1
@@ -327,6 +332,21 @@ func run() -> void:
         quit(18)
         return
     probe.home()
+    probe.loaded = true
+    probe.reading_catalog = true
+    var image := Image.create_empty(8, 8, false, Image.FORMAT_RGB8)
+    probe.campaign._preview = ImageTexture.create_from_image(image)
+    probe.skirmish._preview = ImageTexture.create_from_image(image)
+    await probe.fault("PROFILE_READ")
+    if probe.cleared != 1 or probe.campaign._preview or probe.skirmish._preview or not probe.menu.retry_catalog:
+        quit(29)
+        return
+    probe.menu._activate("back")
+    probe.menu._activate("free")
+    if probe.menu.retry_catalog or probe.menu.retry_roster or probe.stage != -1:
+        quit(30)
+        return
+    probe.loaded = false
     var player := TrainingPlayer.new()
     probe.active = player
     player.entered = true
@@ -410,6 +430,28 @@ int main() {
         cancel = false;
         auto files = qr::inputs(state, 1, root/"source", &pin);
         if (pin.empty() || files.size() != 9) return 12;
+        namespace pk3 = qr::input_detail::pk3;
+        pk3::Previews previews;
+        pk3::Scripts scripts;
+        pk3::Selection selection{false};
+        for (auto it = files.rbegin(); it != files.rend(); ++it) {
+            qr::input_detail::Reader reader(*it);
+            pk3::validate(reader, selection, &scripts, false, &previews);
+        }
+        const auto *first = previews.find("First");
+        const auto *second = previews.find("SECOND-ARENA");
+        if (!first || !second || *first != std::string("highest\0", 8) || *second != "stored" ||
+            previews.entries.size() != 6 || previews.find("large") || previews.find("other") ||
+            previews.find("ambiguous") ||
+            !previews.find("both") || *previews.find("both") != "tga" || !scripts.empty()) return 20;
+        pk3::Previews limits;
+        for (int i = 0; i < 16; ++i)
+            if (limits.include("levelshots/x" + std::to_string(i) + ".jpg", 512 * 1024) != i) return 21;
+        if (limits.include("levelshots/overflow.jpg", 1) != -1) return 22;
+        pk3::Previews count;
+        for (int i = 0; i < 128; ++i)
+            if (count.include("levelshots/x" + std::to_string(i) + ".tga", 1) != i) return 23;
+        if (count.include("levelshots/overflow.jpg", 1) != -1) return 24;
         auto key = qr::input_detail::campaign_key(pin);
         auto moved = pin;
         moved.insert(moved.find('\n') + 1, "other-");
@@ -442,6 +484,22 @@ int main() {
             for i in range(9):
                 with zipfile.ZipFile(base/f"pak{i}.pk3", "x", compression=8 if i % 2 else 0) as archive:
                     archive.writestr("asset", b"fixture " * 200)
+                    if i == 0:
+                        archive.writestr("levelshots/first.jpg", b"lower")
+                        archive.writestr("levelshots/second-arena.tga", b"stored")
+                        archive.writestr("levelshots/double--dash.jpg", b"ignore")
+                        archive.writestr("levelshots/large.jpg", b"shadowed")
+                        archive.writestr("levelshots/both.tga", b"tga")
+                        archive.writestr("levelshots/ambiguous.jpg", b"fallback")
+                        archive.writestr("levelshots/sub/other.jpg", b"ignore")
+                        archive.writestr("levelshots/../other.jpg", b"ignore")
+                        archive.writestr("levelshots/other.png", b"ignore")
+                    elif i == 7:
+                        archive.writestr("LevelShots\\FIRST.JPG", b"highest\0")
+                        archive.writestr("levelshots/large.jpg", b"x" * (512 * 1024 + 1))
+                        archive.writestr("levelshots/both.jpg", b"jpg")
+                        archive.writestr("levelshots/ambiguous.jpg", b"duplicate")
+                        archive.writestr("LEVELSHOTS\\AMBIGUOUS.JPG", b"alias")
             self.assertEqual(run().returncode, 0)
             pin = work/"state"/"classic-inputs.v1"
             saved = pin.read_bytes()

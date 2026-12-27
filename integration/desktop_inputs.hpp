@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <zlib.h>
+#include "catalog.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -279,10 +280,59 @@ struct Member {
     Offset offset, data, stop;
     DWORD method, packed, raw, crc;
     Kind kind;
-    int descriptor;
+    int descriptor, preview;
 };
 
 using Scripts = std::vector<std::pair<std::string, std::string>>;
+
+// The catalog worker walks packages in mount order. Keep the first occurrence
+// per virtual name, including a tombstone for a shadowing oversized member.
+// No filesystem lookup or output path is derived from these strings.
+struct Previews {
+    static constexpr DWORD max_bytes = 512 * 1024;
+    static constexpr DWORD budget = 8 * 1024 * 1024;
+    DWORD reserved = 0;
+    Scripts entries;
+    std::vector<bool> ambiguous;
+    size_t package_start = 0;
+
+    void begin_package() { package_start = entries.size(); }
+
+    int include(std::string_view name, DWORD length) {
+        if (name.size() < 16 || name.size() > 63 ||
+            !matches(name.substr(0, 11), "levelshots/")) return -1;
+        const auto ext = name.substr(name.size()-4);
+        if (!matches(ext, ".jpg") && !matches(ext, ".tga")) return -1;
+        if (!catalog_detail::skirmish_map(name.substr(11, name.size()-15))) return -1;
+        const auto key = catalog_detail::lower(name.substr(11));
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].first != key) continue;
+            // A second spelling in the same archive has no unique winner.
+            if (i >= package_start) ambiguous[i] = true;
+            return -1;
+        }
+        if (entries.size() >= 128) return -1;
+        entries.emplace_back(key, "");
+        ambiguous.push_back(false);
+        if (!length || length > max_bytes || length > budget - reserved) return -1;
+        reserved += length;
+        return static_cast<int>(entries.size()-1);
+    }
+
+    const std::string *find(std::string_view map) const {
+        for (const auto ext : {".tga", ".jpg"}) {
+            for (size_t i = 0; i < entries.size(); ++i) {
+                if (ambiguous[i]) continue;
+                const auto &entry = entries[i];
+                const auto &key = entry.first;
+                if (key.size() == map.size()+4 && key.compare(map.size(), 4, ext) == 0 &&
+                    matches(map, std::string_view(key).substr(0, map.size())) && !entry.second.empty())
+                    return &entry.second;
+            }
+        }
+        return nullptr;
+    }
+};
 
 // Collect bounded arena descriptors in central directory order. Mount order
 // is supplied by the caller. Never treat a virtual name as a disk path.
@@ -364,7 +414,8 @@ inline void verify_member(Window &input, const Member &m, UCHAR *output, std::st
 // Standard single-disk ZIP. Establish disjoint member ranges and expansion
 // bounds before reading stored bytes or inflating raw DEFLATE streams.
 inline void validate(const Reader &reader, Selection &selection, Scripts *scripts = nullptr,
-                     bool with_bots = false) {
+                     bool with_bots = false, Previews *previews = nullptr) {
+    if (previews) previews->begin_package();
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(reader.value, &size)) throw Fault("FILE_READ");
     require(size.QuadPart >= 22 && size.QuadPart <= 0xffffffffLL);
@@ -424,7 +475,8 @@ inline void validate(const Reader &reader, Selection &selection, Scripts *script
         }
         require(stop <= directory);
         members.push_back({offset, data, stop, method, packed, raw, crc, selection.include(name, packed, raw),
-                           script(scripts, name, raw, with_bots)});
+                           script(scripts, name, raw, with_bots),
+                           previews ? previews->include(name, raw) : -1});
     }
     require(content && pos == directory_end);
     require(selection.expanded <= 16 * 1024 * 1024 || selection.expanded <= selection.compressed * 512);
@@ -440,7 +492,9 @@ inline void validate(const Reader &reader, Selection &selection, Scripts *script
     Window input{reader, directory, block_bytes};
     std::vector<UCHAR> output(block_bytes);
     for (const auto &member : members) {
-        if (!scripts) verify_member(input, member, output.data());
+        if (member.preview >= 0)
+            verify_member(input, member, output.data(), &previews->entries.at(member.preview).second);
+        else if (!scripts) verify_member(input, member, output.data());
         else if (member.descriptor >= 0)
             verify_member(input, member, output.data(), &scripts->at(member.descriptor).second);
     }

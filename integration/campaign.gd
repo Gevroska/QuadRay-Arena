@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-extends "res://front.gd"
+extends "res://arena_menu.gd"
 
 # Main thread only. The host owns the immutable catalog, the loaded profile,
 # visibility and the pending write. It calls show_result after each save attempt.
@@ -43,6 +43,7 @@ func resume_catalog(records: Array, progress: RefCounted) -> void:
 func show_catalog(records: Array, progress: RefCounted, stage: int, skill: int) -> void:
     if _pending:
         return
+    clear_preview()
     _records = records
     _progress = progress as Profile
     _result = {}
@@ -70,8 +71,13 @@ func _catalog() -> void:
     else:
         _focus = "tier%d" % _tier
     _add("back", 264, 420, 160, 46)
+    _select_preview(_stage)
+    if _preview != null:
+        # Match the second row's center so vertical navigation stays in the list.
+        _add("preview", 730, 144, 178, 137)
 
 func show_result(result: Dictionary, progress: RefCounted, saved: bool) -> void:
+    clear_preview()
     _begin(Page.HOME)
     _result = result.duplicate(true)
     _progress = progress as Profile
@@ -120,7 +126,9 @@ func _activate(action: String) -> void:
             _release()
             retry_save.emit()
         return
-    if action == "back":
+    if action == "preview":
+        _toggle_preview()
+    elif action == "back":
         if _result.is_empty() or _records.is_empty():
             back.emit()
         else:
@@ -143,16 +151,14 @@ func _activate(action: String) -> void:
         _skill = action.trim_prefix("skill").to_int()
         queue_redraw()
 
-func _input(event: InputEvent) -> void:
-    if is_visible_in_tree() and event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
-        if event.alt_pressed or event.ctrl_pressed or event.meta_pressed:
-            return
+func _menu_input(event: InputEventKey) -> void:
+    if event.keycode == KEY_ESCAPE:
         get_viewport().set_input_as_handled()
         _release()
         if not event.echo:
             _activate("keep" if "keep" in _actions else "back")
         return
-    super._input(event)
+    super._menu_input(event)
 
 func _capacity() -> int:
     return 2 if _result.is_empty() else 8
@@ -245,20 +251,24 @@ func _draw_catalog() -> void:
 
 func _draw_details() -> void:
     var record: Dictionary = _records[_stage]
-    _text(Vector2(458, 164), record.title, 21, BONE, 450, false, true)
-    _text(Vector2(458, 188), record.map, 15, STEEL, 450)
+    var width := 260 if _preview != null else 450
+    if _preview != null:
+        _draw_preview()
+    _text(Vector2(458, 164), record.title, 21, BONE, width, false, true)
+    _text(Vector2(458, 188), record.map, 15, STEEL, width)
     var frags := "%d frags" % record.fraglimit if record.fraglimit > 0 else "No frag limit"
     var time := "%d min" % record.timelimit if record.timelimit > 0 else "No time limit"
-    _text(Vector2(458, 212), frags + "     /     " + time, 16, BONE, 450)
-    _text(Vector2(458, 238), "OPPONENTS     /     %d" % record.opponents.size(), 14, FIRE, 450, false, true)
+    _text(Vector2(458, 212), frags + "   /   " + time, 16, BONE, width)
+    var gap := 36 if _preview != null else 0
+    _text(Vector2(458, 238 + gap), "OPPONENTS     /     %d" % record.opponents.size(), 14, FIRE, width, false, true)
     for i in mini(_lines.size(), _capacity()):
-        _text(Vector2(458, 260 + 21 * i), _lines[_scroll + i], 16, BONE, 450)
+        _text(Vector2(458, 260 + gap + 21 * i), _lines[_scroll + i], 16, BONE, 450)
     var best := _progress.best_rank(_stage, _skill)
     var rank_text := "PERSONAL BESTS     /     Rank #%d" % best if best else "No result"
-    _text(Vector2(458, 311), "SKILL %d     /     %s" % [_skill, rank_text], 15, FIRE, 450, false, true)
+    _text(Vector2(458, 311 + gap), "SKILL %d     /     %s" % [_skill, rank_text], 15, FIRE, 450, false, true)
     var awards := _progress.best_awards(_stage, _skill)
     for i in AWARDS.size():
-        var at := Vector2(458 + 230 * (i % 2), 338 + 26 * floori(i / 2.0))
+        var at := Vector2(458 + 230 * (i % 2), 338 + gap + 26 * floori(i / 2.0))
         _text(at, AWARDS[i], 15, STEEL, 108)
         _text(at + Vector2(110, 0), str(awards[i]) if best else "—", 15, BONE, 110)
     var tip := "Win every arena in a tier to advance."
@@ -328,6 +338,9 @@ func _draw() -> void:
     _gradient(Rect2(Vector2.ZERO, size), Color("191920"), INK)
     draw_set_transform(_origin(), 0, Vector2.ONE * _zoom())
     if _actions.is_empty() and not _pending:
+        return
+    if _expanded:
+        _draw_expanded(_records[_stage].title)
         return
     if _result.is_empty():
         _draw_catalog()

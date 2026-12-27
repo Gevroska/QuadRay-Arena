@@ -116,6 +116,9 @@
 !/integration/bindings_check.gd
 !/integration/controls.gd
 !/integration/controls_check.gd
+!/integration/arena_menu.gd
+!/integration/preview.gd
+!/integration/preview_check.gd
 
 # Keep these exclusions when expanding the source tree.
 **/.godot/

@@ -64,6 +64,52 @@ func _click(x: int, y: int) -> void:
     _mouse(x, y, true)
     _mouse(x, y, false)
 
+func _check_previews() -> void:
+    var image := Image.create_empty(32, 16, false, Image.FORMAT_RGB8)
+    image.fill(Color.RED)
+    var training := ImageTexture.create_from_image(image)
+    image.fill(Color.BLUE)
+    var first := ImageTexture.create_from_image(image)
+    var calls: Array[int] = []
+    menu.preview_source = func(index: int) -> Texture2D:
+        calls.append(index)
+        return training if index == 0 else (first if index == 1 else null)
+    menu.show_catalog(records, progress, 0, 1)
+    await process_frame
+    _check(menu._preview == training and "preview" in menu._actions, "training thumbnail")
+    if menu._preview != null:
+        _check(menu._image_rect(Rect2(10, 10, 80, 80)) == Rect2(10, 30, 80, 40), "wide image fit")
+    _key(KEY_P, true)
+    _check(not menu._expanded, "ignore preview repeat")
+    _key(KEY_P)
+    await process_frame
+    _click(145, 445)
+    _key(KEY_TAB)
+    _key(KEY_ESCAPE, true)
+    _check(menu._expanded and menu._focus == "play" and events.is_empty(), "modal blocks play")
+    _key(KEY_ESCAPE)
+    _check(not menu._expanded and events.is_empty(), "escape closes preview only")
+    _click(385, 383)
+    _click(180, 160)
+    _click(205, 95)
+    _check(menu._preview == first and "play" not in menu._actions and calls == [0, 1],
+            "locked tier thumbnail and no repeat lookup")
+    _click(805, 208)
+    _check(menu._expanded, "pointer opens preview")
+    menu.hide()
+    menu.show()
+    _check(not menu._expanded, "visibility resets preview input")
+    _click(180, 218)
+    _key(KEY_P)
+    _check(not menu._expanded and menu._preview == null and "preview" not in menu._actions
+            and calls == [0, 1, 2], "missing preview clears old texture")
+    menu.show_catalog(records, progress, 0, 1)
+    _key(KEY_P)
+    menu.preview_source = Callable()
+    menu.show_catalog(records, progress, 0, 1)
+    _check(not menu._expanded and menu._preview == null and "preview" not in menu._actions,
+            "new catalog invalidates the same stage")
+
 func _run() -> void:
     viewport.size = Vector2i(960, 540)
     viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
@@ -89,6 +135,7 @@ func _run() -> void:
     await process_frame
     await process_frame
     _check(menu.size == Vector2(960, 540), "fill host")
+    await _check_previews()
     _key(KEY_ENTER)
     _expect("0/1")
     _click(385, 383)

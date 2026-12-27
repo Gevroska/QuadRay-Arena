@@ -23,6 +23,41 @@ struct Name {
     ~Name() {api<GDExtensionInterfaceVariantGetPtrDestructor>("variant_get_ptr_destructor")(
         GDEXTENSION_VARIANT_TYPE_STRING_NAME)(&p);}
 };
+// Borrow source bytes only for this call. On success Godot owns the copy.
+bool copy_bytes(GDExtensionConstVariantPtr seed, GDExtensionVariantPtr result,
+                const unsigned char *data, unsigned length) {
+    auto nil=api<GDExtensionInterfaceVariantNewNil>("variant_new_nil");
+    auto type=api<GDExtensionInterfaceVariantGetType>("variant_get_type");
+    constexpr auto bytes=GDEXTENSION_VARIANT_TYPE_PACKED_BYTE_ARRAY;
+    api<GDExtensionInterfaceVariantNewCopy>("variant_new_copy")(result,seed);
+    Name resize("resize");
+    alignas(16) unsigned char arg[64]{},outcome[64]{};
+    int64_t want=length;
+    auto encode=api<GDExtensionInterfaceGetVariantFromTypeConstructor>("get_variant_from_type_constructor");
+    encode(GDEXTENSION_VARIANT_TYPE_INT)(arg,&want);
+    GDExtensionConstVariantPtr a[1]={arg};
+    GDExtensionCallError e{};
+    auto call=api<GDExtensionInterfaceVariantCall>("variant_call");
+    call(result,&resize.p,a,1,outcome,&e);
+    auto destroy=api<GDExtensionInterfaceVariantDestroy>("variant_destroy");
+    destroy(arg);destroy(outcome);
+    Name size("size");
+    call(result,&size.p,nullptr,0,outcome,&e);
+    int64_t actual=0;
+    if(e.error==GDEXTENSION_CALL_OK && type(outcome)==GDEXTENSION_VARIANT_TYPE_INT)
+        api<GDExtensionInterfaceGetVariantToTypeConstructor>("get_variant_to_type_constructor")(
+            GDEXTENSION_VARIANT_TYPE_INT)(&actual,outcome);
+    destroy(outcome);
+    bool ok=false;
+    if(actual==want) {
+        void *array=api<GDExtensionInterfaceGetVariantGetInternalPtrFunc>("variant_get_ptr_internal_getter")(bytes)(result);
+        auto dst=api<GDExtensionInterfacePackedByteArrayOperatorIndex>("packed_byte_array_operator_index")(array,0);
+        if(dst){memcpy(dst,data,length);ok=true;}
+    }
+    if(!ok){destroy(result);nil(result);}
+    return ok;
+}
+
 void receive(void *,GDExtensionClassInstancePtr,const GDExtensionConstVariantPtr *args,
              GDExtensionInt n,GDExtensionVariantPtr result,GDExtensionCallError *error) {
     auto nil=api<GDExtensionInterfaceVariantNewNil>("variant_new_nil");
@@ -55,32 +90,7 @@ void receive(void *,GDExtensionClassInstancePtr,const GDExtensionConstVariantPtr
         }
     }
     if(!data) {nil(result);return;}
-    api<GDExtensionInterfaceVariantNewCopy>("variant_new_copy")(result,args[0]);
-    Name resize("resize");
-    alignas(16) unsigned char arg[64]{},outcome[64]{};
-    int64_t want=length;
-    auto encode=api<GDExtensionInterfaceGetVariantFromTypeConstructor>("get_variant_from_type_constructor");
-    encode(GDEXTENSION_VARIANT_TYPE_INT)(arg,&want);
-    GDExtensionConstVariantPtr a[1]={arg};
-    GDExtensionCallError e{};
-    auto call=api<GDExtensionInterfaceVariantCall>("variant_call");
-    call(result,&resize.p,a,1,outcome,&e);
-    auto destroy=api<GDExtensionInterfaceVariantDestroy>("variant_destroy");
-    destroy(arg);destroy(outcome);
-    Name size("size");
-    call(result,&size.p,nullptr,0,outcome,&e);
-    int64_t actual=0;
-    if(e.error==GDEXTENSION_CALL_OK && type(outcome)==GDEXTENSION_VARIANT_TYPE_INT)
-        api<GDExtensionInterfaceGetVariantToTypeConstructor>("get_variant_to_type_constructor")(
-            GDEXTENSION_VARIANT_TYPE_INT)(&actual,outcome);
-    destroy(outcome);
-    bool ok=false;
-    if(actual==want) {
-        void *array=api<GDExtensionInterfaceGetVariantGetInternalPtrFunc>("variant_get_ptr_internal_getter")(bytes)(result);
-        auto dst=api<GDExtensionInterfacePackedByteArrayOperatorIndex>("packed_byte_array_operator_index")(array,0);
-        if(dst){memcpy(dst,data,length);ok=true;}
-    }
-    if(!ok){destroy(result);nil(result);}
+    const bool ok=copy_bytes(args[0],result,data,length);
     if(acquired){
         if(ok){last=acquired->number;InterlockedIncrement(&bus->displayed);}
         InterlockedExchange(&acquired->state,0);
@@ -115,6 +125,40 @@ void send_event(void *,GDExtensionClassInstancePtr,const GDExtensionConstVariant
     InterlockedExchange(&bus->write,(index+1)%512);
 }
 #ifdef QR_DESKTOP
+// Accept only a numeric index into the latest completed catalog. No path,
+// map name or caller buffer address crosses the boundary as a selector.
+void preview(void *, GDExtensionClassInstancePtr, const GDExtensionConstVariantPtr *args,
+             GDExtensionInt n, GDExtensionVariantPtr result, GDExtensionCallError *error) {
+    using namespace desktop;
+    auto nil = api<GDExtensionInterfaceVariantNewNil>("variant_new_nil");
+    auto type = api<GDExtensionInterfaceVariantGetType>("variant_get_type");
+    error->error = GDEXTENSION_CALL_OK;
+    if (std::this_thread::get_id() != owner || n != 3 || game || preparing.valid() ||
+        scanning.valid() || stopping.valid() || type(args[0]) != GDEXTENSION_VARIANT_TYPE_PACKED_BYTE_ARRAY ||
+        type(args[1]) != GDEXTENSION_VARIANT_TYPE_INT || type(args[2]) != GDEXTENSION_VARIANT_TYPE_INT) {
+        nil(result);
+        return;
+    }
+    auto decode = api<GDExtensionInterfaceGetVariantToTypeConstructor>(
+        "get_variant_to_type_constructor")(GDEXTENSION_VARIANT_TYPE_INT);
+    GDExtensionInt menu = 0, index = 0;
+    decode(&menu, const_cast<void *>(args[1]));
+    decode(&index, const_cast<void *>(args[2]));
+    if (menu != int(scanning_roster) || index < 0 ||
+        size_t(index) >= (scanning_roster ? campaign.roster.arenas.size() : campaign.stages.size())) {
+        nil(result);
+        return;
+    }
+    const auto &map = scanning_roster ? campaign.roster.arenas[index].map : campaign.stages[index].map;
+    const auto *image = campaign.previews.find(map);
+    if (!image) {
+        nil(result);
+        return;
+    }
+    copy_bytes(args[0], result, reinterpret_cast<const unsigned char *>(image->data()),
+               static_cast<unsigned>(image->size()));
+}
+
 std::string session_control(const std::string &request) {
     using namespace desktop;
     using namespace std::chrono_literals;
@@ -210,6 +254,10 @@ std::string session_control(const std::string &request) {
         return "READY";
     }
     if (state.empty()) return "ROOT_UNSAFE";
+    if (request == "CLEAR_CATALOG") {
+        campaign = {};
+        return "READY";
+    }
     if (request.compare(0, 7, "PLAYER ") == 0) {
         auto label = request.substr(7);
         if (!valid_player(label)) return "PLAYER_INVALID";
@@ -268,6 +316,7 @@ std::string session_control(const std::string &request) {
         return "CHECKING";
     }
     if (request.size() >= 8 && request.compare(0, 6, "START ") == 0 && request[7] == ' ') {
+        campaign = {};
         cancelled = false;
         StageRequest stage;
         stage.player = player_name;
@@ -333,6 +382,11 @@ void init(void *,GDExtensionInitializationLevel level) {
     api<GDExtensionInterfaceClassdbRegisterExtensionClassMethod>("classdb_register_extension_class_method")(
         library,&cls.p,&call);
 #ifdef QR_DESKTOP
+    Name image("preview");
+    call.name=&image.p;
+    call.call_func=preview;
+    api<GDExtensionInterfaceClassdbRegisterExtensionClassMethod>("classdb_register_extension_class_method")(
+        library,&cls.p,&call);
     Name session("control");
     call.name=&session.p;
     call.call_func=control;

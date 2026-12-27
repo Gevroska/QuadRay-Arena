@@ -115,6 +115,14 @@ The owner thread sends PLAYER and then SETUP before a direct launch or when open
 
 Store the draft only on Apply. Use a separate pair of versioned setup banks for each mode and slot under the private state root. Each bank carries its own generation, settings, version, profile identity and digest. Use the same validation, stale writer checks and recovery procedure as player saves. Setup does not change career generations or the selected player. New matches read the saved values. A fresh slot starts with the defaults above. When setup cannot be read, use defaults for play and keep the settings editor read-only. Report recovery or unreadable settings on the Setup screen.
 
+## Classic arena previews v1
+
+The catalog worker retains compressed image files from the same validated local packages as the arena descriptors. It accepts only levelshots with a valid arena identifier and a JPG or TGA suffix. Keep at most 128 names, 512 KiB per member and 8 MiB of member data in total. Respect descending package priority per virtual name. A duplicate in the winning archive invalidates that name. Oversized or ambiguous entries cannot reveal a shadowed lower-priority copy. Prefer TGA when both formats are available. No extraction to disk.
+
+After catalog completion the owner thread calls the desktop preview method with an empty byte array, a menu number (0 for Campaign or 1 for Skirmish) and the absolute catalog index. The extension returns a Godot-owned byte copy or null. It rejects requests during scans, preparation, matches and teardown. No path or map string is accepted. A changed root, new catalog or direct match clears the previous catalog. CLEAR_CATALOG releases it on return home and after a fault. A normal match can retain its originating catalog for the return to selection.
+
+The menu decodes the selected image on demand with a maximum of 1024 pixels per side. Support single-scan baseline color JPEG and uncompressed true-color TGA. The menu holds one selected texture and preserves aspect ratio when drawing it. Missing or unsupported previews leave the normal controls available. The automated Classic campaign and skirmish checks additionally require complete preview coverage, reject the wrong menu and check both index bounds. Keep all image data and captures private.
+
 ## Desktop bindings v1
 
 The Godot owner thread opens a separate pair of private binding banks per mode and slot. The settings dictionary contains a single keys array with 46 integers. Pair zero maps to action one and each following pair advances one action. Each pair holds a primary and an alternate. Zero is unbound, positive values identify Godot physical keys and negative values identify mouse buttons. Use the supported set in `bindings.gd`. Reject duplicates except zero. A missing or unreadable map uses defaults for play. Preserve damaged files and offer recovery through Controls.

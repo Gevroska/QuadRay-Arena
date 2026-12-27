@@ -145,6 +145,7 @@ struct Campaign {
     std::string verified;
     std::vector<qr::Stage> stages;
     qr::Roster roster;
+    qr::input_detail::pk3::Previews previews;
     // Private comparison strings only. Never exposed to the UI or executed.
     std::vector<std::string> characters;
 };
@@ -167,7 +168,7 @@ inline Campaign load_catalog(fs::path state, fs::path selection, bool with_bots)
     qr::input_detail::pk3::Selection limits{false};
     for (auto it = files.rbegin(); it != files.rend(); ++it) {
         qr::input_detail::Reader reader(*it);
-        qr::input_detail::pk3::validate(reader, limits, &scripts, with_bots);
+        qr::input_detail::pk3::validate(reader, limits, &scripts, with_bots, &book.previews);
     }
     std::vector<std::string> texts, bots;
     for (const auto &[name, text] : scripts) {

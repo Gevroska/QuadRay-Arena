@@ -188,7 +188,7 @@ def project(work, free_only=False):
     for name in project_files("native", "native.gd"):
         if name not in ("project.godot", "native.gd"):
             shutil.copyfile(HERE / name, work / name)
-    for name in ("front.gd", "desktop.gd", "campaign.gd", "skirmish.gd", "players.gd", "slots.gd", "preferences.gd", "setup.gd", "bindings.gd", "controls.gd", "profile.gd", "player.tscn"):
+    for name in ("front.gd", "desktop.gd", "campaign.gd", "skirmish.gd", "players.gd", "slots.gd", "preferences.gd", "setup.gd", "bindings.gd", "controls.gd", "arena_menu.gd", "preview.gd", "profile.gd", "player.tscn"):
         shutil.copyfile(HERE / name, work / name)
     shutil.copyfile(ROOT/"tests"/"lighting.gdshader", work/"lighting.gdshader")
     match_source = match_adapter((HERE/"native.gd").read_text(encoding="utf-8"))

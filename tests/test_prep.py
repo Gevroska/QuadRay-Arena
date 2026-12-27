@@ -149,6 +149,14 @@ class BoundaryTests(unittest.TestCase):
         for path in ("players.json", "profile-free-0.a.json", "slots.gd.uid", "name.cfg", "players.gd.bak"):
             self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
 
+    def test_preview_manifest(self):
+        for name in ("arena_menu.gd", "preview.gd", "preview_check.gd"):
+            guard.check("integration/" + name, b"source")
+            self.assertRaises(ValueError, guard.check, "integration/" + name, b"source", "120000")
+            self.assertRaises(ValueError, guard.check, "integration/" + name, b"MZfixture")
+        for name in ("preview.jpg", "levelshots/test.tga", "preview.gd.uid", "arena_menu.gd.bak"):
+            self.assertRaises(ValueError, guard.check, "integration/" + name, b"text")
+
     def test_binding_manifest(self):
         for name in ("bindings.gd", "bindings_check.gd", "controls.gd", "controls_check.gd"):
             guard.check("integration/" + name, b"source")

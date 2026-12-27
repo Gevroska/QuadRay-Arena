@@ -56,6 +56,58 @@ func _reset_menu() -> void:
     menu.show_roster([], [])
     menu.show_roster(arenas, bots)
 
+func _check_previews() -> void:
+    var image := Image.create_empty(16, 32, false, Image.FORMAT_RGB8)
+    image.fill(Color.BLUE)
+    var texture := ImageTexture.create_from_image(image)
+    var calls: Array[int] = []
+    menu.preview_source = func(index: int) -> Texture2D:
+        calls.append(index)
+        return null if index == 4 else texture
+    _reset_menu()
+    await process_frame
+    _check(menu._preview == texture and calls == [3], "first filtered arena uses absolute index")
+    if menu._preview != null:
+        _check(menu._image_rect(Rect2(10, 10, 80, 80)) == Rect2(30, 10, 40, 80), "tall image fit")
+    _key(KEY_DOWN)
+    _key(KEY_DOWN)
+    _check(menu._focus == "row2", "arrow keys stay in the arena list")
+    _click(350, 205)
+    await process_frame
+    _key(KEY_PAGEDOWN)
+    _click(800, 444)
+    _check(menu._expanded and menu._scroll == 0 and events.is_empty(), "modal blocks menu")
+    _click(800, 35)
+    _check(not menu._expanded and menu._focus == "preview", "pointer closes preview")
+    _key(KEY_P)
+    _key(KEY_ESCAPE)
+    _check(not menu._expanded and events.is_empty(), "escape closes preview only")
+    _select("edit")
+    _key(KEY_P)
+    _check(menu._editing and not menu._expanded and "preview" not in menu._actions, "no bot preview")
+    _key(KEY_ESCAPE)
+    _key(KEY_PAGEDOWN)
+    _key(KEY_PAGEUP)
+    _select("row1")
+    _select("row1")
+    _key(KEY_P)
+    _check(menu._preview == null and not menu._expanded and calls == [3, 4], "cache missing preview")
+    _select("rule1")
+    _check(menu._preview == texture and calls == [3, 4, 1], "rule change refreshes preview")
+    _key(KEY_P)
+    menu._reset_input()
+    _check(not menu._expanded, "focus loss closes preview")
+    _key(KEY_P)
+    menu.clear_preview()
+    _check(not menu._expanded and menu._preview == null and "preview" not in menu._actions
+            and calls == [3, 4, 1], "host release does not reload")
+    menu.show_roster(arenas, bots)
+    _check(menu._preview == texture and calls == [3, 4, 1, 1], "reload same selection")
+    menu.preview_source = Callable()
+    menu.show_roster(arenas, bots)
+    _check(menu._preview == null and "preview" not in menu._actions, "invalid source clears texture")
+    menu.show_roster([], [])
+
 func _run() -> void:
     viewport.size = Vector2i(960, 540)
     viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
@@ -89,6 +141,7 @@ func _run() -> void:
     _click(800, 444)
     _check(events.is_empty() and "play" not in menu._actions, "unsupported rule")
 
+    await _check_previews()
     menu.show_roster(arenas, bots)
     await process_frame
     _click(800, 444)
