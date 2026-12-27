@@ -89,6 +89,8 @@ Classic campaign checks require a verified local Classic installation. Run `--ca
 
 The skirmish check saves a 103-degree field of view, 7 percent effects volume and custom controls in a disposable slot. It reopens that slot and uses synthetic J and Mouse 4 events for firing and movement.
 
+The launcher prepares the profile-relative `AppData/Local` folder under the chosen private state folder before each startup attempt. This lets Windows graphics components use a local cache on first launch. Keep that folder writable and free of links. The launcher leaves existing cache contents in place.
+
 The executable accepts `--menu-test`, `--verify free,live,classic` and `--match-test free,live,classic`. Use a private test state with the required records, or specify just `free`. The first test opens the menu. Verification requires movement, weapon fire, bot movement and fresh rendered frames. The `--verify`, `--campaign-quick` and `--skirmish-test` checks also require a valid server information snapshot, an acknowledged menu pause with a stationary server clock for at least 750 milliseconds and two server ticks after resuming. Match tests additionally wait for intermission, request a restart and check the new session epoch. Inspect the private window log for each pass and the final `QR_DESKTOP_OK` marker on gameplay runs. Report physical input, audio and hardware coverage separately. Retain the prototype workflow below for comparison.
 
 ## Play the developer build

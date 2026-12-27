@@ -710,6 +710,19 @@ inline void safe_root(const std::filesystem::path &dir) {
     input_detail::checked_dir(dir);
 }
 
+// Windows graphics components use the profile-relative local cache even
+// with LOCALAPPDATA set. Create each parent below the checked private root
+// before starting the child. Never follow a redirect or replace a file.
+inline void prepare_local_cache(const std::filesystem::path &root) {
+    auto parent = input_detail::checked_dir(root);
+    for (const auto *part : {L"AppData", L"Local"}) {
+        const auto child = input_detail::local_path(parent / part);
+        if (!CreateDirectoryW(child.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+            throw Fault("STATE_WRITE");
+        parent = input_detail::checked_dir(child);
+    }
+}
+
 inline void verify_file(const std::filesystem::path &file, const std::string &hex) {
     check_cancel();
     if (!file.has_filename()) throw Fault("FILE_UNSAFE");

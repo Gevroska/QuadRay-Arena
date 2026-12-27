@@ -46,6 +46,9 @@ class DesktopTests(unittest.TestCase):
         boot = (desktop.HERE/"desktop_boot.cpp").read_text(encoding="utf-8")
         self.assertIn('if (test == L"--safe-video") command += L"--windowed --resolution 960x540 ";', boot)
         self.assertIn('else command += L"--fullscreen ";', boot)
+        prepare = boot.index("qr::prepare_local_cache(root);")
+        self.assertLess(boot.index("for (int attempt ="), prepare)
+        self.assertLess(prepare, boot.index("CreateProcessW("))
         self.assertIn('run/main_scene="res://player.tscn"', project)
 
     @unittest.skipUnless(os.name == "nt" and os.environ.get("QUADRAY_LAB") and shutil.which("g++"),
@@ -971,8 +974,17 @@ func run() -> void:
             test.write_text(r"""// SPDX-License-Identifier: GPL-2.0-or-later
 #include "desktop_inputs.hpp"
 #include <iostream>
-int main() {
+int main(int argc, char **) {
     auto root = std::filesystem::current_path();
+    if (argc == 2) {
+        try {
+            qr::prepare_local_cache(root/"private state");
+            return 0;
+        } catch (const qr::Fault &issue) {
+            std::cout << issue.what();
+            return 1;
+        }
+    }
     auto state = root/"state";
     std::string pin;
     try {
@@ -1035,8 +1047,39 @@ int main() {
             desktop.run("g++", "-std=c++17", "-static", "-O2", "-I", desktop.HERE,
                         "select.cpp", "-lbcrypt", "-lz", "-o", "select.exe", cwd=work)
 
-            def run():
-                return subprocess.run([work/"select.exe"], cwd=work, capture_output=True, timeout=15)
+            def run(*args):
+                return subprocess.run([work/"select.exe", *args], cwd=work, capture_output=True, timeout=15)
+
+            private = work/"private state"
+            private.mkdir()
+            parent = private/"AppData"
+            child = parent/"Local"
+            parent.write_bytes(b"fixture")
+            self.assertEqual(run("cache").stdout, b"ROOT_UNSAFE")
+            self.assertEqual(parent.read_bytes(), b"fixture")
+            parent.unlink()
+            parent.mkdir()
+            marker = parent/".stfolder"
+            marker.mkdir()
+            self.assertEqual(run("cache").stdout, b"ROOT_UNSAFE")
+            self.assertFalse(child.exists())
+            marker.rmdir()
+            child.write_bytes(b"fixture")
+            self.assertEqual(run("cache").stdout, b"ROOT_UNSAFE")
+            self.assertEqual(child.read_bytes(), b"fixture")
+            child.unlink()
+            self.assertEqual(run("cache").returncode, 0)
+            self.assertTrue(child.is_dir())
+            child.rmdir()
+            parent.rmdir()
+            self.assertEqual(run("cache").returncode, 0)
+            self.assertTrue(child.is_dir())
+            existing = child/"keep"
+            existing.write_bytes(b"unchanged")
+            self.assertEqual(run("cache").returncode, 0)
+            self.assertEqual(existing.read_bytes(), b"unchanged")
+            (child/".git").mkdir()
+            self.assertEqual(run("cache").stdout, b"ROOT_UNSAFE")
 
             for i in range(9):
                 with zipfile.ZipFile(base/f"pak{i}.pk3", "x", compression=8 if i % 2 else 0) as archive:

@@ -96,6 +96,7 @@ int launch(const fs::path &app, const fs::path &root, const std::wstring &test, 
         env.push_back(0);
     }
     for (int attempt = 0; attempt < 2; ++attempt) {
+        qr::prepare_local_cache(root);
         diagnostic(log, attempt ? "WINDOW_RETRY" : "WINDOW_START");
         STARTUPINFOW si{};
         si.cb = sizeof(si);
