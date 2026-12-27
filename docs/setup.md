@@ -2,6 +2,10 @@
 
 ## Workspace and trust boundaries
 
+For an existing QuadRay Arena workspace, read the enclosing workspace rules first. Start in that container, dot-source its `Session.ps1` for tools or use the operator's private activation for authorized data checks, then change to `Source`. Keep worktrees under `Worktrees`, clean checkouts under `Checks`, builds and temporary files under `Lab`, and private player state under `Private`. Keep the container outside Git. Do not reuse stale environment variables or build caches from an old location.
+
+### Standalone setup
+
 Use Windows x64, PowerShell and a full Git checkout. Use three disjoint locations. Keep the worktree source-only. Reserve a new local lab for external sources, tools, build outputs and generated test projects. Keep private storage on a separate directory tree outside **all** Git roots, worktrees, cloud drives and sync roots. Check resolved paths, parent markers, access control, disk space and actual sync settings. A missing marker alone cannot prove that a directory is private.
 
 Use local session variables. Enter absolute paths at the prompts. Keep any activation script outside all repositories. Do not store paths in tracked examples, support tickets or CI.
@@ -30,7 +34,7 @@ python -B -m unittest discover -s tests -v
 python -B tools/guard.py
 ```
 
-Verified with Python 3.13.3, Git 2.56.0.windows.4, GCC 16.2.0, CMake 4.4.4, Ninja 1.13.2 and SCons 4.10.1. The reference needs CMake 3.25 or newer. SCons is only needed for the fork. The inventory prints versions and variable presence, never their values. The test suite creates synthetic ZIPs and a temporary local Git history. No network or installation is required for those tests. Use an external, unsynced system temp directory.
+Verified with Python 3.13.3, Git 2.56.0.windows.4, GCC 16.2.0, CMake 4.4.4, Ninja 1.13.2 and SCons 4.10.1. The reference needs CMake 3.25 or newer. SCons is only needed for the fork. The inventory prints versions and variable presence, never their values. The test suite creates synthetic ZIPs and a temporary local Git history. No network or installation is required for those tests. Use a temporary directory in the unsynced lab. The workspace activation sets TEMP, TMP and TMPDIR to Lab/Session/Temp.
 
 ## Probes
 

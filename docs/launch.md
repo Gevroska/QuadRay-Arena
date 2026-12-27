@@ -1,5 +1,9 @@
 # Future orchestrator launch prompt
 
+For an existing V1 goal, follow [the current priorities](plan.md#current-v1-priorities) and workspace instructions. Wait for the owner's explicit resumption. Keep single-player and ray tracing ahead of LAN, and never start a second goal from the historical P1 example below.
+
+## Historical preparation prompt
+
 Only the owner can initiate this work. The following text is ready to copy when development is authorized.
 
 > Start QuadRay Arena development at P1. Act as the integration lead. Read AGENTS.md, README.md, docs/setup.md, docs/rights.md, docs/feasibility.md, docs/plan.md and tools/pins.json. Write in English. Use Gevroska alone for the owner in public. Verify the starting SHA, clean worktree, public remote, identity and all data boundaries. Keep the project public and source-only. Never upload local inputs, inventories, credentials, outputs, screenshots, logs or derivatives. Keep proprietary and uncertain components out.

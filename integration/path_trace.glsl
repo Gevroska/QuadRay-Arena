@@ -27,7 +27,7 @@ layout(set=0, binding=9, rgba16f) uniform writeonly image2D diffuse;
 layout(set=0, binding=10, rgba16f) uniform writeonly image2D specular;
 layout(set=0, binding=11, r32f) uniform writeonly image2D hit_distance;
 layout(set=0, binding=12, rgba32ui) uniform writeonly uimage2D primary;
-// Count followed by the unique static triangle IDs with emissive materials.
+// Immutable static count and IDs, then current moving IDs in world numbering.
 layout(set=0, binding=13, std430) readonly buffer Emitters { uint emitter_words[]; };
 layout(push_constant, std430) uniform View {
     vec4 eye_tan_x;
@@ -36,7 +36,7 @@ layout(push_constant, std430) uniform View {
     vec4 up_jitter_y;
     vec4 sky;
     uvec4 counts; // world triangles, light count, low and high frame words
-    vec4 planes; // positive forward near/far distances, then padding
+    vec4 planes; // forward near/far distances, moving emitter count, padding
 } view;
 
 const float PI = 3.14159265359;
@@ -159,11 +159,16 @@ struct Surface {
     float roughness;
 };
 
+// Both the light sample and the BSDF hit must use the same current set.
+uint emitter_count() {
+    return emitter_words[0] + uint(view.planes.z);
+}
+
 // Uniform triangle and area sampling give p_light = distance^2 / projected.
 // Use the projected area directly in both balance weights to stay finite at
 // grazing angles and for degenerate triangles. Emitters radiate on both sides.
 float projected_area(vec3 edge_cross, vec3 direction) {
-    return 0.5 * float(emitter_words[0]) * abs(dot(edge_cross,direction));
+    return 0.5 * float(emitter_count()) * abs(dot(edge_cross,direction));
 }
 
 Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf) {
@@ -183,8 +188,8 @@ Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf) {
     if (dot(n,outgoing) <= 0.0) n = g;
     vec3 color = surface_color(a,b,c,w,m).rgb;
     vec3 emission = color*m.emission_roughness.rgb;
-    // Camera hits and moving emitters have no competing light sample.
-    if (previous_pdf > 0.0 && hit.id < view.counts.x && any(greaterThan(emission,vec3(0.0)))) {
+    // Only camera hits have no competing light sample.
+    if (previous_pdf > 0.0 && any(greaterThan(emission,vec3(0.0)))) {
         float projected = projected_area(edge_cross,outgoing);
         if (projected > 0.0) {
             float bsdf_term = previous_pdf * projected;
@@ -235,14 +240,75 @@ vec3 sample_direction(Surface s, vec3 wo) {
     return reflect(-wo, around(s.normal, cosine));
 }
 
+// Approximate incident irradiance only for choosing a light. Allow spheres
+// crossing either horizon and the full two-sided distribution inside one.
+float light_importance(Surface s, vec3 origin, Light source) {
+    vec3 offset = source.center_radius.xyz - origin;
+    float d2 = dot(offset,offset);
+    if (d2 <= 4.0*BIAS*BIAS) return 0.0;
+    float r = source.center_radius.w;
+    vec3 power = source.intensity.rgb;
+    float peak = max(power.r,max(power.g,power.b));
+    if (d2 <= r*r) return peak / (r*r);
+    float height = min(dot(s.normal,offset),dot(s.geometric,offset)) + r;
+    return peak * clamp(height * inversesqrt(d2),0.0,1.0) / d2;
+}
+
+// Draw one candidate per nonempty stratum, then resample one for visibility.
+// The caller spends the same one random word as uniform light selection.
+float choose_light(Surface s, vec3 origin, uint count, uint key, out Light selected) {
+    if (count == 1u) {
+        selected = lights[0];
+        return 1.0;
+    }
+    const uint LIMIT = 8u;
+    uint strata = min(count,LIMIT);
+    uint extent = max(count,LIMIT);
+    // Smallest power of two covering the widest stratum. With <=4096
+    // lights the low nine random bits suffice, leaving 23 for replacement.
+    uint span = 1u << (1 + findMSB((count-1u)/LIMIT));
+    // Reserve 1/128 probability per stratum for uniform selection. This
+    // protects glossy responses poorly predicted by the irradiance proxy.
+    uint uniform_slot = key & 127u;
+    float total = 0.0;
+    float chosen_weight = 0.0;
+    float chosen_mass = 0.0;
+    for (uint i = 0u; i < strata; ++i) {
+        uint word = scramble(key + i*0x9e3779b9u);
+        uint first = i*extent/LIMIT;
+        uint width = (i+1u)*extent/LIMIT - first;
+        // Fold excess slots once. IDs reached twice have half the inverse
+        // proposal probability. No retries or rounding at uneven boundaries.
+        uint slot = word & (span-1u);
+        if (slot >= width) slot -= width;
+        float mass = float(span) * (slot < span-width ? 0.5 : 1.0);
+        Light candidate = lights[first+slot];
+        float weight = mass * light_importance(s,origin,candidate);
+        total += weight;
+        float u = float(word >> 9) * (1.0 / 8388608.0);
+        if (uniform_slot == i || (uniform_slot >= strata && u*total < weight)) {
+            selected = candidate;
+            chosen_weight = weight;
+            chosen_mass = mass;
+        }
+    }
+    if (chosen_mass == 0.0) return 0.0;
+    // Conditional on these candidates the expectation is the sum of their
+    // contributions times inverse proposal probabilities, one per stratum.
+    float weighted_pdf = total > 0.0 ? chosen_weight / total : 0.0;
+    float probability = (1.0 - float(strata)/128.0) * weighted_pdf + 1.0/128.0;
+    return chosen_mass / probability;
+}
+
 // Sample a point or a uniformly radiant sphere in solid angle. Intensity is
 // specified at one unit. Radius softens shadows without changing far-field power.
 // Do not duplicate these analytical lights as emissive triangles.
 vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
     uint count = view.counts.y;
     if (count == 0u) return vec3(0.0);
-    uint index = min(uint(random01() * float(count)), count - 1u);
-    Light source = lights[index];
+    Light source;
+    float correction = choose_light(s,origin,count,random_word(),source);
+    if (correction == 0.0) return vec3(0.0);
     vec3 offset = source.center_radius.xyz - origin;
     float d2 = dot(offset,offset);
     float d = sqrt(d2);
@@ -271,11 +337,11 @@ vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
     if (pdf <= 0.0) return vec3(0.0);
     if (distance_to_light > 2.0*BIAS &&
         trace_scene(origin, wi, 0.001, distance_to_light-BIAS, true).id != SKY) return vec3(0.0);
-    return bsdf * source.intensity.rgb * (float(count)*falloff);
+    return bsdf * source.intensity.rgb * (correction*falloff);
 }
 
 vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool continuation) {
-    uint count = emitter_words[0];
+    uint count = emitter_count();
     if (count == 0u) return vec3(0.0);
     // Discard the incomplete residue cycle so every ID has probability 1/N.
     uint threshold = (0u-count) % count;

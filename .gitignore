@@ -95,6 +95,7 @@
 !/integration/path_camera_check.gd
 !/integration/path_materials.gd
 !/integration/path_materials_check.gd
+!/integration/path_exposure.glsl
 !/integration/path_present.frag
 !/integration/path_present.gd
 !/integration/path_present.vert

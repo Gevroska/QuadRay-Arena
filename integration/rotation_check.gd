@@ -48,6 +48,7 @@ class Host:
         if request.begins_with("LAN_PEER "): return "CHECKING"
         if request == "LAN_STATUS" and checking_lan: return lan_reply
         if request == "LAN_STATUS_TIMED" and peer_busy: return lan_reply
+        if request in ["PATH 0", "PATH 1"]: return "READY"
         if request.begins_with("MATCH "): return "CHECKING"
         if request == "STATUS": return observation
         if request == "ACCEPT": return "READY"
@@ -176,7 +177,7 @@ func _test() -> String:
     const SETTINGS := " 0 20 10 0 0 0 0 0 1 0 3 0"
     host.skirmish._activate("rotation")
     host.skirmish._activate("play")
-    if host.commands != ["MATCH 0" + SETTINGS] or host.poll_rotation(): return "before_accept"
+    if host.commands != ["PATH 0", "MATCH 0" + SETTINGS] or host.poll_rotation(): return "before_accept"
     host.accept()
     if not host.ready_for_play or host.rotation_start != 7: return "accept"
     host.observation = "ACTIVE 8 1 0 0 0 0 0 0 0 0"
@@ -200,12 +201,16 @@ func _test() -> String:
     for i in 5: await _step()
     if not host.retiring or host.commands.back() != "STOP": return "old_child"
     host.stopping = false
+    host.menu.path_supported = true
+    host.preset = "path"
     if not await _drain(): return "drain"
+    if host.commands[-2] != "PATH 1": return "next_renderer"
     if host.commands.back() != "MATCH 2" + SETTINGS or host.rotation_next != 0: return "advance"
     if host.commands.count("MATCH 2" + SETTINGS) != 1 or host.active: return "overlap"
     host.accept()
     host.restart()
     if not await _drain() or host.commands.count("MATCH 2" + SETTINGS) != 2: return "restart"
+    if host.commands[-2] != "PATH 1": return "restart_renderer"
     host.accept()
     host.round_reply = "FINISHED 7"
     host._process(0.0)

@@ -7,11 +7,10 @@
 #include "gdextension_interface.h"
 #include "native_bus.h"
 #include <timeapi.h>
-#ifndef QR_DESKTOP
 #define QR_WORLD_TRANSPORT
 #include "world_bus.h"
-#endif
 #ifdef QR_DESKTOP
+#include <utility>
 #include "desktop.hpp"
 #include "lan_exchange.hpp"
 #include "sound_session.hpp"
@@ -21,7 +20,13 @@ GDExtensionInterfaceGetProcAddress lookup;
 GDExtensionClassLibraryPtr library;
 std::thread::id owner;
 QRBus *bus;
-#ifndef QR_DESKTOP
+#ifdef QR_DESKTOP
+// Borrow only on the owner thread. STOP detaches the bus before passing
+// the whole match, including its world section, to the shutdown worker.
+QRWorld *attached_world() {
+    return bus && desktop::game && desktop::game->data == bus ? desktop::game->world : nullptr;
+}
+#else
 QRWorld *world;
 HANDLE world_handle;
 #endif
@@ -86,8 +91,10 @@ void receive(void *,GDExtensionClassInstancePtr,const GDExtensionConstVariantPtr
         GDExtensionInt id=0;
         api<GDExtensionInterfaceGetVariantToTypeConstructor>("get_variant_to_type_constructor")(
             GDEXTENSION_VARIANT_TYPE_INT)(&id,const_cast<void *>(args[1]));
-#ifndef QR_DESKTOP
-        // Developer-only selector below the signed 32-bit generation range.
+#ifdef QR_DESKTOP
+        QRWorld *world = id < 0 ? attached_world() : nullptr;
+#endif
+        // Retire a copied generation using a selector below the signed 32-bit range.
         if (id < -4294967296LL && id >= -4294967296LL - 2147483647LL) {
             qr_world_retire(world, (uint32_t)(-4294967296LL - id));
             nil(result);
@@ -111,7 +118,6 @@ void receive(void *,GDExtensionClassInstancePtr,const GDExtensionConstVariantPtr
             InterlockedExchange(state,old);
             return;
         }
-#endif
         if(id<=0 || id>=QR_TEXTURES){nil(result);return;}
         auto &t=bus->textures[id];
         length=InterlockedCompareExchange(&t.size,0,0);
@@ -377,6 +383,8 @@ std::string session_control(const std::string &request) {
     using namespace desktop;
     using namespace std::chrono_literals;
     if (std::this_thread::get_id() != owner) return "THREAD";
+    static bool path_requested = false;
+    if (request == "PATH_STATUS") return attached_world() ? "READY" : "OFF";
     if (request == "SERVER_INFO") return server_info(bus);
     if (request == "WINDOW") {
         std::wstring name = L"Local\\QuadRayWindow" + std::to_wstring(GetCurrentProcessId());
@@ -387,6 +395,7 @@ std::string session_control(const std::string &request) {
         return ok ? "READY" : "WINDOW_SIGNAL";
     }
     if (request == "STOP") {
+        path_requested = false;
         peer_link.close();
         peer_plan = {};
         sound.close();
@@ -629,6 +638,9 @@ std::string session_control(const std::string &request) {
         return s.str();
     }
     if (game || preparing.valid()) return "BUSY";
+    // PATH v1 is a one-shot selection immediately before an idle launch.
+    // A failed request must not opt the next match into path tracing.
+    const bool path_view = std::exchange(path_requested, false);
     if (request.compare(0, 5, "ROOT ") == 0) {
         auto path = fs::u8path(request.substr(5));
         path.make_preferred();
@@ -648,6 +660,18 @@ std::string session_control(const std::string &request) {
         return "READY";
     }
     if (state.empty()) return "ROOT_UNSAFE";
+    if (request == "PATH 1" || request == "PATH 0") {
+        path_requested = request == "PATH 1";
+        return "READY";
+    }
+    const auto stage_request = [path_view] {
+        StageRequest stage;
+        stage.player = player_name;
+        stage.setup = setup_request;
+        stage.output = sound.selected;
+        stage.path_view = path_view;
+        return stage;
+    };
     if (timed || request == "LAN_STATUS") return "LAN_IDLE";
     const bool direct = request.compare(0, 9, "LAN_PEER ") == 0;
     if (direct || request.compare(0, 10, "LAN_FILES ") == 0) {
@@ -704,7 +728,7 @@ std::string session_control(const std::string &request) {
         const bool rebuilding = request.front() == 'S';
         if (request.size() < 43 || request[11] != ' ' || request[10] < '1' || request[10] > '3' ||
             !demos::valid_id(request.substr(12, 31))) return "DEMO_INVALID";
-        StageRequest stage;
+        auto stage = stage_request();
         if (rebuilding) {
             const auto suffix = request.substr(43);
             if (!(std::istringstream(suffix) >> stage.demo_target >> stage.demo_rate) ||
@@ -715,9 +739,6 @@ std::string session_control(const std::string &request) {
         const auto choice = source_for(request[10] - '0', {});
         campaign = {};
         cancelled = false;
-        stage.player = player_name;
-        stage.setup = setup_request;
-        stage.output = sound.selected;
         stage.verified = choice.verified;
         stage.demo_id = request.substr(12, 31);
         preparing = std::async(std::launch::async, desktop::prepare, choice.mode, state, choice.folder, stage);
@@ -795,10 +816,7 @@ std::string session_control(const std::string &request) {
     if (request == "CATALOG_KEY" && !campaign.stages.empty())
         return qr::input_detail::campaign_key(campaign.verified);
     if (request.compare(0, 6, "MATCH ") == 0) {
-        StageRequest stage;
-        stage.player = player_name;
-        stage.setup = setup_request;
-        stage.output = sound.selected;
+        auto stage = stage_request();
         stage.look = selected_look;
         const auto &list = campaign.roster;
         try { stage.rules = qr::skirmish(list, request.substr(6)); }
@@ -815,10 +833,7 @@ std::string session_control(const std::string &request) {
     }
     if (request.compare(0, 6, "STAGE ") == 0) {
         std::istringstream input(request.substr(6));
-        StageRequest stage;
-        stage.player = player_name;
-        stage.setup = setup_request;
-        stage.output = sound.selected;
+        auto stage = stage_request();
         stage.look = selected_look;
         std::string more;
         if (!(input >> stage.index >> stage.skill) || input >> more || stage.skill < 1 || stage.skill > 5 ||
@@ -838,10 +853,7 @@ std::string session_control(const std::string &request) {
     if (request.size() >= 8 && request.compare(0, 6, "START ") == 0 && request[7] == ' ') {
         campaign = {};
         cancelled = false;
-        StageRequest stage;
-        stage.player = player_name;
-        stage.setup = setup_request;
-        stage.output = sound.selected;
+        auto stage = stage_request();
         const auto choice = source_for(request[6] - '0', fs::u8path(request.substr(8)));
         if (choice.mode == 1) stage.look = selected_look;
         stage.verified = choice.verified;

@@ -188,6 +188,35 @@ func _check_difficulties() -> void:
         _check(progress.best_rank(0, level) == 2 and "DIFFICULTY / %s / Best rank #2" % title in menu.fitted,
                 "restore name and rank for " + title)
 
+func _check_recovery() -> void:
+    # A separate synthetic content version keeps this damaged bank out of other careers.
+    const NOTICE := "Recovered a backup. Recent progress may be missing."
+    var key := "b".repeat(64)
+    var career := Profile.new()
+    if (career.open_profile(folder, "classic", 0, key) != OK
+            or career.record(0, 3, 2, Profile.EMPTY) != OK
+            or career.record(0, 3, 1, Profile.EMPTY) != OK):
+        _check(false, "create recovery banks")
+        return
+    var damaged := FileAccess.open(folder.path_join(career._current), FileAccess.WRITE)
+    if damaged == null:
+        _check(false, "damage newest mock save")
+        return
+    damaged.store_string("{}")
+    damaged.close()
+    if career.open_profile(folder, "classic", 0, key) != OK or not career.recovered:
+        _check(false, "recover training loss from older bank")
+        return
+    menu.resume_catalog(records, career)
+    await process_frame
+    _selection(0, 3, "recovered difficulty and stage")
+    _check(not career.is_unlocked(1) and NOTICE in menu.fitted, "warn about missing progress")
+    _check(career.record(0, 3, 1, Profile.EMPTY) == OK, "replace damaged bank after victory")
+    menu.resume_catalog(records, career)
+    await process_frame
+    _selection(1, 3, "advance after recovery")
+    _check(not career.recovered and NOTICE not in menu.fitted, "clear warning after repair")
+
 func _check_reset() -> void:
     _reopen(0, 1, "empty reset slot", 6)
     _click(340, 35)
@@ -337,6 +366,7 @@ func _run() -> void:
     await process_frame
     await process_frame
     _check(menu.size == Vector2(960, 540), "fill host")
+    await _check_recovery()
     await _check_reset()
     _reopen(0, 1, "fresh career begins with training")
     progress.settings.name = "Test Pilot"
@@ -371,6 +401,15 @@ func _run() -> void:
     _key(KEY_SPACE, true)
     _check(events.is_empty() and menu._actions == ["retry"], "unsaved result cannot be discarded")
     menu.confirm_unsaved_exit()
+    _key(KEY_TAB, true)
+    _check(menu._focus == "keep", "held navigation cannot select discard")
+    _key(KEY_TAB)
+    _key(KEY_ENTER, true)
+    _check(menu._focus == "discard" and events.is_empty(), "held Enter cannot discard")
+    _mouse(320, 445, true)
+    menu.get_window().focus_exited.emit()
+    _mouse(320, 445, false)
+    _check(menu._focus == "keep" and events.is_empty(), "focus loss cancels discard press")
     _key(KEY_ENTER)
     _check(menu._actions == ["retry"], "default retains unsaved result")
     menu.confirm_unsaved_exit()

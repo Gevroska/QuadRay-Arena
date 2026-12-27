@@ -1,5 +1,11 @@
 # Backlog, validation and risk register
 
+## Current V1 priorities
+
+On owner-authorized resumption, develop Classic single-player and ray tracing together. The next milestone is a campaign match with path tracing selectable in the normal desktop player. Verify gameplay, loading, aiming, saving, map transitions and fallback on that path. Finish the offline experience across Classic, Live and Free before resuming LAN. Preserve network work separately. Internet multiplayer comes later.
+
+The original preparation gates and estimates below are historical. The current order above takes precedence. Keep all project writes in the designated workspace as described in [setup](setup.md).
+
 ## Three content modes, one gameplay reference
 
 **Quake III Arena is the gameplay reference for every mode.** Keep one simulation for movement, collision rules, prediction, weapon timing, damage, pickups, bots, scoring and respawn. Content selection controls which maps, models, materials, sounds and UI resources are available. Graphics presets are a separate choice. All three modes must have a non-RTX path.

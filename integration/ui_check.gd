@@ -71,6 +71,57 @@ func _has_text(image: Image, box: Rect2i) -> bool:
                 return true
     return false
 
+func _check_graphics(rendered: bool) -> void:
+    menu.show_home("classic", "path")
+    _check(menu._preset == "faithful" and "path" not in menu._actions, "unsupported saved preset")
+    _check(Front.LABEL.path == "Path Tracing" and Front.LABEL.rt == "RT Shadows", "distinct ray modes")
+    for action in ["faithful", "enhanced", "rt", "path"]:
+        var box := menu._bounds[action]
+        _check(menu._bold.get_string_size(Front.LABEL[action], HORIZONTAL_ALIGNMENT_LEFT, -1,
+                Front.PRESET_PIXELS).x <= box.size.x - 12, "graphics label fits " + action)
+    _check(ThemeDB.fallback_font.get_string_size(Front.PATH_UNAVAILABLE, HORIZONTAL_ALIGNMENT_LEFT, -1, 15).x
+            <= 424, "unavailability notice fits")
+    if rendered:
+        await process_frame
+        await process_frame
+        var image := stage.get_texture().get_image()
+        _check(image != null and image.get_size() == stage.size
+                and _has_text(image, Rect2i(52, 348, 424, 24)), "visible unavailability notice")
+    _click(419, 316)
+    menu._activate("path")
+    _check(menu._focus == "play" and menu._preset == "faithful", "disabled pointer and action")
+    _key(KEY_LEFT)
+    _check(menu._focus == "rt", "keyboard skips disabled preset")
+    _click(220, 413)
+    _expect("campaign/faithful")
+    menu.path_supported = true
+    menu.show_home("classic", "path")
+    _key(KEY_ENTER)
+    _expect("classic/path")
+    menu.show_home("classic", "faithful")
+    _key(KEY_LEFT)
+    _key(KEY_ENTER)
+    _key(KEY_RIGHT)
+    _key(KEY_RIGHT)
+    _key(KEY_SPACE)
+    _expect("campaign/path")
+    menu.show_fault("SYNTHETIC", "Check the catalog", true)
+    _key(KEY_ENTER)
+    _expect("campaign/path")
+    _click(120, 415)
+    _expect("campaign/faithful")
+    _key(KEY_ESCAPE)
+    _click(419, 316)
+    _click(220, 413)
+    _expect("campaign/path")
+    menu.show_fault("SYNTHETIC", "Check the catalog", true)
+    menu.path_supported = false
+    _key(KEY_ENTER)
+    _expect("campaign/faithful")
+    menu.path_supported = true
+    menu.show_home("classic", "unknown")
+    _check(menu._preset == "faithful", "invalid stored preset")
+
 func _check_credits(rendered: bool) -> void:
     var credits := menu._bounds["credits"]
     _check(credits.position.y > 137 and credits.end.y <= 188, "Credits clears title and profiles")
@@ -750,12 +801,13 @@ func _run() -> void:
     _key(KEY_ENTER)
     _expect("campaign/faithful")
     _key(KEY_ESCAPE)
+    await _check_graphics(rendered)
     await _check_credits(rendered)
     for i in 3:
-        for j in 3:
-            var selection: String = ["classic", "free", "live"][i] + "/" + ["faithful", "enhanced", "rt"][j]
+        for j in 4:
+            var selection: String = ["classic", "free", "live"][i] + "/" + ["faithful", "enhanced", "rt", "path"][j]
             _click(120 + i * 144, 220)
-            _click(120 + j * 144, 316)
+            _click([93, 190, 300, 419][j], 316)
             _click(271, 168)
             _check(menu._page == Front.Page.CREDITS, "open Credits for " + selection)
             _key(KEY_ESCAPE)
@@ -774,7 +826,7 @@ func _run() -> void:
     _key(KEY_UP)
     _key(KEY_ENTER)
     _key(KEY_ENTER, true)
-    _expect("content/live/rt")
+    _expect("content/live/path")
     menu.hide()
     menu.show_home("live", "rt")
     menu.show()
@@ -968,5 +1020,5 @@ func _run() -> void:
     stage.queue_free()
     await process_frame
     if not failed:
-        print("QR_UI_OK profiles=3 presets=3 readback=", rendered)
+        print("QR_UI_OK profiles=3 presets=4 readback=", rendered)
     quit(1 if failed else 0)

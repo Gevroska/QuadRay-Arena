@@ -36,6 +36,8 @@ inline std::atomic_bool exit_uncertain{false};
 struct Match {
     HANDLE mapping = nullptr, process = nullptr, job = nullptr;
     QRBus *data = nullptr;
+    HANDLE world_handle = nullptr;
+    QRWorld *world = nullptr;
     fs::path work;
     std::string pin;
     int mode = 0, stage = -1, skill = 0;
@@ -49,6 +51,39 @@ struct Match {
     std::unique_ptr<qr::input_detail::Reader> demo_lock;
     bool archive_done = false, archive_ok = false;
     std::future<bool> archiving;
+
+    void release_transport() noexcept {
+        if (world) UnmapViewOfFile(world);
+        if (world_handle) CloseHandle(world_handle);
+        world = nullptr;
+        world_handle = nullptr;
+        if (data) UnmapViewOfFile(data);
+        if (mapping) CloseHandle(mapping);
+        data = nullptr;
+        mapping = nullptr;
+    }
+
+    // Setup worker only, before child creation. If the optional section
+    // leaves too little memory for the main bus, retry once without it.
+    void map_transport(const std::wstring &name, bool path_view) {
+        if (path_view) {
+            const std::string session(name.begin(), name.end()); // Random ASCII identifier.
+            world = qr_world_section(session.c_str(), &world_handle);
+        }
+        for (;;) {
+            const DWORD size = sizeof(QRDesktopBus) + (world ? sizeof(LONG64) : 0);
+            mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                         size, name.c_str());
+            if (mapping && GetLastError() == ERROR_ALREADY_EXISTS) throw Fault("SESSION_ID");
+            if (mapping) data = static_cast<QRBus *>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS,
+                                                                  0, 0, size));
+            if (data) break;
+            if (!world) throw Fault(mapping ? "MEMORY" : "SESSION_ID");
+            release_transport();
+        }
+        data->magic = QR_MAGIC;
+        reinterpret_cast<QRDesktopBus *>(data)->version = QR_DESKTOP_CONTROLS;
+    }
 
     // The client has closed the recorder before publishing state 2.
     // Only the session worker may copy or hash its private file. The
@@ -113,10 +148,7 @@ struct Match {
                 fs::remove_all(work, ec);
             } catch (...) {}
         }
-        if (data) UnmapViewOfFile(data);
-        if (mapping) CloseHandle(mapping);
-        data = nullptr;
-        mapping = nullptr;
+        release_transport();
         work.clear();
         return saved;
     }
@@ -531,6 +563,7 @@ inline std::string standings(bool finish) {
 
 struct StageRequest {
     int index = -1, skill = 0;
+    bool path_view = false;
     std::string map, verified, player, setup, look;
     std::string output, demo_id;
     LONG demo_target = 0, demo_rate = 4;
@@ -607,16 +640,8 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     }
     qr::check_cancel();
     auto name = L"Local\\QRArena"+id;
-    const DWORD size = sizeof(QRDesktopBus);
-    session->mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-                                          size, name.c_str());
-    if (!session->mapping || GetLastError() == ERROR_ALREADY_EXISTS) throw Fault("SESSION_ID");
-    session->data = static_cast<QRBus *>(MapViewOfFile(session->mapping, FILE_MAP_ALL_ACCESS,
-                                                      0, 0, size));
-    if (!session->data) throw Fault("MEMORY");
-    session->data->magic = QR_MAGIC;
+    session->map_transport(name, stage.path_view);
     auto &controls = *reinterpret_cast<QRDesktopBus *>(session->data);
-    controls.version = QR_DESKTOP_CONTROLS;
     if (custom) controls.lineup_revision = 1;
     if (session->replay) {
         controls.playback = 1;
@@ -659,6 +684,10 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     if (single) vars[L"QR_CAMPAIGN"] = L"2";
     if (custom) vars[L"QR_SKIRMISH"] = L"1";
     if (session->replay) vars[L"QR_DEMO_PLAY"] = L"1";
+    if (session->world) {
+        vars[L"QR_DESKTOP_WORLD"] = L"1";
+        vars[L"QR_PATH_VIEW"] = L"1";
+    }
     std::wstring env;
     for (const auto &item : vars) {
         env += item.first + L"=" + item.second;

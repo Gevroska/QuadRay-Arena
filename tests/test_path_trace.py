@@ -63,12 +63,50 @@ def ray(x, y, jitter=(0, 0), size=(64, 64)):
     return unit(sub(sub(FORWARD, scale(LEFT, u)), scale(UP, v)))
 
 
-def emitter_mean(half_width):
+def light_strata(count):
+    """Return each candidate's offset, population and random slot count."""
+    extent = max(count, 8)
+    span = 1 << ((count - 1) // 8).bit_length()
+    for i in range(min(count, 8)):
+        first = i * extent // 8
+        yield first, (i + 1) * extent // 8 - first, span
+
+
+def fold_slot(slot, width, span):
+    if slot >= width:
+        slot -= width
+    return slot, span // 2 if slot < span - width else span
+
+
+def scramble(word):
+    word &= 0xffffffff
+    word = ((word ^ (word >> 16)) * 0x7feb352d) & 0xffffffff
+    word = ((word ^ (word >> 15)) * 0x846ca68b) & 0xffffffff
+    return word ^ (word >> 16)
+
+
+def sample_lights(strata, importance, visible_response, key):
+    """Replicate the shader reservoir with supplied proxy and true scalar responses."""
+    total = chosen_weight = response = 0.0
+    forced = key & 127
+    for i, (first, width, span) in enumerate(strata):
+        word = scramble(key + i * 0x9e3779b9)
+        slot, mass = fold_slot(word & (span - 1), width, span)
+        weight = mass * importance[first + slot]
+        total += weight
+        if forced == i or (forced >= len(strata) and (word >> 9) * total < weight * (1 << 23)):
+            response = mass * visible_response[first + slot]
+            chosen_weight = weight
+    weighted_pdf = chosen_weight / total if total else 0
+    return response / ((1 - len(strata) / 128) * weighted_pdf + 1 / 128)
+
+
+def emitter_mean(half_width, source_x=-2):
     """Integrate the direct red radiance over the square, independent of sampling PDFs."""
     cells = 32
     step = 2 * half_width / cells
     centers = [(i + .5) * step - half_width for i in range(cells)]
-    gap = 8 - 1 / 64 - (-2)
+    gap = 8 - 1 / 64 - source_x
     alpha_sq = .7 ** 4
 
     def smith(cosine):
@@ -161,8 +199,12 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("_uniform(13, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, emitters)", SCENE)
         self.assertIn("binding=13, std430) readonly buffer Emitters", SHADER)
         self.assertIn("visible.id != id", SHADER)
-        self.assertIn("hit.id < view.counts.x", SHADER)
-        self.assertIn("0.5 * float(emitter_words[0]) * abs(dot(edge_cross,direction))", SHADER)
+        self.assertNotIn("hit.id < view.counts.x", SHADER)
+        self.assertIn("emitter_words[0] + uint(view.planes.z)", SHADER)
+        self.assertIn("uint count = emitter_count()", SHADER)
+        self.assertIn("0.5 * float(emitter_count()) * abs(dot(edge_cross,direction))", SHADER)
+        self.assertIn("planes.x, planes.y, sources.size(), 0", SCENE)
+        self.assertIn("_source_buffer, _source_offset, ids.size(), ids", SCENE)
         self.assertIn("emission *= bsdf_term / (hit.distance*hit.distance + bsdf_term)", SHADER)
         self.assertIn("continuation ? pdf * projected : 0.0", SHADER)
         self.assertIn("float scale = projected / (d2 + bsdf_term)", SHADER)
@@ -182,12 +224,13 @@ class PathTraceTests(unittest.TestCase):
     def test_emitter_radiance_reference(self):
         probe = (SOURCE / "path_check.gd").read_text(encoding="utf-8")
         for size, half_width in (("SMALL", 1), ("LARGE", 8)):
-            with self.subTest(half_width=half_width):
-                match = re.search(rf"const EMITTER_{size}_MEAN := ([0-9.]+)", probe)
-                self.assertIsNotNone(match)
-                expected = float(match[1])
-                # Only midpoint discretization and rounding affect the CPU reference.
-                self.assertAlmostEqual(emitter_mean(half_width), expected, delta=.001 * expected)
+            for prefix, source_x in (("EMITTER", -2), ("FAR", -22)):
+                with self.subTest(half_width=half_width, source_x=source_x):
+                    match = re.search(rf"const {prefix}_{size}_MEAN := ([0-9.]+)", probe)
+                    self.assertIsNotNone(match)
+                    expected = float(match[1])
+                    # Only midpoint discretization and rounding affect the CPU reference.
+                    self.assertAlmostEqual(emitter_mean(half_width, source_x), expected, delta=.001 * expected)
 
     def test_packed_records_and_full_width_sequence(self):
         for name, fmt in (("VERTEX", VERTEX), ("MATERIAL", MATERIAL), ("LIGHT", LIGHT)):
@@ -302,6 +345,72 @@ class PathTraceTests(unittest.TestCase):
             samples = [cos_max + (1 - cos_max) * (i + .5) / n for i in range(n)]
             estimate = sum(samples) * intensity * weight / n
             self.assertAlmostEqual(estimate, intensity / distance ** 2)
+
+    def test_strata_cover_each_light_with_exact_inverse_proposal(self):
+        self.assertIn("const MAX_LIGHTS := 4096", SCENE)
+        self.assertIn("const uint LIMIT = 8u", SHADER)
+        self.assertIn("slot < span-width ? 0.5 : 1.0", SHADER)
+        layouts = set()
+        for count in range(2, 4097):
+            end = 0
+            for first, width, span in light_strata(count):
+                self.assertEqual(first, end)
+                self.assertTrue(0 < width <= span <= 512)
+                layouts.add((width, span))
+                end += width
+            self.assertEqual(end, count)
+        for width, span in layouts:
+            expected = [0.0] * width
+            for raw in range(span):
+                slot, mass = fold_slot(raw, width, span)
+                expected[slot] += mass / span
+            self.assertEqual(expected, [1.0] * width)
+
+    def test_local_light_sampling_budget_and_sphere_support(self):
+        selection = SHADER.split("float choose_light(")[1].split("vec3 direct_light(")[0]
+        direct = SHADER.split("vec3 direct_light(")[1].split("vec3 direct_emitter(")[0]
+        self.assertIn("if (count == 0u) return vec3(0.0)", direct)
+        self.assertRegex(selection, r"if \(count == 1u\) \{\s+selected = lights\[0\];\s+return 1.0;")
+        self.assertNotIn("random", re.sub(r"//.*", "", selection))
+        self.assertEqual(direct.count("random_word()"), 1)
+        self.assertEqual((selection + direct).count("trace_scene("), 1)
+        self.assertIn("strata = min(count,LIMIT)", selection)
+        self.assertIn("float weight = mass * light_importance", selection)
+        self.assertIn("uniform_slot >= strata && u*total < weight", selection)
+        self.assertIn("chosen_weight / total", selection)
+        self.assertIn("(1.0 - float(strata)/128.0) * weighted_pdf + 1.0/128.0", selection)
+        self.assertIn("chosen_mass / probability", selection)
+        self.assertIn("correction*falloff", direct)
+        # A sphere can illuminate this point despite a center below the horizon.
+        self.assertIn("min(dot(s.normal,offset),dot(s.geometric,offset)) + r", SHADER)
+        self.assertIn("if (d2 <= r*r) return peak / (r*r)", SHADER)
+        self.assertIn("falloff = 4.0 / (r*r)", direct)
+
+    def test_light_resampling_retains_visibility_and_reduces_sparse_variance(self):
+        # Eight nearby lights in different rooms, two occluded. Other sources
+        # are distant and blocked. Visibility is unknown during selection.
+        count = 257
+        proxy = [1 / 4096] * count
+        response = [0.0] * count
+        for i in range(8):
+            proxy[32 * i + 5] = 1.0
+            if i % 4:
+                response[32 * i + 5] = 1.0
+        strata = list(light_strata(count))
+        n = 32768
+        samples = [sample_lights(strata, proxy, response, scramble(i)) for i in range(n)]
+        expected = sum(response)
+        self.assertAlmostEqual(sum(samples) / n, expected, delta=.04 * expected)
+        uniform_variance = count * sum(x*x for x in response) - expected**2
+        self.assertLess(sum((x-expected)**2 for x in samples) / n, uniform_variance / 5)
+
+    def test_defensive_selection_keeps_support_when_proxy_misses(self):
+        # Integrate every forced slot. A zero proxy can still contribute,
+        # even beside a strong light or when the entire reservoir is dark.
+        strata = list(light_strata(3))
+        for proxy in ([0, 0, 0], [1e12, 0, 0]):
+            samples = [sample_lights(strata, proxy, [0, 2, 5], key) for key in range(128)]
+            self.assertEqual(sum(samples) / 128, 7)
 
     def test_temporal_consumers_can_reject_stale_resources(self):
         for name, result in [("generation", "int"), ("frame_id", "int"),

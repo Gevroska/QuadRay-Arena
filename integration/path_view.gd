@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 extends RefCounted
 
-# Developer view. Only prepare() accesses the main-thread cache. Frames handed
+# Only prepare() accesses the main-thread cache. Frames handed
 # to the render thread own immutable snapshots, including the atlas revision.
 const Probe := preload("res://world_trace.gd")
 const Atlas := preload("res://world_atlas.gd")
@@ -14,6 +14,28 @@ var _retired := 0
 var _exercise := "--exercise" in OS.get_cmdline_user_args()
 var _check_targets := _exercise and OS.get_environment("QR_CHECK_TARGETS") == "1"
 var _timing := _exercise and not _check_targets and OS.get_environment("QR_PATH_TIMING") == "1"
+
+# Set once before handing the view to the renderer. Desktop sessions never
+# opt into probe readback, target validation or timing through launch flags.
+var desktop := false:
+    set(enabled):
+        desktop = enabled
+        if enabled:
+            _exercise = false
+            _check_targets = false
+            _timing = false
+
+var _status := "WAITING"
+
+# Read only in the completion callback, before queuing the next frame.
+func desktop_status() -> String:
+    return _status
+
+func _trace_extent(framebuffer: Vector2i) -> Vector2i:
+    if _check_targets: return Images.INPUT
+    # Match framebuffers are 16:9. Preserve smaller allocation fallbacks.
+    if desktop and framebuffer.x > Images.INPUT.x: return Images.INPUT
+    return framebuffer
 
 func available(rd: RenderingDevice) -> bool:
     return Scene.supported(rd)
@@ -55,6 +77,10 @@ func prepare(frame: PackedByteArray, pos: int, fetch: Callable = Probe._fetch) -
         _retired = _disabled
         _cache.clear()
         fetch.call(-4294967296 - _retired)
+    if epoch > _received and _received > 0:
+        _cache.clear()
+        _retired = maxi(_retired, _received)
+        _received = 0
     if epoch <= _retired: return {"epoch": epoch, "error": "retired"}
     var count := frame.decode_s32(pos + 56)
     if epoch < _received or count < 0 or count > 36864 or count % 3:
@@ -178,8 +204,13 @@ func end_timing(packet: Dictionary) -> void:
     _queue_time(_timing_key, packet.seq)
     _timing_key = ""
 
-func _release() -> void:
-    _present.close()
+func _release(keep_meter := false) -> void:
+    _status = "WAITING"
+    if keep_meter:
+        _present.release_inputs()
+    else:
+        _present.close()
+        _capacity = 0
     _bound = false
     _resolve.close()
     _motion.close()
@@ -215,10 +246,12 @@ func _fallback(reason: String, disable_epoch := 0) -> bool:
     if disable_epoch > 0:
         _disabled = disable_epoch
         _release()
+    _status = "FALLBACK"
     return false
 
 func _start(rd: RenderingDevice, extent: Vector2i, packet: Dictionary, moving: int) -> bool:
-    _release()
+    var same_map: bool = rd == _device and _scene.generation() == packet.epoch and _scene.extent() == extent
+    _release(same_map)
     var pack: Atlas = packet.pack
     if not Scene.supported(rd): return _fallback("unsupported", packet.epoch)
     var fmt := RDTextureFormat.new()
@@ -229,7 +262,7 @@ func _start(rd: RenderingDevice, extent: Vector2i, packet: Dictionary, moving: i
     _device = rd
     _image = rd.texture_create(fmt, RDTextureView.new(), [pack.atlas.get_data()])
     if not _image.is_valid(): return _fallback("atlas", packet.epoch)
-    _capacity = nearest_po2(maxi(1024, moving))
+    _capacity = maxi(_capacity, nearest_po2(maxi(1024, moving)))
     if not _scene.start(packet.epoch, extent, pack.world, _capacity, pack.materials, _image):
         return _fallback("scene_" + _scene.last_error, packet.epoch)
     if not _motion.start(_scene): return _fallback("motion_start", packet.epoch)
@@ -282,6 +315,7 @@ func _sample(extent: Vector2i, packet: Dictionary) -> bool:
 
 # No readbacks during interactive play. Rejected frames use native raster.
 func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary) -> bool:
+    _status = "WAITING"
     _timing_key = ""
     # Collect any results for the previous map before retiring its names.
     if _timing and rd != null and rd == _device: _poll_times(rd)
@@ -289,7 +323,9 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary) -
         _camera.discard()
         return false
     var epoch: int = packet.epoch
+    if epoch < _generation: return _fallback("stale")
     if epoch != _generation:
+        if _generation: _release()
         _pending_times.clear()
         _report()
         _generation = epoch
@@ -301,9 +337,11 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary) -
     if packet.has("issue"): return _fallback("packet_" + packet.issue)
     if packet.has("error"): return _fallback(packet.error)
     var seq: int = packet.seq
+    # Temporal filtering runs at trace resolution. Only the presentation
+    # pass scales color and depth to the framebuffer, before native overlays.
+    extent = _trace_extent(extent)
     var output := extent
     if _check_targets:
-        extent = Images.INPUT
         output = Images.TARGETS[mini(_submitted, Images.TARGETS.size() - 1)]
     var moving: int = packet.actors.size() / 120
     if _revision != packet.revision or moving > _capacity or _scene.extent() != extent:
@@ -329,6 +367,7 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary) -
         if not _present.start(rd, fb, _resolve.color, _scene.depth, _motion.device_depth):
             return _fallback("present_" + _present.last_error, epoch)
         _bound = true
+    if not _present.meter(): return _fallback("meter", epoch)
     if _check_targets and _submitted < Images.TARGETS.size() and not _check_images(epoch, seq, output):
         return _fallback("target_images", epoch)
     if _exercise and _submitted == 0 and not _sample(extent, packet):
@@ -336,9 +375,10 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary) -
     return true
 
 func draw(list: int, packet: Dictionary) -> bool:
-    _present.draw(list)
+    _present.draw(list, _camera.jitter)
     if not _present.last_error.is_empty(): return _fallback(_present.last_error)
     if not _camera.commit(packet.seq): return _fallback("commit")
+    _status = "TRACED"
     _frames += 1
     if _camera.reset: _resets += 1
     elif packet.continuity > 0: _reused += 1

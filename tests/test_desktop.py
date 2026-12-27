@@ -33,7 +33,7 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 40)
+        self.assertEqual(len(files), 40 + len(desktop.PATH_FILES))
         self.assertIn("hud_layout.gd", files)
         self.assertIn("lan.gd", files)
         self.assertTrue({"players.gd", "appearance.gd", "pose_mesh.gd", "pose_config.gd", "pose_view.gd", "slots.gd", "setup.gd", "commands.gd", "console.gd", "preferences.gd", "bindings.gd", "controls.gd", "display.gd", "video_session.gd", "video_platform.gd", "sound.gd", "content.gd", "video.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
@@ -42,10 +42,17 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("match.gd", files)
         self.assertNotIn("play.gd", files)
         self.assertNotIn("native.gd", files)
-        self.assertFalse(any(name.startswith(("world_", "path_", "reconstruction_")) for name in files))
+        self.assertTrue(set(desktop.PATH_FILES).issubset(files))
+        self.assertTrue({"path_view.gd", "path_trace.glsl", "motion.glsl", "path_present.frag",
+                         "path_temporal.glsl", "path_exposure.glsl", "world_atlas.gd"}.issubset(files))
         match = (self.work / "match.gd").read_text(encoding="utf-8")
         self.assertNotIn("QR_TRACE_WORLD", match)
         self.assertNotIn("world_probe", match)
+        self.assertNotIn("QR_PATH_VIEW", match)
+        self.assertIn('if selected == "path" and world_attached:', match)
+        self.assertIn("candidate.desktop = true", match)
+        self.assertIn("renderer.path_view.prepare(b, end)", match)
+        self.assertIn("world_attached and tag == 0x51520403", match)
         project = (self.work/"project.godot").read_text(encoding="utf-8")
         # Only the normal launcher opts into fullscreen. Safe launch must
         # also work when initial fullscreen creation itself would fail.
@@ -204,6 +211,12 @@ class Host:
     var stop_busy := false
     var checked_mode := 0
     var catalog_key := "b".repeat(64)
+    var retry_records: Array = []
+    var retry_requests: Array[String] = []
+
+    func prepare_player() -> bool:
+        if not retry_records.is_empty(): return true
+        return super.prepare_player()
     var reply := ""
     var hold := false
     var safe_storage := true
@@ -303,6 +316,11 @@ class Host:
         if request == "SETUP 31 1 90 225 1 1 0 1 24 0 1 0 18": return "READY"
         if request == "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45" and selected == "classic": return "READY"
         if request == "CATALOG_KEY": return catalog_key
+        if not retry_records.is_empty():
+            if request == "CATALOG_STATUS": return "CATALOG " + JSON.stringify(retry_records)
+            if request.begins_with("CATALOG ") or request.begins_with("START "):
+                retry_requests.append(request)
+                return "CHECKING"
         if request == "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45 2 10 0 1 1 1 1 1 3 1 0 1 1 7 3": return "READY"
         if request == "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45 3 10 0 1 1 1 1 1 3 1 0 1 1 7 3 75" and selected == "classic": return "READY"
         if request == "TRAINING_LIFE": return life
@@ -394,7 +412,7 @@ class DemoHost:
         "SERVER_INFO": "SERVER_UNAVAILABLE", "RECORD_STATUS 7": "READY",
         "RECORD_START 7": "QUEUED", "RECORD_STOP 7": "QUEUED", "STOP": "DEMO_WRITE",
         "CLEAR_CATALOG": "READY", "DEMO_LIST_STATUS": "DEMOS " + ID,
-        "PLAYER Player": "READY", "PLAY_DEMO 1 " + ID: "CHECKING", "ACCEPT": "READY",
+        "PLAYER Player": "READY", "PATH 0": "READY", "PLAY_DEMO 1 " + ID: "CHECKING", "ACCEPT": "READY",
         "DEMO_TIME": "TIME 2300", "DEMO_RATE 0": "READY", "DEMO_RATE 4": "READY", "DEMO_RATE 8": "READY",
     }
 
@@ -558,6 +576,20 @@ func run() -> void:
     var demos := DemoHost.new()
     root.add_child(demos)
     var sample := TrainingPlayer.new()
+    sample.traced_frames = 100
+    sample.peak_fallback = 100
+    if sample.trace_verified():
+        quit(223)
+        return
+    sample.peak_fallback = 1
+    sample.fallback_frames = 99
+    if sample.trace_verified():
+        quit(225)
+        return
+    sample.fallback_frames = 1
+    if not sample.trace_verified():
+        quit(224)
+        return
     var failure := demos.check_demos(folder.path_join("demo-state"), sample)
     sample.free()
     demos.free()
@@ -855,6 +887,53 @@ func run() -> void:
             quit(12)
             return
         career.free()
+    # A missing headset at Play must not send Retry into an unrelated match.
+    for scenario in ["retry", "different slot", "different catalog", "back"]:
+        var audio_retry := Host.new()
+        root.add_child(audio_retry)
+        audio_retry.menu.single_player.connect(audio_retry.request_catalog)
+        audio_retry.menu.launch.connect(audio_retry.start)
+        audio_retry.selected = "classic"
+        audio_retry.menu.show_home("classic", "faithful")
+        audio_retry.save_folder = folder
+        audio_retry.player_slots.classic = 6
+        audio_retry.version_key = audio_retry.catalog_key
+        audio_retry.loaded = true
+        audio_retry.ready_for_play = false
+        audio_retry.connecting = false
+        audio_retry.stage = -1
+        if audio_retry.profile.open_profile(folder, "classic", 6, audio_retry.version_key) != OK:
+            quit(189)
+            return
+        for index in 26:
+            audio_retry.retry_records.append({"index": index, "title": "Arena", "map": "arena%d" % index,
+                    "opponents": ["Bot"], "fraglimit": 1, "timelimit": 0})
+        audio_retry.records = audio_retry.retry_records.duplicate(true)
+        audio_retry.match_output = "b".repeat(64)
+        audio_retry.available = false
+        audio_retry.play_stage(3, 4)
+        if not audio_retry.menu.retry_catalog or audio_retry.menu._code != "SOUND_DEVICE":
+            quit(190)
+            return
+        audio_retry.available = true
+        if scenario == "different slot": audio_retry.player_slots.classic = 7
+        if scenario == "different catalog": audio_retry.catalog_key = "d".repeat(64)
+        if scenario == "back":
+            audio_retry.menu._activate("back")
+            audio_retry.menu._activate("campaign")
+        else:
+            audio_retry.menu._activate("retry")
+        if audio_retry.retry_requests != ["CATALOG "] or not audio_retry.reading_catalog:
+            quit(191)
+            return
+        audio_retry.poll_catalog()
+        var panel := audio_retry.campaign
+        var restored: bool = panel._stage == 3 and panel._skill == 4
+        if (not panel.visible or audio_retry.connecting or audio_retry.retry_stage != -1
+                or restored != (scenario == "retry")):
+            quit(192)
+            return
+        audio_retry.free()
     # Only the confirmed, current Classic slot and content version can reset.
     for scenario in ["busy", "other slot", "other version", "other catalog", "stale", "confirmed"]:
         var current := Host.new()
@@ -962,6 +1041,18 @@ func run() -> void:
     probe.apply_appearance(1)
     probe.reply = ""
     probe.choose_player(4, "Test Pilot")
+    if probe.Slots.choose(probe.state, "classic", 4, "Test Pilot", "path") != OK:
+        quit(218)
+        return
+    probe.restore_selection()
+    if probe.preset != "faithful" or not probe.preserve_path:
+        quit(219)
+        return
+    probe.show_players("classic", "faithful")
+    probe.choose_player(4, "Test Pilot")
+    if probe.Slots.latest(probe.state, ["classic"]).preset != "path":
+        quit(220)
+        return
     probe.show_players("live", "faithful")
     probe.choose_player(5, "Pilot Two")
     probe.player_slots = {"classic": 0, "live": 0, "free": 0}
@@ -975,6 +1066,13 @@ func run() -> void:
     probe.selected = "classic"
     if not probe.look_request.is_empty() or not probe.prepare_player() or probe.look_request != "LOOK ranger/green":
         quit(10)
+        return
+    if probe.stored_graphics != "path":
+        quit(221)
+        return
+    probe.preserve_path = false
+    if not probe.prepare_player() or probe.stored_graphics != "faithful":
+        quit(222)
         return
     probe.show_setup("classic", "faithful")
     probe.setup._activate("console")

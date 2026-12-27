@@ -6,14 +6,32 @@ extends SceneTree
 const Scene := preload("res://path_scene.gd")
 const Motion := preload("res://motion_pass.gd")
 const Resolve := preload("res://path_resolve.gd")
+const Present := preload("res://path_present.gd")
 const SIZE := Vector2i(64, 64)
 # Direct red means from the independent area integral in test_path_trace.py.
 const EMITTER_SMALL_MEAN := 0.19089
 const EMITTER_LARGE_MEAN := 6.9480
+# Same integral with the source translated from x = -2 to x = -22.
+const FAR_SMALL_MEAN := 0.0224594
+const FAR_LARGE_MEAN := 1.31495
+# Native Halton phases 1..8 in sixteenths of a pixel right and eighteenths down.
+const PHASES := [
+    Vector2(0, -3), Vector2(-4, 3), Vector2(4, -7), Vector2(-6, -1),
+    Vector2(2, 5), Vector2(-2, -5), Vector2(6, 1), Vector2(-7, 7)]
+# Interior gray ramp samples (2..7)/512 at +6 stops after Reinhard and sRGB.
+const RAMP_CODES := [124, 143, 156, 167, 175, 182]
+# The 4/512 patch under two bright and three dark 100 ms meter updates.
+# Exposure goes from +6 stops to +5.7, +5.4, +5.6, +5.8 and back to +6.
+const RESPONSE_CODES := [146, 136, 143, 150, 156]
 var scene := Scene.new()
 var flow := Motion.new()
 var resolver := Resolve.new()
+var presenter := Present.new()
+var attachments: Array[RID] = []
+var framebuffer: RID
+var response: Array[int] = []
 var resolved_energy: Array[float] = []
+var static_means: Array[float] = []
 var rd: RenderingDevice
 var atlas: RID
 var first := 0.0
@@ -24,6 +42,10 @@ func _initialize() -> void:
     RenderingServer.call_on_render_thread(_start)
 
 func _finish(reason: String) -> void:
+    presenter.close()
+    if framebuffer.is_valid(): rd.free_rid(framebuffer)
+    for image in attachments:
+        if image.is_valid(): rd.free_rid(image)
     resolver.close()
     flow.close()
     scene.close()
@@ -227,10 +249,18 @@ func _draw_sample(frame: int) -> void:
         return
     _emitter_sample(2, 1)
 
-# Each generation has one off-camera red emitter and no other light.
+# Each pair repeats the small and large off-camera red emitter. Generations
+# 2/3 are static, 4/5 move both triangles, 6/7 split them across the BLASes.
 # The receiver barely covers the central 16x16, limiting indirect returns.
 func _emitter_sample(generation: int, frame: int) -> void:
-    var half_width := 1.0 if generation == 2 else 8.0
+    var small := generation % 2 == 0
+    var half_width := 1.0 if small else 8.0
+    var dynamic := generation >= 4
+    var mixed := generation >= 6
+    var distant := dynamic and not mixed and frame == 5
+    var emitter := _quad(-22 if distant else -2, 0, half_width)
+    for corner in 6: emitter.encode_u32(corner * Scene.VERTEX_BYTES + 20, 1)
+    var split := Scene.TRIANGLE_BYTES if mixed else (0 if dynamic else emitter.size())
     if frame == 1:
         var base := PackedFloat32Array([1, 1, 1, 0, 0, 0, 0, 0.7, 0, 0, 0, 0]).to_byte_array()
         base.encode_u32(40, 1)
@@ -239,15 +269,18 @@ func _emitter_sample(generation: int, frame: int) -> void:
         source.encode_float(16, 16.0)
         base.append_array(source)
         var world := _quad(8, 0, 2.1)
-        var emitter := _quad(-2, 0, half_width)
-        for corner in 6: emitter.encode_u32(corner * 40 + 20, 1)
-        world.append_array(emitter)
-        if not scene.start(generation, SIZE, world, 2, base, atlas):
+        if split > 0: world.append_array(emitter.slice(0, split))
+        if not scene.start(generation, SIZE, world, 4 if dynamic else 2, base, atlas):
             _finish("emitter_" + scene.last_error)
             return
     var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
-    var blocker := _quad(-1, 0, 16) if frame == 2 else PackedByteArray()
-    if not scene.cast_frame(generation, frame, camera, blocker, PackedByteArray(), Vector3.ZERO,
+    # Prefix two non-emissive moving faces, then move them clear of the light.
+    # Keep their slots for the unblocked draw to test nonzero local indices.
+    var moving := PackedByteArray()
+    if frame == 2: moving = _quad(-1, 0, 16)
+    if dynamic and frame == 3: moving = _quad(-1, 48, 16)
+    if dynamic and frame != 4: moving.append_array(emitter.slice(split))
+    if not scene.cast_frame(generation, frame, camera, moving, PackedByteArray(), Vector3.ZERO,
             Vector2.ZERO, Vector2(1, 32)):
         _finish("emitter_" + scene.last_error)
         return
@@ -268,26 +301,160 @@ func _emitter_sample(generation: int, frame: int) -> void:
             red += value
             if value > 0.001: lit += 1
     var mean := red / 256.0
-    print("QR_PATH_EMITTER frame=", frame, " lit=", lit, " half_width=", half_width, " mean=", mean)
-    if (frame == 2 and red != 0.0) or (frame != 2 and lit < 240):
+    print("QR_PATH_EMITTER frame=", frame, " lit=", lit, " half_width=", half_width,
+            " mean=", mean, " generation=", generation)
+    # With no moving geometry, only the mixed case retains a static triangle.
+    # Reflection across the diagonal gives it exactly half the direct mean.
+    var dark := frame == 2 or (frame == 4 and not mixed)
+    if (dark and red != 0.0) or (not dark and lit < 240):
         _finish("emitter_shadow")
         return
     # Allow sampling noise and a small positive contribution from extra bounces.
-    var expected := EMITTER_SMALL_MEAN if generation == 2 else EMITTER_LARGE_MEAN
-    if frame != 2 and (mean < 0.80 * expected or mean > 1.25 * expected):
+    var expected := EMITTER_SMALL_MEAN if small else EMITTER_LARGE_MEAN
+    if distant: expected = FAR_SMALL_MEAN if small else FAR_LARGE_MEAN
+    if frame == 4 and mixed: expected *= 0.5
+    if not dark and (mean < 0.80 * expected or mean > 1.25 * expected):
         _finish("emitter_energy")
         return
-    if frame < 3:
+    # Frame 1 keeps the random seed, geometry and emitter ordering identical.
+    # The BLAS split alone must not change either sampling strategy's weight.
+    if frame == 1:
+        if not dynamic:
+            static_means.append(mean)
+        else:
+            var reference := static_means[0 if small else 1]
+            if absf(mean - reference) > 0.03 * reference:
+                _finish("emitter_split_%d" % generation)
+                return
+    var last_frame := 5 if mixed else (6 if dynamic else 3)
+    if frame < last_frame:
         _next_emitter.call_deferred(generation, frame + 1)
-    elif generation == 2:
-        scene.close()
-        if scene.last_error == "release_hit_range":
-            _finish(scene.last_error)
-            return
-        _next_emitter.call_deferred(3, 1)
+        return
+    scene.close()
+    if scene.last_error == "release_hit_range":
+        _finish(scene.last_error)
+        return
+    if generation < 7:
+        _next_emitter.call_deferred(generation + 1, 1)
     else:
-        _finish("ok")
+        _start_present()
 
 func _next_emitter(generation: int, frame: int) -> void:
     await process_frame
     RenderingServer.call_on_render_thread(_emitter_sample.bind(generation, frame))
+
+func _start_present() -> void:
+    # Match the desktop color, distance and device depth attachments.
+    var fmt := RDTextureFormat.new()
+    fmt.width = SIZE.x
+    fmt.height = SIZE.y
+    for kind: RenderingDevice.DataFormat in [RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM,
+            RenderingDevice.DATA_FORMAT_R32_SFLOAT, RenderingDevice.DATA_FORMAT_D32_SFLOAT]:
+        fmt.format = kind
+        fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+        if kind == RenderingDevice.DATA_FORMAT_D32_SFLOAT:
+            fmt.usage_bits |= RenderingDevice.TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+        else:
+            fmt.usage_bits |= RenderingDevice.TEXTURE_USAGE_COLOR_ATTACHMENT_BIT
+        var image := rd.texture_create(fmt, RDTextureView.new())
+        if not image.is_valid():
+            _finish("present_attachment")
+            return
+        attachments.append(image)
+    framebuffer = rd.framebuffer_create(attachments)
+    if not framebuffer.is_valid():
+        _finish("present_framebuffer")
+        return
+    _present_sample(0)
+
+func _present_inputs(jitter: Vector2, bright: bool, distance_units: float) -> Array[RID]:
+    # A dark field pins the initial meter at +6 stops. Only the surrounding
+    # field changes during the flash. Rays sample at pixel center minus jitter.
+    var gray := 0.5 if bright else 1.0 / 1024.0
+    var hdr := Image.create_empty(SIZE.x, SIZE.y, false, Image.FORMAT_RGBAH)
+    hdr.fill(Color(gray, gray, gray))
+    for i in 8:
+        var a := (i + 1 - jitter.x) / 512.0
+        var b := (i + 1 - jitter.y) / 512.0
+        hdr.fill_rect(Rect2i(16 + i, 16, 1, 8), Color(a, a, a))
+        hdr.fill_rect(Rect2i(40, 40 + i, 8, 1), Color(b, b, b))
+    var fmt := RDTextureFormat.new()
+    fmt.width = SIZE.x
+    fmt.height = SIZE.y
+    fmt.format = RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    var inputs: Array[RID] = [rd.texture_create(fmt, RDTextureView.new(), [hdr.get_data()])]
+    fmt.format = RenderingDevice.DATA_FORMAT_R32_SFLOAT
+    var guide := Image.create_empty(SIZE.x, SIZE.y, false, Image.FORMAT_RF)
+    for value: float in [distance_units, 1.0 - 1.0 / distance_units]:
+        guide.fill(Color(0, 0, 0))
+        guide.set_pixel(19, 20, Color(value, 0, 0))
+        inputs.append(rd.texture_create(fmt, RDTextureView.new(), [guide.get_data()]))
+    return inputs
+
+func _present_draw(inputs: Array[RID], jitter: Vector2) -> String:
+    if not presenter.start(rd, framebuffer, inputs[0], inputs[1], inputs[2]):
+        return "present_" + presenter.last_error
+    if not presenter.meter(): return "present_meter"
+    var list := rd.draw_list_begin(framebuffer, RenderingDevice.DRAW_CLEAR_ALL,
+            PackedColorArray([Color.BLACK, Color.BLACK]), 1.0, 0)
+    if list == RenderingDevice.INVALID_ID: return "present_list"
+    presenter.draw(list, jitter)
+    rd.draw_list_end()
+    return presenter.last_error
+
+func _present_sample(frame: int) -> void:
+    var step := frame - PHASES.size()
+    var jitter: Vector2 = PHASES[frame] / Vector2(16, 18) if step < 0 else Vector2.ZERO
+    var distance_units := 8.0 if frame % 2 == 0 else 4.0
+    var inputs := _present_inputs(jitter, step in [0, 1], distance_units)
+    var reason := _present_draw(inputs, jitter)
+    var color := PackedByteArray()
+    var distance_map := PackedByteArray()
+    var z := PackedByteArray()
+    if reason.is_empty():
+        color = rd.texture_get_data(attachments[0], 0)
+        distance_map = rd.texture_get_data(attachments[1], 0)
+        z = rd.texture_get_data(attachments[2], 0)
+    presenter.release_inputs()
+    for image in inputs:
+        if image.is_valid(): rd.free_rid(image)
+    if not reason.is_empty():
+        _finish(reason)
+        return
+    var bytes := SIZE.x * SIZE.y * 4
+    if color.size() != bytes or distance_map.size() != bytes or z.size() != bytes:
+        _finish("present_readback")
+        return
+    var patch := (20 * SIZE.x + 19) * 4
+    if (distance_map.decode_float(patch) != distance_units
+            or z.decode_float(patch) != 1.0 - 1.0 / distance_units):
+        _finish("present_guides_%d" % frame)
+        return
+    if step < 0:
+        for i in RAMP_CODES.size():
+            for pixel: int in [20 * SIZE.x + 17 + i, (41 + i) * SIZE.x + 44]:
+                var p := pixel * 4
+                if (absi(color[p] - RAMP_CODES[i]) > 1 or color[p] != color[p + 1]
+                        or color[p] != color[p + 2] or color[p + 3] != 255):
+                    _finish("present_alignment_%d" % frame)
+                    return
+    else:
+        response.append(color[patch])
+        if absi(color[patch] - RESPONSE_CODES[step]) > 1:
+            _finish("present_response_%d_%d" % [step, color[patch]])
+            return
+        if step + 1 == RESPONSE_CODES.size():
+            print("QR_PATH_PRESENT phases=", PHASES.size(), " response=", response)
+            _finish("ok")
+            return
+    _next_present.call_deferred(frame + 1)
+
+func _next_present(frame: int) -> void:
+    # Reach the meter's 100 ms clamp without sleeping on the render thread.
+    var delay := 100000 if frame >= PHASES.size() else 0
+    var deadline := Time.get_ticks_usec() + delay
+    await process_frame
+    while Time.get_ticks_usec() < deadline:
+        await process_frame
+    RenderingServer.call_on_render_thread(_present_sample.bind(frame))

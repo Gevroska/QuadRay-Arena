@@ -53,7 +53,8 @@ static func _valid_root(folder: String) -> bool:
     return true
 
 static func _valid_settings(value: Variant) -> bool:
-    if not value is Dictionary or value.size() != 2 or value.get("preset") not in ["faithful", "enhanced", "rt"]:
+    # Device capabilities affect playback only. A valid bank may travel between devices.
+    if not value is Dictionary or value.size() != 2 or value.get("preset") not in ["faithful", "enhanced", "rt", "path"]:
         return false
     var label: Variant = value.get("name")
     if not label is String or label.length() < 1 or label.length() > 31 or label.strip_edges() != label:

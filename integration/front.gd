@@ -3,6 +3,7 @@ extends Control
 
 # Main thread only. The host owns visibility, pointer capture and the simulation.
 # Pass player-facing messages here, never paths, logs or raw exception strings.
+signal preset_chosen
 signal launch(profile: String, preset: String)
 signal content_requested(profile: String, preset: String)
 signal setup_requested(profile: String, preset: String)
@@ -30,7 +31,10 @@ enum Page { HOME, LOADING, FAULT, PAUSE, CONFIRM, CREDITS, ORDERS, BOTS, DEMOS }
 
 const DESIGN := Vector2(960, 540)
 const PROFILES := ["classic", "free", "live"]
-const PRESETS := ["faithful", "enhanced", "rt"]
+const PRESETS := ["faithful", "enhanced", "rt", "path"]
+const PRESET_WIDTHS := [82, 96, 108, 114]
+const PRESET_PIXELS := 15
+const PATH_UNAVAILABLE := "Path Tracing is unavailable on this device."
 const SIDE_ACTIONS := ["join_play", "join_red", "join_blue", "spectate"]
 const SIDE_STATUS := ["Playing", "Red team", "Blue team", "Spectating"]
 const BOT_TEAMS := ["Free", "Red", "Blue"]
@@ -43,7 +47,7 @@ const RECORD_LABEL := {
 }
 const LABEL := {
     "classic": "Classic", "free": "Free", "live": "Live",
-    "faithful": "Faithful", "enhanced": "Enhanced", "rt": "Hardware RT",
+    "faithful": "Faithful", "enhanced": "Enhanced", "rt": "RT Shadows", "path": "Path Tracing",
     "credits": "Credits", "content": "Content", "players": "Players", "setup": "Setup",
     "demos": "Demos", "play_demo": "Play demo", "demo_prev": "Previous", "demo_next": "Next",
     "play": "PLAY", "campaign": "Campaign", "skirmish": "Skirmish", "direct": "Direct LAN", "quit": "Quit", "retry": "Retry", "locate": "Locate content",
@@ -75,6 +79,18 @@ const INK := Color("0d0e13")
 var player_labels := {}
 var _page := Page.HOME
 var free_only := false
+var path_supported := false:
+    set(enabled):
+        if path_supported == enabled:
+            return
+        path_supported = enabled
+        # A device change also invalidates a held click or a pending retry.
+        if not enabled and _preset == "path":
+            _preset = "faithful"
+        if _page == Page.HOME:
+            show_home(_profile, _preset)
+        else:
+            _release()
 var retry_catalog := false
 var retry_roster := false
 var _profile := "classic"
@@ -151,7 +167,7 @@ func show_home(profile: String, preset: String) -> void:
     retry_catalog = false
     retry_roster = false
     _profile = profile if profile in PROFILES else "classic"
-    _preset = preset if preset in PRESETS else "faithful"
+    _preset = preset if preset in PRESETS and (preset != "path" or path_supported) else "faithful"
     _add("demos", 158, 149, 94, 39)
     _add("credits", 260, 149, 98, 39)
     _add("content", 366, 149, 110, 39)
@@ -161,8 +177,13 @@ func show_home(profile: String, preset: String) -> void:
     else:
         for i in 3:
             _add(PROFILES[i], 52 + i * 144, 196, 136, 49)
-    for i in 3:
-        _add(PRESETS[i], 52 + i * 144, 292, 136, 49)
+    var x := 52
+    for i in PRESETS.size():
+        _add(PRESETS[i], x, 292, PRESET_WIDTHS[i], 49)
+        x += PRESET_WIDTHS[i] + 8
+    if not path_supported:
+        # Keep the plate visible but out of both keyboard and pointer navigation.
+        _actions.erase("path")
     if _profile == "classic":
         _add("play", 52, 382, 108, 62)
         _add("campaign", 168, 382, 108, 62)
@@ -574,6 +595,7 @@ func _activate(action: String) -> void:
         single_player.emit(_preset)
     elif action in PRESETS:
         _preset = action
+        preset_chosen.emit()
     elif action == "back":
         var from_credits := _page == Page.CREDITS
         show_home(_profile, _preset)
@@ -790,6 +812,8 @@ func _plate(action: String) -> void:
         var mark := Vector2(box.get_center().x, e.y - 3)
         draw_line(mark - Vector2(14, 0), mark + Vector2(14, 0), FIRE, 3)
     var pixels := 24 if action == "play" else (19 if primary else 16)
+    if action in PRESETS:
+        pixels = PRESET_PIXELS
     var pos := Vector2(p.x, box.get_center().y + pixels * 0.35)
     var title: String = "Keep playing" if is_confirming() and action == "resume" else LABEL[action]
     if action == "bot_drop":
@@ -797,7 +821,8 @@ func _plate(action: String) -> void:
     if action == "players":
         var label: String = player_labels.get(_profile, "Player")
         title = "Players    /    " + (label if label.length() <= 12 else label.left(11) + "…")
-    _text(pos, title, pixels, INK if primary else BONE, box.size.x, true, true)
+    var ink := INK if primary else BONE
+    _text(pos, title, pixels, ink if action in _actions else STEEL, box.size.x, true, true)
     if primary and box.size.x >= 140:
         for i in 3:
             var tip := Vector2(e.x - 40 + i * 8, box.get_center().y)
@@ -1004,6 +1029,9 @@ func _draw() -> void:
         Page.HOME:
             _text(Vector2(52, 174), "PROFILE", 15, FIRE, 94, false, true)
             _text(Vector2(52, 279), "GRAPHICS", 15, FIRE, 424, false, true)
+            if not path_supported:
+                _plate("path")
+                _text(Vector2(52, 366), PATH_UNAVAILABLE, 15, STEEL, 424)
         Page.DEMOS:
             _demos_panel()
             hint = "ESC    Back to main menu"

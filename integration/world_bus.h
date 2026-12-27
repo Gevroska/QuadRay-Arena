@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 
-// One optional named section per native developer session. Header + fixed
+// One optional named section per native session. Header + fixed
 // material table + exactly triangles*120 bytes are copied into a Godot value.
 // All fields are little-endian. No names, paths, pointers or file handles.
 #define QR_WORLD_VERSION 0x51525701u
@@ -29,18 +29,26 @@ typedef struct {
 typedef char QRWorldSizeCheck[sizeof(QRWorld)==QR_WORLD_BYTES ? 1 : -1];
 
 #if defined(_WIN32) && defined(QR_WORLD_TRANSPORT)
-// Include after the native transport. Refuse inherited opt-ins on desktop.
+// The desktop engine accepts only the explicit per-match opt-in from its
+// launcher. Standalone extraction fixtures have no desktop control bus.
+static inline int qr_world_enabled(void) {
+    if (getenv("QR_DESKTOP")) {
+#ifdef QR_DESKTOP_CONTROLS
+        return qr_desktop_world_enabled();
+#else
+        return 0;
+#endif
+    }
+    const char *opt = getenv("QR_TRACE_WORLD");
+    return opt && !strcmp(opt, "1");
+}
 // Keep the creator handle open until shutdown. A view alone cannot
 // keep the section name available for a subsequently launched engine.
-static inline int qr_world_enabled(void) {
-    const char *opt = getenv("QR_TRACE_WORLD");
-    return opt && !strcmp(opt, "1") && !getenv("QR_DESKTOP");
-}
-static inline QRWorld *qr_world_map(HANDLE *owner_handle) {
+// The desktop host supplies its own random session, never its environment.
+static inline QRWorld *qr_world_section(const char *session, HANDLE *owner_handle) {
     const int create = owner_handle != NULL;
     char name[64];
-    const char *session = getenv("QR_SESSION");
-    if (!qr_world_enabled() || !session || strlen(session) != 45 ||
+    if (!session || strlen(session) != 45 ||
         strncmp(session, "Local\\QRArena", 13) ||
         strspn(session + 13, "0123456789abcdefABCDEF") != 32) return NULL;
     memcpy(name, session, 45);
@@ -55,6 +63,10 @@ static inline QRWorld *qr_world_map(HANDLE *owner_handle) {
     if (view && create) *owner_handle = mapping;
     else CloseHandle(mapping);
     return view;
+}
+static inline QRWorld *qr_world_map(HANDLE *owner_handle) {
+    if (!qr_world_enabled() || (owner_handle && getenv("QR_DESKTOP"))) return NULL;
+    return qr_world_section(getenv("QR_SESSION"), owner_handle);
 }
 static inline volatile LONG *qr_world_state(QRWorld *world) {
     return (volatile LONG *)&world->state;

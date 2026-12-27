@@ -145,7 +145,7 @@ func show_reset_failure() -> void:
     _focus = "back"
 
 func _reset_input() -> void:
-    if "confirm_reset" in _actions:
+    if "keep" in _actions:
         _focus = "keep"
     super._reset_input()
 
@@ -209,7 +209,7 @@ func _move_row(direction: int) -> void:
         _focus = "skill3"
 
 func _menu_input(event: InputEventKey) -> void:
-    if event.echo and "confirm_reset" in _actions:
+    if event.echo and "keep" in _actions:
         get_viewport().set_input_as_handled()
         return
     if event.keycode == KEY_ESCAPE:
@@ -343,6 +343,8 @@ func _draw_details() -> void:
     elif _stage == 25:
         tip = "Win the final to complete the campaign."
     _text(Vector2(458, 448), tip, 15, STEEL, 450)
+    if _progress.recovered:
+        _text(Vector2(458, 472), "Recovered a backup. Recent progress may be missing.", 15, FIRE, 450)
 
 func _draw_reset() -> void:
     _text(Vector2(52, 50), "RESET CAMPAIGN PROGRESS?", 30, BONE, 856, false, true)

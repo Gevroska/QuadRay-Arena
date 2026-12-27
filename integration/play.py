@@ -480,7 +480,7 @@ def launch(opts):
     (run / "AppData" / "Local").mkdir(parents=True, exist_ok=True)
     if getattr(opts, "path_view", False):
         for name in ("path_targets.gd", "reconstruction_images.gd", "path_view.gd", "path_camera.gd", "path_materials.gd", "path_present.gd",
-                     "path_present.vert", "path_present.frag", "motion_pass.gd", "motion.glsl",
+                     "path_present.vert", "path_present.frag", "path_exposure.glsl", "motion_pass.gd", "motion.glsl",
                      "path_resolve.gd", "path_temporal.glsl", "path_spatial.glsl"):
             shutil.copyfile(HERE / name, project / name)
     if getattr(opts, "trace_world", False) or getattr(opts, "path_view", False):

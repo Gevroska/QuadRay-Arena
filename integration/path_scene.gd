@@ -55,6 +55,9 @@ var _tlas: RID
 var _sbt: RID
 var _hit_range := 0
 var _lights: RID
+var _source_buffer: RID
+var _source_offset := 0
+var _emission_mask := PackedByteArray()
 var _pipeline: RID
 var _bindings: RID
 
@@ -115,6 +118,9 @@ func close() -> void:
     _moving_blas = RID()
     _tlas = RID()
     _lights = RID()
+    _source_buffer = RID()
+    _source_offset = 0
+    _emission_mask.clear()
 
 static func supported(device: RenderingDevice) -> bool:
     return (device != null and OS.get_environment("QR_DENY") != "1"
@@ -125,7 +131,9 @@ static func supported(device: RenderingDevice) -> bool:
         and device.limit_get(RenderingDevice.LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 5
         and device.texture_is_format_supported_for_usage(HDR, OUTPUT_USAGE)
         and device.texture_is_format_supported_for_usage(SCALAR, OUTPUT_USAGE)
-        and device.texture_is_format_supported_for_usage(IDS, OUTPUT_USAGE))
+        and device.texture_is_format_supported_for_usage(IDS, OUTPUT_USAGE)
+        and device.texture_is_format_supported_for_usage(RenderingDevice.DATA_FORMAT_R16G16_SFLOAT, OUTPUT_USAGE)
+        and device.texture_is_format_supported_for_usage(RenderingDevice.DATA_FORMAT_R8_UNORM, OUTPUT_USAGE))
 
 static func _vector(data: PackedByteArray, offset: int) -> Vector3:
     return Vector3(data.decode_float(offset), data.decode_float(offset+4), data.decode_float(offset+8))
@@ -142,14 +150,21 @@ static func _rgb(v: Vector3, limit: float) -> bool:
 # Nonindexed triangles, little endian. Each vertex contains position xyz,
 # repeated UV, uint material index, linear RGBA8 tint, world normal xyz.
 # A zero normal requests flat shading. All three vertices share a material.
-static func _valid_mesh(data: PackedByteArray, material_count: int) -> bool:
-    if data.size() % TRIANGLE_BYTES != 0:
+# Collect moving lights during validation. Never consume a partial list on failure.
+static func _valid_mesh(data: PackedByteArray, material_count: int,
+        mask := PackedByteArray(), offset := 0, sources := PackedInt32Array()) -> bool:
+    if data.size() % TRIANGLE_BYTES != 0 or (not mask.is_empty() and mask.size() != material_count):
         return false
     var material := 0
     for p in range(0,data.size(),VERTEX_BYTES):
         if p % TRIANGLE_BYTES == 0:
             material = data.decode_u32(p+20)
-        if (material >= material_count or data.decode_u32(p+20) != material
+            if material >= material_count: return false
+            if not mask.is_empty() and mask[material]:
+                var appended := sources.size() + 1
+                sources.append(offset + p / TRIANGLE_BYTES)
+                if sources.size() != appended: return false
+        if (data.decode_u32(p+20) != material
                 or not _bounded(_vector(data,p),131072.0)
                 or not _in_range(absf(data.decode_float(p+12)),1048576.0)
                 or not _in_range(absf(data.decode_float(p+16)),1048576.0)
@@ -315,7 +330,15 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID) -> b
     var sampler := _own(_rd.sampler_create(RDSamplerState.new()))
     var table := _emitters(world, materials)
     if table.size() < 4: return _fail("emitter_table")
+    # The static prefix is immutable. Append the current moving IDs in a
+    # reserved tail. The per-dispatch count excludes every stale tail entry.
+    _source_offset = table.size()
+    if table.resize(_source_offset + _capacity * 4) != OK: return _fail("emitter_capacity")
+    if _emission_mask.resize(_material_count) != OK: return _fail("emitter_mask")
+    for i in _material_count:
+        _emission_mask[i] = int(_vector(materials, i * MATERIAL_BYTES + 16) != Vector3.ZERO)
     var emitters := _own(_rd.storage_buffer_create(table.size(), table))
+    _source_buffer = emitters
     for rid: RID in [world_vertices,moving_vertices,surfaces,_lights,sampler,emitters]:
         if not rid.is_valid():
             return _fail("buffers")
@@ -390,7 +413,9 @@ func cast_frame(generation: int, frame_id: int, camera: PackedByteArray, moving:
         lights: PackedByteArray, sky: Vector3, jitter: Vector2, planes: Vector2) -> bool:
     if _rd == null or generation != _generation or frame_id <= _last_frame:
         return _fail("stale_frame")
-    if moving.size() > _capacity * TRIANGLE_BYTES or not _valid_mesh(moving,_material_count):
+    var sources := PackedInt32Array()
+    if (moving.size() > _capacity * TRIANGLE_BYTES
+            or not _valid_mesh(moving, _material_count, _emission_mask, world_count, sources)):
         return _fail("moving")
     if not _valid_lights(lights):
         return _fail("lights")
@@ -400,7 +425,13 @@ func cast_frame(generation: int, frame_id: int, camera: PackedByteArray, moving:
     pc.encode_u32(80,world_count)
     pc.encode_u32(84,lights.size()/LIGHT_BYTES)
     pc.encode_u64(88,frame_id)
-    pc.append_array(PackedFloat32Array([planes.x, planes.y, 0, 0]).to_byte_array())
+    # MAX_TRIANGLES is below the exact integer limit of float32.
+    pc.append_array(PackedFloat32Array([planes.x, planes.y, sources.size(), 0]).to_byte_array())
+    if not sources.is_empty():
+        var ids := sources.to_byte_array()
+        if ids.size() != sources.size() * 4 or _rd.buffer_update(
+                _source_buffer, _source_offset, ids.size(), ids) != OK:
+            return _fail("emitter_upload")
     var instances: Array[RDAccelerationStructureInstance] = [_instance(_world_blas,0)]
     if not moving.is_empty():
         # Pad unused capacity with degenerate triangles so a shrinking pool

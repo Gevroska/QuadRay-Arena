@@ -1,6 +1,6 @@
 # QuadRay Arena
 
-QuadRay Arena is an offline arena shooter prototype for Windows x64. Godot 4.8 draws the world, models, materials, lighting, effects and HUD. One ioquake3 simulation owns gameplay. Choose Faithful raster, Enhanced raster or hybrid hardware ray-traced shadows.
+QuadRay Arena is an offline arena shooter prototype for Windows x64. Godot 4.8 draws the world, models, materials, lighting, effects and HUD. One ioquake3 simulation owns gameplay. Choose Faithful, Enhanced, RT Shadows or experimental Path Tracing. Path Tracing requires supported Vulkan hardware.
 
 **[Build and play the source integration](integration/README.md)**. Start with Free for an original training arena and a bot match without commercial data. Classic and Live are optional compatibility profiles for authorized local inputs. The [standalone desktop build](integration/README.md#standalone-desktop-candidate) uses a fullscreen Godot window and runs without Python, Git, an editor or a compiler. The development harness includes a comparison renderer and repeatable command and graphics checks. This is a source distribution with no game packages or prebuilt executables.
 

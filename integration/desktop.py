@@ -63,6 +63,14 @@ def bundle(folder, mode, lab, build):
     (folder/"build.txt").write_text("\n".join([version]+hashes)+"\n", encoding="ascii", newline="\n")
 
 
+# Static closure of the path renderer. No editor tests or external plugins.
+PATH_FILES = ("path_targets.gd", "reconstruction_images.gd", "path_view.gd", "path_camera.gd",
+              "path_materials.gd", "path_present.gd", "path_present.vert", "path_present.frag",
+              "motion_pass.gd", "motion.glsl", "path_resolve.gd", "path_temporal.glsl",
+              "path_spatial.glsl", "world_atlas.gd", "world_trace.gd", "path_scene.gd",
+              "path_trace.glsl", "path_exposure.glsl")
+
+
 def match_adapter(text):
     """Reuse the tested scene transport as a child Node of the desktop shell."""
     def edit(old, new):
@@ -71,15 +79,48 @@ def match_adapter(text):
         text = text.replace(old, new)
     # The desktop has no diagnostic transport or external probe script.
     edit('var world_probe: Variant = null\n', '')
-    edit("    if OS.get_environment(\"QR_PATH_VIEW\") == \"1\":\n        var candidate: Variant = load(\"res://path_view.gd\").new()\n        if candidate.available(RenderingServer.get_rendering_device()):\n            renderer.path_view = candidate\n        else:\n            print(\"QR_PATH_FALLBACK unsupported\")\n    elif OS.get_environment(\"QR_TRACE_WORLD\") == \"1\":\n        world_probe = load(\"res://world_trace.gd\").new()\n", '')
-    edit("    var snapshot: Dictionary = {}\n    if renderer.path_view != null and has_camera and mode == \"faithful\":\n        snapshot = renderer.path_view.prepare(b, end)\n", '')
-    edit('renderer.draw.bind(b,new_images,mode,snapshot)', 'renderer.draw.bind(b,new_images,mode)')
+    edit("    if OS.get_environment(\"QR_PATH_VIEW\") == \"1\":\n        var candidate: Variant = load(\"res://path_view.gd\").new()\n        if candidate.available(RenderingServer.get_rendering_device()):\n            renderer.path_view = candidate\n        else:\n            print(\"QR_PATH_FALLBACK unsupported\")\n    elif OS.get_environment(\"QR_TRACE_WORLD\") == \"1\":\n        world_probe = load(\"res://world_trace.gd\").new()\n", """    if selected == "path" and world_attached:
+        var candidate := preload("res://path_view.gd").new()
+        if candidate.available(RenderingServer.get_rendering_device()):
+            candidate.desktop = true
+            renderer.path_view = candidate
+""")
     edit("    if world_probe != null and has_camera:\n        world_probe.submit(b, end)\n", '')
     edit("extends SceneTree", """extends Node
 var root: Window
 var suspended := false
 var automated := false
 var selected := "faithful"
+var world_attached := false
+var path_status := "WAITING"
+var traced_frames := 0
+var fallback_frames := 0
+var fallback_run := 0
+var peak_fallback := 0
+
+func trace_verified() -> bool:
+    # The short check permits at most one raster fallback per 100 cameras.
+    return (traced_frames >= 100 and peak_fallback < 100 and fallback_run < 8
+            and fallback_frames * 99 <= traced_frames)
+var path_note: Label
+
+func show_path_status() -> void:
+    # A rejected camera uses the native raster draw. Avoid flashing the
+    # warning on transient gaps and remove it when tracing recovers.
+    if fallback_run < 8:
+        if path_note: path_note.hide()
+        return
+    if not path_note:
+        path_note = Label.new()
+        path_note.mouse_filter = Control.MOUSE_FILTER_IGNORE
+        path_note.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+        path_note.add_theme_color_override("font_outline_color", Color.BLACK)
+        path_note.add_theme_constant_override("outline_size", 5)
+        path_note.text = "Path tracing unavailable. Using Faithful."
+        add_child(path_note)
+        path_note.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
+    path_note.show()
+
 signal close_requested(code: int)
 signal menu_requested()
 signal restart_requested()
@@ -100,7 +141,12 @@ func quit(code: int) -> void:
     edit("renderer.init.bind(completed)", "renderer.init.bind(completed, root.size)")
     edit('if GDExtensionManager.load_extension("res://native.gdextension") != GDExtensionManager.LOAD_STATUS_OK or not ClassDB.class_exists("ArenaTransport"):',
          'if not ClassDB.class_exists("ArenaTransport"):')
-    edit('set_mode(OS.get_environment("QR_PRESET"))', 'set_mode(selected)')
+    # A path match owns its view for the entire session. These diagnostic
+    # hotkeys must not silently switch off the selected renderer mid-match.
+    edit("and event.keycode in [KEY_F6, KEY_F7, KEY_F8]:",
+         'and selected != "path" and event.keycode in [KEY_F6, KEY_F7, KEY_F8]:')
+    edit('set_mode(OS.get_environment("QR_PRESET"))', 'set_mode("faithful" if selected == "path" else selected)')
+    edit('print("QR_PRESET ",mode)', 'print("QR_PRESET ", selected if selected == "path" else mode)')
     edit('validating = "--exercise" in OS.get_cmdline_user_args()', 'validating = false')
     edit('func handle(event: InputEvent) -> void:', '''func handle(event: InputEvent) -> void:
     if suspended: return
@@ -168,8 +214,20 @@ func check_controls() -> void:
     route_control(button)
 
 func handle(event: InputEvent) -> void:""")
-    edit("    frames = number", "    frames = number\n    camera_epoch = submitted_epoch")
-    edit("    pending = true", """    if b.decode_u32(60) != 0x51520402:
+    # Read the completed result before clearing pending for the next draw.
+    edit("    frames = number", """    frames = number
+    camera_epoch = submitted_epoch
+    if selected == "path" and camera_epoch > 0:
+        path_status = renderer.path_view.desktop_status() if renderer.path_view != null else "FALLBACK"
+        if path_status == "TRACED":
+            traced_frames += 1
+            fallback_run = 0
+        else:
+            fallback_frames += 1
+            fallback_run += 1
+            peak_fallback = maxi(peak_fallback, fallback_run)""")
+    edit("    pending = true", """    var tag := b.decode_u32(60)
+    if tag != 0x51520402 and not (world_attached and tag == 0x51520403):
         quit(10)
         return false
     submitted_epoch = b.decode_u32(56) if has_camera else 0
@@ -204,7 +262,7 @@ func handle(event: InputEvent) -> void:""")
 
 
 def project(work, free_only=False):
-    for name in project_files("native", "native.gd"):
+    for name in project_files("native", "native.gd") + list(PATH_FILES):
         if name not in ("project.godot", "native.gd"):
             shutil.copyfile(HERE / name, work / name)
     for name in ("front.gd", "desktop.gd", "campaign.gd", "skirmish.gd", "lan.gd", "players.gd", "appearance.gd", "pose_mesh.gd", "pose_config.gd", "pose_view.gd", "slots.gd", "preferences.gd", "setup.gd", "commands.gd", "console.gd", "bindings.gd", "controls.gd", "display.gd", "video.gd", "video_session.gd", "video_platform.gd", "sound.gd", "content.gd", "calibration.gd", "arena_menu.gd", "preview.gd", "profile.gd", "player.tscn"):

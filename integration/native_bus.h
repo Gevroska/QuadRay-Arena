@@ -119,28 +119,39 @@ static inline LONG64 qr_bot_code(LONG epoch, int rule, int side, int index) {
 typedef char QRTimingLayout[sizeof(QRLatencyInput) == 88336 &&
     sizeof(QRBus) == 32 + 2 * (QR_BLOCK + 12) + 96 + 8192 + 65536 + QR_POOL ? 1 : -1];
 static QRLatencyInput *qr_timing;
-// Optional developer suffix after timing, if present. A client publishes
+// Optional view suffix after developer timing or desktop controls v8.
+// The desktop host appends it only with an attached world. A client publishes
 // one atomic pair before submitting the view. Low 32 bits are refdef time
 // in milliseconds. High 32 bits are a continuity ID, zero when unknown.
 static volatile LONG64 *qr_view_stamp;
-typedef char QRViewStampLayout[sizeof(QRBus)%8==0 && sizeof(QRLatencyInput)%8==0 ? 1 : -1];
+typedef char QRViewStampLayout[sizeof(QRBus)%8==0 && sizeof(QRLatencyInput)%8==0 &&
+    sizeof(QRDesktopBus)%8==0 ? 1 : -1];
+static inline int qr_desktop_world_enabled(void) {
+    const char *desktop = getenv("QR_DESKTOP");
+    const char *world = getenv("QR_DESKTOP_WORLD");
+    const char *path = getenv("QR_PATH_VIEW");
+    return desktop && !strcmp(desktop, "1") && world && !strcmp(world, "1") &&
+        path && !strcmp(path, "1") && !getenv("QR_TRACE_WORLD");
+}
 static inline QRBus *qr_connect(void) {
     const char *name = getenv("QR_SESSION");
     if (!name || strncmp(name, "Local\\QRArena", 13) || strlen(name)!=45) return NULL;
     HANDLE h = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);
     if (!h) return NULL;
     SIZE_T size = (getenv("QR_CAMPAIGN") || getenv("QR_SKIRMISH")) ? sizeof(QRCampaignBus) : sizeof(QRBus);
-    if (getenv("QR_DESKTOP")) size=sizeof(QRDesktopBus);
+    const int desktop = getenv("QR_DESKTOP") != NULL;
+    if (desktop) size=sizeof(QRDesktopBus);
     const char *opt = getenv("QR_INPUT_TIMING");
     int timed = size == sizeof(QRBus) && opt && !strcmp(opt, "1");
     const char *path = getenv("QR_PATH_VIEW");
-    int tracing = size == sizeof(QRBus) && path && !strcmp(path, "1");
+    int tracing = desktop ? qr_desktop_world_enabled() :
+        (size == sizeof(QRBus) && path && !strcmp(path, "1"));
     if (timed) size += sizeof(QRLatencyInput);
     if (tracing) size += sizeof(LONG64);
     QRBus *bus = (QRBus *)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
     CloseHandle(h);
     if (bus && bus->magic!=QR_MAGIC) { UnmapViewOfFile(bus); return NULL; }
-    if (bus && size==sizeof(QRDesktopBus) && ((QRDesktopBus *)bus)->version!=QR_DESKTOP_CONTROLS) {
+    if (bus && desktop && ((QRDesktopBus *)bus)->version!=QR_DESKTOP_CONTROLS) {
         UnmapViewOfFile(bus);
         return NULL;
     }

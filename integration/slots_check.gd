@@ -26,6 +26,7 @@ func _initialize() -> void:
     _initial()
     _discovery()
     _switch()
+    _path_preset()
     _damage()
     _exhaustion()
     _free_only()
@@ -154,6 +155,26 @@ func _switch() -> void:
             "preserve progress on rename")
     _check(profile.open_profile(folder, "classic", 0, key) == OK and profile.best_rank(0, 3) == 2
             and profile.settings == Profile.DEFAULTS, "campaign unchanged")
+
+func _path_preset() -> void:
+    var root := folder.path_join("graphics")
+    var key := "f".repeat(64)
+    var profile := Profile.new()
+    _check(directory.make_dir("graphics") == OK
+            and Slots.choose(root, "classic", 2, "Pilot", "rt") == OK
+            and Slots.choose(root, "classic", 2, "Pilot", "path") == OK, "upgrade RT slot")
+    var saved := Slots.latest(root, ALL)
+    _check(saved == {"mode": "classic", "slot": 2, "name": "Pilot", "preset": "path"}
+            and not Slots.entries(root, "classic")[2].recovered, "restore Path Tracing selection")
+    _check(profile.open_profile(root, "classic", 2, key) == OK, "open campaign with Path Tracing")
+    profile.settings.preset = "path"
+    _check(profile.record(0, 3, 1, Profile.EMPTY) == OK
+            and profile.open_profile(root, "classic", 2, key) == OK and not profile.recovered
+            and profile.settings.preset == "path" and profile.is_unlocked(1), "restore campaign with Path Tracing")
+    var before := _bank_bytes(root)
+    _check(Slots.choose(root, "classic", 2, "Pilot", "Path Tracing") == ERR_INVALID_DATA
+            and Slots.latest(root, ALL) == saved and _bank_bytes(root) == before,
+            "reject a display label without replacing a valid preset or campaign")
 
 func _damage() -> void:
     var profile := Profile.new()

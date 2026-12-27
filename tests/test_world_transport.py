@@ -64,6 +64,22 @@ static void check_opt_in(void) {
     assert(!_putenv_s("QR_TRACE_WORLD", "1"));
     assert(!_putenv_s("QR_DESKTOP", "1"));
     assert(!qr_world_enabled() && !create_world() && !qr_world_map(0));
+    assert(!_putenv_s("QR_PATH_VIEW", "1"));
+    assert(!_putenv_s("QR_DESKTOP_WORLD", "1"));
+    assert(!qr_world_enabled() && !create_world() && !qr_world_map(0));
+    assert(!_putenv_s("QR_TRACE_WORLD", ""));
+    assert(qr_world_enabled() && !create_world());
+    const char *flags[] = {"QR_DESKTOP", "QR_PATH_VIEW", "QR_DESKTOP_WORLD"};
+    for (size_t j = 0; j < sizeof flags / sizeof *flags; ++j) {
+        for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+            assert(!_putenv_s(flags[j], invalid[i]));
+            assert(!qr_world_enabled() && !create_world() && !qr_world_map(0));
+        }
+        assert(!_putenv_s(flags[j], "1"));
+    }
+    assert(!_putenv_s("QR_PATH_VIEW", ""));
+    assert(!_putenv_s("QR_DESKTOP_WORLD", ""));
+    assert(!_putenv_s("QR_TRACE_WORLD", "1"));
     assert(!_putenv_s("QR_DESKTOP", "0"));
     assert(!qr_world_enabled() && !create_world() && !qr_world_map(0));
     assert(!_putenv_s("QR_DESKTOP", ""));
@@ -87,7 +103,17 @@ int main(int argc, char **argv) {
     QRWorld *host = create_world();
     assert(host && !host->state && !host->generation);
     check_opt_in();
+    if (argc == 2 && !strcmp(argv[1], "desktop")) {
+        assert(!_putenv_s("QR_DESKTOP", "1"));
+        assert(!_putenv_s("QR_PATH_VIEW", "1"));
+        assert(!_putenv_s("QR_DESKTOP_WORLD", "1"));
+        assert(!_putenv_s("QR_TRACE_WORLD", ""));
+    }
     assert(_spawnl(_P_WAIT, ".\\check.exe", "check.exe", "submit", (char *)NULL) == 0);
+    assert(!_putenv_s("QR_DESKTOP", ""));
+    assert(!_putenv_s("QR_PATH_VIEW", ""));
+    assert(!_putenv_s("QR_DESKTOP_WORLD", ""));
+    assert(!_putenv_s("QR_TRACE_WORLD", "1"));
 
     volatile LONG *state = qr_world_state(host);
     assert(InterlockedCompareExchange(state, 3, 2) == 2);
@@ -132,9 +158,112 @@ int main(int argc, char **argv) {
 """
 
 
+DESKTOP = r"""// SPDX-License-Identifier: GPL-2.0-or-later
+#include <cassert>
+#include "native_bus.h"
+#define QR_WORLD_TRANSPORT
+#include "world_bus.h"
+
+// Keep real mappings and simulate a failure only for the larger main bus.
+static bool fail_stamp;
+static DWORD requested;
+static HANDLE create_bus(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect, DWORD high,
+                         DWORD size, LPCWSTR name) {
+    requested = size;
+    if (fail_stamp && size > sizeof(QRDesktopBus)) {
+        fail_stamp = false;
+        return nullptr;
+    }
+    return CreateFileMappingW(file, sa, protect, high, size, name);
+}
+#define CreateFileMappingW create_bus
+#include "desktop.hpp"
+#undef CreateFileMappingW
+
+int main() {
+    const auto name = L"Local\\QRArena" + desktop::random_id();
+    const std::string id(name.begin(), name.end());
+    assert(!desktop::StageRequest{}.path_view);
+    for (bool enabled : {false, true, true, false}) {
+        desktop::Match match;
+        match.map_transport(name, enabled);
+        assert(match.data && !!match.world == enabled && !!match.world_handle == enabled);
+        assert(requested == sizeof(QRDesktopBus) + (enabled ? 8 : 0));
+        assert(!_putenv_s("QR_SESSION", id.c_str()));
+        assert(!_putenv_s("QR_DESKTOP", "1"));
+        assert(!_putenv_s("QR_DESKTOP_WORLD", enabled ? "1" : ""));
+        assert(!_putenv_s("QR_PATH_VIEW", enabled ? "1" : ""));
+        QRBus *peer = qr_connect();
+        assert(peer && !qr_timing && !!qr_view_stamp == enabled);
+        if (enabled) {
+            assert(!match.world->state && !match.world->generation);
+            assert((unsigned char *)peer + sizeof(QRDesktopBus) == (volatile unsigned char *)qr_view_stamp);
+            assert(InterlockedExchange64(qr_view_stamp, 17) == 0);
+            QRWorld *writer = qr_world_map(nullptr);
+            assert(writer);
+            writer->generation = 42;
+            assert(match.world->generation == 42 && UnmapViewOfFile(writer));
+        } else assert(!qr_world_section(id.c_str(), nullptr));
+        assert(UnmapViewOfFile(peer));
+        assert(match.close() && !match.data && !match.mapping && !match.world && !match.world_handle);
+        assert(!qr_connect() && !qr_world_section(id.c_str(), nullptr));
+    }
+    fail_stamp = true;
+    {
+        desktop::Match fallback;
+        fallback.map_transport(name, true);
+        assert(!fail_stamp && fallback.data && !fallback.world && !fallback.world_handle);
+        assert(requested == sizeof(QRDesktopBus) && !qr_world_section(id.c_str(), nullptr));
+    }
+    HANDLE occupied = nullptr;
+    QRWorld *other = qr_world_section(id.c_str(), &occupied);
+    assert(other);
+    other->generation = 7;
+    {
+        desktop::Match fallback;
+        fallback.map_transport(name, true);
+        assert(fallback.data && !fallback.world && !fallback.world_handle);
+        assert(requested == sizeof(QRDesktopBus) && other->generation == 7);
+    }
+    assert(UnmapViewOfFile(other) && CloseHandle(occupied));
+    assert(!qr_connect() && !qr_world_section(id.c_str(), nullptr));
+
+    // Setup can still fail after creating the world. The partial match
+    // must release it without invalidating the existing main bus.
+    desktop::Match original;
+    original.map_transport(name, false);
+    try {
+        desktop::Match duplicate;
+        duplicate.map_transport(name, true);
+        assert(false);
+    } catch (const qr::Fault &e) {
+        assert(!strcmp(e.what(), "SESSION_ID"));
+    }
+    assert(!qr_world_section(id.c_str(), nullptr));
+    QRBus *peer = qr_connect();
+    assert(peer && !qr_view_stamp && UnmapViewOfFile(peer));
+}
+"""
+
+
 @unittest.skipUnless(os.name == "nt" and os.environ.get("QUADRAY_LAB") and shutil.which("gcc"),
                      "Windows, external lab and gcc required")
 class WorldTransportTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("g++"), "C++ compiler required")
+    def test_desktop_match_transport(self):
+        include = Path(__file__).resolve().parents[1] / "integration"
+        with tempfile.TemporaryDirectory(dir=prep.external("QUADRAY_LAB"), prefix="world-match-") as tmp:
+            work = Path(tmp)
+            env = {k: v for k, v in os.environ.items() if not k.upper().startswith("QR_")}
+            env.update(TEMP=tmp, TMP=tmp, TMPDIR=tmp)
+            (work / "match.cpp").write_text(DESKTOP, encoding="utf-8", newline="\n")
+            (work / "runtime_hashes.h").write_text('constexpr const char *runtime_hashes[4] = {};\n',
+                                                   encoding="ascii")
+            subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I.", "-I", include,
+                            "match.cpp", "-o", "match.exe", "-lbcrypt", "-lcrypt32", "-lz"],
+                           cwd=work, env=env, check=True, timeout=90)
+            subprocess.run([work / "match.exe"], cwd=work, env=env, check=True, timeout=20)
+
     def test_synthetic_transport(self):
         include = Path(__file__).resolve().parents[1] / "integration"
         edits = (include / "native.edits").read_text(encoding="utf-8")
@@ -143,9 +272,8 @@ class WorldTransportTests(unittest.TestCase):
         submit = "\n".join(line.removeprefix("+") for line in lines)
         with tempfile.TemporaryDirectory(dir=prep.external("QUADRAY_LAB"), prefix="world-bus-") as tmp:
             work = Path(tmp)
-            env = dict(os.environ, TEMP=tmp, TMP=tmp, TMPDIR=tmp, QR_TRACE_WORLD="1")
-            env.pop("QR_DESKTOP", None)
-            env.pop("QR_SESSION", None)
+            env = {k: v for k, v in os.environ.items() if not k.upper().startswith("QR_")}
+            env.update(TEMP=tmp, TMP=tmp, TMPDIR=tmp, QR_TRACE_WORLD="1")
             (work / "check.c").write_text(SOURCE.replace("// SUBMIT", submit), encoding="utf-8", newline="\n")
             subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", include,
                             "check.c", "-o", "check.exe"], cwd=work, env=env, check=True, timeout=90)
@@ -157,5 +285,7 @@ class WorldTransportTests(unittest.TestCase):
                 with self.subTest(invalid_session=index):
                     denied = env if name is None else dict(env, QR_SESSION=name)
                     subprocess.run([work / "check.exe", "invalid"], cwd=work, env=denied, check=True, timeout=10)
-            subprocess.run([work / "check.exe"], cwd=work, env=dict(env, QR_SESSION=session),
-                           check=True, timeout=10)
+            for mode in ("developer", "desktop"):
+                with self.subTest(mode=mode):
+                    subprocess.run([work / "check.exe", mode], cwd=work, env=dict(env, QR_SESSION=session),
+                                   check=True, timeout=10)

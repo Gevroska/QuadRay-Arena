@@ -83,6 +83,12 @@ const Preview := preload("res://preview.gd")
 var records := []
 var stage := -1
 var skill := 1
+# One retry can restore a validated campaign selection. Never carry it to
+# another slot or content generation, or use it to start a match implicitly.
+var retry_stage := -1
+var retry_skill := 1
+var retry_slot := -1
+var retry_key := ""
 var reading_catalog := false
 var checking_lan := false
 var lan := preload("res://lan.gd").new()
@@ -95,6 +101,10 @@ var result := {}
 var saving := false
 var test_campaign := false
 var quick_campaign := false
+var test_path := false
+var path_restarted := false
+var preserve_path := false
+var stored_graphics := "faithful"
 var was_dead := false
 var respawn_at := 0
 var save_folder := ""
@@ -318,7 +328,7 @@ func play_skirmish(request: String) -> void:
     skirmish.hide()
     menu.show_loading("Loading the skirmish…")
     menu.show()
-    var reply := control("MATCH " + request)
+    var reply := launch_match("MATCH " + request)
     if reply != "CHECKING":
         fault(reply)
         return
@@ -361,6 +371,7 @@ func start_next_arena(index: int, settings: String) -> void:
 
 func request_catalog(graphics: String, folder := "", roster := false) -> void:
     if active or retiring or connecting or reading_catalog: return
+    if roster or not menu.retry_catalog: clear_stage_retry()
     selected = "classic"
     preset = graphics
     menu.show_home(selected, preset)
@@ -403,7 +414,7 @@ func poll_catalog() -> void:
         fault("PROFILE_READ")
         return
     profile.settings.name = player_name
-    profile.settings.preset = preset
+    profile.settings.preset = stored_graphics
     records = items
     for entry in records:
         for field in ["index", "timelimit", "fraglimit"]:
@@ -413,12 +424,26 @@ func poll_catalog() -> void:
     records.make_read_only()
     reading_catalog = false
     menu.hide()
-    campaign.resume_catalog(records, profile)
+    if (retry_stage >= 0 and retry_stage < records.size() and retry_key == version_key
+            and retry_slot == player_slots.classic and profile.is_unlocked(retry_stage)):
+        campaign.show_catalog(records, profile, retry_stage, retry_skill)
+    else:
+        campaign.resume_catalog(records, profile)
+    clear_stage_retry()
     campaign.show()
     if test_campaign:
         if not check_previews(records.size()): return
         print("QR_CAMPAIGN_CATALOG ", records.size())
-        play_stage.call_deferred(0, 1 if quick_campaign else 5)
+        if test_path:
+            check_path_play.call_deferred()
+        else:
+            play_stage.call_deferred(0, 1 if quick_campaign else 5)
+
+func clear_stage_retry() -> void:
+    retry_stage = -1
+    retry_skill = 1
+    retry_slot = -1
+    retry_key = ""
 
 func show_stages(index: int, difficulty: int) -> void:
     menu.hide()
@@ -476,9 +501,9 @@ func play_stage(index: int, difficulty: int) -> void:
     if index < 0 or index >= records.size() or not profile.is_unlocked(index) or difficulty not in range(1, 6):
         fault("STAGE_INVALID")
         return
-    if not route_sound(): return
     stage = index
     skill = difficulty
+    if not route_sound(): return
     close_after_save = false
     result.clear()
     after_epoch = 0
@@ -488,7 +513,7 @@ func play_stage(index: int, difficulty: int) -> void:
     campaign.hide()
     menu.show_loading("Loading " + str(records[stage].title) + "…")
     menu.show()
-    var reply := control("STAGE %d %d" % [stage, skill])
+    var reply := launch_match("STAGE %d %d" % [stage, skill])
     if reply != "CHECKING":
         fault(reply)
         return
@@ -523,6 +548,10 @@ func consume_result(reply: String) -> void:
         fault("RESULT_INVALID")
         return
     result = data
+    if test_path:
+        result.trace_verified = active.trace_verified()
+        print("QR_DESKTOP_TRACE traced=", active.traced_frames, " fallback=", active.fallback_frames,
+                " peak=", active.peak_fallback)
     for field in ["index", "skill", "rank", "score"]:
         result[field] = int(result[field])
     for row in result.board:
@@ -567,6 +596,9 @@ func save_result() -> void:
         if profile.settings.name != "Test Pilot" or profile.medal_totals() != result.awards or profile.is_unlocked(1) != (result.rank == 1):
             fault("SAVE_REPLAY")
             return
+        if test_path and (profile.settings.preset != "path" or not result.get("trace_verified", false)):
+            fault("VIEW_TRACE_RESULT")
+            return
         print("QR_CAMPAIGN_RESULT stage=", stage, " skill=", skill, " rank=", result.rank,
                 " score=", result.score, " players=", result.board.size(), " saved=true",
                 " respawn=", result.respawn, " unlocked=", profile.is_unlocked(1))
@@ -578,6 +610,8 @@ func control(request: String) -> String:
 
 func _ready() -> void:
     get_tree().auto_accept_quit = false
+    menu.path_supported = preload("res://path_scene.gd").supported(RenderingServer.get_rendering_device())
+    menu.preset_chosen.connect(func(): preserve_path = false)
     if ProjectSettings.get_setting("quadray/free_only", false):
         supported = ["free"]
         selected = "free"
@@ -644,8 +678,9 @@ func _ready() -> void:
     var args := OS.get_cmdline_user_args()
     testing = args.size() == 2 and args[0] in ["--verify", "--match-test"]
     full_match = testing and args[0] == "--match-test"
-    test_campaign = args.size() == 1 and args[0] in ["--campaign-test", "--campaign-quick"]
-    quick_campaign = test_campaign and args[0] == "--campaign-quick"
+    test_path = args.size() == 1 and args[0] in ["--path-quick", "--path-campaign"]
+    test_campaign = test_path or (args.size() == 1 and args[0] in ["--campaign-test", "--campaign-quick"])
+    quick_campaign = test_campaign and args[0] in ["--campaign-quick", "--path-quick"]
     test_skirmish = args == PackedStringArray(["--skirmish-test"])
     testing = testing or test_campaign or test_skirmish
     state = OS.get_environment("QUADRAY_STATE")
@@ -665,6 +700,9 @@ func _ready() -> void:
             get_tree().quit(2)
             return
         player_slots.classic = 3
+        if test_path and not menu.path_supported:
+            fault("VIEW_UNSUPPORTED")
+            return
         if Slots.choose(save_folder, "classic", 3, "Test Pilot", "faithful", supported) != OK:
             fault("STATE_WRITE")
             return
@@ -682,7 +720,10 @@ func _ready() -> void:
             if bindings.save() != OK:
                 fault("STATE_WRITE")
                 return
-        request_catalog.call_deferred("faithful", "", test_skirmish)
+        if test_path:
+            check_path_choice.call_deferred()
+        else:
+            request_catalog.call_deferred("faithful", "", test_skirmish)
         return
     if not testing:
         if args.is_empty() or args == PackedStringArray(["--safe-video"]):
@@ -701,6 +742,44 @@ func _ready() -> void:
         get_tree().quit(0)
     elif testing:
         next_test.call_deferred()
+
+# Desktop campaign checks use only this process's viewport and disposable slot.
+# Exercise pointer hit testing at the current display size through the normal UI.
+func check_click(panel: Variant, action: String) -> void:
+    if not test_path or not panel.is_visible_in_tree() or action not in panel._actions: return
+    var centre: Vector2 = panel._bounds[action].get_center()
+    var point: Vector2 = panel.get_global_transform_with_canvas() * (panel._origin() + centre * panel._zoom())
+    for down: bool in [true, false]:
+        var event := InputEventMouseButton.new()
+        event.position = point
+        event.global_position = point
+        event.button_index = MOUSE_BUTTON_LEFT
+        event.button_mask = MOUSE_BUTTON_MASK_LEFT if down else 0
+        event.pressed = down
+        get_viewport().push_input(event, true)
+
+func check_path_choice() -> void:
+    menu.show_home("classic", "faithful")
+    menu.show()
+    await RenderingServer.frame_post_draw
+    if now_closing or retiring: return
+    check_click(menu, "path")
+    check_click(menu, "campaign")
+    if preset != "path" or not reading_catalog:
+        fault("VIEW_MENU")
+        return
+    print("QR_PATH_MENU_OK")
+
+func check_path_play() -> void:
+    await RenderingServer.frame_post_draw
+    if now_closing or retiring: return
+    var level := 1 if quick_campaign else 5
+    check_click(campaign, "skill%d" % level)
+    check_click(campaign, "play")
+    if stage != 0 or skill != level or not connecting:
+        fault("VIEW_CAMPAIGN")
+        return
+    print("QR_PATH_PLAY_OK")
 
 func _notification(what: int) -> void:
     if what == NOTIFICATION_WM_CLOSE_REQUEST:
@@ -868,7 +947,9 @@ func restore_selection() -> bool:
     if not latest.is_empty():
         selected = latest.mode
         preset = latest.preset
+    preserve_path = not menu.path_supported
     menu.show_home(selected, preset)
+    preset = menu._preset
     return not latest.is_empty()
 
 # Appearance v2. Keep the player name draft while a read-only worker
@@ -1004,7 +1085,10 @@ func choose_player(slot: int, label: String) -> void:
     if save_folder.is_empty() or save_folder != state or initialize_storage() != "READY":
         players.show_error("This save folder is no longer available. Reopen the game with a private folder.")
         return
-    if Slots.choose(save_folder, selected, slot, label, preset, supported) != OK:
+    var target := Profile.new()
+    if (target.open_profile(save_folder, selected, slot) != OK
+            or Slots.choose(save_folder, selected, slot, label,
+                preference_for_match(target.settings.preset), supported) != OK):
         players.show_error("Could not save this player. Check the name, free space and folder permissions.")
         return
     player_slots[selected] = slot
@@ -1458,12 +1542,19 @@ func apply_controls(values: Array) -> void:
         match_keys = values.duplicate()
     return_to_setup()
 
+# Unsupported hardware may force a temporary fallback. Keep a saved path
+# choice until the player explicitly chooses another lighting preset.
+func preference_for_match(saved: String) -> String:
+    if preserve_path and not menu.path_supported and saved == "path": return saved
+    return preset
+
 func prepare_player() -> bool:
     var prefs := preload("res://profile.gd").new()
     if prefs.open_profile(save_folder, selected, player_slots[selected]) != OK:
         fault("PROFILE_READ")
         return false
     player_name = prefs.settings.name
+    stored_graphics = preference_for_match(prefs.settings.preset)
     if (test_campaign or test_skirmish) and player_name != "Test Pilot":
         fault("PLAYER_INVALID")
         return false
@@ -1658,7 +1749,7 @@ func start_demo() -> void:
     var command := "PLAY_DEMO %d %s" % [MODES.find(selected) + 1, demo_id]
     if demo_target >= 0:
         command = "SEEK_DEMO %d %s %d %d" % [MODES.find(selected) + 1, demo_id, demo_target, demo_rate()]
-    var answer := control(command)
+    var answer := launch_match(command)
     if answer != "CHECKING":
         finish_demo(answer)
         return
@@ -1718,7 +1809,7 @@ func start(mode: String, graphics: String, folder := "") -> void:
     ended = false
     after_epoch = 0
     minimum_frame = 0
-    answer = control("START %d " % (MODES.find(mode) + 1) + folder)
+    answer = launch_match("START %d " % (MODES.find(mode) + 1) + folder)
     if answer != "CHECKING":
         fault(answer)
         return
@@ -1726,6 +1817,12 @@ func start(mode: String, graphics: String, folder := "") -> void:
     deadline = Time.get_ticks_msec() + 120000
     if testing:
         print("QR_DESKTOP_CHECK ", mode)
+
+# Send the one-shot selection immediately before each launch on the owner thread.
+func launch_match(request: String) -> String:
+    var want_path: bool = preset == "path" and menu.path_supported
+    if control("PATH 1" if want_path else "PATH 0") != "READY": return "VIEW_ROUTE"
+    return control(request)
 
 func open_match() -> void:
     active = Play.new()
@@ -1737,6 +1834,7 @@ func open_match() -> void:
     if playing_demo: active.demo_input = demo_input
     active.renderer.hud_scale = match_hud_scale
     active.selected = preset
+    active.world_attached = preset == "path" and control("PATH_STATUS") == "READY"
     active.suspended = true
     active.menu_requested.connect(open_menu)
     active.restart_requested.connect(func(): request_action("restart"))
@@ -1857,9 +1955,12 @@ func _process(_delta: float) -> void:
         if answer != "READY":
             fault(answer)
             return
-        if not testing and not playing_demo and after_epoch == 0:
-            if Slots.choose(state, selected, player_slots[selected], player_name, active.mode, supported) != OK:
+        if (not testing or test_path) and not playing_demo and after_epoch == 0:
+            if Slots.choose(save_folder, selected, player_slots[selected], player_name, stored_graphics, supported) != OK:
                 fault("STATE_WRITE")
+                return
+            if test_path and Slots.latest(save_folder, supported).get("preset") != "path":
+                fault("SAVE_REPLAY")
                 return
         ready_for_play = true
         if selecting_roster and rotation_next >= 0: rotation_start = epoch
@@ -1877,6 +1978,11 @@ func _process(_delta: float) -> void:
         else:
             active.capture()
         print("QR_DESKTOP_READY ", selected)
+    if preset == "path":
+        active.show_path_status()
+        if test_path and active.peak_fallback >= 100:
+            fault("VIEW_TRACE_FAILED")
+            return
     if playing_demo: update_demo_hint()
     if testing:
         if test_campaign and not quick_campaign: training_input()
@@ -1891,6 +1997,15 @@ func _process(_delta: float) -> void:
                     fault("STAGE_RULES")
                     return
             if not full_match and not verify_pause(): return
+            if test_path:
+                if not active.trace_verified(): return
+                print("QR_DESKTOP_TRACE traced=", active.traced_frames, " fallback=", active.fallback_frames,
+                        " peak=", active.peak_fallback)
+                if not path_restarted:
+                    path_restarted = true
+                    ended = true
+                    restart()
+                    return
             if full_match and after_epoch == 0:
                 if int(fields[2]) == 0: return
                 ended = true
@@ -2287,6 +2402,13 @@ func fault(code: String) -> void:
         message = "Check Vulkan support and your graphics driver. Try the faithful preset."
     var location := "play" if ready_for_play else ("view" if active else "preflight")
     var was_campaign := (reading_catalog or stage >= 0) and not selecting_roster
+    if was_campaign and stage >= 0 and stage < records.size() and selected == "classic":
+        retry_stage = stage
+        retry_skill = skill
+        retry_slot = player_slots.classic
+        retry_key = version_key
+    elif not was_campaign:
+        clear_stage_retry()
     if code == "STOP_FAILED":
         message = "Could not confirm the previous match closed. Exit the game before starting another match."
     if code == "DEMO_WRITE":

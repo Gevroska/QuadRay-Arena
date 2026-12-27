@@ -2,8 +2,8 @@
 extends RefCounted
 
 # Render thread only. Start and close outside lists. The caller retains the
-# framebuffer and three distinct sampled images until close, and synchronizes
-# their use. Start after the first successful resolve. Restart on RID changes.
+# framebuffer until close and the sampled images until release_inputs.
+# Rebind on scene growth after the first successful resolve of the new images.
 var last_error: String = ""
 var _rd: RenderingDevice
 var _shader: RID
@@ -11,14 +11,32 @@ var _pipeline: RID
 var _linear: RID
 var _nearest: RID
 var _bindings: RID
+var _meter_shader: RID
+var _meter_pipeline: RID
+var _meter_set: RID
+var _exposure: RID
+var _last_us := 0
+var _framebuffer: RID
 
-func close() -> void:
+func release_inputs() -> void:
     if not _rd: return
     if _bindings.is_valid() and _rd.uniform_set_is_valid(_bindings):
         _rd.free_rid(_bindings)
-    for handle: RID in [_nearest, _linear, _pipeline, _shader]:
-        if handle.is_valid(): _rd.free_rid(handle)
+    if _meter_set.is_valid() and _rd.uniform_set_is_valid(_meter_set):
+        _rd.free_rid(_meter_set)
     _bindings = RID()
+    _meter_set = RID()
+
+func close() -> void:
+    if not _rd: return
+    release_inputs()
+    for handle: RID in [_meter_pipeline, _meter_shader, _exposure, _nearest, _linear, _pipeline, _shader]:
+        if handle.is_valid(): _rd.free_rid(handle)
+    _framebuffer = RID()
+    _meter_shader = RID()
+    _meter_pipeline = RID()
+    _exposure = RID()
+    _last_us = 0
     _nearest = RID()
     _linear = RID()
     _pipeline = RID()
@@ -40,7 +58,7 @@ func _extent(image: RID, format_id: RenderingDevice.DataFormat) -> Vector2i:
     return Vector2i(fmt.width, fmt.height)
 
 func start(rd: RenderingDevice, framebuffer: RID, color: RID, depth: RID, device_depth: RID) -> bool:
-    if _rd:
+    if _rd and (_rd != rd or _framebuffer != framebuffer or _bindings.is_valid()):
         last_error = "already_started"
         return false
     _rd = rd
@@ -53,6 +71,12 @@ func start(rd: RenderingDevice, framebuffer: RID, color: RID, depth: RID, device
             or _extent(color, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT) == Vector2i.ZERO):
         return _fail("inputs")
 
+    if not _pipeline.is_valid():
+        _framebuffer = framebuffer
+        if not _create_pipelines(rd, framebuffer): return false
+    return _bind(rd, color, depth, device_depth)
+
+func _create_pipelines(rd: RenderingDevice, framebuffer: RID) -> bool:
     var source := RDShaderSource.new()
     source.source_vertex = FileAccess.get_file_as_string("res://path_present.vert")
     source.source_fragment = FileAccess.get_file_as_string("res://path_present.frag")
@@ -88,6 +112,20 @@ func start(rd: RenderingDevice, framebuffer: RID, color: RID, depth: RID, device
     state.mag_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
     _linear = rd.sampler_create(state)
     if not _nearest.is_valid() or not _linear.is_valid(): return _fail("sampler")
+    var meter := RDShaderSource.new()
+    meter.source_compute = FileAccess.get_file_as_string("res://path_exposure.glsl")
+    if meter.source_compute.is_empty(): return _fail("meter_source")
+    var compiled := rd.shader_compile_spirv_from_source(meter, false)
+    if not compiled or not compiled.compile_error_compute.is_empty(): return _fail("meter_compile")
+    _meter_shader = rd.shader_create_from_spirv(compiled)
+    if not _meter_shader.is_valid(): return _fail("meter_shader")
+    _meter_pipeline = rd.compute_pipeline_create(_meter_shader)
+    if not _meter_pipeline.is_valid(): return _fail("meter_pipeline")
+    _exposure = rd.storage_buffer_create(16, PackedFloat32Array([0,0,0,0]).to_byte_array())
+    if not _exposure.is_valid(): return _fail("meter_storage")
+    return true
+
+func _bind(rd: RenderingDevice, color: RID, depth: RID, device_depth: RID) -> bool:
     var entries: Array[RDUniform] = []
     for image: RID in [color, depth, device_depth]:
         var item := RDUniform.new()
@@ -96,18 +134,47 @@ func start(rd: RenderingDevice, framebuffer: RID, color: RID, depth: RID, device
         item.add_id(_linear if item.binding == 0 else _nearest)
         item.add_id(image)
         entries.append(item)
+    var storage := RDUniform.new()
+    storage.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+    storage.binding = 1
+    storage.add_id(_exposure)
+    _meter_set = rd.uniform_set_create([entries[0], storage], _meter_shader, 0)
+    if not _meter_set.is_valid(): return _fail("meter_set")
+    storage.binding = 3
+    entries.append(storage)
     _bindings = rd.uniform_set_create(entries, _shader, 0)
     if not _bindings.is_valid(): return _fail("bindings")
     last_error = ""
     return true
 
+# Render thread only, between resolve and presentation. Reuse exposure on
+# motion-history breaks. A new presenter starts fresh on map or target changes.
+func meter() -> bool:
+    if not _rd or not _rd.uniform_set_is_valid(_meter_set): return false
+    var now := Time.get_ticks_usec()
+    var params := PackedByteArray()
+    params.resize(8)
+    params.encode_float(0, clampf(float(now - _last_us) * 0.000001, 0.0, 0.1))
+    params.encode_u32(4, int(_last_us == 0))
+    var list := _rd.compute_list_begin()
+    if list == RenderingDevice.INVALID_ID: return false
+    _rd.compute_list_bind_compute_pipeline(list, _meter_pipeline)
+    _rd.compute_list_bind_uniform_set(list, _meter_set, 0)
+    _rd.compute_list_set_push_constant(list, params, params.size())
+    _rd.compute_list_dispatch(list, 1, 1, 1)
+    _rd.compute_list_end()
+    _last_us = now
+    return true
+
 # First draw of the caller's full-viewport list on the borrowed framebuffer.
 # The caller checks frame freshness and rebinds its own pipeline for overlays.
-func draw(list: int) -> void:
+func draw(list: int, jitter: Vector2) -> void:
     if not _rd or list == RenderingDevice.INVALID_ID or not _rd.uniform_set_is_valid(_bindings):
         last_error = "draw_inputs"
         return
     _rd.draw_list_bind_render_pipeline(list, _pipeline)
     _rd.draw_list_bind_uniform_set(list, _bindings, 0)
+    var offset := PackedFloat32Array([jitter.x, jitter.y]).to_byte_array()
+    _rd.draw_list_set_push_constant(list, offset, offset.size())
     _rd.draw_list_draw(list, false, 1, 3)
     last_error = ""

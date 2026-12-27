@@ -2,7 +2,7 @@
 
 This is the playable Windows x64 prototype. Its [source license](NOTICE.md) is GPL-2.0-or-later. Build tools, game installations and generated files stay outside this checkout. Use the standalone player for desktop checks or the Python harness for development. Opening this directory directly in the Godot editor cannot start a match and may generate unwanted project files.
 
-See [native scene experiments](../docs/scene.md) for the separate path tracing and reconstruction tests, current limits and optional GPU probe.
+See [native scene rendering](../docs/scene.md) for the desktop path, separate reconstruction tests, current limits and optional GPU probe.
 
 ## Build from a clean checkout
 
@@ -146,7 +146,13 @@ Choose a mode, renderer and preset, then press **Start match**. The first Vulkan
 
 **Native** uses the Godot Vulkan RenderingDevice for geometry, model and effect passes, materials, lighting and HUD. The simulation process prepares animated vertices and uses a hidden GL context for legacy state queries. No legacy scene framebuffer or depth image enters the native transport. **Comparison** displays the earlier framebuffer output. Its Classic Faithful option uses the dedicated baseline without graphics hotkeys.
 
-Faithful is the default recovery path. Enhanced adds screen-space effects. RT uses hardware rays for dynamic shadows from eligible visible meshes. A denied capability selects Faithful. If device or pipeline creation fails, restart in Faithful. Vulkan is still required. The standalone comparison and capture probes retain their 960 × 540 reference size. This build does not include full path tracing, vendor upscalers, generated frames or online play. Special shader stages, material fidelity and some Live sounds remain incomplete.
+For a traced campaign, choose Classic, Path Tracing and Campaign, then select an unlocked arena and difficulty. The player traces at up to 1280 × 720 and scales the resolved color and depth before drawing full-resolution overlays. This preview uses the built-in temporal filter and adjusts scene exposure before composing the HUD and view weapon. Some effects and surfaces still use raster rendering. It does not enable DLSS. Unsupported devices display an availability message. If a camera frame cannot be traced, the native renderer draws that frame in Faithful mode. A sustained fallback shows an in-game notice.
+
+Use a separate test folder for older versions. They cannot read a player profile or career saved with the new `path` preset. Keep the original save folder intact when comparing builds.
+
+Use `--path-quick` for an automated Classic training start, pause, resume and restart. Use `--path-campaign` for a full training result and save check. Both use a disposable slot and require a verified Classic installation and a supported device. They exercise the actual menu hit areas and check submitted path frames. Neither can establish visual quality, human input feel or campaign completion.
+
+Faithful is the default recovery path. Enhanced adds screen-space effects. RT Shadows uses hardware rays for dynamic shadows from eligible visible meshes. A denied capability selects Faithful. If device or pipeline creation fails, restart in Faithful. Vulkan is still required. The standalone comparison and capture probes retain their 960 × 540 reference size. Complete scene coverage, vendor upscalers, generated frames and online play remain outside this build. Special shader stages, material fidelity and some Live sounds remain incomplete.
 
 ## Optional read-only profiles
 
