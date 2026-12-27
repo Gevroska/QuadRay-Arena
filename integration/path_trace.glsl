@@ -35,8 +35,8 @@ layout(push_constant, std430) uniform View {
     vec4 left_jitter_x;
     vec4 up_jitter_y;
     vec4 sky;
-    uvec4 counts; // world triangles, light count, low and high frame words
-    vec4 planes; // forward near/far distances, moving emitter count, padding
+    uvec4 counts; // world triangles, local light count, low and high frame words
+    vec4 planes; // forward near/far distances, moving emitter count, sun present
 } view;
 
 const float PI = 3.14159265359;
@@ -106,16 +106,24 @@ vec4 texel(ivec2 position, ivec4 rect, bool edge) {
     return vec4(linear_rgb(s.rgb), s.a);
 }
 
-vec4 surface_color(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
-    bool edge = (m.rect.z & 0x80000000u) != 0u;
-    ivec4 r = ivec4(m.rect);
-    r.z &= 0x7fffffff;
-    vec2 st = w.x*a.uv + w.y*b.uv + w.z*c.uv;
+vec4 atlas_layer(vec2 st, uvec4 packed_rect, bool edge) {
+    ivec4 r = ivec4(packed_rect & 0x3fffu);
     vec2 uv = (edge ? clamp(st, 0.0, 1.0) : fract(st)) * vec2(r.zw) - 0.5;
     ivec2 p = ivec2(floor(uv));
     vec2 f = fract(uv);
-    vec4 color = mix(mix(texel(p,r,edge), texel(p+ivec2(1,0),r,edge), f.x),
-                     mix(texel(p+ivec2(0,1),r,edge), texel(p+ivec2(1,1),r,edge), f.x), f.y);
+    return mix(mix(texel(p,r,edge), texel(p+ivec2(1,0),r,edge), f.x),
+               mix(texel(p+ivec2(0,1),r,edge), texel(p+ivec2(1,1),r,edge), f.x), f.y);
+}
+
+vec4 surface_color(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
+    vec2 st = w.x*a.uv + w.y*b.uv + w.z*c.uv;
+    vec4 color = atlas_layer(st,m.rect,(m.rect.z & 0x80000000u) != 0u);
+    if ((m.rect.z & 0x40000000u) != 0u) {
+        // Blend straight coverage in linear space before any lighting, for
+        // camera, reflection and indirect hits alike. The base is opaque.
+        vec4 cover = atlas_layer(st,m.rect >> 16u,(m.rect.w & 0x40000000u) != 0u);
+        color = vec4(mix(color.rgb,cover.rgb,cover.a),1.0);
+    }
     return color * (a.tint*w.x + b.tint*w.y + c.tint*w.z) * vec4(m.tint_cutoff.rgb,1.0);
 }
 
@@ -124,6 +132,13 @@ struct Hit {
     vec3 weights;
     float distance;
 };
+
+// A miss sees the environment but cannot prove a path out through the map.
+bool sky_aperture(uint id) {
+    if (id == SKY) return false;
+    uint material = vertex(id,0u).material;
+    return (materials[material].rect.w & 0x80000000u) != 0u;
+}
 
 Hit trace_scene(vec3 origin, vec3 direction, float minimum, float limit, bool shadow) {
     rayQueryEXT query;
@@ -379,13 +394,29 @@ vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool conti
     return weighted * scale;
 }
 
+// The optional last record gives a unit surface-to-sun direction and normal
+// irradiance. A delta direction needs neither area sampling nor MIS.
+vec3 direct_sun(Surface s, vec3 origin, vec3 wo) {
+    Light sun = lights[view.counts.y];
+    vec3 wi = sun.center_radius.xyz;
+    float pdf;
+    vec3 bsdf = scatter(s,wo,wi,pdf);
+    if (pdf <= 0.0) return vec3(0.0);
+    // Require the closest accepted triangle, independent of traversal order.
+    Hit visible = trace_scene(origin,wi,0.001,MAX_DISTANCE,false);
+    if (!sky_aperture(visible.id)) return vec3(0.0);
+    return bsdf * sun.intensity.rgb;
+}
+
 void write_guides(ivec2 p, Hit hit, vec3 ray, vec3 origin, Surface s) {
     // The specular guide uses the unperturbed reflection, independent of the
     // random lobe selected for the continuation ray. Misses have zero length.
     vec3 reflection = reflect(ray,s.normal);
     float length_spec = 0.0;
-    if (dot(reflection,s.geometric) > 0.0)
-        length_spec = trace_scene(origin, reflection, 0.001, MAX_DISTANCE, false).distance;
+    if (dot(reflection,s.geometric) > 0.0) {
+        Hit reflected = trace_scene(origin, reflection, 0.001, MAX_DISTANCE, false);
+        if (!sky_aperture(reflected.id)) length_spec = reflected.distance;
+    }
     imageStore(depth, p, vec4(hit.distance * dot(ray,view.forward_tan_y.xyz)));
     imageStore(normals, p, vec4(s.normal,linear_roughness(s.roughness)));
     // Diffuse alpha marks filter eligibility. Keep primary emitters sharp.
@@ -424,7 +455,7 @@ void main() {
         vec2 bounds = bounce == 0 ? view.planes.xy / dot(ray,view.forward_tan_y.xyz)
                                   : vec2(0.001,MAX_DISTANCE);
         Hit hit = trace_scene(origin,ray,bounds.x,bounds.y,false);
-        if (hit.id == SKY) {
+        if (hit.id == SKY || sky_aperture(hit.id)) {
             if (bounce == 0) sky_guides(p);
             result += throughput * view.sky.rgb;
             break;
@@ -434,6 +465,7 @@ void main() {
         origin += ray*hit.distance + s.geometric*BIAS;
         if (bounce == 0) write_guides(p,hit,ray,origin,s);
         result += throughput * (s.emission + direct_light(s,origin,wo));
+        if (view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);
         bool continuation = bounce + 1 < MAX_BOUNCES;
         result += direct_emitter(s,origin,wo,throughput,continuation);
         if (!continuation) break;

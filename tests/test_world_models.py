@@ -35,19 +35,27 @@ SOURCE = r"""// SPDX-License-Identifier: GPL-2.0-or-later
 enum { MAX_MAP_DRAW_SURFS = 64, MAX_MAP_DRAW_VERTS = 256, MAX_MAP_DRAW_INDEXES = 512,
        MAX_FACE_POINTS = 16, MAX_GRID_SIZE = 8, MAX_SHADER_STAGES = 4,
        NUM_TEXTURE_BUNDLES = 2, TCGEN_TEXTURE = 1, SS_OPAQUE = 3, SS_SEE_THROUGH = 5 };
-enum { GLS_ATEST_GT_0 = 1, GLS_ATEST_LT_80 = 2, GLS_ATEST_GE_80 = 4,
-       GLS_ATEST_BITS = 7, GLS_SRCBLEND_BITS = 8, GLS_DSTBLEND_BITS = 16 };
+enum { GLS_ATEST_GT_0 = 0x10000000, GLS_ATEST_LT_80 = 0x20000000, GLS_ATEST_GE_80 = 0x40000000,
+       GLS_ATEST_BITS = 0x70000000, GLS_SRCBLEND_BITS = 0x0f, GLS_DSTBLEND_BITS = 0xf0,
+       GLS_SRCBLEND_SRC_ALPHA = 0x05, GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA = 0x60 };
 typedef struct { unsigned texnum; } image_t;
 typedef struct {
     image_t *image[1];
     int isLightmap, isVideoMap, numTexMods, tcGen, numImageAnimations;
 } textureBundle_t;
-typedef struct { unsigned stateBits; textureBundle_t bundle[NUM_TEXTURE_BUNDLES]; } shaderStage_t;
+enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, AGEN_IDENTITY = 0, AGEN_SKIP = 1, AGEN_VERTEX = 2 };
+typedef struct {
+    unsigned stateBits;
+    textureBundle_t bundle[NUM_TEXTURE_BUNDLES];
+    int rgbGen, alphaGen;
+} shaderStage_t;
 typedef struct shader {
     shaderStage_t *stages[MAX_SHADER_STAGES];
     struct shader *remappedShader;
     float sort;
     unsigned qr_surface_light;
+    float qr_sun_direction[3], qr_sun_irradiance[3];
+    int qr_sun_state;
     int isSky, numUnfoggedPasses, numDeforms, defaultShader;
 } shader_t;
 typedef enum { SF_FACE, SF_TRIANGLES, SF_GRID, SF_MD3 } surfaceType_t;
@@ -219,6 +227,17 @@ static void motion(void) {
 }
 
 static void materials(void) {
+    // An actor with an alpha cover still uses the original single-image approximation.
+    reset();
+    shaderStage_t cover = stages[2];
+    cover.stateBits = GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+    shaders[1].numUnfoggedPasses = 2;
+    shaders[1].stages[1] = &cover;
+    assert(append() && world.materials == 1 && world.table[0].texture == 11);
+    assert(world.table[0].flags == 1 && !world.table[0].cutoff);
+    shaders[1].stages[1] = NULL;
+    shaders[1].numUnfoggedPasses = 1;
+
     reset();
     assert(append() && world.materials == 1 && world.table[0].texture == 11);
     entity.skinNum = 3;
@@ -425,6 +444,44 @@ static void frame_packet(void) {
     QR_CaptureActors(4, 2048);
     assert(qr_frame_size(48) == 48 && !qr_frame.failed && !qr_frame_lamps);
 
+    // Sun capture is per map and must see a real registered sky surface.
+    surfaceType_t aperture = SF_FACE;
+    shader_t sky = {.isSky = 1, .qr_sun_direction = {-1, 0, 0}, .qr_sun_irradiance = {255, 0, 0}};
+    msurface_t opening = {&aperture, &sky};
+    bmodel_t terrain = {&opening, 1};
+    map.bmodels = &terrain;
+    map.numsurfaces = 1;
+    map.surfaces = &opening;
+    ++shared->epoch;
+    section->generation = (unsigned)shared->epoch;
+    QR_CaptureActors(4, 2048);
+    assert(qr_frame_size(80) == 80 && qr_frame_lamps == 1);
+    qr_write_frame(bytes);
+    memcpy(&header, bytes, 48);
+    memcpy(&light, bytes + 48, 32);
+    assert(header.version == 0x51524604u && header.count == 65536 && !header.additive);
+    assert(light.reserved == 1 && !light.radius);
+    vector(light.xyz, -1, 0, 0);
+    vector(light.rgb, 1, 0, 0);
+    // A changed shader cannot alter a cached generation. A fresh generation
+    // must not leak the previous sky even if the remaining lamp count matches.
+    sky.isSky = 0;
+    QR_CaptureActors(4, 2048);
+    assert(qr_frame_size(80) == 80);
+    ++shared->epoch;
+    section->generation = (unsigned)shared->epoch;
+    map.entityString = "{ classname light origin \"1 2 3\" light 10 }";
+    QR_CaptureActors(4, 2048);
+    assert(qr_frame_size(80) == 80);
+    qr_write_frame(bytes);
+    memcpy(&header, bytes, 48);
+    memcpy(&light, bytes + 48, 32);
+    assert(header.version == 0x51524603u && !light.reserved);
+    map.entityString = "{}";
+    ++shared->epoch;
+    section->generation = (unsigned)shared->epoch;
+    QR_CaptureActors(4, 2048);
+    assert(qr_frame_size(48) == 48 && !qr_frame_lamps);
     // One fully collapsed respawn, one view weapon and one visible actor.
     backEnd.refdef.num_entities = 3;
     refEntity_t *item = &entries[0].e;

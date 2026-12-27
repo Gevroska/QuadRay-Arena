@@ -11,8 +11,9 @@ func init(device: RenderingDevice, program: RID, fmt: int) -> void:
     shader = program
     fb_format = fmt
 
-func pipeline(state: int, cull: int, bias: bool) -> RID:
-    var key := (state & 0x301ff) | (cull << 18) | (int(bias) << 20)
+func pipeline(state: int, cull: int, bias: bool, footprint := 1) -> RID:
+    if footprint < 1 or footprint > 3: return RID()
+    var key := (state & 0x301ff) | (cull << 18) | (int(bias) << 20) | ((footprint - 1) << 21)
     if cache.has(key):
         return cache[key]
     var src := state & 15
@@ -26,7 +27,7 @@ func pipeline(state: int, cull: int, bias: bool) -> RID:
     if cull == 1: raster.cull_mode = RenderingDevice.POLYGON_CULL_FRONT
     if cull == 2: raster.cull_mode = RenderingDevice.POLYGON_CULL_BACK
     raster.depth_bias_enabled = bias
-    raster.depth_bias_slope_factor = -1.0
+    raster.depth_bias_slope_factor = -float(footprint)
     raster.depth_bias_constant_factor = -2.0
     var depth := RDPipelineDepthStencilState.new()
     depth.enable_depth_test = (state & 0x10000) == 0

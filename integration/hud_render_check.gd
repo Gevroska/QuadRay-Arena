@@ -194,6 +194,108 @@ func _done(rid: RID, number: int) -> void:
     if number == 0: target.texture_rd_rid = rid
     completed.emit(number)
 
+# Exercise the real post-trace draw filter and native pipelines independently
+# of ray-query support. A red retained surface stands in front of a green
+# cloud layer. A blue ordinary world pass must never cover the empty sky.
+class TraceFilter:
+    func _trace_extent(output: Vector2i) -> Vector2i:
+        return output / 3
+    func begin(_rd: RenderingDevice, _fb: RID, _size: Vector2i, _packet: Dictionary) -> bool:
+        return true
+    func draw(_list: int, _packet: Dictionary) -> bool:
+        return true
+    func end_timing(_packet: Dictionary) -> void:
+        pass
+    func close() -> void:
+        pass
+
+func _sky_layers() -> String:
+    var packet := _packet(5, 32, false)
+    packet.encode_u32(4, 3)
+    _quad(packet, 0, Rect2(0, 0, 320, 480), 0xff0000ff)
+    _quad(packet, 1, Rect2(0, 0, 640, 480), 0xff00ff00)
+    _quad(packet, 2, Rect2(0, 0, 640, 480), 0xffff0000)
+    for i in 3:
+        var p := DRAWS + 144 * i
+        _draw(packet, i, 6 * i, 6, 0)
+        packet.encode_u32(p + 80, 0x100)
+        packet.encode_u32(p + 92, 0)
+        packet.encode_u32(p + 136, 1 if i == 0 else 0)
+        packet.encode_float(p + 64, 1.0 if i == 1 else 0.0)
+    renderer.path_view = TraceFilter.new()
+    canvas.size = renderer.extent
+    for i in 4:
+        # Neither additive classification nor the overlay bit should allow
+        # a depth-disabled sky texture to cover a foreground object.
+        if i:
+            packet.encode_u32(DRAWS + 144 + 80, 0x10022 if i == 2 else 0x10000)
+            packet.encode_u32(DRAWS + 144 + 92, 3 if i == 2 else 0)
+            packet.encode_u32(DRAWS + 144 + 136, 1 if i == 3 else 0)
+        RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "path"))
+        var drawn: int = await completed
+        if drawn != 5 + i: return "sky draw"
+        canvas.render_target_update_mode = SubViewport.UPDATE_ONCE
+        await process_frame
+        await RenderingServer.frame_post_draw
+        var image := canvas.get_texture().get_image()
+        if image == null or image.get_size() != renderer.extent: return "sky readback"
+        var front := image.get_pixel(340, 382)
+        var sky := image.get_pixel(1020, 382)
+        if front.r < 0.9 or front.g > 0.1 or front.b > 0.1: return "sky covered foreground"
+        if sky.b > 0.35 or sky.r > 0.35 or (sky.g > 0.35 if i else sky.g < 0.9):
+            return "sky layer"
+    print("QR_SKY_LAYER_OK")
+    return ""
+
+func _panel_layers() -> String:
+    # Depth at the sampled ray is just in front of the overlay. A nearer
+    # red object hides the left half, while the right should still animate.
+    var packet := _packet(9, 32, false)
+    packet.encode_u32(4, 4)
+    for i in 4:
+        var p := DRAWS + 144 * i
+        for word in range(p,p+144,4): packet.encode_u32(word, 0)
+        _draw(packet, i, 6 * i, 6, 0)
+        var rect := Rect2(0, 0, 320 if i == 0 else 640, 480)
+        _quad(packet, i, rect, [0xff0000ff, 0xff000000, 0xffff0000, 0xff00ff00][i])
+        packet.encode_u32(p + 80, 0x22 if i == 3 else 0x100)
+        packet.encode_u32(p + 92, 3 if i == 3 else 0)
+        packet.encode_u32(p + 136, 1 if i < 2 else 0)
+        if i == 0: packet.encode_float(p + 68, 0.5)
+        if i == 1: packet.encode_float(p + 68, 0.99999994)
+    var pass_offset := DRAWS + 3 * 144
+    if not Renderer._surface_detail(packet, pass_offset, DRAWS): return "paired panel"
+    var different := packet.duplicate()
+    different.encode_float(64 + 20 * 32 + 4, 11)
+    if Renderer._surface_detail(different, pass_offset, DRAWS): return "unrelated triangles"
+    for i in 4:
+        # Project a diagonal panel. The simulated nearest input sample is
+        # displaced by up to 1.4 output pixels per axis at threefold scaling.
+        if i >= 2:
+            var delta := 0.0004 * 960.0 / renderer.extent.x
+            for index in [1,2,3]:
+                var p: int = DRAWS + 144 * index
+                packet.encode_float(p + 8, 0.0004)
+                packet.encode_float(p + 24, 0.0004)
+                if index == 1: packet.encode_float(p + 56, delta * (-2.8 if i == 2 else 2.8))
+        var phase := i % 2
+        _quad(packet, 3, Rect2(0,0,640,480), 0xffff0000 if phase else 0xff00ff00)
+        RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "path"))
+        var drawn: int = await completed
+        if drawn != 9 + i: return "panel draw"
+        canvas.render_target_update_mode = SubViewport.UPDATE_ONCE
+        await process_frame
+        await RenderingServer.frame_post_draw
+        var image := canvas.get_texture().get_image()
+        if image == null or image.get_size() != renderer.extent: return "panel readback"
+        var front := image.get_pixel(340, 382)
+        var panel := image.get_pixel(1020, 382)
+        if front.r < 0.9 or front.g > 0.1 or front.b > 0.1: return "panel covered foreground"
+        if panel.r > 0.1 or absf(panel.g - (1 - phase)) > 0.1 or absf(panel.b - phase) > 0.1:
+            return "panel animation"
+    print("QR_PANEL_LAYER_OK")
+    return ""
+
 func _exercise() -> String:
     RenderingServer.call_on_render_thread(renderer.init.bind(_done, Vector2i(1360, 765)))
     var initialized: int = await completed
@@ -217,7 +319,9 @@ func _exercise() -> String:
             await RenderingServer.frame_post_draw
             var issue := _measure(canvas.get_texture().get_image(), pixels, side, zoom)
             if not issue.is_empty(): return issue
-    return ""
+    var issue := await _sky_layers()
+    if not issue.is_empty(): return issue
+    return await _panel_layers()
 
 func _initialize() -> void:
     canvas.disable_3d = true

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Private to the GL1 renderer translation unit. See NOTICE.md and COPYING.
 #pragma once
+#include <math.h>
 #include <stddef.h>
 
 // Inspect the IEEE-754 representation even under fast-math optimization.
@@ -10,16 +11,24 @@ static int qr_world_finite(float value) {
     return (bits & 0x7f800000u) != 0x7f800000u;
 }
 
+static const shader_t *qr_world_shader(const shader_t *shader) {
+    return shader && shader->remappedShader ? shader->remappedShader : shader;
+}
+
 // Return 1 for a usable approximation, 0 to omit, -1 to reject the packet.
-// Resolve one remap at capture time. The first pass controls coverage.
-// The v1 cutoff cannot express inverse masks, portals or blended transmission.
-static int qr_world_source(const shader_t *shader, const unsigned *texture_ids,
-                           QRWorldMaterial *material) {
+// The first pass controls coverage. The v1 cutoff cannot express inverse
+// masks, portals or blended transmission. Only static geometry admits sky.
+static int qr_world_material(const shader_t *shader, const unsigned *texture_ids,
+                             QRWorldMaterial *material, int include_sky) {
+    shader = qr_world_shader(shader);
     if (!shader) return -1;
-    if (shader->remappedShader) shader = shader->remappedShader;
     if (!qr_world_finite(shader->sort)) return -1;
-    if (shader->isSky || (shader->sort != SS_OPAQUE && shader->sort != SS_SEE_THROUGH))
-        return 0;
+    if (shader->isSky) {
+        if (!include_sky) return 0;
+        *material = (QRWorldMaterial){0, 3u, 0.0f, 1.0f};
+        return 1;
+    }
+    if (shader->sort != SS_OPAQUE && shader->sort != SS_SEE_THROUGH) return 0;
     int passes = shader->numUnfoggedPasses;
     if (passes < 0 || passes > MAX_SHADER_STAGES) return -1;
     if (!passes) return 0;
@@ -38,6 +47,7 @@ static int qr_world_source(const shader_t *shader, const unsigned *texture_ids,
     // Prefer a base-UV image to a generated environment or detail layer.
     // An opacity mask must come from the coverage pass itself.
     int best = 0;
+    unsigned layers[2] = {0};
     for (int i = 0; i < passes; ++i) {
         const shaderStage_t *stage = shader->stages[i];
         if (!stage) return -1;
@@ -59,6 +69,16 @@ static int qr_world_source(const shader_t *shader, const unsigned *texture_ids,
                 material->flags = 1;
                 continue;
             }
+            // Track the actual first two images separately from the fallback.
+            // Only the background can approximate modified UVs.
+            // A generated color or alpha requires the original stage data.
+            // Treating vertex alpha as texture alpha can hide the entire base.
+            if (include_sky == 1 && !mask && i < 2 && j == 0 &&
+                stage->rgbGen == CGEN_IDENTITY &&
+                (stage->alphaGen == AGEN_IDENTITY || stage->alphaGen == AGEN_SKIP) &&
+                bundle->tcGen == TCGEN_TEXTURE && !bundle->numImageAnimations &&
+                (!i || !bundle->numTexMods) && !stage->bundle[1].image[0] &&
+                !stage->bundle[1].isVideoMap) layers[i] = id;
             int rank = bundle->tcGen == TCGEN_TEXTURE ? 2 : 1;
             if (rank > best) {
                 best = rank;
@@ -70,11 +90,22 @@ static int qr_world_source(const shader_t *shader, const unsigned *texture_ids,
         if (mask) return -1;
         material->flags = 1; // Texture zero selects the neutral white atlas texel.
     }
+    if (layers[0] && layers[1]) {
+        unsigned coverage = GLS_ATEST_BITS | GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS;
+        if ((shader->stages[1]->stateBits & coverage) ==
+            (GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA))
+            material->flags |= 1u | (layers[1] << 2);
+    }
     if (shader->qr_surface_light) material->flags |= 1u | (shader->qr_surface_light << 16);
     return 1;
 }
 
-// One-based links distinguish cutoffs, approximations and emission levels.
+static int qr_world_source(const shader_t *shader, const unsigned *texture_ids,
+                           QRWorldMaterial *material) {
+    return qr_world_material(shader, texture_ids, material, 0);
+}
+
+// One-based links distinguish cutoffs, overlays, approximations and emission levels.
 typedef struct {
     uint16_t first[QR_TEXTURES];
     uint16_t next[QR_WORLD_MATERIALS];
@@ -132,16 +163,19 @@ static int qr_world_indexed(QRWorld *out, const surfaceType_t *data, unsigned ma
     if (count < 3 || count > MAX_MAP_DRAW_INDEXES || count % 3 ||
         (unsigned)count / 3 > QR_WORLD_TRIANGLES - out->triangles) return 0;
     QRWorldVertex *dst = out->vertices + 3 * out->triangles;
+    const float sky_uv[2] = {0, 0};
+    int sky = out->table[material].flags == 3u;
     for (int i = 0; i < count; ++i) {
         int index = indices[i];
         if (index < 0 || index >= points) return 0;
         if (face) {
             const float *point = face->points[index];
-            if (!qr_world_vertex(dst + i, material, point, point + 3, face->plane.normal))
-                return 0;
+            if (!qr_world_vertex(dst + i, material, point, sky ? sky_uv : point + 3,
+                                 face->plane.normal)) return 0;
         } else {
             const drawVert_t *v = &verts[index];
-            if (!qr_world_vertex(dst + i, material, v->xyz, v->st, v->normal)) return 0;
+            if (!qr_world_vertex(dst + i, material, v->xyz, sky ? sky_uv : v->st, v->normal))
+                return 0;
         }
     }
     out->triangles += (unsigned)count / 3;
@@ -156,12 +190,15 @@ static int qr_world_grid(QRWorld *out, const srfGridMesh_t *grid, unsigned mater
     unsigned triangles = 2u * (width - 1) * (height - 1);
     if (triangles > QR_WORLD_TRIANGLES - out->triangles) return 0;
     QRWorldVertex *dst = out->vertices + 3 * out->triangles;
+    const float sky_uv[2] = {0, 0};
+    int sky = out->table[material].flags == 3u;
     const int offsets[] = {0, width, 1, 1, width, width + 1};
     for (int y = 0; y < height - 1; ++y) {
         for (int x = 0; x < width - 1; ++x) {
             for (int i = 0; i < 6; ++i) {
                 const drawVert_t *v = &grid->verts[y * width + x + offsets[i]];
-                if (!qr_world_vertex(dst++, material, v->xyz, v->st, v->normal)) return 0;
+                if (!qr_world_vertex(dst++, material, v->xyz, sky ? sky_uv : v->st, v->normal))
+                    return 0;
             }
         }
     }
@@ -169,22 +206,77 @@ static int qr_world_grid(QRWorld *out, const srfGridMesh_t *grid, unsigned mater
     return 1;
 }
 
+static int qr_world_valid_model(const bmodel_t *model) {
+    return model && model->firstSurface && model->numSurfaces > 0 &&
+           model->numSurfaces <= MAX_MAP_DRAW_SURFS;
+}
+
+static int qr_world_geometry(surfaceType_t type) {
+    return type == SF_FACE || type == SF_TRIANGLES || type == SF_GRID;
+}
+
+// Renderer thread, once per map. Borrow bmodel zero during capture. Only
+// supported sky surfaces can supply a direction toward the sun in Quake axes.
+// Zero both outputs on missing, invalid or conflicting directives.
+static int qr_world_sun(const bmodel_t *model, float direction[3], float irradiance[3]) {
+    if (!direction || !irradiance) return 0;
+    memset(direction, 0, 3 * sizeof(float));
+    memset(irradiance, 0, 3 * sizeof(float));
+    if (!qr_world_valid_model(model)) return 0;
+    float unit[3] = {0}, rgb[3] = {0};
+    int found = 0;
+    for (int i = 0; i < model->numSurfaces; ++i) {
+        const msurface_t *surface = &model->firstSurface[i];
+        if (!surface->data) return 0;
+        if (!qr_world_geometry(*surface->data)) continue;
+        const shader_t *shader = qr_world_shader(surface->shader);
+        if (!shader || !qr_world_finite(shader->sort)) return 0;
+        if (!shader->isSky) continue;
+        if (shader->qr_sun_state < 0) return 0;
+        const float *d = shader->qr_sun_direction, *light = shader->qr_sun_irradiance;
+        float length2 = 0;
+        for (int j = 0; j < 3; ++j) {
+            if (!qr_world_finite(d[j]) || fabsf(d[j]) > 1.001f ||
+                !qr_world_finite(light[j]) || light[j] < 0 || light[j] > 65504.0f * 255.0f)
+                return 0;
+            length2 += d[j] * d[j];
+        }
+        if (!(light[0] || light[1] || light[2])) continue;
+        if (fabsf(length2 - 1.0f) > 0.001f) return 0;
+        float length = sqrtf(length2);
+        for (int j = 0; j < 3; ++j) {
+            float value = d[j] / length;
+            if (found && (fabsf(value - unit[j]) > 0.00001f || light[j] != rgb[j])) return 0;
+            if (!found) {
+                unit[j] = value;
+                rgb[j] = light[j];
+            }
+        }
+        found = 1;
+    }
+    // A fast-math float reciprocal can round the upper bound above 65504.
+    for (int j = 0; j < 3; ++j) rgb[j] = fminf(rgb[j] / 255.0f, 65504.0f);
+    if (!(rgb[0] || rgb[1] || rgb[2])) return 0;
+    memcpy(direction, unit, sizeof(unit));
+    memcpy(irradiance, rgb, sizeof(rgb));
+    return 1;
+}
+
 // Append one contiguous brush model, including its nonvisible surfaces.
-static int qr_world_brush(QRWorld *out, QRWorldLookup *lookup, const bmodel_t *model,
-                          const unsigned *texture_ids) {
-    if (!model || !model->firstSurface || model->numSurfaces < 1 ||
-        model->numSurfaces > MAX_MAP_DRAW_SURFS) return 0;
+static int qr_world_append(QRWorld *out, QRWorldLookup *lookup, const bmodel_t *model,
+                           const unsigned *texture_ids, int include_sky) {
+    if (!qr_world_valid_model(model)) return 0;
     out->surfaces += (unsigned)model->numSurfaces;
     for (int i = 0; i < model->numSurfaces; ++i) {
         const msurface_t *surface = &model->firstSurface[i];
         const surfaceType_t *data = surface->data;
         if (!data) return 0;
-        if (*data != SF_FACE && *data != SF_TRIANGLES && *data != SF_GRID) {
+        if (!qr_world_geometry(*data)) {
             ++out->omitted;
             continue;
         }
         QRWorldMaterial material;
-        int result = qr_world_source(surface->shader, texture_ids, &material);
+        int result = qr_world_material(surface->shader, texture_ids, &material, include_sky);
         if (result < 0) return 0;
         if (!result) {
             ++out->omitted;
@@ -202,6 +294,11 @@ static int qr_world_brush(QRWorld *out, QRWorldLookup *lookup, const bmodel_t *m
     return 1;
 }
 
+static int qr_world_brush(QRWorld *out, QRWorldLookup *lookup, const bmodel_t *model,
+                          const unsigned *texture_ids) {
+    return qr_world_append(out, lookup, model, texture_ids, 0);
+}
+
 // Renderer thread, once per generation after registration. Borrow the loaded
 // bmodel zero and 65536-entry image map for this call only. The caller owns a
 // fresh writing slot and publishes only on success (1). Discard all partial
@@ -210,5 +307,5 @@ static int qr_extract_world(QRWorld *out, const bmodel_t *model, const unsigned 
     if (!out || !texture_ids || out->surfaces || out->omitted || out->approximate ||
         out->materials || out->triangles) return 0;
     QRWorldLookup lookup = {0};
-    return qr_world_brush(out, &lookup, model, texture_ids) && out->triangles != 0;
+    return qr_world_append(out, &lookup, model, texture_ids, 1) && out->triangles != 0;
 }

@@ -56,18 +56,33 @@ static func valid_frame(frame: PackedByteArray, tail: int, epoch: int) -> bool:
     # The reserved zero in v1 is also the unknown view identity in v2.
     if version == 0x51524601:
         if continuity != 0: return false
-    elif version not in [0x51524602, 0x51524603] or continuity > 0x7fffffff:
+    elif version not in [0x51524602, 0x51524603, 0x51524604] or continuity > 0x7fffffff:
         return false
     # The producer reserves this tag for a failed snapshot only.
     if (frame.decode_u32(tail+36) & 0xffff0000) == 0x51520000: return false
     var counts := frame.decode_u32(tail+24)
     var moving := counts & 0xffff
     var lamps := counts >> 16
-    if (version == 0x51524603) != (lamps > 0) or lamps > 4064: return false
+    var sun := version == 0x51524604
+    if (version >= 0x51524603) != (lamps > 0) or lamps > 4064 + int(sun): return false
     var size := frame.decode_u32(tail+32)
-    return (frame.decode_u32(tail+4) == epoch and moving <= 32
-            and (frame.decode_u32(tail+28) >> moving) == 0
-            and tail + 48 + light_count(counts) * 32 + size == frame.size())
+    var end := tail + 48 + light_count(counts) * 32
+    if (frame.decode_u32(tail+4) != epoch or moving > 32
+            or (frame.decode_u32(tail+28) >> moving) != 0
+            or end + size != frame.size()): return false
+    # The scene validates every light. Prevent an older packet from claiming a sun.
+    return counts == 0 or frame.decode_u32(end-4) == int(sun)
+
+# Insert the diagnostic point after the local records, never after the sun.
+# Keep the original packet immutable and prefer real sources at full capacity.
+static func with_eye_light(camera: PackedByteArray, lights: PackedByteArray) -> PackedByteArray:
+    var end := lights.size() - Scene._sun_count(lights) * Scene.LIGHT_BYTES
+    if end >= Scene.MAX_LIGHTS * Scene.LIGHT_BYTES: return lights
+    var result := lights.slice(0, end)
+    result.append_array(camera.slice(0, 12))
+    result.append_array(PackedFloat32Array([0, 32768, 32768, 32768, 0]).to_byte_array())
+    if end < lights.size(): result.append_array(lights.slice(end))
+    return result
 
 static func _probe(pack: Atlas, epoch: int, sequence: int, camera: PackedByteArray,
         planes: Vector2, lights: PackedByteArray, stats: String) -> void:
@@ -89,9 +104,8 @@ static func _probe(pack: Atlas, epoch: int, sequence: int, camera: PackedByteArr
     if scene.start(epoch, SIZE, pack.world, pack.actors.size() / 120, pack.materials, image):
         # A controlled point source at the eye exposes geometry even in
         # closed rooms. It is not intended to represent arena lighting.
-        lights.append_array(camera.slice(0, 12))
-        lights.append_array(PackedFloat32Array([0, 32768, 32768, 32768, 0]).to_byte_array())
-        if scene.cast_frame(epoch, sequence, camera, pack.actors, lights,
+        var exposed := with_eye_light(camera, lights)
+        if scene.cast_frame(epoch, sequence, camera, pack.actors, exposed,
                 Vector3(0.1, 0.1, 0.1), Vector2.ZERO, planes):
             result = _read(rd, scene, planes)
     scene.close()

@@ -9,6 +9,7 @@ const MAX_TRIANGLES := 1048576
 const MAX_MATERIALS := 8192
 const PREFIX := 32 + MAX_MATERIALS * 16
 const TEXTURE_SLOTS := 8192
+const OVERLAY_MASK := 0x7ffc # Static material bits 2..14 hold a second texture ID.
 const POOL_BYTES := 256 * 1024 * 1024
 const MAX_SIDE := 8192
 
@@ -33,13 +34,17 @@ func _fail(reason: String) -> bool:
     last_error = reason
     return false
 
-static func _valid_material(packet: PackedByteArray, pos: int) -> bool:
+static func _valid_material(packet: PackedByteArray, pos: int, moving := false) -> bool:
     var id := packet.decode_u32(pos)
     var flags := packet.decode_u32(pos + 4)
     var cutoff := packet.decode_float(pos + 8)
     var roughness := packet.decode_float(pos + 12)
-    return (id < TEXTURE_SLOTS and (flags & 0xfffe) == 0
-        and (flags < 65536 or (flags & 1) == 1)
+    if flags == 3:
+        return not moving and id == 0 and cutoff == 0.0 and roughness == 1.0
+    if (flags & OVERLAY_MASK) and (moving or id == 0 or cutoff != 0.0):
+        return false
+    return (id < TEXTURE_SLOTS and (flags & 0x8002) == 0
+        and (flags == 0 or (flags & 1) == 1)
         and (id != 0 or ((flags & 1) == 1 and cutoff == 0.0))
         and cutoff >= 0.0 and cutoff <= 1.0 and roughness >= 0.0 and roughness <= 1.0)
 
@@ -79,7 +84,7 @@ static func _layout(tiles: Array[Tile], width: int) -> Vector2i:
         extent.y = maxi(extent.y, y + tile.size.y)
     return extent
 
-func _validate(packet: PackedByteArray, generation: int) -> bool:
+func _validate(packet: PackedByteArray, generation: int, moving := false) -> bool:
     if (packet.size() < PREFIX or packet.decode_u32(0) != 3 or packet.decode_u32(4) != VERSION
             or generation <= 0 or packet.decode_u32(8) != generation):
         return _fail("world_header")
@@ -91,7 +96,7 @@ func _validate(packet: PackedByteArray, generation: int) -> bool:
             or packet.decode_u32(24) + packet.decode_u32(28) > surfaces):
         return _fail("world_counts")
     for i in count:
-        if not _valid_material(packet, 32 + i * 16):
+        if not _valid_material(packet, 32 + i * 16, moving):
             return _fail("world_material")
     # Validate local indices before rebasing. PathScene checks numeric ranges before upload.
     for p in range(PREFIX + 20, packet.size(), 120):
@@ -113,7 +118,7 @@ func build_pair(packet: PackedByteArray, moving: PackedByteArray, generation: in
     var count := base
     var table := packet.slice(32, 32 + base * 16)
     if not moving.is_empty():
-        if not _validate(moving, generation):
+        if not _validate(moving, generation, true):
             return false
         var extra := moving.decode_u32(16)
         table.append_array(moving.slice(32, 32 + extra * 16))
@@ -143,31 +148,33 @@ func _build_atlas(table: PackedByteArray, count: int, fetch: Callable) -> bool:
     var area := 0
     var widest := 1
     for i in count:
-        var id := table.decode_u32(i * 16)
-        if lookup.has(id):
-            continue
-        var tile := Tile.new()
-        tile.id = id
-        if id == 0:
-            # Approximate opaque surface without a diffuse source.
-            tile.image = Image.create_from_data(1, 1, false, Image.FORMAT_RGBA8,
-                    PackedByteArray([255, 255, 255, 255]))
-        else:
-            if not fetch.is_valid():
-                return _fail("texture_fetch")
-            var data: Variant = fetch.call(id)
-            if not data is PackedByteArray or data.size() > remaining:
-                return _fail("texture_data")
-            remaining -= data.size()
-            tile.image = _decode(data)
-            if tile.image != null: tile.edge_clamp = data.decode_u32(8) == 1
-        if tile.image == null or tile.image.is_empty():
-            return _fail("texture_image")
-        tile.size = tile.image.get_size()
-        widest = maxi(widest, tile.size.x)
-        area += tile.size.x * tile.size.y
-        tiles.append(tile)
-        lookup[id] = tile
+        var overlay := (table.decode_u32(i * 16 + 4) & OVERLAY_MASK) >> 2
+        for layer in (2 if overlay else 1):
+            var id := overlay if layer else table.decode_u32(i * 16)
+            if lookup.has(id):
+                continue
+            var tile := Tile.new()
+            tile.id = id
+            if id == 0:
+                # Approximate opaque surface without a diffuse source.
+                tile.image = Image.create_from_data(1, 1, false, Image.FORMAT_RGBA8,
+                        PackedByteArray([255, 255, 255, 255]))
+            else:
+                if not fetch.is_valid():
+                    return _fail("texture_fetch")
+                var data: Variant = fetch.call(id)
+                if not data is PackedByteArray or data.size() > remaining:
+                    return _fail("texture_data")
+                remaining -= data.size()
+                tile.image = _decode(data)
+                if tile.image != null: tile.edge_clamp = data.decode_u32(8) == 1
+            if tile.image == null or tile.image.is_empty():
+                return _fail("texture_image")
+            tile.size = tile.image.get_size()
+            widest = maxi(widest, tile.size.x)
+            area += tile.size.x * tile.size.y
+            tiles.append(tile)
+            lookup[id] = tile
 
     tiles.sort_custom(_before)
     var width := nearest_po2(maxi(widest, ceili(sqrt(float(area)))))
@@ -194,14 +201,28 @@ func _build_atlas(table: PackedByteArray, count: int, fetch: Callable) -> bool:
         var dst := i * 48
         var tile := lookup[table.decode_u32(src)]
         # Map compiler intensities are relative. This scale is provisional.
-        var emission := float(table.decode_u32(src + 4) >> 16) / 128.0
+        var flags := table.decode_u32(src + 4)
+        var emission := float(flags >> 16) / 128.0
         for channel in 3:
             materials.encode_float(dst + 16 + channel * 4, emission)
             materials.encode_float(dst + channel * 4, 1.0)
         materials.encode_float(dst + 12, table.decode_float(src + 8))
         materials.encode_float(dst + 28, table.decode_float(src + 12))
-        materials.encode_u32(dst + 32, tile.origin.x)
-        materials.encode_u32(dst + 36, tile.origin.y)
-        materials.encode_u32(dst + 40, tile.size.x | (0x80000000 if tile.edge_clamp else 0))
-        materials.encode_u32(dst + 44, tile.size.y)
+        # MAX_SIDE fits each 14-bit component. The upper pair of bits
+        # records overlay presence and addressing without growing the record.
+        var x := tile.origin.x
+        var y := tile.origin.y
+        var w := tile.size.x | (0x80000000 if tile.edge_clamp else 0)
+        var h := tile.size.y | (0x80000000 if flags == 3 else 0)
+        var overlay := (flags & OVERLAY_MASK) >> 2
+        if overlay:
+            var top := lookup[overlay]
+            x |= top.origin.x << 16
+            y |= top.origin.y << 16
+            w |= (top.size.x << 16) | 0x40000000
+            h |= (top.size.y << 16) | (0x40000000 if top.edge_clamp else 0)
+        materials.encode_u32(dst + 32, x)
+        materials.encode_u32(dst + 36, y)
+        materials.encode_u32(dst + 40, w)
+        materials.encode_u32(dst + 44, h)
     return true

@@ -86,6 +86,50 @@ func _reject(packet: PackedByteArray, generation: int = 7) -> bool:
     calls.clear()
     return not result.build(packet, generation, _fetch) and _cleared()
 
+func _layers(packet: PackedByteArray) -> String:
+    var layered := packet.duplicate()
+    layered.encode_u32(36, 1 | (8191 << 2) | (960 << 16))
+    layered.encode_u32(52, 1 | (3 << 2))
+    layered.encode_u32(68, 1 | (5 << 2))
+    layered.encode_float(72, 0.0)
+    if not _reject(layered) or calls != [3, 8191] or result.last_error != "texture_data":
+        return "missing_overlay"
+    sources[8191] = _texture(2, 1, PackedByteArray([31, 32, 33, 64, 34, 35, 36, 192]))
+    calls.clear()
+    if not result.build_pair(layered, packet, 7, _fetch) or calls != [3, 8191, 5]:
+        return "overlay_dedup"
+    # The regular actor slots share base tiles with the layered world.
+    # The overlay-only image starts on a new shelf after the 1x2 and 2x1 tiles.
+    var m := result.materials
+    var base := [_rect(m, 4), _rect(m, 5), _rect(m, 6)]
+    var top := [Rect2i(0, 2, 2, 1), base[0], base[1]]
+    if (result.atlas.get_region(top[0]).get_data() != sources[8191].slice(16)
+            or m.decode_float(16) != 7.5 or m.decode_u32(4 * 48 + 40) != 0x80000002):
+        return "overlay_payload"
+    for i in 3:
+        var p := 48 * i + 32
+        var below: Rect2i = base[i]
+        var above: Rect2i = top[i]
+        var width_flags := 0x40000000 if i == 1 else 0xc0000000
+        var height_flags := 0 if i == 2 else 0x40000000
+        if (m.decode_u32(p) != (below.position.x | (above.position.x << 16))
+                or m.decode_u32(p + 4) != (below.position.y | (above.position.y << 16))
+                or m.decode_u32(p + 8) != (below.size.x | (above.size.x << 16) | width_flags)
+                or m.decode_u32(p + 12) != (below.size.y | (above.size.y << 16) | height_flags)):
+            return "overlay_rect"
+    calls.clear()
+    if result.build_pair(packet, layered, 7, _fetch) or not _cleared() or not calls.is_empty():
+        return "moving_overlay"
+    # Reject missing approximation, sky, reserved bit, absent base and cutout.
+    for pair in [[36, 5 << 2], [36, 3 | (5 << 2)], [36, 1 | (8192 << 2)],
+            [32, 0], [40, 0x3f000000]]:
+        var bad := layered.duplicate()
+        bad.encode_u32(pair[0], pair[1])
+        if not _reject(bad) or not calls.is_empty() or result.last_error != "world_material":
+            return "overlay_flags"
+    sources.erase(8191)
+    return ""
+
 func _pair(packet: PackedByteArray) -> String:
     var moving := packet.slice(0, PREFIX + 240)
     moving.encode_u32(12, 2)
@@ -167,10 +211,24 @@ func _run() -> String:
     if Probe.valid_frame(raw, 64, 7): return "static_mask"
     raw.encode_u32(92, 0)
     if not Probe.valid_frame(raw, 64, 7): return "static_only"
+    raw.encode_u32(140, 1)
+    if Probe.valid_frame(raw, 64, 7): return "legacy_sun"
+    raw.encode_u32(64, 0x51524604)
+    if not Probe.valid_frame(raw, 64, 7): return "sun_only"
+    raw.encode_u32(140, 0)
+    if Probe.valid_frame(raw, 64, 7): return "missing_sun"
+    raw.encode_u32(64, 0x51524603)
     raw.encode_u32(88, (4064 << 16) | 32)
     raw.encode_u32(92, 0xffffffff)
     raw.resize(64 + 48 + 4096 * 32)
+    raw.encode_u32(raw.size()-4, 0)
     if not Probe.valid_frame(raw, 64, 7): return "lamp_capacity"
+    var max_sun := raw.duplicate()
+    max_sun.resize(raw.size()+32)
+    max_sun.encode_u32(64, 0x51524604)
+    max_sun.encode_u32(88, (4065 << 16) | 32)
+    max_sun.encode_u32(max_sun.size()-4, 1)
+    if not Probe.valid_frame(max_sun, 64, 7): return "sun_capacity"
     raw.encode_u32(92, 0)
     for counts in [(4065 << 16) | 31, (4063 << 16) | 33, 65537]:
         raw.encode_u32(88, counts)
@@ -183,8 +241,18 @@ func _run() -> String:
     if not pair_error.is_empty():
         return pair_error
     sources[5].encode_u32(8, 0)
+    var layer_error := _layers(packet)
+    if not layer_error.is_empty(): return layer_error
     if not _success(packet):
         return "decode"
+    var sky := packet.duplicate()
+    sky.encode_u32(84, 3)
+    sky.encode_float(92, 1.0)
+    if (not result.build(sky, 7, _fetch)
+            or result.materials.decode_u32(3 * 48 + 44) != 0x80000001): return "sky_material"
+    if result.build_pair(packet, sky, 7, _fetch): return "moving_sky"
+    sky.encode_u32(80, 5)
+    if not _reject(sky): return "sky_texture"
     var lamp := packet.duplicate()
     lamp.encode_u32(36, 1 | (960 << 16))
     if not result.build(lamp, 7, _fetch): return "emission"

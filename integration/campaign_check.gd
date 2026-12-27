@@ -350,6 +350,7 @@ func _run() -> void:
     menu.play.connect(func(stage: int, skill: int) -> void: events.append("%d/%d" % [stage, skill]))
     menu.back.connect(func() -> void: events.append("back"))
     menu.retry_save.connect(func() -> void: events.append("retry"))
+    menu.exit_after_result.connect(func() -> void: events.append("exit_game"))
     menu.reset_requested.connect(func() -> void: events.append("reset"))
     menu.discard_and_quit.connect(func() -> void: events.append("discard"))
     for i in 26:
@@ -434,7 +435,27 @@ func _run() -> void:
     menu.show_result(result, progress, false)
     _click(320, 445)
     _expect("retry")
+    result.retirement = "STOP_FAILED"
+    menu.show_result(result, progress, false)
+    _check(menu._actions == ["retry"], "uncertain exit preserves unsaved result")
     _check(progress.record(0, 5, result.rank, result.awards) == OK, "save loss")
+    menu.show_result(result, progress, true)
+    await process_frame
+    _check(menu._actions == ["exit_game"] and "Could not confirm the match closed." in menu.fitted
+            and "Restart the game before playing again." in menu.fitted and "Progress saved" in menu.fitted,
+            "saved score and shutdown warning fit together")
+    _key(KEY_ESCAPE)
+    _key(KEY_ENTER, true)
+    _check(events.is_empty() and not menu._result.is_empty(), "no implicit exit or return to catalog")
+    _key(KEY_ENTER)
+    _expect("exit_game")
+    result.retirement = "DEMO_WRITE"
+    menu.show_result(result, progress, true)
+    await process_frame
+    _check("Recording not saved. Check free disk space." in menu.fitted
+            and "Progress saved" in menu.fitted and "play" in menu._actions,
+            "failed recording does not hide a successful save")
+    result.erase("retirement")
     menu.show_result(result, progress, true)
     await process_frame
     _check("next" not in menu._actions and "reset" not in menu._actions, "saved loss actions")

@@ -147,8 +147,10 @@ func _conflicts() -> void:
     _key(KEY_ENTER)
     _key(KEY_ENTER)
     _key(KEY_TAB)
+    _check(menu._focus == "swap", "swap follows the safe default")
+    _key(KEY_TAB)
     _key(KEY_ENTER, true)
-    _check(menu.is_confirming() and menu._draft == original, "echo cannot reassign")
+    _check(menu._focus == "move" and menu._draft == original, "echo cannot replace")
     _key(KEY_ENTER)
     var changed := original.duplicate()
     changed[0] = KEY_ENTER
@@ -165,6 +167,49 @@ func _conflicts() -> void:
     _check(menu._draft == original and menu._focus == "set45" and cancelled == 0, "cancel conflict")
     _click(300, 442)
     _check(menu._sheet == 1, "previous page")
+
+func _swaps() -> void:
+    var original := Bindings.defaults()
+    original[1] = KEY_J
+    original[43] = KEY_K
+    original.make_read_only()
+    menu.show_controls("classic", "Pilot", original, true)
+    _click(700, 109)
+    _key(KEY_K)
+    await process_frame
+    var changed := original.duplicate()
+    changed[1] = KEY_K
+    changed[43] = KEY_J
+    _check(menu._actions == ["keep", "swap", "move"] and menu._focus == "keep"
+            and menu._conflict_preview("swap") == changed and menu._draft == original,
+            "preview cross-page alternate swap without editing")
+    _key(KEY_RIGHT)
+    _key(KEY_PAGEDOWN)
+    _key(KEY_ENTER)
+    _check(menu._sheet == 0 and menu._focus == "set1" and menu._draft == changed
+            and Bindings.valid(changed) and original[1] == KEY_J and submissions.is_empty(),
+            "swap only selected slots and return to the target")
+    _key(KEY_ENTER)
+    _key(KEY_W)
+    _mouse(644, 339, true)
+    _mouse(824, 339, false)
+    _check(menu.is_confirming() and menu._draft == changed, "drag cannot change decision")
+    _mouse(644, 339, true)
+    root.focus_exited.emit()
+    _mouse(644, 339, false)
+    _check(not menu.is_confirming() and menu._draft == changed and menu._focus == "set1",
+            "focus loss abandons only the pending swap")
+    _key(KEY_ENTER)
+    _key(KEY_W)
+    _click(644, 339)
+    changed[0] = KEY_K
+    changed[1] = KEY_W
+    _check(menu._draft == changed and Bindings.valid(changed) and submissions.is_empty(),
+            "swap primary and alternate for one action")
+    _click(820, 442)
+    _check(submissions == [changed] and original[0] == KEY_W and original[43] == KEY_K,
+            "apply submits the combined draft and preserves caller data")
+    submissions.clear()
 
 func _wheel() -> void:
     var blank := Bindings.defaults()
@@ -194,11 +239,24 @@ func _wheel() -> void:
             "reject before offering to move an existing wheel binding")
     _key(KEY_ESCAPE)
     _key(KEY_PAGEDOWN)
+    _click(400, 145)
+    _key(KEY_W)
+    _check(menu._actions == ["keep", "move"], "never offer a wheel step for movement")
+    _key(KEY_LEFT)
+    _key(KEY_RIGHT)
+    _key(KEY_ENTER)
+    _check(menu._draft == original, "restricted swap defaults to cancel")
+    _click(400, 145)
+    _click(644, 339, MOUSE_BUTTON_WHEEL_DOWN)
+    _click(644, 339)
+    _check(menu._draft[18] == -MOUSE_BUTTON_WHEEL_DOWN and menu._draft[20] == -MOUSE_BUTTON_WHEEL_UP
+            and Bindings.valid(menu._draft), "swap two legal weapon wheel bindings")
+    _click(140, 442)
     _click(700, 217)
     _click(820, 442, MOUSE_BUTTON_WHEEL_UP)
     _check(menu.is_confirming() and menu._source == 18 and menu._draft == original,
             "confirm wheel move to weapon alternate")
-    _click(600, 339)
+    _click(824, 339)
     _check(menu._draft[18] == 0 and menu._draft[23] == -MOUSE_BUTTON_WHEEL_UP
             and Bindings.valid(menu._draft), "valid weapon wheel reassignment")
 
@@ -218,9 +276,14 @@ func _pointer() -> void:
     _mouse(700, 109, true, MOUSE_BUTTON_LEFT, true)
     _mouse(700, 109, false)
     _check(menu._target == 1 and not menu.is_confirming(), "double click cannot bind")
-    _click(600, 339)
-    _check(menu.is_confirming() and menu._draft == changed, "stale release cannot confirm")
-    _click(600, 339)
+    _click(824, 339)
+    _check(menu._actions == ["keep", "move"] and menu._draft == changed,
+            "empty target offers only cancel and replace, stale release cannot confirm")
+    _click(644, 339)
+    _check(menu._draft == changed and menu._focus == "set1", "pointer cancel restores target focus")
+    _key(KEY_ENTER)
+    _click(824, 339)
+    _click(824, 339)
     changed[0] = 0
     changed[1] = -MOUSE_BUTTON_LEFT
     _check(menu._draft == changed, "pointer reassign")
@@ -261,6 +324,7 @@ func _run() -> void:
     _keyboard()
     _modifiers()
     _conflicts()
+    await _swaps()
     _wheel()
     _pointer()
     var invalid := Bindings.defaults()
@@ -280,8 +344,14 @@ func _run() -> void:
     _click(120, 590)
     _click(1093, 145)
     _key(KEY_J)
+    _click(1093, 145)
+    _key(KEY_A)
+    _click(1139, 452)
+    _check(menu.is_confirming(), "scaled gap between swap and replace")
+    _click(1019, 452)
     _click(1253, 590)
-    expected[1] = KEY_J
+    expected[1] = KEY_A
+    expected[2] = KEY_J
     _check(submissions == [expected] and cancelled == 2, "scaled hits and side margin")
     viewport.queue_free()
     await process_frame

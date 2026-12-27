@@ -64,7 +64,7 @@ func update(generation: int, packet: PackedByteArray, moving: PackedByteArray,
     var slots := _slots
     var indices := PackedInt32Array()
     if not moving.is_empty():
-        if not candidate._validate(moving, generation):
+        if not candidate._validate(moving, generation, true):
             return _fail(candidate.last_error)
         var count := moving.decode_u32(16)
         if indices.resize(count) != OK:

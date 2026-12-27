@@ -18,6 +18,8 @@ var pipelines = preload("res://native_pipeline.gd").new()
 var images := {}
 var samplers := {}
 var cumulative := PackedInt64Array([0,0,0,0,0,0,0,0])
+var _reported_sky := false
+var _reported_detail := false
 var rendered := 0
 var triangles := 0
 var failed := false
@@ -153,6 +155,30 @@ func register_image(id: int, b: PackedByteArray) -> bool:
     images[id] = [tex,a,bset]
     return a.is_valid() and bset.is_valid()
 
+# The native animation pass uses the same triangles as the opaque surface.
+# Raster and ray depths round differently even on a flat panel. Reuse the
+# polygon-offset pipeline only for an immediate same-surface additive pass.
+static func _surface_detail(data: PackedByteArray, p: int, first: int) -> bool:
+    if p <= first or data.decode_u32(p+92) != 3 or data.decode_u32(p+132) != 0:
+        return false
+    var prev := p - 144
+    var count := data.decode_u32(p+112)
+    if ((data.decode_u32(p+80) & 0x301ff) != 0x22 or data.decode_u32(p+136) != 0
+            or data.decode_u32(prev+92) != 0 or data.decode_u32(prev+136) != 0
+            or (data.decode_u32(prev+80) & 0x301ff) != 0x100
+            or count == 0 or count != data.decode_u32(prev+112)
+            or data.slice(p,p+72) != data.slice(prev,prev+72)
+            or data.slice(p+116,p+132) != data.slice(prev+116,prev+132)):
+        return false
+    var a := 64 + int(data.decode_float(prev+72)) * 32
+    var b := 64 + int(data.decode_float(p+72)) * 32
+    if a < 64 or b < 64 or maxi(a,b) + count * 32 > first: return false
+    # Positions match, while animation changes UVs, colors and texture handles.
+    for offset in range(0,count*32,32):
+        for axis in [0,4,8]:
+            if data.decode_u32(a+offset+axis) != data.decode_u32(b+offset+axis): return false
+    return true
+
 func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot: Dictionary = {}) -> void:
     if failed: return
     var start := Time.get_ticks_usec()
@@ -174,12 +200,20 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
         return
     var p := length+64
     var states: Array[RID] = []
+    var detail_states: Dictionary[int,RID] = {}
     for i in count:
         var rid: RID = pipelines.pipeline(data.decode_u32(p+80),data.decode_u32(p+104),data.decode_u32(p+108)!=0)
         if not rid.is_valid():
             fail("pipeline %d %d %d" % [data.decode_u32(p+80),data.decode_u32(p+104),data.size()])
             return
         states.append(rid)
+        if path_view != null and _surface_detail(data,p,length+64):
+            # Nearest jittered depth can lie half an input pixel away on
+            # each axis. Bound that displacement in output pixels.
+            var source: Vector2i = path_view._trace_extent(extent)
+            var footprint := clampi(ceili(maxf(float(extent.x)/source.x, float(extent.y)/source.y)), 1, 3)
+            var detail: RID = pipelines.pipeline(data.decode_u32(p+80),data.decode_u32(p+104),true,footprint)
+            if detail.is_valid(): detail_states[i] = detail
         p += 144
     var layout := HudLayout.plan(data, hud_scale, extent)
     var sight := -1
@@ -215,9 +249,23 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
             var far_depth := data.decode_float(p+68)
             var weapon := far_depth > 0.0 and far_depth < 0.99
             var overlay := data.decode_u32(p+136) != 0
-            if data.decode_u32(p+132) or (not overlay and kind != 2 and kind != 3 and not weapon):
+            # Cloud and sun layers occupy depth one. Require depth testing
+            # even on additive layers, so traced foregrounds occlude them.
+            # Ordinary geometry starts at zero. HUD subviews have their own range.
+            var sky := (kind != 2 and data.decode_u32(p+136) != 2
+                    and far_depth == 1.0 and data.decode_float(p+64) == 1.0)
+            if (data.decode_u32(p+132) or (sky and (data.decode_u32(p+80) & 0x10000))
+                    or (not overlay and kind != 2 and kind != 3 and not weapon and not sky)):
                 p += 144
                 continue
+            if detail_states.has(i):
+                states[i] = detail_states[i]
+                if not _reported_detail:
+                    print("QR_PATH_DETAIL coplanar")
+                    _reported_detail = true
+            if sky and not _reported_sky:
+                print("QR_PATH_SKY depth_tested")
+                _reported_sky = true
         var first := data.decode_u32(p+96)
         var second := data.decode_u32(p+100)
         if not second: second = first

@@ -22,10 +22,11 @@ func _check(condition: bool, label: String) -> void:
         failed = true
         push_error("Video check failed: " + label)
 
-func _key(code: Key, shift := false, echo := false) -> void:
+func _key(code: Key, shift := false, echo := false, unicode := 0) -> void:
     for down in [true, false]:
         var event := InputEventKey.new()
         event.keycode = code
+        event.unicode = unicode
         event.pressed = down
         event.shift_pressed = shift
         event.echo = echo
@@ -133,6 +134,127 @@ func _choices() -> void:
     _check(decisions == ["back"], "single cancel")
     decisions.clear()
 
+func _custom_cap() -> void:
+    menu.show_video(Display.DEFAULTS, SCREENS)
+    var row: Rect2 = menu._bounds.fps
+    _check(row.encloses(Video.CUSTOM) and row.encloses(Video.SET_CAP)
+            and Video.CUSTOM.end.x < row.end.x - 264 and Video.SET_CAP.end.x < row.end.x - 44
+            and ThemeDB.fallback_font.get_string_size(Video.TITLES.fps,
+                    HORIZONTAL_ALIGNMENT_LEFT, -1, 17).x <= Video.CUSTOM.position.x - row.position.x - 20,
+            "custom button clears title and arrows")
+    for action: String in ["custom", "cancel_cap", "set_cap"]:
+        var box := Video.SET_CAP if action == "set_cap" else Video.CUSTOM
+        _check(menu._bold.get_string_size(menu._button_title(action),
+                HORIZONTAL_ALIGNMENT_LEFT, -1, 17).x <= box.size.x - 12, action + " fits")
+    _mouse(230, 281, true)
+    _mouse(536, 281, false)
+    _check(not menu._editing_cap and menu._draft == Display.DEFAULTS, "drag off Custom")
+    _click(230, 281)
+    _click(230, 281, true)
+    await process_frame
+    _check(menu._editing_cap and menu._focus == "fps" and menu._cap_text == "0",
+            "Custom opens and ignores double click")
+    _key(KEY_1)
+    _key(KEY_KP_3)
+    _key(KEY_KP_8)
+    _key(KEY_BACKSPACE)
+    _key(KEY_7, false, false, 55)
+    _key(KEY_8, false, true)
+    _key(KEY_PERIOD)
+    _key(KEY_A)
+    var motion := InputEventMouseMotion.new()
+    motion.position = Vector2(825, 441)
+    motion.global_position = motion.position
+    viewport.push_input(motion, true)
+    _click(825, 441)
+    _mouse(536, 281, true, false, MOUSE_BUTTON_WHEEL_UP)
+    _key(KEY_TAB)
+    _check(menu._focus == "fps" and menu._cap_text == "137" and menu._draft == Display.DEFAULTS
+            and previews.is_empty(), "editor isolates hover, wheel, Tab and Preview")
+    _key(KEY_KP_ENTER)
+    _check(not menu._editing_cap and menu._value("fps") == "137 FPS" and menu._focus == "fps"
+            and previews.is_empty(), "numpad Enter only changes the draft")
+    _key(KEY_ENTER)
+    _key(KEY_BACKSPACE)
+    _check(menu._cap_text == "13", "edit previous limit")
+    _key(KEY_ESCAPE)
+    _check(menu._draft.fps == 137 and decisions.is_empty() and not menu._editing_cap, "escape cancels edit")
+    _key(KEY_RIGHT)
+    _check(menu._draft.fps == 144, "next higher preset")
+    _key(KEY_1)
+    _key(KEY_3)
+    _key(KEY_7)
+    _click(500, 281)
+    _check(menu._draft.fps == 137 and previews.is_empty(), "typing opens editor and Set only edits draft")
+    _click(500, 281, true)
+    _check(menu._draft.fps == 137 and not menu._editing_cap, "second Set click preserves custom value")
+    _click(536, 281)
+    _click(536, 281, true)
+    _check(menu._draft.fps == 165, "double-clicking the preset arrow advances twice")
+    _key(KEY_1)
+    _key(KEY_3)
+    _key(KEY_7)
+    _key(KEY_ENTER)
+    _click(316, 281)
+    _check(menu._draft.fps == 125, "next lower preset")
+    _key(KEY_SPACE)
+    _key(KEY_DELETE)
+    _key(KEY_ENTER)
+    _check(menu._editing_cap and menu._draft.fps == 125 and "whole number" in menu._status(),
+            "empty input cannot clear the limit")
+    for code in [KEY_1, KEY_0, KEY_0, KEY_1]: _key(code)
+    _click(500, 281)
+    _check(menu._editing_cap and menu._draft.fps == 125, "reject above maximum")
+    _key(KEY_BACKSPACE)
+    _key(KEY_0)
+    _key(KEY_0)
+    _key(KEY_ENTER)
+    _check(menu._editing_cap and menu._cap_text == "10000", "reject excess digit without truncating to maximum")
+    _key(KEY_BACKSPACE)
+    _key(KEY_ENTER)
+    _check(menu._draft.fps == Display.MAX_FPS and menu._value("fps") == "1000 FPS", "maximum")
+    _key(KEY_RIGHT)
+    _check(menu._value("fps") == "Unlimited", "above last preset wraps")
+    _key(KEY_KP_1)
+    _key(KEY_ENTER)
+    _check(menu._draft.fps == 1, "minimum")
+    _mouse(426, 281, true, false, MOUSE_BUTTON_WHEEL_DOWN)
+    _check(menu._draft.fps == 0, "wheel below first positive preset returns to Unlimited")
+    _key(KEY_KP_1)
+    _key(KEY_ENTER)
+    _key(KEY_0)
+    _click(230, 281)
+    _check(menu._draft.fps == 1 and not menu._editing_cap, "pointer cancel")
+    _key(KEY_9)
+    _mouse(500, 281, true)
+    root.focus_exited.emit()
+    _mouse(500, 281, false)
+    _check(menu._draft.fps == 1 and not menu._editing_cap, "focus loss discards unaccepted input")
+    _key(KEY_0)
+    _key(KEY_ENTER)
+    _check(menu._value("fps") == "Unlimited", "explicit unlimited")
+    _key(KEY_8)
+    _key(KEY_5)
+    _key(KEY_ENTER)
+    _click(825, 441)
+    var expected := Display.DEFAULTS.duplicate()
+    expected.fps = 85
+    _check(previews == [expected] and decisions.is_empty(), "only Preview submits the custom limit")
+    previews.clear()
+    menu.show_confirmation_page(15)
+    _key(KEY_ESCAPE)
+    menu.show_video(Display.DEFAULTS, SCREENS)
+    _check(decisions == ["revert"] and menu._draft == Display.DEFAULTS, "host rollback restores preset")
+    decisions.clear()
+    menu.show_video(expected, SCREENS, "", true)
+    _click(230, 281)
+    _key(KEY_9)
+    _mouse(500, 281, true)
+    menu.show_video(expected, SCREENS)
+    _mouse(500, 281, false)
+    _check(not menu._editing_cap and menu._value("fps") == "85 FPS" and menu._focus == "monitor",
+            "host refresh preserves saved custom limit and cancels pending input")
+
 func _unavailable() -> void:
     menu.show_video({}, SCREENS)
     _check(menu._actions == ["cancel"] and not menu._status().is_empty(), "invalid settings")
@@ -238,6 +360,7 @@ func _run() -> void:
     _check(menu.size == Vector2(960, 540), "fill host")
     await _welcome()
     _choices()
+    await _custom_cap()
     _unavailable()
     _confirmation()
     viewport.size = Vector2i(1600, 720)
@@ -245,9 +368,15 @@ func _run() -> void:
     menu.show_video(Display.DEFAULTS, SCREENS)
     await process_frame
     _click(120, 590)
+    _click(467, 375)
+    _key(KEY_8)
+    _key(KEY_5)
+    _click(827, 375)
+    _check(menu._draft.fps == 85 and previews.is_empty(), "scaled Custom and Set")
     _click(875, 448)
     _click(1260, 590)
     var expected := Display.DEFAULTS.duplicate()
+    expected.fps = 85
     expected.sync = 0
     _check(previews == [expected] and decisions.is_empty(), "scaled controls and side margin")
     menu.show_confirmation_page(15)

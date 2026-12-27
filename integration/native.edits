@@ -169,6 +169,62 @@
 +    QR_EndCapture();
 @@ renderergl1/tr_local.h 325 0
 +    unsigned qr_surface_light;
++    float qr_sun_direction[3], qr_sun_irradiance[3];
++    int qr_sun_state;
+@@ renderergl1/tr_shader.c 23 0
++#include <errno.h>
++#include <float.h>
++#include <stdlib.h>
++
++// Inspect the current token before the original parser reuses its buffer.
++// Never advance its cursor or change the values used by the raster renderer.
++static int qr_sun_number(const char *token, int angle) {
++    if (!token || !*token) return 0;
++    for (const char *p = token; *p; ++p) {
++        if ((*p < '0' || *p > '9') && *p != '.' && *p != '-' && *p != '+' &&
++            *p != 'e' && *p != 'E') return 0;
++    }
++    int previous = errno;
++    char *end;
++    errno = 0;
++    double value = strtod(token, &end);
++    int ok = !errno && end != token && !*end && value >= (angle ? -FLT_MAX : 0.0) &&
++             value <= FLT_MAX;
++    errno = previous;
++    return ok;
++}
++
++// InitShader clears the state. Once a directive is malformed or disagrees
++// with an earlier one, no later directive can silently replace it.
++static void qr_sun_note(shader_t *s, int valid, const float *direction, const float *light) {
++    if (s->qr_sun_state < 0) return;
++    if (s->qr_sun_state > 0) {
++        for (int i = 0; i < 3; ++i) {
++            if (s->qr_sun_direction[i] != direction[i] || s->qr_sun_irradiance[i] != light[i])
++                valid = 0;
++        }
++    }
++    s->qr_sun_state = valid ? 1 : -1;
++    if (!valid) return;
++    for (int i = 0; i < 3; ++i) {
++        s->qr_sun_direction[i] = direction[i];
++        s->qr_sun_irradiance[i] = light[i];
++    }
++}
+@@ renderergl1/tr_shader.c 1495 0
++            int qr_valid_sun = qr_sun_number(token, 0);
+@@ renderergl1/tr_shader.c 1497 0
++            qr_valid_sun &= qr_sun_number(token, 0);
+@@ renderergl1/tr_shader.c 1499 0
++            qr_valid_sun &= qr_sun_number(token, 0);
+@@ renderergl1/tr_shader.c 1504 0
++            qr_valid_sun &= qr_sun_number(token, 0);
+@@ renderergl1/tr_shader.c 1508 0
++            qr_valid_sun &= qr_sun_number(token, 1);
+@@ renderergl1/tr_shader.c 1512 0
++            qr_valid_sun &= qr_sun_number(token, 1);
+@@ renderergl1/tr_shader.c 1518 0
++            qr_sun_note(&shader, qr_valid_sun, tr.sunDirection, tr.sunLight);
 @@ renderergl1/tr_shader.c 1538 0
 +            // Read only the leading decimal value. Keep the existing parser
 +            // cursor and line skipping intact for every shader stage.

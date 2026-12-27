@@ -7,7 +7,7 @@ const Platform := preload("res://video_platform.gd")
 const Profile := preload("res://profile.gd")
 const SMALL := {"primary": false, "size": Vector2i(1280, 720), "usable": Vector2i(1280, 680), "hz": 60}
 const BIG := {"primary": true, "size": Vector2i(2560, 1440), "usable": Vector2i(2560, 1400), "hz": 144}
-const REQUEST := {"monitor": 1, "mode": 2, "width": 1280, "height": 720, "fps": 144, "sync": 0}
+const REQUEST := {"monitor": 1, "mode": 2, "width": 1280, "height": 720, "fps": 137, "sync": 0}
 var failed := false
 
 class Adapter:
@@ -60,6 +60,14 @@ func _initialize() -> void:
         check(not Display.valid(invalid), "strict integer " + field)
         invalid[field] = REQUEST[field] + (1 << 32)
         check(not Display.valid(invalid), "wide input " + field)
+    for limit in [0, 1, 23, 30, 59, 137, 144, 239, 481, 999, 1000]:
+        var custom := REQUEST.duplicate()
+        custom.fps = limit
+        check(Display.supports(custom, adapter.live), "accept custom frame cap %d" % limit)
+    for limit in [-1, 1001, 2147483647, true, 137.0, "137"]:
+        var bad_cap := REQUEST.duplicate()
+        bad_cap.fps = limit
+        check(not Display.valid(bad_cap), "invalid frame cap")
     var session := Session.new(adapter)
     session.open(dir, false, 0)
     check(session.writable and adapter.calls == 0, "default launch does not touch the window")

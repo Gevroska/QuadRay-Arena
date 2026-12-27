@@ -275,6 +275,17 @@ func show_fault(code: String, message: String, catalog := false, roster := false
     _begin(Page.FAULT)
     _code = code.left(24).replace("\n", " ")
     _wrap(message)
+    # A failed child exit is latched until the player process exits. Changing
+    # renderer or content cannot recover it. A recording cannot be resubmitted.
+    if _code == "STOP_FAILED":
+        _add("quit", 52, 334, 424, 49)
+        _focus = "quit"
+        return
+    if _code == "DEMO_WRITE":
+        if catalog or roster: _add("retry", 52, 334, 424, 49)
+        _add("back", 52, 394, 424, 49)
+        _focus = "retry" if catalog or roster else "back"
+        return
     if _profile == "free":
         _add("retry", 52, 334, 424, 49)
     else:
@@ -816,6 +827,9 @@ func _plate(action: String) -> void:
         pixels = PRESET_PIXELS
     var pos := Vector2(p.x, box.get_center().y + pixels * 0.35)
     var title: String = "Keep playing" if is_confirming() and action == "resume" else LABEL[action]
+    if _page == Page.FAULT and action == "quit": title = "Exit game"
+    if _page == Page.FAULT and action == "retry" and _code == "DEMO_WRITE":
+        title = "Return to Skirmish" if retry_roster else "Return to Campaign"
     if action == "bot_drop":
         title += " #%d" % (_bot_target + 1)
     if action == "players":
@@ -1067,6 +1081,8 @@ func _draw() -> void:
         Page.FAULT, Page.LOADING:
             var fault := _page == Page.FAULT
             var heading := "LAUNCH FAILED    /    " + _code if fault else "LOADING"
+            if fault and _code == "STOP_FAILED": heading = "MATCH SHUTDOWN FAILED"
+            if fault and _code == "DEMO_WRITE": heading = "RECORDING NOT SAVED"
             _text(Vector2(52, 186), heading, 17, FIRE, 424, false, true)
             for i in mini(_lines.size(), _capacity()):
                 _text(Vector2(52, 217 + i * 23), _lines[_scroll + i], 16, BONE, 424)
@@ -1075,7 +1091,9 @@ func _draw() -> void:
                 _text(Vector2(52, 223 + _capacity() * 23), span + "     Wheel or PgUp / PgDn",
                         14, STEEL, 424)
             hint = "ESC    Back         TAB    Navigate         ENTER    Select" if fault else ""
-            if fault and _profile == "free":
+            if fault and _code == "STOP_FAILED":
+                hint = "ENTER    Exit game"
+            elif fault and _profile == "free" and _code != "DEMO_WRITE":
                 hint = "ESC    Back         TAB    Navigate         Repair the Free runtime if files are missing."
             elif "cancel" in _actions:
                 hint = "ESC    Cancel loading"

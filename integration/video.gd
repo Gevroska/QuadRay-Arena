@@ -13,9 +13,12 @@ const MODES := ["Borderless", "Exclusive", "Windowed"]
 const WINDOWED := 2
 const WELCOME_HINT := "Back to Setup discards unsaved video changes. Use Apply there to save your input settings."
 const FIELDS := ["monitor", "mode", "resolution", "fps", "sync"]
+const CUSTOM := Rect2(178, 264, 104, 34)
+const SET_CAP := Rect2(416, 264, 94, 34)
 const TITLES := {
     "monitor": "Monitor", "mode": "Display mode", "resolution": "Window size",
     "fps": "Frame limit", "sync": "Vertical sync", "defaults": "Restore defaults",
+    "custom": "Custom", "cancel_cap": "Cancel", "set_cap": "Set",
     "preview": "Preview", "cancel": "Cancel", "keep": "Keep", "revert": "Revert",
 }
 
@@ -27,11 +30,15 @@ var _message := ""
 var _welcome := false
 var _pending := false
 var _seconds := 0
+var _editing_cap := false
+var _cap_text := ""
+var _replace_cap := false
 
 func _init() -> void:
     _begin(Page.HOME)
 
 func show_video(values: Dictionary, screens: Array, message: String = "", welcome := false) -> void:
+    _editing_cap = false
     _pending = false
     _welcome = welcome
     _message = message
@@ -83,6 +90,7 @@ func _layout(focus: String = "") -> void:
     _focus = focus if focus in _actions else "monitor"
 
 func show_confirmation_page(seconds: int) -> void:
+    _editing_cap = false
     _begin(Page.CONFIRM)
     _pending = false
     # Both targets are clear of Preview even before rejecting double clicks.
@@ -105,6 +113,7 @@ func countdown(seconds: int) -> void:
     queue_redraw()
 
 func _reset_input() -> void:
+    _editing_cap = false
     if is_confirming():
         _focus = "revert"
     mouse_default_cursor_shape = CURSOR_ARROW
@@ -122,8 +131,9 @@ func _change(field: String, step: int) -> void:
                 index = 0
             _set_size_choice(_sizes[posmod(index + step, _sizes.size())])
         "fps":
-            var index: int = Display.CAPS.find(_draft.fps)
-            _draft.fps = Display.CAPS[posmod(index + step, Display.CAPS.size())]
+            # The insertion point of a custom value is the next higher preset.
+            var index := Display.CAPS.bsearch(_draft.fps, step < 0)
+            _draft.fps = Display.CAPS[posmod(index - (1 if step < 0 else 0), Display.CAPS.size())]
         "sync":
             _draft.sync = 1 - _draft.sync
         "defaults":
@@ -131,8 +141,53 @@ func _change(field: String, step: int) -> void:
     _message = ""
     _layout(field)
 
+func _start_cap() -> void:
+    _focus = "fps"
+    _editing_cap = true
+    _cap_text = str(_draft.fps)
+    _replace_cap = true
+
+func _valid_cap() -> bool:
+    return not _cap_text.is_empty() and _cap_text.to_int() <= Display.MAX_FPS
+
+func _finish_cap(accept: bool) -> void:
+    if accept:
+        if not _valid_cap(): return
+        _draft.fps = _cap_text.to_int()
+        _message = ""
+    _editing_cap = false
+    _layout("fps")
+
+func _cap_digit(event: InputEventKey) -> int:
+    if event.unicode != 0:
+        return event.unicode - 48 if event.unicode >= 48 and event.unicode <= 57 else -1
+    if event.keycode >= KEY_KP_0 and event.keycode <= KEY_KP_9:
+        return event.keycode - KEY_KP_0
+    if event.keycode >= KEY_0 and event.keycode <= KEY_9:
+        return event.keycode - KEY_0
+    return -1
+
+func _edit_cap(key: Key, digit: int) -> void:
+    if not _editing_cap: _start_cap()
+    if key == KEY_ESCAPE:
+        _finish_cap(false)
+    elif key in [KEY_ENTER, KEY_KP_ENTER]:
+        _finish_cap(true)
+    elif key in [KEY_BACKSPACE, KEY_DELETE]:
+        _cap_text = "" if key == KEY_DELETE else _cap_text.left(-1)
+        _replace_cap = false
+    elif digit >= 0:
+        if _replace_cap or _cap_text == "0": _cap_text = ""
+        _replace_cap = false
+        # Show one excess digit so invalid values cannot silently become valid prefixes.
+        if _cap_text.length() <= str(Display.MAX_FPS).length():
+            _cap_text += str(digit)
+
 func _activate(action: String) -> void:
     if _pending or action not in _actions:
+        return
+    if action == "fps":
+        _start_cap()
         return
     if action in FIELDS or action == "defaults":
         _change(action, 1)
@@ -151,14 +206,18 @@ func _input(event: InputEvent) -> void:
     if event.alt_pressed or event.ctrl_pressed or event.meta_pressed:
         return
     var key: Key = event.keycode
-    if key not in [KEY_ESCAPE, KEY_ENTER, KEY_KP_ENTER, KEY_SPACE, KEY_TAB,
+    var digit := _cap_digit(event) if _focus == "fps" else -1
+    var edit := _editing_cap or digit >= 0 or (_focus == "fps" and key in [KEY_BACKSPACE, KEY_DELETE])
+    if not edit and key not in [KEY_ESCAPE, KEY_ENTER, KEY_KP_ENTER, KEY_SPACE, KEY_TAB,
             KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT]:
         return
     get_viewport().set_input_as_handled()
     if _pending or _actions.is_empty() or event.echo:
         return
     _release()
-    if key == KEY_ESCAPE:
+    if edit:
+        _edit_cap(key, digit)
+    elif key == KEY_ESCAPE:
         _activate("revert" if is_confirming() else "cancel")
     elif key in [KEY_ENTER, KEY_KP_ENTER, KEY_SPACE]:
         _activate(_focus)
@@ -181,31 +240,46 @@ func _gui_input(event: InputEvent) -> void:
             continue
         row = action
         hit = row
-        if row in FIELDS:
+        if _editing_cap:
+            hit = ""
+            if CUSTOM.has_point(point): hit = "cancel_cap"
+            elif SET_CAP.has_point(point) and _valid_cap(): hit = "set_cap"
+        elif row == "fps" and CUSTOM.has_point(point):
+            hit = "custom"
+        elif row in FIELDS:
             if point.x >= box.end.x - 264 and point.x < box.end.x - 220:
                 step = -1
             hit += "-" if step < 0 else "+"
         break
     mouse_default_cursor_shape = CURSOR_ARROW if hit.is_empty() else CURSOR_POINTING_HAND
     # Resizing can move the cursor over Keep. Hover never arms it for Enter.
-    if not is_confirming() and event is InputEventMouseMotion and not row.is_empty() and _focus != row:
+    if (not _editing_cap and not is_confirming() and event is InputEventMouseMotion
+            and not row.is_empty() and _focus != row):
         _focus = row
         queue_redraw()
     if not event is InputEventMouseButton:
         return
     if event.button_index == MOUSE_BUTTON_LEFT:
         if event.pressed:
-            _held = "" if event.double_click and row not in FIELDS else hit
+            # Set disappears on the first release. Its second click must not
+            # select the preset underneath and overwrite the entered limit.
+            var repeatable := (row in FIELDS and not _editing_cap and hit != "custom"
+                    and not (row == "fps" and SET_CAP.has_point(point)))
+            _held = "" if event.double_click and not repeatable else hit
             queue_redraw()
             return
         var accepted := not hit.is_empty() and _held == hit
         _release()
         if accepted:
-            if row in FIELDS:
+            if _editing_cap:
+                _finish_cap(hit == "set_cap")
+            elif hit == "custom":
+                _start_cap()
+            elif row in FIELDS:
                 _change(row, step)
             else:
                 _activate(row)
-    elif event.pressed and row in FIELDS and event.button_index in [
+    elif not _editing_cap and event.pressed and row in FIELDS and event.button_index in [
             MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN]:
         _change(row, 1 if event.button_index == MOUSE_BUTTON_WHEEL_UP else -1)
 
@@ -226,11 +300,22 @@ func _value(field: String) -> String:
     return ""
 
 func _draw_row(field: String, box: Rect2) -> void:
-    var enabled := field in _actions
+    var enabled := field in _actions and not _editing_cap
     var focused := field == _focus
     var at := box.position + Vector2(14, 28)
     draw_rect(box, Color("35333a") if focused else Color("202129"))
-    _text(at, TITLES[field], 17, BONE if enabled else STEEL, 220)
+    _text(at, TITLES[field], 17, BONE if enabled or focused else STEEL, 108 if field == "fps" else 220)
+    if field == "fps":
+        _button("cancel_cap" if _editing_cap else "custom", CUSTOM)
+        if _editing_cap:
+            _button("set_cap", SET_CAP)
+            var entry := Rect2(294, 264, 110, 34)
+            draw_rect(entry, FIRE if _replace_cap else INK)
+            draw_rect(entry, BONE if _valid_cap() else RED, false, 1)
+            _text(Vector2(entry.position.x, at.y), _cap_text + ("" if _replace_cap else "_"),
+                    17, INK if _replace_cap else BONE, entry.size.x, true, true)
+            draw_rect(box, BONE, false, 2)
+            return
     _text(Vector2(box.end.x - 220, at.y), _value(field), 17, FIRE if enabled else STEEL, 176, true, true)
     if enabled:
         for side in [-1, 1]:
@@ -251,8 +336,10 @@ func _button_title(action: String) -> String:
     return "Back to Setup" if _welcome and action == "cancel" else TITLES[action]
 
 func _button(action: String, box: Rect2) -> void:
-    var enabled := action in _actions and not _pending
-    var primary := enabled and action in ["preview", "revert"]
+    var enabled := not _pending and (action in _actions or action == "custom")
+    if _editing_cap:
+        enabled = action == "cancel_cap" or (action == "set_cap" and _valid_cap())
+    var primary := enabled and action in ["preview", "revert", "set_cap"]
     var focused := enabled and action == _focus
     var high := FIRE if primary else Color("35333a")
     var low := Color("f25224") if primary else Color("18191e")
@@ -288,11 +375,15 @@ func _draw_details() -> void:
 
 func _status() -> String:
     if _pending: return "Waiting for display…"
+    if _editing_cap:
+        if not _valid_cap(): return "Enter a whole number from 1 to %d, or 0 for Unlimited." % Display.MAX_FPS
+        return "1 to %d FPS or 0 for Unlimited. Select Set, then Preview to try the limit." % Display.MAX_FPS
     if not _message.is_empty(): return _message
     if _screen < 0: return "Choose a connected monitor or restore defaults."
     if "preview" not in _actions:
         if _sizes.is_empty(): return "No window size fits. Change the monitor or display mode."
         return "Choose a smaller window size for this monitor."
+    if _focus == "fps": return "Type a number or press Enter for a custom limit. Use the arrows or wheel for presets."
     return "Preview your changes. Select Keep to save them."
 
 func _draw() -> void:
@@ -305,6 +396,7 @@ func _draw() -> void:
         _text(Vector2(52, 232), "Reverting automatically in %d s" % _seconds, 22, FIRE, 856, true, true)
         hint = "ESC    Revert       TAB    Navigate       ENTER    Select"
     elif not _draft.is_empty():
+        if _editing_cap: hint = "ESC    Cancel       BACKSPACE    Erase       DELETE    Clear       ENTER    Set"
         _text(Vector2(52, 80), "DISPLAY", 14, FIRE, 506, false, true)
         for i in FIELDS.size():
             _draw_row(FIELDS[i], Rect2(52, 94 + i * 55, 506, 44))
@@ -317,7 +409,8 @@ func _draw() -> void:
     if not is_confirming():
         if _welcome:
             _text(Vector2(52, 378), WELCOME_HINT, 16, BONE, 856)
-        _text(Vector2(52, 398), _status(), 16, STEEL if _message.is_empty() and "preview" in _actions else FIRE, 856)
+        var warning := not _valid_cap() if _editing_cap else (not _message.is_empty() or "preview" not in _actions)
+        _text(Vector2(52, 398), _status(), 16, FIRE if warning else STEEL, 856)
     draw_line(Vector2(52, 484), Vector2(908, 484), Color("4a3836"), 1)
     draw_line(Vector2(52, 484), Vector2(133, 484), RED, 3)
     _text(Vector2(52, 516), hint, 15, STEEL, 856)

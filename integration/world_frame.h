@@ -17,7 +17,7 @@ static QRPoint qr_points[32];
 // Render owner only. Cache copied point values for one loaded map, never
 // pointers into the engine or the mutable entity parser cursor.
 #define QR_LAMP_CAP 4064u
-static QRPoint qr_lamps[QR_LAMP_CAP];
+static QRPoint qr_lamps[QR_LAMP_CAP + 1u]; // One optional v4 sun follows all map points.
 static unsigned qr_lamp_epoch;
 static int qr_lamp_count;
 static unsigned qr_frame_lamps;
@@ -103,6 +103,20 @@ static int qr_collect_lights(const trRefdef_t *view) {
     return 1;
 }
 
+// Borrow the registered world on the renderer thread. A global default sun
+// or a directive from a different registered shader is not a map source.
+static void qr_append_sun(const world_t *world) {
+    if (!world || !world->bmodels || !world->surfaces ||
+        qr_lamp_count < 0 || (unsigned)qr_lamp_count > QR_LAMP_CAP) return;
+    const bmodel_t *model = world->bmodels;
+    if (!model->firstSurface || model->numSurfaces < 1 || model->numSurfaces > world->numsurfaces) return;
+    uintptr_t offset = (uintptr_t)model->firstSurface - (uintptr_t)world->surfaces;
+    size_t stride = sizeof(msurface_t);
+    if (offset % stride || offset / stride > (unsigned)(world->numsurfaces - model->numSurfaces)) return;
+    QRPoint sun = {{0, 0, 0}, 0, {0, 0, 0}, 1};
+    if (qr_world_sun(model, sun.xyz, sun.rgb)) qr_lamps[qr_lamp_count++] = sun;
+}
+
 static int qr_continuous;
 static QRWorld *qr_stream_world;
 void QR_EndCapture(void) {
@@ -155,6 +169,7 @@ void QR_CaptureActors(float near_plane, float far_plane) {
     if (qr_continuous && tr.world) {
         if (qr_lamp_epoch != (unsigned)epoch) {
             qr_lamp_count = qr_map_lamps(tr.world->entityString, qr_lamps, QR_LAMP_CAP);
+            qr_append_sun(tr.world);
             qr_lamp_epoch = (unsigned)epoch;
         }
         qr_scene_issue = QR_SCENE_MAP;
@@ -202,7 +217,8 @@ static void qr_write_frame(unsigned char *dst) {
         // v3 retains the dynamic additive mask and the v2 camera word.
         // The high half of the count gives the trailing static lights.
         if (qr_frame_lamps) {
-            header.version = 0x51524603u;
+            // In v4 only, the final static record is a typed directional sun.
+            header.version = qr_lamps[qr_frame_lamps - 1].reserved == 1 ? 0x51524604u : 0x51524603u;
             header.count |= qr_frame_lamps << 16;
         }
         LONG64 stamp = qr_view_stamp ? InterlockedCompareExchange64(qr_view_stamp, 0, 0) : 0;

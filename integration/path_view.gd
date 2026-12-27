@@ -48,7 +48,7 @@ const ISSUES := ["unknown", "light", "map", "memory", "actor", "mesh", "material
 static func packet_issue(frame: PackedByteArray, tail: int, epoch: int) -> String:
     if tail < 0 or tail + 48 > frame.size(): return "short"
     var version := frame.decode_u32(tail)
-    if version not in [0x51524601, 0x51524602, 0x51524603]: return "version"
+    if version not in [0x51524601, 0x51524602, 0x51524603, 0x51524604]: return "version"
     var word := frame.decode_u32(tail + 44)
     if word & 0x80000000:
         var issue := frame.decode_u32(tail + 36) - 0x51520000
@@ -63,7 +63,8 @@ static func packet_issue(frame: PackedByteArray, tail: int, epoch: int) -> Strin
     var counts := frame.decode_u32(tail + 24)
     var dynamic_count := counts & 0xffff
     var lamps := counts >> 16
-    if dynamic_count > 32 or lamps > 4064 or (version == 0x51524603) != (lamps > 0):
+    if (dynamic_count > 32 or lamps > 4064 + int(version == 0x51524604)
+            or (version >= 0x51524603) != (lamps > 0)):
         return "counts"
     if frame.decode_u32(tail + 28) >> dynamic_count: return "mask"
     return "length"
@@ -100,20 +101,17 @@ func prepare(frame: PackedByteArray, pos: int, fetch: Callable = Probe._fetch) -
         return {"epoch": epoch, "error": _cache.last_error}
     return {"epoch": epoch, "seq": frame.decode_u32(52), "time_ms": frame.decode_u32(tail + 8),
         "continuity": frame.decode_u32(tail + 44),
-        "map_lights": counts >> 16,
+        "map_lights": counts >> 16, "sun": frame.decode_u32(tail) == 0x51524604,
         "camera": frame.slice(pos, pos + 56), "lights": frame.slice(tail + 48, first),
         "planes": Vector2(frame.decode_float(tail + 16), frame.decode_float(tail + 20)),
         "pack": _cache.pack, "revision": _cache.revision, "actors": _cache.actors,
         "skipped": frame.decode_u32(tail + 12) + frame.decode_u32(tail + 36)}
 
-# The provisional eye light only supports maps without retained point sources.
+# The provisional eye light only supports maps without retained points or a sun.
 # Dynamic effects must not switch it on and off as they enter the scene.
 static func scene_lights(packet: Dictionary) -> PackedByteArray:
     if packet.map_lights > 0: return packet.lights
-    var lights: PackedByteArray = packet.lights.duplicate()
-    lights.append_array(packet.camera.slice(0, 12))
-    lights.append_array(PackedFloat32Array([0, 32768, 32768, 32768, 0]).to_byte_array())
-    return lights
+    return Probe.with_eye_light(packet.camera, packet.lights)
 
 # Render thread only. All references below retire before the framebuffer.
 var _scene := Scene.new()
@@ -386,5 +384,5 @@ func draw(list: int, packet: Dictionary) -> bool:
     if _submitted == 1:
         print("QR_PATH_VIEW generation=", _generation, " triangles=", _scene.world_count,
                 " moving=", packet.actors.size() / 120, " lights=", packet.lights.size() / 32,
-                " map_lights=", packet.map_lights, " skipped=", packet.skipped)
+                " map_lights=", packet.map_lights, " skipped=", packet.skipped, " sun=", int(packet.get("sun", false)))
     return true

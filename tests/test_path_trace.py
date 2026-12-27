@@ -203,7 +203,7 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("emitter_words[0] + uint(view.planes.z)", SHADER)
         self.assertIn("uint count = emitter_count()", SHADER)
         self.assertIn("0.5 * float(emitter_count()) * abs(dot(edge_cross,direction))", SHADER)
-        self.assertIn("planes.x, planes.y, sources.size(), 0", SCENE)
+        self.assertIn("planes.x, planes.y, sources.size(),", SCENE)
         self.assertIn("_source_buffer, _source_offset, ids.size(), ids", SCENE)
         self.assertIn("emission *= bsdf_term / (hit.distance*hit.distance + bsdf_term)", SHADER)
         self.assertIn("continuation ? pdf * projected : 0.0", SHADER)
@@ -313,6 +313,68 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("geometry.flags = 0", SCENE)
         self.assertLess(SHADER.index("color.a < m.tint_cutoff.a"), SHADER.index("rayQueryConfirmIntersectionEXT"))
         self.assertIn("distance_to_light-BIAS, true", SHADER)
+
+    def test_sun_is_separate_from_local_sampling_at_every_bounce(self):
+        self.assertIn("pc.encode_u32(84,lights.size()/LIGHT_BYTES - sun_count)", SCENE)
+        self.assertIn("planes.x, planes.y, sources.size(), sun_count", SCENE)
+        direct = SHADER.split("vec3 direct_sun(")[1].split("void write_guides(")[0]
+        self.assertIn("uint count = view.counts.y;", SHADER)
+        self.assertIn("Light sun = lights[view.counts.y];", direct)
+        self.assertIn("vec3 wi = sun.center_radius.xyz;", direct)
+        self.assertIn("vec3 bsdf = scatter(s,wo,wi,pdf);", direct)
+        self.assertIn("return bsdf * sun.intensity.rgb;", direct)
+        self.assertNotRegex(direct, r"choose_light|random|falloff|previous_pdf")
+        loop = SHADER.split("for (int bounce =")[1].split("if (!continuation) break;")[0]
+        self.assertIn("if (view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);", loop)
+        self.assertIn("trace_scene(origin,wi,0.001,MAX_DISTANCE,false)", direct)
+        self.assertIn("if (!sky_aperture(visible.id)) return vec3(0.0);", direct)
+
+    def test_sun_requires_nearest_accepted_sky_face(self):
+        flag = 1 << 31
+        # A clamped tile alone does not make a surface sky.
+        materials = [MATERIAL.pack(1, 1, 1, 0, 0, 0, 0, .7, 0, 0, flag | 3, h)
+                     for h in (5, flag | 5)]
+        aperture = square(-12, 0, 0, 4, material=1)
+        wall = square(-2, 0, 0, 2)
+        origin = (8 - 1/64, .25, 0)
+        direction = (-1, 0, 0)
+        cases = {
+            "miss": (b"", (), False),
+            "open": (aperture, (), True),
+            "blocked": (aperture + wall, (), False),
+            "reordered": (wall + aperture, (), False),
+            "cutout": (aperture + wall, (0,), True),
+            "cutout without sky": (wall, (0,), False),
+            "behind": (square(-22, 0, 0, 2) + aperture, (), True),
+        }
+        for case, (mesh, cutout, lit) in cases.items():
+            hit = nearest(mesh, origin, direction, transparent=cutout)
+            visible = False
+            if hit is not None:
+                index = VERTEX.unpack_from(mesh, hit[0] * 3 * VERTEX.size)[5]
+                width, height = MATERIAL.unpack(materials[index])[-2:]
+                self.assertEqual((width & (flag - 1), height & (flag - 1)), (3, 5))
+                visible = bool(height & flag)
+            self.assertEqual(visible, lit, case)
+        self.assertIn("if (id == SKY) return false;", SHADER)
+        self.assertIn("materials[material].rect.w & 0x80000000u", SHADER)
+        self.assertLess(SHADER.index("packed_rect & 0x3fffu"), SHADER.index("vec2(r.zw)"))
+        self.assertRegex(SHADER, r"if \(hit.id == SKY \|\| sky_aperture\(hit.id\)\) \{\s+"
+                                 r"if \(bounce == 0\) sky_guides\(p\);\s+"
+                                 r"result \+= throughput \* view.sky.rgb;\s+break;")
+        self.assertIn("if (!sky_aperture(reflected.id)) length_spec = reflected.distance;", SHADER)
+
+    def test_sun_normal_incidence_reference(self):
+        # White receiver under black sky. At normal incidence the Smith factors
+        # are one, Fresnel is F0 and GGX has peak 1 / (pi * roughness^4).
+        f0, roughness = .04, .7
+        brdf = ((1 - f0) + f0 / (4 * roughness**4)) / math.pi
+        expected = scale((1, 0, 0), brdf)
+        probe = (SOURCE / "path_check.gd").read_text(encoding="utf-8")
+        value = re.search(r"const SUN_RED := ([0-9.]+)", probe)
+        self.assertIsNotNone(value)
+        self.assertAlmostEqual(float(value[1]), expected[0], delta=1e-8)
+        self.assertEqual(expected[1:], (0, 0))
 
     def test_reflection_and_multiple_bounces_reach_hidden_emitter(self):
         front = square(8, 0, 0, 10)

@@ -354,16 +354,21 @@ func poll_rotation() -> bool:
     start_next_arena(rotation_next, match_request.substr(match_request.find(" ")))
     return true
 
+# Do not launch another child or show the next selection until both the
+# match and its recording have retired. A pending result is saved separately.
+func match_retired(status: String) -> bool:
+    if now_closing: return false
+    if status == "IDLE": return true
+    fault("DEMO_WRITE" if status == "DEMO_WRITE" else "STOP_FAILED", true)
+    return false
+
 func start_next_arena(index: int, settings: String) -> void:
     # Each new map reuses the configured starting lineup and limits. Retire
     # the previous child and any local recording before accessing a new map.
     menu.show_loading("Next arena   /   " + str(arenas[index].title), false)
     menu.show()
     var stopped := await release_match()
-    if now_closing: return
-    if stopped != "IDLE":
-        fault("DEMO_WRITE" if stopped == "DEMO_WRITE" else "STOP_FAILED")
-        return
+    if not match_retired(stopped): return
     if not selecting_roster or not skirmish.select_rotated(index):
         fault("SKIRMISH_INVALID")
         return
@@ -523,8 +528,8 @@ func play_stage(index: int, difficulty: int) -> void:
 func restart_stage() -> void:
     menu.show_loading("Restarting the match…", false)
     menu.show()
-    await release_match()
-    if now_closing: return
+    var stopped := await release_match()
+    if not match_retired(stopped): return
     if selecting_roster: play_skirmish(match_request)
     else: play_stage(stage, skill)
 
@@ -562,7 +567,10 @@ func consume_result(reply: String) -> void:
     saving = true
     menu.show_loading("Saving the result…", false)
     menu.show()
-    await release_match()
+    # The result belongs to the player even if recording or shutdown failed.
+    # Retain this outcome through any retries of the independent profile save.
+    var stopped := await release_match()
+    result.retirement = stopped if stopped in ["IDLE", "DEMO_WRITE"] else "STOP_FAILED"
     save_result()
 
 func save_result() -> void:
@@ -582,6 +590,9 @@ func save_result() -> void:
         if saved:
             shutdown()
             return
+    if testing and result.get("retirement", "IDLE") != "IDLE":
+        fault(result.retirement, true)
+        return
     if quick_campaign:
         # A real result cannot stand in for the short menu and input exercise.
         fault("EARLY_RESULT")
@@ -646,6 +657,7 @@ func _ready() -> void:
     campaign.back.connect(home)
     campaign.play.connect(play_stage)
     campaign.retry_save.connect(save_result)
+    campaign.exit_after_result.connect(shutdown)
     campaign.reset_requested.connect(reset_campaign)
     campaign.discard_and_quit.connect(func():
         if saving and not retiring:
@@ -2382,7 +2394,7 @@ func match_closed(code: int) -> void:
     if code == 0: shutdown()
     elif not result_pending(true): fault("VIEW_" + str(code))
 
-func fault(code: String) -> void:
+func fault(code: String, already_stopped := false) -> void:
     if retiring: return
     if playing_demo:
         finish_demo(code)
@@ -2409,17 +2421,21 @@ func fault(code: String) -> void:
         retry_key = version_key
     elif not was_campaign:
         clear_stage_retry()
-    if code == "STOP_FAILED":
-        message = "Could not confirm the previous match closed. Exit the game before starting another match."
     if code == "DEMO_WRITE":
-        message = "Map rotation stopped because the recording could not be saved. Check your storage."
+        message = "The recording could not be saved. Check your storage before starting another match."
     if code in ["ROSTER_INVALID", "SKIRMISH_INVALID", "SKIRMISH_RULES"]:
         message = "Arena, bot or rule verification failed. Check your installation and match options."
     if code in ["CATALOG_INVALID", "STAGE_INVALID", "STAGE_RULES", "RESULT_INVALID", "RESULT_UNAVAILABLE"]:
         message = "The local campaign or match result could not be verified. Check your installation before retrying."
     print("QR_DESKTOP_FAIL ", code, " stage=", location)
     var was_roster := selecting_roster
-    await release_match()
+    if not already_stopped:
+        var stopped := await release_match()
+        if now_closing: return
+        if stopped not in ["IDLE", "DEMO_WRITE"]:
+            code = "STOP_FAILED"
+    if code == "STOP_FAILED":
+        message = "Could not confirm the previous match closed. Exit the game before starting another match."
     drop_catalog()
     selecting_roster = false
     if testing:
@@ -2475,7 +2491,8 @@ func leave(success := false) -> void:
         return
     menu.show_loading("Leaving the arena…", false)
     menu.show()
-    await release_match()
+    var stopped := await release_match()
+    if not match_retired(stopped): return
     if stage >= 0 and not testing:
         show_stages(stage, skill)
     elif selecting_roster and not match_request.is_empty():

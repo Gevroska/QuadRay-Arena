@@ -10,8 +10,9 @@ const Bindings := preload("res://bindings.gd")
 const ROWS := 8
 const TITLES := {
     "defaults": "Restore defaults", "prev": "Previous", "next": "Next",
-    "cancel": "Cancel", "apply": "Apply", "keep": "Keep bindings", "move": "Reassign",
+    "cancel": "Cancel", "apply": "Apply", "keep": "Cancel", "swap": "Swap", "move": "Replace",
 }
+const CONFLICT_COLUMNS := {"keep": "CURRENT", "swap": "AFTER SWAP", "move": "AFTER REPLACE"}
 
 var _in_match := false
 var _draft: Array = []
@@ -124,9 +125,20 @@ func _capture(event: InputEventWithModifiers) -> void:
         return
     _source = other
     _begin(Page.CONFIRM)
-    _add("keep", 250, 316, 220, 46)
-    _add("move", 490, 316, 220, 46)
+    # The reverse assignment may put a weapon wheel step on a held action.
+    var can_swap: bool = _draft[_target] != 0 and Bindings.allowed((_source >> 1) + 1, _draft[_target])
+    _add("keep", 380 if can_swap else 560, 316, 168, 46)
+    if can_swap:
+        _add("swap", 560, 316, 168, 46)
+    _add("move", 740, 316, 168, 46)
     _focus = "keep"
+
+func _conflict_preview(action: String) -> Array:
+    var result := _draft.duplicate()
+    if action != "keep":
+        result[_target] = _draft[_source]
+        result[_source] = _draft[_target] if action == "swap" else 0
+    return result
 
 func _activate(action: String) -> void:
     if _pending or action not in _actions or (_target >= 0 and _source < 0):
@@ -139,11 +151,8 @@ func _activate(action: String) -> void:
         "prev", "next":
             _show_sheet(_sheet + (-1 if action == "prev" else 1))
             _focus = action
-        "keep", "move":
-            if action == "move":
-                var value: int = _draft[_source]
-                _draft[_source] = 0
-                _draft[_target] = value
+        "keep", "swap", "move":
+            _draft = _conflict_preview(action)
             _reset_input()
         "defaults":
             _draft = Bindings.defaults()
@@ -221,6 +230,25 @@ func _button(action: String, title: String, primary := false) -> void:
 func _slot_name(slot: int) -> String:
     return Bindings.title((slot >> 1) + 1) + ("  /  Primary" if slot % 2 == 0 else "  /  Alternate")
 
+func _draw_conflict() -> void:
+    var question := "Assign %s to %s?" % [Bindings.label(_draft[_source]), _slot_name(_target)]
+    _text(Vector2(52, 126), question, 24, FIRE, 856, true, true)
+    _text(Vector2(52, 188), "ACTION  /  SLOT", 14, FIRE, 320, false, true)
+    _text(Vector2(52, 232), _slot_name(_target), 18, BONE, 320, false, true)
+    _text(Vector2(52, 272), _slot_name(_source), 18, BONE, 320)
+    for action in _actions:
+        var box := _bounds[action]
+        var preview := _conflict_preview(action)
+        var x := box.position.x
+        _text(Vector2(x, 188), CONFLICT_COLUMNS[action], 14, FIRE, box.size.x, true, true)
+        _text(Vector2(x, 232), Bindings.label(preview[_target]), 18, BONE, box.size.x, true, true)
+        _text(Vector2(x, 272), Bindings.label(preview[_source]), 18, BONE, box.size.x, true)
+    if "swap" not in _actions:
+        var reason := "This slot is unbound, so there is no key to swap."
+        if _draft[_target] != 0:
+            reason = "Cannot swap. Wheel steps are only for weapon selection."
+        _text(Vector2(52, 406), reason, 16, STEEL, 856, true)
+
 func _draw() -> void:
     _gradient(Rect2(Vector2.ZERO, size), Color("191920"), INK)
     draw_set_transform(_origin(), 0, Vector2.ONE * _zoom())
@@ -228,11 +256,8 @@ func _draw() -> void:
     _text(Vector2(376, 47), _profile.to_upper() + "     /     " + _player_name, 18, FIRE, 532, false, true)
     var hint := "ESC    Cancel      TAB    Navigate      ENTER    Bind or select      DEL    Clear      PgUp / PgDn    Page"
     if is_confirming():
-        var key := Bindings.label(_draft[_source])
-        _text(Vector2(52, 164), "REASSIGN " + key + "?", 24, FIRE, 856, true, true)
-        _text(Vector2(52, 216), "Remove from    " + _slot_name(_source), 18, STEEL, 856, true)
-        _text(Vector2(52, 254), "Assign to    " + _slot_name(_target), 18, BONE, 856, true, true)
-        hint = "ESC    Keep bindings       TAB    Navigate       ENTER    Select"
+        _draw_conflict()
+        hint = "ESC    Cancel       TAB    Navigate       ENTER    Select"
     else:
         var status := "Match paused. Apply to use these controls when you resume." if _in_match else "Changes take effect next match."
         if _pending: status = "Saving…"

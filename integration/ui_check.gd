@@ -884,6 +884,22 @@ func _run() -> void:
     _key(KEY_ENTER)
     _key(KEY_ENTER)
     _expect("free/faithful")
+    for mode in ["classic", "free", "live"]:
+        menu.show_home(mode, "faithful")
+        menu.show_fault("STOP_FAILED", "Exit the game before starting another match.")
+        await process_frame
+        _key(KEY_ESCAPE)
+        _key(KEY_ENTER, true)
+        _check(menu._actions == ["quit"] and menu._focus == "quit" and events.is_empty(),
+                "uncertain exit blocks retry and implicit quit")
+        _key(KEY_ENTER)
+        _expect("quit")
+        _click(210, 351)
+        _expect("quit")
+        menu.show_fault("DEMO_WRITE", "Recording not saved.")
+        _check(menu._actions == ["back"], "a quick match cannot retry a lost recording")
+        _key(KEY_ENTER)
+        _check(menu._page == menu.Page.HOME and events.is_empty(), "return after recording failure")
     # A press may change pages before its matching release arrives.
     for code in [KEY_ENTER, KEY_KP_ENTER, KEY_SPACE]:
         menu.show_home("classic", "enhanced")

@@ -57,7 +57,7 @@ class Host:
         if request == "STOP": return "STOPPING" if stopping else stop_reply
         push_error("Unexpected rotation command")
         return "INVALID"
-    func fault(code: String) -> void:
+    func fault(code: String, _already_stopped := false) -> void:
         failure = code
     func accept() -> void:
         # Exercise the actual ACCEPT path without touching any profile.

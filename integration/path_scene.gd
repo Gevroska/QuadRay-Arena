@@ -57,7 +57,10 @@ var _hit_range := 0
 var _lights: RID
 var _source_buffer: RID
 var _source_offset := 0
-var _emission_mask := PackedByteArray()
+const EMISSIVE := 1
+const SKY_APERTURE := 2
+const LAYERED := 3
+var _material_kind := PackedByteArray()
 var _pipeline: RID
 var _bindings: RID
 
@@ -120,7 +123,7 @@ func close() -> void:
     _lights = RID()
     _source_buffer = RID()
     _source_offset = 0
-    _emission_mask.clear()
+    _material_kind.clear()
 
 static func supported(device: RenderingDevice) -> bool:
     return (device != null and OS.get_environment("QR_DENY") != "1"
@@ -160,7 +163,9 @@ static func _valid_mesh(data: PackedByteArray, material_count: int,
         if p % TRIANGLE_BYTES == 0:
             material = data.decode_u32(p+20)
             if material >= material_count: return false
-            if not mask.is_empty() and mask[material]:
+            var kind := 0 if mask.is_empty() else mask[material]
+            if kind == SKY_APERTURE or kind == LAYERED: return false
+            if kind == EMISSIVE:
                 var appended := sources.size() + 1
                 sources.append(offset + p / TRIANGLE_BYTES)
                 if sources.size() != appended: return false
@@ -174,7 +179,8 @@ static func _valid_mesh(data: PackedByteArray, material_count: int,
 
 # Each material contains float4s (linear tint RGB, alpha cutoff) and
 # (linear emissive multiplier RGB, roughness), then uint4 atlas xywh in pixels.
-# Bit 31 of width selects clamp to edge. Clear selects repeat.
+# Bits 0..13 and 16..29 are two atlas rectangles. Width bits 31 and 30
+# are base clamp and cover presence. Height bits 31 and 30 are sky and cover clamp.
 # The atlas is RGBA8 UNORM with sRGB-encoded RGB and linear alpha, mip 0.
 static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> bool:
     if (fmt == null or fmt.texture_type != RenderingDevice.TEXTURE_TYPE_2D
@@ -182,24 +188,53 @@ static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> boo
             or (fmt.usage_bits & RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT) == 0
             or fmt.format != RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM):
         return false
+    if data.size() % MATERIAL_BYTES: return false
     for p in range(0,data.size(),MATERIAL_BYTES):
-        var width := data.decode_u32(p+40) & 0x7fffffff
+        var x := data.decode_u32(p+32)
+        var y := data.decode_u32(p+36)
+        var width := data.decode_u32(p+40)
         var height := data.decode_u32(p+44)
-        if (width == 0 or height == 0 or data.decode_u32(p+32)+width > fmt.width
-                or data.decode_u32(p+36)+height > fmt.height
+        if ((x | y) & 0xc0000000) or ((x | y | width | height) & 0xc000): return false
+        var sky := (height & 0x80000000) != 0
+        var cover := (width & 0x40000000) != 0
+        if sky and (cover or data.decode_float(p+12) != 0.0 or _vector(data,p+16) != Vector3.ZERO):
+            return false
+        if cover:
+            var w := (width >> 16) & 0x3fff
+            var h := (height >> 16) & 0x3fff
+            if (data.decode_float(p+12) != 0.0 or w == 0 or h == 0
+                    or (x >> 16) + w > fmt.width or (y >> 16) + h > fmt.height):
+                return false
+        elif ((x | y | width | height) & 0x3fff0000) or (height & 0x40000000):
+            return false
+        width &= 0x3fff
+        height &= 0x3fff
+        if (width == 0 or height == 0 or (x & 0x3fff)+width > fmt.width
+                or (y & 0x3fff)+height > fmt.height
                 or not _rgb(_vector(data,p),1.0) or not _in_range(data.decode_float(p+12),1.0)
                 or not _rgb(_vector(data,p+16),65504.0) or not _in_range(data.decode_float(p+28),1.0)):
             return false
     return true
 
-# Point or spherical lights. Center xyz and radius in Quake units, linear RGB
-# radiant intensity at unit distance and a zero reserved word, all float32.
+# Local lights use tag zero, center, radius and RGB intensity at one unit.
+# One optional final tag-one record carries direction and RGB irradiance.
+static func _sun_count(data: PackedByteArray) -> int:
+    return int(data.size() >= LIGHT_BYTES and data.decode_u32(data.size()-4) == 1)
+
 static func _valid_lights(data: PackedByteArray) -> bool:
-    if data.size() % LIGHT_BYTES != 0 or data.size() > MAX_LIGHTS * LIGHT_BYTES:
+    if data.size() % LIGHT_BYTES != 0 or data.size() > (MAX_LIGHTS + _sun_count(data)) * LIGHT_BYTES:
         return false
     for p in range(0,data.size(),LIGHT_BYTES):
-        if (not _bounded(_vector(data,p),131072.0) or not _in_range(data.decode_float(p+12),131072.0)
-                or not _rgb(_vector(data,p+16),1.0e12) or data.decode_u32(p+28) != 0):
+        var point := _vector(data,p)
+        var rgb := _vector(data,p+16)
+        var radius := data.decode_float(p+12)
+        var kind := data.decode_u32(p+28)
+        if kind == 1:
+            if (p + LIGHT_BYTES != data.size() or not point.is_finite()
+                    or absf(point.length_squared() - 1.0) > 0.001 or radius != 0.0
+                    or not _rgb(rgb,65504.0) or rgb == Vector3.ZERO): return false
+        elif (kind != 0 or not _bounded(point,131072.0) or not _in_range(radius,131072.0)
+                or not _rgb(rgb,1.0e12)):
             return false
     return true
 
@@ -326,7 +361,7 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID) -> b
     var size := maxi(1,_capacity) * TRIANGLE_BYTES
     moving_vertices = _own(_rd.vertex_buffer_create(size,PackedByteArray(),BUILD_INPUT))
     var surfaces := _own(_rd.storage_buffer_create(materials.size(),materials))
-    _lights = _own(_rd.storage_buffer_create(MAX_LIGHTS * LIGHT_BYTES))
+    _lights = _own(_rd.storage_buffer_create((MAX_LIGHTS + 1) * LIGHT_BYTES))
     var sampler := _own(_rd.sampler_create(RDSamplerState.new()))
     var table := _emitters(world, materials)
     if table.size() < 4: return _fail("emitter_table")
@@ -334,9 +369,17 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID) -> b
     # reserved tail. The per-dispatch count excludes every stale tail entry.
     _source_offset = table.size()
     if table.resize(_source_offset + _capacity * 4) != OK: return _fail("emitter_capacity")
-    if _emission_mask.resize(_material_count) != OK: return _fail("emitter_mask")
+    if _material_kind.resize(_material_count) != OK: return _fail("emitter_mask")
     for i in _material_count:
-        _emission_mask[i] = int(_vector(materials, i * MATERIAL_BYTES + 16) != Vector3.ZERO)
+        var offset := i * MATERIAL_BYTES
+        if materials.decode_u32(offset + 44) & 0x80000000:
+            _material_kind[i] = SKY_APERTURE
+        elif materials.decode_u32(offset + 40) & 0x40000000:
+            _material_kind[i] = LAYERED
+        elif _vector(materials, offset + 16) != Vector3.ZERO:
+            _material_kind[i] = EMISSIVE
+        else:
+            _material_kind[i] = 0
     var emitters := _own(_rd.storage_buffer_create(table.size(), table))
     _source_buffer = emitters
     for rid: RID in [world_vertices,moving_vertices,surfaces,_lights,sampler,emitters]:
@@ -415,7 +458,7 @@ func cast_frame(generation: int, frame_id: int, camera: PackedByteArray, moving:
         return _fail("stale_frame")
     var sources := PackedInt32Array()
     if (moving.size() > _capacity * TRIANGLE_BYTES
-            or not _valid_mesh(moving, _material_count, _emission_mask, world_count, sources)):
+            or not _valid_mesh(moving, _material_count, _material_kind, world_count, sources)):
         return _fail("moving")
     if not _valid_lights(lights):
         return _fail("lights")
@@ -423,10 +466,11 @@ func cast_frame(generation: int, frame_id: int, camera: PackedByteArray, moving:
     if pc.is_empty() or not planes.is_finite() or planes.x <= 0.0 or planes.y <= planes.x or planes.y > 524288.0:
         return _fail("camera")
     pc.encode_u32(80,world_count)
-    pc.encode_u32(84,lights.size()/LIGHT_BYTES)
+    var sun_count := _sun_count(lights)
+    pc.encode_u32(84,lights.size()/LIGHT_BYTES - sun_count)
     pc.encode_u64(88,frame_id)
     # MAX_TRIANGLES is below the exact integer limit of float32.
-    pc.append_array(PackedFloat32Array([planes.x, planes.y, sources.size(), 0]).to_byte_array())
+    pc.append_array(PackedFloat32Array([planes.x, planes.y, sources.size(), sun_count]).to_byte_array())
     if not sources.is_empty():
         var ids := sources.to_byte_array()
         if ids.size() != sources.size() * 4 or _rd.buffer_update(

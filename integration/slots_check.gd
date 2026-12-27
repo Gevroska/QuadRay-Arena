@@ -553,7 +553,7 @@ func _display_banks() -> void:
             "display defaults")
     _check(not profile.is_unlocked(0) and profile.record(0, 1, 1, Profile.EMPTY) == ERR_INVALID_PARAMETER,
             "no display career")
-    for value in [true, -2, 144.0, 1.5, "144", Profile.LIMIT + 1]:
+    for value in [true, -2, -1, 1001, 144.0, 1.5, "144", Profile.LIMIT + 1]:
         profile.settings.fps = value
         _check(profile.save() == ERR_INVALID_DATA, "reject bad frame cap")
     profile.settings.fps = 144
@@ -564,7 +564,7 @@ func _display_banks() -> void:
     _check(profile.save() == ERR_INVALID_DATA and DirAccess.get_files_at(root).is_empty()
             and Slots.is_fresh(root, ALL), "rejected display saves leave no files")
 
-    var selected := {"monitor": 1, "mode": 2, "width": 1280, "height": 720, "fps": 144, "sync": 0}
+    var selected := {"monitor": 1, "mode": 2, "width": 1280, "height": 720, "fps": 137, "sync": 0}
     profile.settings = selected.duplicate()
     _check(profile.save() == OK and profile._current == "display.a.json", "first display bank")
     _check(not Slots.is_fresh(root, ["free"]) and Slots.latest(root, ALL) == {}, "display alone")

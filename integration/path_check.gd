@@ -23,6 +23,10 @@ const RAMP_CODES := [124, 143, 156, 167, 175, 182]
 # The 4/512 patch under two bright and three dark 100 ms meter updates.
 # Exposure goes from +6 stops to +5.7, +5.4, +5.6, +5.8 and back to +6.
 const RESPONSE_CODES := [146, 136, 143, 150, 156]
+const SUN_CASES := ["no_sun", "miss", "open", "opaque", "recovered", "cutout",
+        "solid_mask", "behind", "primary"]
+# White diffuse plus dielectric GGX at normal incidence, (0.96 + 0.01 / 0.7^4) / pi.
+const SUN_RED := 0.31883488
 var scene := Scene.new()
 var flow := Motion.new()
 var resolver := Resolve.new()
@@ -446,7 +450,7 @@ func _present_sample(frame: int) -> void:
             return
         if step + 1 == RESPONSE_CODES.size():
             print("QR_PATH_PRESENT phases=", PHASES.size(), " response=", response)
-            _finish("ok")
+            _next_sun.call_deferred(1)
             return
     _next_present.call_deferred(frame + 1)
 
@@ -458,3 +462,181 @@ func _next_present(frame: int) -> void:
     while Time.get_ticks_usec() < deadline:
         await process_frame
     RenderingServer.call_on_render_thread(_present_sample.bind(frame))
+
+func _next_sun(frame: int) -> void:
+    await process_frame
+    RenderingServer.call_on_render_thread(_sun_sample.bind(frame))
+
+func _start_sun() -> bool:
+    var white := PackedFloat32Array([1, 1, 1, 0, 0, 0, 0, 0.7, 0, 0, 0, 0]).to_byte_array()
+    white.encode_u32(40, 1)
+    white.encode_u32(44, 1)
+    var aperture := white.duplicate()
+    aperture.encode_u32(44, 0x80000001)
+    var mask := white.duplicate()
+    mask.encode_float(12, 0.5)
+    white.append_array(aperture)
+    white.append_array(mask)
+    # Receiver in front of the camera, marked sky behind it. The sun travels
+    # along +X and only reaches points that see the opening along -X.
+    var world := _quad(8, 0, 10)
+    var opening := _quad(-2, 0, 2)
+    for p in range(0, opening.size(), Scene.VERTEX_BYTES): opening.encode_u32(p + 20, 1)
+    world.append_array(opening)
+    return scene.start(8, SIZE, world, 2, white, atlas)
+
+func _sun_sample(frame: int) -> void:
+    if frame == 1 and not _start_sun():
+        _finish("sun_" + scene.last_error)
+        return
+    var test: String = SUN_CASES[frame - 1]
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
+    if test == "miss": camera.encode_float(4, 6.0)
+    if test == "primary":
+        camera.encode_float(12, -1.0)
+        camera.encode_float(28, -1.0)
+    var lights := PackedByteArray()
+    if test != "no_sun":
+        lights = PackedFloat32Array([-1,0,0,0, 1,0,0,0]).to_byte_array()
+        lights.encode_u32(28, 1)
+    var moving := PackedByteArray()
+    if test == "opaque": moving = _quad(-1, 0, 16)
+    if test == "behind": moving = _quad(-3, 0, 1)
+    if test in ["cutout", "solid_mask"]:
+        moving = _quad(-1, 0, 16)
+        for p in range(0, moving.size(), Scene.VERTEX_BYTES):
+            moving.encode_u32(p + 20, 2)
+            if test == "cutout": moving.encode_u32(p + 24, 0x00ffffff)
+    # Pixel (32, 32) now samples the view axis exactly.
+    if not scene.cast_frame(8, frame, camera, moving, lights, Vector3.ZERO,
+            Vector2(0.5, 0.5), Vector2(1, 32)):
+        _finish("sun_" + test + "_" + scene.last_error)
+        return
+    var pixels := rd.texture_get_data(scene.radiance, 0)
+    var z := rd.texture_get_data(scene.depth, 0)
+    var ids := rd.texture_get_data(scene.primary, 0)
+    var reflected := rd.texture_get_data(scene.hit_distance, 0)
+    var count := SIZE.x * SIZE.y
+    if (pixels.size() != count * 8 or z.size() != count * 4
+            or ids.size() != count * 16 or reflected.size() != count * 4):
+        _finish("sun_readback")
+        return
+    var center := 32 * SIZE.x + 32
+    # Reflections through marked sky are misses. A solid blocker is 9 units
+    # from the receiver, less the secondary ray origin bias.
+    var expected := 9.0 - 1.0 / 64.0 if test in ["opaque", "solid_mask"] else 0.0
+    var distance_units := reflected.decode_float(center * 4)
+    if not is_finite(distance_units) or absf(distance_units - expected) > 0.001:
+        _finish("sun_reflection_" + test)
+        return
+    if test == "primary":
+        for guide: RID in [scene.normals, scene.diffuse, scene.specular]:
+            var data := rd.texture_get_data(guide, 0)
+            if data.size() != count * 8 or data.decode_u64(center * 8) != 0:
+                _finish("sun_sky_material")
+                return
+    var lit := test in ["open", "recovered", "cutout", "behind"]
+    var mean := 0.0
+    for y in range(30, 34):
+        for x in range(30, 34):
+            var pixel := y * SIZE.x + x
+            var depth := z.decode_float(pixel * 4)
+            var id := ids.decode_u32(pixel * 16)
+            if test == "primary":
+                if depth != 0.0 or id != 0xffffffff:
+                    _finish("sun_sky_guides")
+                    return
+            elif not is_finite(depth) or absf(depth - 8.0) > 0.001 or id > 1:
+                _finish("sun_receiver_" + test)
+                return
+            # Allow the small variation in view angle and half-float rounding.
+            var red := pixels.decode_half(pixel * 8)
+            if (not is_finite(red) or pixels.decode_half(pixel * 8 + 2) != 0.0
+                    or pixels.decode_half(pixel * 8 + 4) != 0.0
+                    or (lit and absf(red - SUN_RED) > 0.001) or (not lit and red != 0.0)):
+                _finish("sun_response_" + test)
+                return
+            mean += red / 16.0
+    print("QR_PATH_SUN case=", test, " mean=", mean)
+    if frame < SUN_CASES.size():
+        _next_sun.call_deferred(frame + 1)
+    else:
+        _next_layered.call_deferred()
+
+func _next_layered() -> void:
+    await process_frame
+    RenderingServer.call_on_render_thread(_layered_sample)
+
+func _layered_sample() -> void:
+    scene.close()
+    if scene.last_error == "release_hit_range":
+        _finish(scene.last_error)
+        return
+    rd.free_rid(atlas)
+    # A 1x1 base at (1,0) and 3x1 overlay at (2,1). Magenta marks unused
+    # texels. Base alpha is zero to expose accidental use as overlay coverage.
+    var texels := PackedByteArray([
+        255,255,255,255, 192,96,32,0, 255,0,255,255, 255,0,255,255, 255,0,255,255,
+        255,0,255,255, 255,0,255,255, 32,144,224,0, 32,144,224,128, 32,144,224,255])
+    var fmt := RDTextureFormat.new()
+    fmt.width = 5
+    fmt.height = 2
+    fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    atlas = rd.texture_create(fmt, RDTextureView.new(), [texels])
+    if not atlas.is_valid():
+        _finish("layered_atlas")
+        return
+    var layers := PackedFloat32Array([0.75,0.5,0.875,0, 0,0,0,0.7, 0,0,0,0]).to_byte_array()
+    layers.encode_u32(32, 1 | (2 << 16))
+    layers.encode_u32(36, 1 << 16)
+    layers.encode_u32(40, 1 | (3 << 16) | 0x40000000) # Repeat base, enable overlay.
+    layers.encode_u32(44, 1 | (1 << 16) | 0x40000000) # Clamp overlay independently.
+    var sky := PackedFloat32Array([1,1,1,0, 0,0,0,0.7, 0,0,0,0]).to_byte_array()
+    sky.encode_u32(40, 1)
+    sky.encode_u32(44, 0x80000001)
+    layers.append_array(sky)
+    var world := _quad(8, 0, 0.75)
+    for p in range(0, world.size(), Scene.VERTEX_BYTES): world.encode_u32(p + 24, 0xffd0a080)
+    var opening := _quad(-2, 0, 2)
+    for p in range(0, opening.size(), Scene.VERTEX_BYTES): opening.encode_u32(p + 20, 1)
+    world.append_array(opening)
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 0.125,0.125]).to_byte_array()
+    var lights := PackedFloat32Array([-1,0,0,0, 1,1,1,0]).to_byte_array()
+    lights.encode_u32(28, 1)
+    if (not scene.start(9, SIZE, world, 0, layers, atlas)
+            or not scene.cast_frame(9, 1, camera, PackedByteArray(), lights, Vector3.ZERO,
+                    Vector2(0.5, 0.5), Vector2(1, 32))):
+        _finish("layered_" + scene.last_error)
+        return
+    var diffuse := rd.texture_get_data(scene.diffuse, 0)
+    var hdr := rd.texture_get_data(scene.radiance, 0)
+    if diffuse.size() != SIZE.x * SIZE.y * 8 or hdr.size() != diffuse.size():
+        _finish("layered_readback")
+        return
+    # At row 32, u = (56 - x) / 48. The middle three samples land on texel
+    # centers. The endpoints require clamping instead of wrapping across the tile.
+    var columns: Array[int] = [55, 48, 32, 16, 9]
+    var coverage: Array[float] = [0.0, 0.0, 128.0 / 255.0, 1.0, 1.0]
+    var base := Color8(192, 96, 32).srgb_to_linear()
+    var overlay := Color8(32, 144, 224).srgb_to_linear()
+    var tint := Color8(128, 160, 208) * Color(0.75, 0.5, 0.875)
+    for i in columns.size():
+        var pixel := (32 * SIZE.x + columns[i]) * 8
+        var expected := base.lerp(overlay, coverage[i]) * tint
+        for channel in 3:
+            var guide := diffuse.decode_half(pixel + channel * 2)
+            var lit := hdr.decode_half(pixel + channel * 2)
+            # At this narrow FOV the GGX term differs from normal incidence
+            # by at most 0.000121. Include half-float storage error as well.
+            var albedo: float = expected[channel] * 0.96
+            var radiance := SUN_RED + (albedo - 0.96) / PI
+            if (not is_finite(guide) or not is_finite(lit)
+                    or absf(guide - albedo) > 0.0005 or absf(lit - radiance) > 0.0005):
+                _finish("layered_color_%d_%d" % [columns[i], channel])
+                return
+        if diffuse.decode_half(pixel + 6) != 1.0 or hdr.decode_half(pixel + 6) != 1.0:
+            _finish("layered_alpha")
+            return
+    print("QR_PATH_LAYERED samples=", columns.size())
+    _finish("ok")

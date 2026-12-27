@@ -17,7 +17,9 @@ typedef struct {
     float normal[3];
 } QRWorldVertex;
 typedef struct {
-    uint32_t texture, flags; // bit 0 approximate, bits 16..31 surface light
+    // Flags: bit 0 approximate, bit 1 sky aperture, bits 2..14 static
+    // source-alpha cover texture (zero for none), bits 16..31 surface light.
+    uint32_t texture, flags;
     float cutoff, roughness;
 } QRWorldMaterial;
 typedef struct {

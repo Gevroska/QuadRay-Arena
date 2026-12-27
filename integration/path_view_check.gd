@@ -103,6 +103,29 @@ func _run() -> String:
     if not desktop_error.is_empty(): return desktop_error
     var timing_error := _check_times()
     if not timing_error.is_empty(): return timing_error
+    var sun := PackedFloat32Array([-1, 0, 0, 0, 1, 0, 0, 0]).to_byte_array()
+    sun.encode_u32(28, 1)
+    var local := PackedFloat32Array([3, 5, 6, 0, 10, 10, 10, 0]).to_byte_array()
+    if (not View.Scene._valid_lights(local + sun) or not View.Scene._valid_lights(sun)
+            or View.Scene._valid_lights(sun + local) or View.Scene._valid_lights(sun + sun)):
+        return "ordered_sun"
+    var camera := PackedFloat32Array([7, 8, 9]).to_byte_array()
+    var eye := PackedFloat32Array([7, 8, 9, 0, 32768, 32768, 32768, 0]).to_byte_array()
+    var original := local + sun
+    var probe := View.Probe.with_eye_light(camera, original)
+    if (probe != local + eye + sun or original != local + sun or not View.Scene._valid_lights(probe)
+            or View.Probe.with_eye_light(camera, sun) != eye + sun
+            or View.Probe.with_eye_light(camera, local) != local + eye
+            or View.Probe.with_eye_light(camera, PackedByteArray()) != eye): return "probe_eye"
+    var all_local := PackedByteArray()
+    for i in View.Scene.MAX_LIGHTS: all_local.append_array(local)
+    for packet in [all_local, all_local + sun]:
+        if (View.Probe.with_eye_light(camera, packet) != packet
+                or not View.Scene._valid_lights(packet)): return "probe_capacity"
+    for pair in [[0, 0], [0, 0x7fc00000], [12, 0x3f800000], [16, 0], [28, 2]]:
+        var bad := sun.duplicate()
+        bad.encode_u32(pair[0], pair[1])
+        if View.Scene._valid_lights(bad): return "invalid_sun"
     var geometry := PackedByteArray()
     var materials := PackedByteArray()
     geometry.resize(5 * 120)
@@ -125,6 +148,30 @@ func _run() -> String:
     if (not View.Scene._valid_mesh(geometry.slice(120, 240), 4, mask, 7, ids)
             or not ids.is_empty()): return "moving_emitter_removed"
     if View.Scene._valid_mesh(geometry, 3, mask, 7, ids): return "moving_emitter_mask"
+    mask[1] = View.Scene.SKY_APERTURE
+    if View.Scene._valid_mesh(geometry, 4, mask, 7, ids): return "moving_sky_aperture"
+    if not View.Scene._valid_mesh(geometry, 4): return "static_sky_aperture"
+    mask[1] = View.Scene.LAYERED
+    if View.Scene._valid_mesh(geometry, 4, mask, 7, ids): return "moving_cover"
+    var fmt := RDTextureFormat.new()
+    fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    fmt.width = 8
+    fmt.height = 4
+    var layered := PackedByteArray()
+    layered.resize(48)
+    layered.fill(0)
+    layered.encode_u32(32, 4 << 16)
+    layered.encode_u32(36, 2 << 16)
+    layered.encode_u32(40, 0xc0040004)
+    layered.encode_u32(44, 0x40020004)
+    if not View.Scene._valid_materials(layered, fmt): return "cover_rect"
+    for pair in [[32, 5 << 16], [36, 3 << 16], [32, 0x40040000], [36, 0x8000],
+            [40, 0x80040004], [40, 0xc0000004], [44, 0x40000004], [44, 0xc0020004],
+            [40, 0xc0040009], [44, 0x40020005], [12, 0x3f000000]]:
+        var bad := layered.duplicate()
+        bad.encode_u32(pair[0],pair[1])
+        if View.Scene._valid_materials(bad, fmt): return "invalid_cover_rect"
     geometry.encode_u32(20, 4)
     if View.Scene._valid_mesh(geometry, 4, mask, 7, ids): return "moving_bad_material"
     var view := View.new()
@@ -205,6 +252,24 @@ func _run() -> String:
     var combined := view.prepare(mixed, 64, _fetch)
     if (combined.get("continuity") != 37 or combined.actors.size() != 120
             or combined.actors.decode_u32(20) != 1 or combined.lights != three.lights): return "mixed"
+    var daylight := raw.duplicate()
+    daylight.encode_u32(128, 0x51524604)
+    daylight.encode_u32(152, (2 << 16) | 1)
+    daylight.encode_u32(160, actor.size())
+    daylight.append_array(sun)
+    daylight.append_array(actor)
+    var four := view.prepare(daylight, 64, _fetch)
+    if (not four.get("sun", false) or four.map_lights != 2 or four.actors != combined.actors
+            or four.lights != three.lights + sun or View.scene_lights(four) != four.lights
+            or not View.Scene._valid_lights(four.lights)): return "sun_with_actors"
+    var just_sun := raw.slice(0, 176)
+    just_sun.encode_u32(128, 0x51524604)
+    just_sun.encode_u32(152, 1 << 16)
+    just_sun.encode_u32(156, 0)
+    just_sun.append_array(sun)
+    var solar := view.prepare(just_sun, 64, _fetch)
+    if (not solar.get("sun", false) or solar.map_lights != 1 or not solar.actors.is_empty()
+            or View.scene_lights(solar) != sun): return "sun_without_eye"
     if (view.begin(null, RID(), Vector2i(16, 16), three)
             or view.desktop_status() != "FALLBACK"): return "unsupported"
     var retired := view.prepare(raw, 64, _fetch)

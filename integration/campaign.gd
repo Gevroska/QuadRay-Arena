@@ -6,6 +6,7 @@ extends "res://arena_menu.gd"
 signal play(stage: int, skill: int)
 signal back()
 signal retry_save()
+signal exit_after_result()
 signal discard_and_quit()
 # The host replies with resume_catalog on success or show_reset_failure on error.
 signal reset_requested()
@@ -102,6 +103,11 @@ func show_result(result: Dictionary, progress: RefCounted, saved: bool) -> void:
         _add("retry", 52, 420, 372, 46)
         _focus = "retry"
         return
+    # Native control rejects all new sessions after an uncertain child exit.
+    if _result.get("retirement", "") == "STOP_FAILED":
+        _add("exit_game", 52, 420, 372, 46)
+        _focus = "exit_game"
+        return
     if _progress.is_unlocked(_stage):
         _add("play", 52, 420, 204, 46)
     _add("back", 264, 420, 160, 46)
@@ -168,7 +174,10 @@ func _activate(action: String) -> void:
             _release()
             retry_save.emit()
         return
-    if action == "reset":
+    if action == "exit_game":
+        _release()
+        exit_after_result.emit()
+    elif action == "reset":
         _confirm_reset()
     elif action == "keep":
         _return_from_reset()
@@ -366,6 +375,8 @@ func _draw_result() -> void:
     var summary := "Rank #%d      /      Score %d" % [_result.rank, _result.score]
     _text(Vector2(52, 80), summary, 18, BONE, 382, false, true)
     _text(Vector2(52, 104), "Difficulty    /    " + difficulty, 16, BONE, 382, false, true)
+    if _result.get("retirement", "") == "DEMO_WRITE":
+        _text(Vector2(458, 70), "Recording not saved. Check free disk space.", 15, FIRE, 450)
     _text(Vector2(458, 92), _progress.settings.name, 14, BONE, 450)
     _text(Vector2(52, 135), "PLACE", 14, FIRE, 80, false, true)
     _text(Vector2(144, 135), "PLAYER", 14, FIRE, 160, false, true)
@@ -399,9 +410,14 @@ func _draw_result() -> void:
             _text(Vector2(458, 380), "PROGRESS NOT SAVED", 18, FIRE, 450, false, true)
             _text(Vector2(458, 410), "Check disk space and permissions, then retry.", 16, BONE, 450)
     else:
-        if "play" in _actions:
-            _button("play", "Replay" if _result.rank == 1 else "Retry arena")
-        _button("back", "Campaign" if not _records.is_empty() else "Back")
+        if "exit_game" in _actions:
+            _text(Vector2(458, 380), "Could not confirm the match closed.", 17, FIRE, 450)
+            _text(Vector2(458, 405), "Restart the game before playing again.", 16, BONE, 450)
+            _button("exit_game", "Exit game")
+        else:
+            if "play" in _actions:
+                _button("play", "Replay" if _result.rank == 1 else "Retry arena")
+            _button("back", "Campaign" if not _records.is_empty() else "Back")
         if "next" in _actions:
             _text(Vector2(458, 361), _unlock_notice(), 19, FIRE, 450, false, true)
             _text(Vector2(458, 390), "Next     /     " + _records[_next_stage].title, 16, BONE, 450)
@@ -438,7 +454,8 @@ func _draw() -> void:
     draw_line(Vector2(52, 484), Vector2(908, 484), Color("4a3836"), 1)
     draw_line(Vector2(52, 484), Vector2(133, 484), RED, 3)
     var hint := "ENTER    Retry save" if _pending else "ESC    Back       TAB    Navigate       ENTER    Select"
-    if "confirm_reset" in _actions: hint = "ESC    Keep progress      TAB    Navigate"
+    if "exit_game" in _actions: hint = "ENTER    Exit game"
+    elif "confirm_reset" in _actions: hint = "ESC    Keep progress      TAB    Navigate"
     elif "keep" in _actions: hint = "ESC    Keep result      TAB    Navigate"
     elif _pending: hint = "ENTER    Retry save      Alt+F4    Quit options"
     _text(Vector2(52, 516), hint, 15, STEEL, 405)

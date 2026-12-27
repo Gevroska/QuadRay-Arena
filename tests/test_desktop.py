@@ -209,6 +209,8 @@ class Host:
     var checks := 0
     var adopting := 0
     var stop_busy := false
+    var stop_status := "IDLE"
+    var restart_log: Array[String] = []
     var checked_mode := 0
     var catalog_key := "b".repeat(64)
     var retry_records: Array = []
@@ -324,7 +326,13 @@ class Host:
         if request == "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45 2 10 0 1 1 1 1 1 3 1 0 1 1 7 3": return "READY"
         if request == "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45 3 10 0 1 1 1 1 1 3 1 0 1 1 7 3 75" and selected == "classic": return "READY"
         if request == "TRAINING_LIFE": return life
-        if request == "STOP": return "IDLE"
+        if request == "STOP":
+            var status := stop_status
+            stop_status = "IDLE"
+            return status
+        if request.begins_with("PATH ") or request.begins_with("STAGE "):
+            restart_log.append(request)
+            return "READY" if request.begins_with("PATH ") else "CHECKING"
         if request == "CLEAR_CATALOG":
             cleared += 1
             return "READY"
@@ -461,6 +469,9 @@ class DemoHost:
         # The stand-in owns no renderer callbacks. Detach it before teardown.
         active = null
         leave()
+        if menu._code != "DEMO_WRITE" or menu._actions != ["back"] or calls.count("STOP") != 1:
+            return 202
+        menu._activate("back")
         answers["STOP"] = "IDLE"
         var lists := {"free": "DEMO_LIST 2", "live": "DEMO_LIST 3", "classic": "DEMO_LIST 1"}
         for mode in ["free", "live", "classic"]:
@@ -855,6 +866,43 @@ func run() -> void:
             return
         host.free()
         slot += 1
+    # A result won the FINALIZE race. A delayed or failed STOP cannot lose
+    # that result, apply it twice or trigger the original restart request.
+    for retirement in ["IDLE", "DEMO_WRITE", "STOP_FAILED", "UNEXPECTED"]:
+        var pending := Host.new()
+        root.add_child(pending)
+        pending.loaded = true
+        pending.stop_busy = true
+        pending.stop_status = retirement
+        var location := folder.path_join("finish-" + retirement.to_lower())
+        if (DirAccess.make_dir_absolute(location) != OK
+                or pending.profile.open_profile(location, "classic", 0, pending.catalog_key) != OK):
+            quit(198)
+            return
+        pending.restart()
+        await process_frame
+        pending.leave()
+        pending.restart()
+        if (not pending.retiring or not pending.saving or pending.finalized != 1
+                or pending.profile.medal_totals()[4] != 0 or not pending.restart_log.is_empty()):
+            quit(199)
+            return
+        pending.stop_busy = false
+        await process_frame
+        await process_frame
+        var reopened := preload("res://profile.gd").new()
+        var uncertain: bool = retirement in ["STOP_FAILED", "UNEXPECTED"]
+        if (pending.saving or pending.retiring or pending.connecting or pending.finalized != 1
+                or not pending.restart_log.is_empty() or not pending.campaign.visible
+                or pending.campaign._result.retirement != ("STOP_FAILED" if uncertain else retirement)
+                or ("exit_game" in pending.campaign._actions) != uncertain
+                or ("play" in pending.campaign._actions) == uncertain
+                or pending.demo_save_failed.has("classic") != (retirement == "DEMO_WRITE")
+                or reopened.open_profile(location, "classic", 0, pending.catalog_key) != OK
+                or reopened.best_rank(0, 1) != 2 or reopened.medal_totals()[4] != 1):
+            quit(200)
+            return
+        pending.free()
     # Drive real result processing and reopen the same slot after every save.
     # This synthetic fixture never launches or awards an engine match.
     # Close tier one out of order. Lose, win and replay each boundary.
@@ -887,6 +935,67 @@ func run() -> void:
             quit(12)
             return
         career.free()
+    # Only an orderly child exit can lead directly to another campaign map.
+    for retirement in ["IDLE", "DEMO_WRITE", "STOP_FAILED", "UNEXPECTED"]:
+        for action in ["restart", "leave"]:
+            var transition := Host.new()
+            root.add_child(transition)
+            transition.selected = "classic"
+            transition.menu.path_supported = true
+            transition.preset = "path"
+            transition.loaded = true
+            transition.ready_for_play = false
+            transition.connecting = false
+            transition.stage = 3
+            transition.skill = 4
+            transition.save_folder = folder
+            transition.player_slots.classic = 6
+            transition.version_key = transition.catalog_key
+            if transition.profile.open_profile(folder, "classic", 6, transition.version_key) != OK:
+                quit(193)
+                return
+            for index in 26:
+                transition.records.append({"index": index, "title": "Arena", "map": "arena%d" % index,
+                        "opponents": ["Bot"], "fraglimit": 1, "timelimit": 0})
+            transition.stop_status = retirement
+            if action == "restart":
+                await transition.restart_stage()
+            else:
+                await transition.leave()
+            if retirement == "IDLE" and action == "restart":
+                if not transition.connecting or transition.restart_log != ["PATH 1", "STAGE 3 4"]:
+                    quit(194)
+                    return
+            elif transition.connecting or not transition.restart_log.is_empty():
+                quit(195)
+                return
+            elif retirement == "IDLE":
+                if (not transition.campaign.visible or transition.campaign._stage != 3
+                        or transition.campaign._skill != 4):
+                    quit(196)
+                    return
+            elif (not transition.menu.retry_catalog or transition.retry_stage != 3
+                    or transition.retry_skill != 4 or transition.campaign.visible
+                    or transition.menu._code != ("DEMO_WRITE" if retirement == "DEMO_WRITE" else "STOP_FAILED")
+                    or transition.demo_save_failed.has("classic") != (retirement == "DEMO_WRITE")):
+                quit(197)
+                return
+            transition.free()
+    for retirement in ["IDLE", "DEMO_WRITE", "STOP_FAILED", "UNEXPECTED"]:
+        var quick := Host.new()
+        root.add_child(quick)
+        quick.loaded = true
+        quick.stage = -1
+        quick.stop_status = retirement
+        await quick.leave()
+        if (quick.connecting or quick.retiring or not quick.menu.visible
+                or not quick.restart_log.is_empty() or quick.menu.retry_catalog or quick.menu.retry_roster
+                or (retirement == "IDLE" and quick.menu._page != quick.menu.Page.HOME)
+                or (retirement == "DEMO_WRITE" and quick.menu._actions != ["back"])
+                or (retirement in ["STOP_FAILED", "UNEXPECTED"] and quick.menu._actions != ["quit"])):
+            quit(201)
+            return
+        quick.free()
     # A missing headset at Play must not send Retry into an unrelated match.
     for scenario in ["retry", "different slot", "different catalog", "back"]:
         var audio_retry := Host.new()

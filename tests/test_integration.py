@@ -201,6 +201,11 @@ class IntegrationTests(unittest.TestCase):
         with patch("builtins.print"):
             play.verify_path(row + end, opts, 1, 8)
             play.verify_path(row.replace("lights=1 map_lights=0", "lights=4096 map_lights=4064") + end, opts, 1, 8)
+            solar = row.replace("skipped=0", "skipped=0 sun=1")
+            play.verify_path(solar.replace("lights=1 map_lights=0", "lights=4097 map_lights=4065") + end, opts, 1, 8)
+            play.verify_path(solar.replace("map_lights=0", "map_lights=1") + end, opts, 1, 8)
+            self.assertRaises(ValueError, play.verify_path, solar + end, opts, 1, 8)
+            self.assertRaises(ValueError, play.verify_path, solar.replace("sun=1", "sun=2") + end, opts, 1, 8)
             for report in (row, end, row + end * 2, row + end + "QR_PATH_FALLBACK motion",
                            row + end + "QR_PATH_REASON packet_axis count=1\n",
                            row + end.replace("fallbacks=0", "fallbacks=1"),

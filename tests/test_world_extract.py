@@ -28,19 +28,27 @@ SOURCE = r"""// SPDX-License-Identifier: GPL-2.0-or-later
 enum { MAX_MAP_DRAW_SURFS = 64, MAX_MAP_DRAW_VERTS = 256, MAX_MAP_DRAW_INDEXES = 512,
        MAX_FACE_POINTS = 16, MAX_GRID_SIZE = 8, MAX_SHADER_STAGES = 4,
        NUM_TEXTURE_BUNDLES = 2, TCGEN_TEXTURE = 1, SS_OPAQUE = 3, SS_SEE_THROUGH = 5 };
-enum { GLS_ATEST_GT_0 = 1, GLS_ATEST_LT_80 = 2, GLS_ATEST_GE_80 = 4,
-       GLS_ATEST_BITS = 7, GLS_SRCBLEND_BITS = 8, GLS_DSTBLEND_BITS = 16 };
+enum { GLS_ATEST_GT_0 = 0x10000000, GLS_ATEST_LT_80 = 0x20000000, GLS_ATEST_GE_80 = 0x40000000,
+       GLS_ATEST_BITS = 0x70000000, GLS_SRCBLEND_BITS = 0x0f, GLS_DSTBLEND_BITS = 0xf0,
+       GLS_SRCBLEND_SRC_ALPHA = 0x05, GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA = 0x60 };
 typedef struct { unsigned texnum; } image_t;
 typedef struct {
     image_t *image[1];
     int isLightmap, isVideoMap, numTexMods, tcGen, numImageAnimations;
 } textureBundle_t;
-typedef struct { unsigned stateBits; textureBundle_t bundle[NUM_TEXTURE_BUNDLES]; } shaderStage_t;
+enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, AGEN_IDENTITY = 0, AGEN_SKIP = 1, AGEN_VERTEX = 2 };
+typedef struct {
+    unsigned stateBits;
+    textureBundle_t bundle[NUM_TEXTURE_BUNDLES];
+    int rgbGen, alphaGen;
+} shaderStage_t;
 typedef struct shader {
     shaderStage_t *stages[MAX_SHADER_STAGES];
     struct shader *remappedShader;
     float sort;
     unsigned qr_surface_light;
+    float qr_sun_direction[3], qr_sun_irradiance[3];
+    int qr_sun_state;
     int isSky, numUnfoggedPasses, numDeforms, defaultShader;
 } shader_t;
 typedef enum { SF_FACE, SF_TRIANGLES, SF_GRID, SF_SKIP } surfaceType_t;
@@ -63,6 +71,7 @@ typedef struct {
 typedef struct { surfaceType_t surfaceType; int width, height; drawVert_t verts[9]; } srfGridMesh_t;
 
 #include "world_extract.h"
+#include "sun_parser.h"
 
 static QRWorld world;
 static unsigned texture_ids[65536] = {[7] = 12, [8] = 98, [65535] = 31};
@@ -76,7 +85,192 @@ static int extract(const bmodel_t *model) {
     return ok;
 }
 
+static void no_sun(const bmodel_t *model) {
+    float direction[3] = {1, 2, 3}, rgb[3] = {4, 5, 6};
+    assert(!qr_world_sun(model, direction, rgb));
+    for (int i = 0; i < 3; ++i) assert(!direction[i] && !rgb[i]);
+}
+
+static void check_sun_parser(void) {
+    const char *invalid[] = {NULL, "", "bogus", "-", "e2", ".e1", "2x", "0x10", "0.1.2",
+                             "1e", "1e+", "1e9999", "1e-9999", "1e40", "NaN", "inf", "1 2"};
+    errno = EDOM;
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i)
+        assert(!qr_sun_number(invalid[i], 1) && errno == EDOM);
+    assert(qr_sun_number("+.25", 0) && qr_sun_number("2.55e2", 0));
+    assert(qr_sun_number("-45", 1) && !qr_sun_number("-45", 0));
+    surfaceType_t face = SF_FACE;
+    shader_t sky = {.isSky = 1};
+    msurface_t surface = {&face, &sky};
+    bmodel_t model = {&surface, 1};
+    float direction[3], rgb[3];
+    const float axis[3] = {1, 0, 0}, other[3] = {0, 1, 0}, light[3] = {255, 0, 0};
+    qr_sun_note(&sky, 1, axis, light);
+    qr_sun_note(&sky, 1, axis, light);
+    assert(qr_world_sun(&model, direction, rgb) && direction[0] == 1 && rgb[0] == 1);
+    qr_sun_note(&sky, 1, other, light);
+    qr_sun_note(&sky, 1, axis, light);
+    no_sun(&model);
+    sky = (shader_t){.isSky = 1};
+    qr_sun_note(&sky, qr_sun_number("bogus", 1), axis, light);
+    qr_sun_note(&sky, 1, axis, light);
+    no_sun(&model);
+    sky = (shader_t){.isSky = 1};
+    qr_sun_note(&sky, 1, axis, light);
+    qr_sun_note(&sky, 1, axis, other);
+    no_sun(&model);
+}
+
+static void check_sun(void) {
+    surfaceType_t face = SF_FACE, mesh = SF_TRIANGLES, grid = SF_GRID, skip = SF_SKIP;
+    shader_t sky = {.isSky = 1, .qr_sun_direction = {-0.60012f, 0, 0.80016f},
+                    .qr_sun_irradiance = {510, 0, 127.5f}};
+    shader_t none = {.isSky = 1}, opaque = sky, other = sky;
+    opaque.isSky = 0;
+    msurface_t surfaces[] = {{&face, &opaque}, {&skip, &sky}, {&mesh, &none}, {&grid, &other}};
+    bmodel_t model = {surfaces, 3};
+    float direction[3], rgb[3];
+    no_sun(NULL);
+    no_sun(&model); // Ignore non-sky directives and unsupported surfaces.
+    opaque.remappedShader = &sky;
+    sky.remappedShader = &none; // Resolve exactly one link.
+    model.numSurfaces = 4;
+    other.qr_sun_direction[0] = -0.6f;
+    other.qr_sun_direction[2] = 0.8f;
+    assert(qr_world_sun(&model, direction, rgb));
+    assert(fabsf(direction[0] + 0.6f) < 1e-6f && !direction[1] &&
+           fabsf(direction[2] - 0.8f) < 1e-6f);
+    assert(rgb[0] == 2 && !rgb[1] && rgb[2] == 0.5f);
+    other.qr_sun_direction[2] *= -1;
+    no_sun(&model);
+    other.qr_sun_direction[2] *= -1;
+    other.qr_sun_irradiance[0] += 1;
+    no_sun(&model);
+    other.qr_sun_irradiance[0] = NAN;
+    no_sun(&model);
+    opaque.remappedShader = NULL;
+    other.remappedShader = &opaque;
+    no_sun(&model);
+    other.remappedShader = NULL;
+    other.qr_sun_irradiance[0] = 65504.0f * 255;
+    assert(qr_world_sun(&model, direction, rgb) && rgb[0] == 65504.0f);
+    const float invalid[] = {-1, NAN, INFINITY, 65504.0f * 255 + 1};
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        other.qr_sun_irradiance[0] = invalid[i];
+        no_sun(&model);
+    }
+    other.qr_sun_irradiance[0] = 1;
+    other.qr_sun_direction[0] = NAN;
+    no_sun(&model);
+    other.qr_sun_direction[0] = 0;
+    no_sun(&model);
+    other.qr_sun_direction[2] = 0;
+    no_sun(&model);
+    other.qr_sun_direction[2] = 1;
+    surfaces[0].data = NULL;
+    no_sun(&model);
+    model.numSurfaces = MAX_MAP_DRAW_SURFS + 1;
+    no_sun(&model);
+}
+
+static void check_unlayered(const shader_t *shader) {
+    QRWorldMaterial material, original;
+    assert(qr_world_material(shader, texture_ids, &material, 1) == 1);
+    assert(qr_world_source(shader, texture_ids, &original) == 1);
+    assert(!(material.flags & 0xfffcu) && material.flags == original.flags);
+    assert(material.texture == original.texture && material.cutoff == original.cutoff);
+}
+
+static void check_layers(surfaceType_t *face) {
+    image_t background = {7}, cover = {65535}, other = {9}, light = {8};
+    shaderStage_t base = {.bundle = {{.image = {&background}, .tcGen = TCGEN_TEXTURE,
+                                      .numTexMods = 2}}};
+    shaderStage_t alpha = {.stateBits = 0x65,
+                           .bundle = {{.image = {&cover}, .tcGen = TCGEN_TEXTURE}}};
+    shaderStage_t baked = {.bundle = {{.image = {&light}, .isLightmap = 1}}};
+    shader_t floor = {.sort = SS_OPAQUE, .numUnfoggedPasses = 3, .qr_surface_light = 960,
+                      .stages = {&base, &alpha, &baked}};
+    shaderStage_t alternate = alpha;
+    alternate.bundle[0].image[0] = &other;
+    shader_t second = floor;
+    second.stages[1] = &alternate;
+    msurface_t surfaces[] = {{face, &floor}, {face, &second}, {face, &floor}};
+    bmodel_t model = {surfaces, 3};
+    texture_ids[9] = QR_TEXTURES - 1;
+    assert(extract(&model) && world.materials == 2 && world.approximate == 3);
+    assert(world.table[0].texture == 12 && world.table[1].texture == 12);
+    assert(world.table[0].flags == (1u | 31u << 2 | 960u << 16));
+    assert(world.table[1].flags == (1u | 8191u << 2 | 960u << 16));
+    assert(!world.table[0].cutoff && !world.vertices[0].material &&
+           world.vertices[3].material == 1 && !world.vertices[6].material);
+    QRWorldMaterial m;
+    assert(qr_world_source(&floor, texture_ids, &m) == 1);
+    assert(m.texture == 12 && m.flags == (1u | 960u << 16));
+
+    floor.numUnfoggedPasses = 2;
+    floor.qr_surface_light = 0;
+    base.bundle[0].numTexMods = 0;
+    alpha.stateBits |= 0x100; // Unrelated depth state.
+    assert(qr_world_material(&floor, texture_ids, &m, 1) == 1 && m.flags == (1u | 31u << 2));
+    base.stateBits = GLS_ATEST_GE_80;
+    check_unlayered(&floor);
+    base.stateBits = 0;
+    const unsigned unsupported[] = {0, 0x22, 0x55, 0x65 | GLS_ATEST_GT_0};
+    for (size_t i = 0; i < sizeof unsupported / sizeof *unsupported; ++i) {
+        alpha.stateBits = unsupported[i];
+        check_unlayered(&floor);
+    }
+    alpha.stateBits = 0x65;
+    // The parser may elide identity alpha. A zero vertex alpha must never
+    // be replaced with the cover's own potentially opaque alpha channel.
+    alpha.alphaGen = AGEN_SKIP;
+    assert(qr_world_material(&floor, texture_ids, &m, 1) == 1 && m.flags == (1u | 31u << 2));
+    alpha.alphaGen = AGEN_VERTEX;
+    check_unlayered(&floor);
+    alpha.alphaGen = AGEN_IDENTITY;
+    alpha.rgbGen = CGEN_VERTEX;
+    check_unlayered(&floor);
+    alpha.rgbGen = CGEN_IDENTITY;
+    base.rgbGen = CGEN_VERTEX;
+    check_unlayered(&floor);
+    base.rgbGen = CGEN_IDENTITY;
+    alpha.bundle[0].numTexMods = 1;
+    check_unlayered(&floor);
+    alpha.bundle[0].numTexMods = 0;
+    for (int i = 0; i < 2; ++i) {
+        textureBundle_t *bundle = floor.stages[i]->bundle;
+        textureBundle_t saved = bundle[0];
+        bundle[1] = baked.bundle[0];
+        check_unlayered(&floor);
+        bundle[1] = (textureBundle_t){0};
+        bundle[0].tcGen = 0;
+        check_unlayered(&floor);
+        bundle[0] = saved;
+        bundle[0].numImageAnimations = 2;
+        check_unlayered(&floor);
+        bundle[0] = saved;
+        bundle[0].isVideoMap = 1;
+        check_unlayered(&floor);
+        bundle[0] = saved;
+        bundle[0].isLightmap = 1;
+        check_unlayered(&floor);
+        bundle[0] = saved;
+        bundle[0].image[0] = NULL;
+        check_unlayered(&floor);
+        bundle[0] = saved;
+        unsigned *id = &texture_ids[saved.image[0]->texnum], original = *id;
+        *id = 0;
+        check_unlayered(&floor);
+        *id = QR_TEXTURES;
+        assert(qr_world_material(&floor, texture_ids, &m, 1) == -1);
+        *id = original;
+    }
+    texture_ids[9] = 0;
+}
+
 int main(void) {
+    check_sun_parser();
+    check_sun();
     image_t diffuse = {7}, light = {8}, grate = {65535};
     shaderStage_t solid = {.bundle = {
         {.image = {&light}, .isLightmap = 1},
@@ -93,6 +287,7 @@ int main(void) {
         .points = {{0, 0, 7}, {4, 0, 7}, {0, 2, 7, -2.5f, 3.25f, 0.5f, 0.5f}},
         .indices = {2, 0, 1}
     };
+    check_layers(&face.surfaceType);
     drawVert_t verts[] = {
         {{-500, 0, 0}, {0, 0}, {1, 0, 0}},
         {{-500, 3, 0}, {4, -1}, {1, 0, 0}},
@@ -132,6 +327,32 @@ int main(void) {
         assert(!memcmp(v[6+i].uv, src->st, sizeof src->st));
     }
 
+    // Faces, meshes and patches share one sky aperture. Ignore stage data,
+    // emission and unused UVs, retaining geometry and finite normal checks.
+    shader_t aperture = {.isSky = 1, .qr_surface_light = 960, .numUnfoggedPasses = 1,
+                         .remappedShader = &opaque};
+    shader_t proxy = {.remappedShader = &aperture};
+    msurface_t openings[] = {{&face.surfaceType, &proxy}, {&mesh.surfaceType, &proxy},
+                             {&grid.surfaceType, &proxy}};
+    bmodel_t ceiling = {openings, 3};
+    face.points[0][3] = verts[0].st[1] = grid.verts[0].st[0] = NAN;
+    assert(extract(&ceiling));
+    assert(world.triangles == 10 && !world.omitted && world.approximate == 3 && world.materials == 1);
+    assert(world.table[0].texture == 0 && world.table[0].flags == 3 &&
+           world.table[0].cutoff == 0 && world.table[0].roughness == 1);
+    assert(v[0].xyz[2] == 7 && v[3].xyz[0] == -500 && v[11].xyz[2] == 5);
+    for (int i = 0; i < 30; ++i) assert(!v[i].material && !v[i].uv[0] && !v[i].uv[1]);
+    verts[0].normal[0] = NAN;
+    assert(!extract(&ceiling));
+    verts[0].normal[0] = 1;
+    QRWorldMaterial material;
+    QRWorldLookup lookup = {0};
+    memset(&world, 0, offsetof(QRWorld, vertices));
+    assert(!qr_world_source(&proxy, texture_ids, &material));
+    assert(qr_world_brush(&world, &lookup, &ceiling, texture_ids));
+    assert(world.omitted == 3 && !world.materials && !world.triangles);
+    face.points[0][3] = verts[0].st[1] = grid.verts[0].st[0] = 0;
+
     opaque.qr_surface_light = 960;
     assert(extract(&model) && world.approximate == 2);
     assert(world.table[0].flags == (1u | 960u << 16));
@@ -170,7 +391,8 @@ int main(void) {
 
     // Reuse the same storage. A remap must not survive its removal.
     sky.remappedShader = NULL;
-    assert(extract(&model) && world.omitted == 1 && world.triangles == 1 && world.materials == 1);
+    assert(extract(&model) && !world.omitted && world.triangles == 2 && world.materials == 2);
+    assert(world.table[1].flags == 3 && v[3].material == 1);
     surfaces[1].shader = &cutout;
     mask.stateBits = GLS_ATEST_LT_80;
     assert(extract(&model) && world.omitted == 1 && world.triangles == 1);
@@ -209,7 +431,17 @@ class WorldExtractionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=prep.external("QUADRAY_LAB"), prefix="world-") as tmp:
             work = Path(tmp)
             env = dict(os.environ, TEMP=tmp, TMP=tmp, TMPDIR=tmp)
+            # Compile the actual parser additions alongside the synthetic shader.
+            edits = (include / "native.edits").read_text(encoding="utf-8")
+            helper = edits.split("@@ renderergl1/tr_shader.c 23 0\n", 1)[1].split("@@ ", 1)[0]
+            lines = helper.splitlines()
+            self.assertTrue(lines and all(line.startswith("+") for line in lines))
+            (work / "sun_parser.h").write_text("".join(line[1:] + "\n" for line in lines),
+                                               encoding="utf-8", newline="\n")
             (work / "check.c").write_text(SOURCE, encoding="utf-8", newline="\n")
-            subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", include,
-                            "check.c", "-o", "check.exe"], cwd=work, env=env, check=True, timeout=90)
-            subprocess.run([work / "check.exe"], cwd=work, env=env, check=True, timeout=10)
+            for flags in ([], ["-O3", "-ffast-math"]):
+                with self.subTest(flags=flags):
+                    subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", *flags,
+                                    "-I", include, "check.c", "-o", "check.exe", "-lm"],
+                                   cwd=work, env=env, check=True, timeout=90)
+                    subprocess.run([work / "check.exe"], cwd=work, env=env, check=True, timeout=10)
