@@ -216,7 +216,7 @@ func _draw_range() -> void:
     draw_circle(cursor, 1.5, BONE)
     _text(Vector2(52, 110), "TARGET PRACTICE", 15, FIRE, 178, false, true)
     _text(Vector2(246, 110), _result, 15, MINT if _result == "HIT" else FIRE, 72, true, true)
-    _text(Vector2(342, 110), "%d HITS     /     %d SHOTS" % [_hits, _shots], 15, BONE, 200, true, true)
+    _text(Vector2(342, 110), "HITS %d     /     SHOTS %d" % [_hits, _shots], 15, BONE, 200, true, true)
     var tip := "Aim at the orange ring and fire. Try moving, too."
     if _labels[ATTACK - 1] == "Unbound":
         tip = "Bind Attack in Setup > Controls to try firing."
