@@ -131,21 +131,20 @@ func check_controls() -> void:
         entered = true
         origin = now
         tick = 0
-    var phase := int((now - origin) / 1500000)
-    if phase < tick: return
-    tick = phase + 1
+    # Let the engine sample released inputs across a spawn or round reset.
+    # Measure each hold from its actual edge, even after a stalled frame.
+    var press := tick % 2 == 0
+    if tick > 0 and now - origin < (250000 if press else 1250000): return
+    origin = now
+    tick += 1
+    if not press: emit_packet(2, 1153, 0)
     var key := InputEventKey.new()
     key.physical_keycode = KEY_J
-    if phase > 0:
-        # A spawn can face a near wall. Turn and renew attack for respawn
-        # without bypassing the physical bindings or the displacement check.
-        emit_packet(2, 1153, 0)
-        route_control(key)
-    key.pressed = true
+    key.pressed = press
     route_control(key)
     var button := InputEventMouseButton.new()
     button.button_index = MOUSE_BUTTON_XBUTTON1
-    button.pressed = true
+    button.pressed = press
     route_control(button)
 
 func handle(event: InputEvent) -> void:""")

@@ -65,22 +65,34 @@
 +    }
 +    return matched==((1u<<session->count)-1);
 +}
++// Count the whole roster, including queued duelists. Only sample activity
++// from a playing bot. A change of slot cannot establish motion or respawn.
++static int QR_ObserveBots(int custom,int *local,int *opponent,int *ready,int *dead) {
++    static int monitored=-1;
++    int bots=0;
++    *local=*opponent=-1;
++    for (int slot=0;slot<sv_maxclients->integer;slot++) {
++        const client_t *client=&svs.clients[slot];
++        if (client->state!=CS_ACTIVE) continue;
++        if (client->netchan.remoteAddress.type==NA_LOOPBACK) *local=slot;
++        if (client->netchan.remoteAddress.type!=NA_BOT) continue;
++        ++bots;
++        if (*opponent<0 && (!custom || SV_GameClientNum(slot)->persistant[3]!=3))
++            *opponent=slot;
++    }
++    if (*opponent!=monitored) {
++        *ready=*dead=0;
++        monitored=*opponent;
++    }
++    return bots;
++}
++
 @@ server/sv_main.c 1078 0
 +    int local=0,opponent=1;
 +    const int custom=getenv("QR_SKIRMISH")!=NULL;
 +    if (custom || getenv("QR_CAMPAIGN")) {
-+        int bots=0;
 +        QRCampaignBus *session=(QRCampaignBus *)bus;
-+        local=opponent=-1;
-+        for (int slot=0;slot<sv_maxclients->integer;slot++) {
-+            const client_t *client=&svs.clients[slot];
-+            if (client->state!=CS_ACTIVE) continue;
-+            if (client->netchan.remoteAddress.type==NA_LOOPBACK) local=slot;
-+            if (client->netchan.remoteAddress.type==NA_BOT) {
-+                ++bots;
-+                if (opponent<0) opponent=slot;
-+            }
-+        }
++        int bots=QR_ObserveBots(custom,&local,&opponent,&ready[1],&wasDead[1]);
 +        if (local<0) return;
 +        static DWORD joinStarted;
 +        if (custom && !queued) {

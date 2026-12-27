@@ -299,11 +299,19 @@ func run() -> void:
         quit(27)
         return
     session.packets.clear()
-    session.origin = Time.get_ticks_usec() - 1500000
+    # A slow frame must still leave a real gap before either action is pressed.
+    session.origin = Time.get_ticks_usec() - 3500000
     session.exercise()
     session.exercise()
-    if session.packets != [[2, 1153, 0], [1, 8, 0], [1, 8, 1]]:
+    if session.packets != [[2, 1153, 0], [1, 8, 0], [1, 1, 0]]:
         quit(28)
+        return
+    session.packets.clear()
+    session.origin = Time.get_ticks_usec() - 250000
+    session.exercise()
+    session.exercise()
+    if session.packets != [[1, 8, 1], [1, 1, 1]]:
+        quit(30)
         return
     session.free()
     probe.selected = "live"
