@@ -71,6 +71,28 @@ class BoundaryTests(unittest.TestCase):
         self.assertRaises(ValueError, guard.identity, alias.replace(b"Gevroska", b"Person", 1))
         self.assertRaises(ValueError, guard.identity, alias.replace(b"users.noreply.github.com", b"example.org"))
 
+    def test_native_policy(self):
+        for name in ("native/host.cpp", "native/contracts.hpp", "tests/lifecycle.gd",
+                     "tools/compare.py", "tests/test_compare.py", "tools/world.py", "tests/test_world.py",
+                     "tests/ray.gd", "tests/shadow.glsl", "tests/lighting.gdshader", "tests/lighting.gd",
+                     "tools/arena.py", "tests/test_arena.py", "tools/avatars.py", "tests/test_avatars.py",
+                     "tools/glyphs.py", "tests/test_glyphs.py"):
+            guard.check(name, b"// synthetic")
+            for mode in ("100755", "120000", "160000"):
+                self.assertRaises(ValueError, guard.check, name, b"text", mode)
+            for data in (b"MZ", b"IDP3", b"PK\x03\x04", b"IBSP", b"D" + b":/private"):
+                self.assertRaises(ValueError, guard.check, name, data)
+        for name in ("native/tr_public.h", "native/gdextension_interface.h", "native/host.dll",
+                     "native/host.cpp.cfg", "native/Host.cpp", "native/../native/host.cpp",
+                     "tests/lifecycle.gd.uid", "tools/local.py", "docs/results.md",
+                     "tools/compare.py.log", "tests/test_compare.py.txt", "tests/trace.csv",
+                     "tools/world.bsp", "tests/world.bin", "tests/world.py", "tools/world.py.bak",
+                     "tests/ray.gd.uid", "tests/shadow.glsl.import", "tests/shadow.spv", "tests/other.glsl",
+                     "tests/lighting.gdshader.uid", "tests/other.gdshader", "tests/lighting.gd.uid",
+                     "tools/arena.bsp", "tools/arena.aas", "tools/avatars.md3", "tests/arena.pk3",
+                     "tools/glyphs.tga", "tests/glyphs.png"):
+            self.assertRaises(ValueError, guard.check, name, b"text")
+
     def test_disguised_content(self):
         guard.check("README.md", b"Asset-free instructions")
         for payload in (b"MZtext", b"PK\x03\x04", b"\x00", b"\xff", b"IDP3",

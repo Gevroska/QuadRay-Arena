@@ -1,4 +1,4 @@
-# Preparation is a closed list. Expand only in a reviewed change with tools/guard.py.
+# Source paths require an explicit entry in the guard.
 /*
 !/.gitignore
 !/.gitattributes
@@ -9,6 +9,13 @@
 !/tools/
 !/tests/
 !/hooks/
+!/native/
+/native/*
+!/native/contracts.hpp
+!/native/host.cpp
+!/native/replay.cpp
+!/native/queries.cpp
+!/native/extension.cpp
 /docs/*
 !/docs/*.md
 /tools/*
@@ -18,6 +25,17 @@
 !/tests/*.py
 !/tests/probe.c
 !/tests/probe.gd
+!/tests/lifecycle.gd
+!/tests/ray.gd
+!/tests/shadow.glsl
+!/tests/lighting.gdshader
+!/tests/lighting.gd
+!/tools/arena.py
+!/tests/test_arena.py
+!/tools/avatars.py
+!/tests/test_avatars.py
+!/tools/glyphs.py
+!/tests/test_glyphs.py
 /hooks/*
 !/hooks/pre-commit
 !/hooks/pre-push

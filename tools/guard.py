@@ -1,4 +1,4 @@
-"""Fail closed on unexpected staged or historical content in the preparation tree."""
+"""Fail closed on unexpected staged or historical content in the reviewed tree."""
 import argparse
 from pathlib import Path
 import re
@@ -12,6 +12,14 @@ docs/feasibility.md docs/plan.md docs/rights.md docs/launch.md docs/setup.md
 hooks/pre-commit hooks/pre-push
 tools/pins.json tools/prep.py tools/guard.py
 tests/probe.c tests/probe.gd tests/test_prep.py
+docs/boundary.md tools/boundary.py tools/profiles.py tests/test_boundary.py
+native/contracts.hpp native/host.cpp native/replay.cpp native/queries.cpp
+native/extension.cpp tests/lifecycle.gd
+tools/compare.py tests/test_compare.py
+tools/world.py tests/test_world.py
+tests/ray.gd tests/shadow.glsl tests/lighting.gdshader tests/lighting.gd
+tools/arena.py tests/test_arena.py tools/avatars.py tests/test_avatars.py
+tools/glyphs.py tests/test_glyphs.py
 """.split())
 MAX_SIZE = 128 * 1024
 OWNER = re.compile(rb"Gevroska <(?:[0-9]+\+)?Gevroska@users\.noreply\.github\.com> [0-9]+ [+-][0-9]{4}")
