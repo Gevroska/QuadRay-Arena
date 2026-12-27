@@ -103,9 +103,9 @@ The campaign catalog offers reset only after a recorded result, including a loss
 
 Commit an empty set of 130 result rows, zero medal totals, stage zero and skill one through the existing bank writer. Preserve the active player settings. The previous bank remains available for corruption recovery until a later save replaces it. A failed reset keeps the in-memory results and requires a fresh catalog and save read before play or another confirmation. Keep other slots, content versions, player preferences and original game files untouched.
 
-## Player setup v1
+## Player setup v2
 
-The owner thread sends PLAYER and then SETUP before a direct launch or when opening a roster or campaign. Subsequent matches and restarts in that selection reuse the same snapshot. A new player or state root clears the previous selection of settings. SETUP takes 13 unsigned ASCII decimal integers separated by single spaces. The payload after the first space is at most 128 bytes. Reject missing, extra or invalid fields as a unit with SETUP_INVALID. The host copies validated settings into the match request by value and checks them again when writing the disposable local configuration. No saved string becomes a command.
+The owner thread sends PLAYER and then SETUP before a direct launch or when opening a roster or campaign. Subsequent matches and restarts in that selection reuse the same snapshot. A new player or state root clears the previous selection of settings. SETUP starts with the 13 original unsigned ASCII decimal integers separated by single spaces. When any HUD or effects extension value differs from its default, append a space, the version digit 2 and all 14 additional integers, each preceded by a space. The payload after the first space is at most 128 bytes. Reject missing, extra or invalid fields as a unit with SETUP_INVALID. The host copies validated settings into the match request by value and checks them again when writing the disposable local configuration. No saved string becomes a command.
 
 | Field in wire order | Allowed values | Default |
 | --- | --- | --- |
@@ -123,7 +123,26 @@ The owner thread sends PLAYER and then SETUP before a direct launch or when open
 | Frame rate display | 0 or 1 | 0 |
 | Effects volume in percent | 0–100 | 18 |
 
-Store the draft only on Apply. Use a separate pair of versioned setup banks for each mode and slot under the private state root. Each bank carries its own generation, settings, version, profile identity and digest. Use the same validation, stale writer checks and recovery procedure as player saves. Setup does not change career generations or the selected player. New matches read the saved values. A fresh slot starts with the defaults above. When setup cannot be read, use defaults for play and keep the settings editor read-only. Report recovery or unreadable settings on the Setup screen.
+| Extension in wire order | Allowed values | Default |
+| --- | --- | --- |
+| Crosshair style | 0 for profile default, 1–10 for a numbered style | 0 |
+| Health-based crosshair color | 0 or 1 | 1 |
+| Target names | 0 or 1 | 1 |
+| Match timer | 0 or 1 | 0 |
+| Award indicators | 0 or 1 | 1 |
+| Attacker indicator | 0 or 1 | 1 |
+| Low ammo warning | 0 or 1 | 1 |
+| Team overlay | 0 off, 1 top right, 2 bottom right, 3 bottom left | 0 |
+| Friend markers | 0 or 1 | 1 |
+| Network graph | 0 or 1 | 1 |
+| Reduce gore | 0 or 1 | 0 |
+| Hide ejected brass | 0 or 1 | 0 |
+| Rail core color | 1–7 | 4 |
+| Rail ring color | 1–7 | 5 |
+
+A hidden crosshair stays hidden regardless of style. A visible crosshair with style zero keeps the mode default. The game module indexes ten shaders modulo ten. Styles 1 through 9 select b through j and style 10 selects a. Free and Live use original generated reticles in the desktop support bundles. Rail colors follow the game module's blue, green and red bit flags. Reduction switches can disable effects. Leaving them off preserves mode restrictions.
+
+Keep the existing bank envelope. Accept exactly the original 13 settings or the complete 27. Validate old digests against the original fields and add defaults only to the editable copy. Store the draft only on Apply. Use a separate pair of versioned setup banks for each mode and slot under the private state root. Each bank carries its own generation, settings, version, profile identity and digest. Use the same validation, stale writer checks and recovery procedure as player saves. Setup does not change career generations or the selected player. New matches read the saved values. A fresh slot starts with the defaults above. When setup cannot be read, use defaults for play and keep the settings editor read-only. Report recovery or unreadable settings on the Setup screen.
 
 ## Desktop audio v1
 

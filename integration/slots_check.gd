@@ -30,6 +30,7 @@ func _initialize() -> void:
     _exhaustion()
     _free_only()
     _setup_banks()
+    _legacy_setup()
     _binding_banks()
     _display_banks()
     _display_discovery()
@@ -211,6 +212,72 @@ func _setup_banks() -> void:
     _check(Slots.latest(folder, ALL) == latest, "setup does not select a player")
     _check(profile.open_profile(folder, "classic", 0) == OK and profile.settings.name == "Renamed"
             and profile.best_rank(0, 5) == 1, "setup leaves identity and results intact")
+
+func _legacy_setup() -> void:
+    var root := folder.path_join("legacy-setup")
+    var profile := Profile.new()
+    var stale := Profile.new()
+    var legacy := {
+        "sensitivity": 51, "invert": 1, "fov": 103, "zoom_fov": 211, "autoswitch": 0,
+        "weapon": 0, "simple_items": 1, "crosshair": 0, "crosshair_size": 40,
+        "reduce_bob": 1, "marks": 0, "fps": 1, "volume": 12
+    }
+    var original := {"generation": 7, "settings": legacy}
+    var expected := Profile.Preferences.DEFAULTS.duplicate()
+    expected.merge(legacy, true)
+    var first := "setup-free-0.a.json"
+    var second := "setup-free-0.b.json"
+    _check(directory.make_dir("legacy-setup") == OK and profile.open_setup(root, "free", 0) == OK
+            and profile._write_new(first, profile._encode(original)) == OK, "legacy setup fixture")
+    var before := _bank_bytes(root)
+    _check(profile.open_setup(root, "free", 0) == OK and not profile.recovered
+            and profile._progress == original and profile.settings == expected
+            and profile.settings.crosshair_style == 0 and profile.settings.rail_rings == 5
+            and Profile.Preferences.valid(profile.settings), "legacy setup gains editable HUD defaults")
+    _check(stale.open_setup(root, "free", 0) == OK and _bank_bytes(root) == before,
+            "legacy setup reads leave both banks untouched")
+    stale.settings = legacy.duplicate()
+    _check(stale.save() == ERR_INVALID_DATA and _bank_bytes(root) == before, "legacy schema is read-only")
+    _check(stale.open_setup(root, "free", 0) == OK, "reopen legacy reader")
+    profile.settings.crosshair_style = 10
+    profile.settings.rail_rings = 1
+    var edited := profile.settings.duplicate()
+    _check(profile.save() == OK and profile._current == second and profile._progress.generation == 8
+            and _bank_bytes(root, second) == before, "explicit save preserves original setup bank")
+    var migrated := _bank_bytes(root)
+    _check(stale.save() == ERR_BUSY and _bank_bytes(root) == migrated, "reject stale legacy writer")
+    _check(profile.open_setup(root, "free", 0) == OK and not profile.recovered
+            and profile._progress.settings == edited and profile.settings == edited, "reload migrated setup")
+    _check(profile._dir.rename(second, second + ".original") == OK and profile._write_new(second, "{") == OK,
+            "damage migrated bank")
+    var interrupted := InterruptedProfile.new()
+    _check(interrupted.open_setup(root, "free", 0) == OK and interrupted.save() == ERR_FILE_CANT_WRITE
+            and interrupted._progress == original and FileAccess.get_file_as_string(root.path_join(second)) == "{",
+            "interrupted migration keeps the original snapshot and damaged bank")
+    var damaged := _bank_bytes(root)
+    _check(profile.open_setup(root, "free", 0) == OK and profile.recovered and profile.settings == expected
+            and profile._progress == original and _bank_bytes(root) == damaged, "recover original without writing")
+    _check(profile.save() == OK and not profile.recovered and profile._progress.settings == expected
+            and FileAccess.get_file_as_bytes(root.path_join(first)) == before[first], "migrate recovered setup")
+
+    var mixed := legacy.duplicate()
+    mixed.erase("volume")
+    mixed.crosshair_style = 1
+    var partial := expected.duplicate()
+    partial.erase("rail_rings")
+    var invalid := [legacy.merged({"volume": 101}, true), mixed, legacy.merged({"crosshair_style": 0}),
+            partial, expected.merged({"extra": 0}), expected.merged({"rail_rings": 0}, true)]
+    for i in invalid.size():
+        var slot: int = i + 1
+        _check(profile.open_setup(root, "free", slot) == OK and profile._write_new("setup-free-%d.a.json" % slot,
+                profile._encode({"generation": 1, "settings": invalid[i]})) == OK, "invalid setup fixture")
+        _check(profile.open_setup(root, "free", slot) == ERR_FILE_CORRUPT and profile.save() == ERR_UNCONFIGURED,
+                "reject malformed setup even with valid digest")
+    _check(profile.open_setup(root, "free", 7) == OK, "legacy digest fixture")
+    var tampered := profile._encode(original).replace('"volume":12', '"volume":13')
+    _check(profile._write_new("setup-free-7.a.json", tampered) == OK
+            and profile.open_setup(root, "free", 7) == ERR_FILE_CORRUPT and profile.save() == ERR_UNCONFIGURED,
+            "reject tampered legacy setup before migration")
 
 func _binding_banks() -> void:
     var profile := Profile.new()

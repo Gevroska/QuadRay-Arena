@@ -31,18 +31,53 @@ func _key(code: Key, shift := false, echo := false) -> void:
         event.echo = echo
         viewport.push_input(event, true)
 
-func _mouse(x: int, y: int, down: bool, button := MOUSE_BUTTON_LEFT) -> void:
+func _mouse(x: int, y: int, down: bool, button := MOUSE_BUTTON_LEFT, double := false) -> void:
     var event := InputEventMouseButton.new()
     event.position = Vector2(x, y)
     event.global_position = event.position
     event.button_index = button
     event.button_mask = MOUSE_BUTTON_MASK_LEFT if down and button == MOUSE_BUTTON_LEFT else 0
     event.pressed = down
+    event.double_click = double
     viewport.push_input(event, true)
 
 func _click(x: int, y: int) -> void:
     _mouse(x, y, true)
     _mouse(x, y, false)
+
+func _hud_keyboard(changed: Dictionary) -> void:
+    _key(KEY_ENTER)
+    _check(menu._actions == Preferences.HUD_FIELDS + ["done"] and menu._draft == changed,
+            "HUD has only draft fields and Done")
+    _check(menu._display_value("crosshair_style") == "Mode default"
+            and menu._display_value("team_overlay") == "Off"
+            and menu._display_value("rail_core") == "Red"
+            and menu._display_value("rail_rings") == "Magenta", "HUD default labels")
+    _key(KEY_TAB, true)
+    _check(menu._focus == "done", "reverse HUD wrap")
+    _key(KEY_TAB)
+    for field in Preferences.HUD_FIELDS:
+        _check(menu._focus == field, "HUD focus " + field)
+        if Preferences.LIMITS[field][1] == 1:
+            _key(KEY_SPACE)
+            _key(KEY_RIGHT, false, true)
+            changed[field] = 1 - changed[field]
+        else:
+            _key(KEY_RIGHT)
+            changed[field] += 1
+        _key(KEY_DOWN)
+    _check(menu._focus == "done" and menu._draft == changed, "all HUD edits")
+    _key(KEY_ESCAPE, false, true)
+    menu._activate("apply")
+    _check(menu._focus == "done" and submissions.is_empty(), "HUD blocks Apply and echoed Escape")
+    _key(KEY_ESCAPE)
+    _check(menu._focus == "hud" and menu._draft == changed and cancelled == 0,
+            "Escape keeps both pages in Setup")
+    _key(KEY_SPACE)
+    _key(KEY_UP)
+    _key(KEY_KP_ENTER)
+    _check(menu._focus == "hud" and menu._draft == changed and submissions.is_empty(),
+            "Done returns without submitting")
 
 func _keyboard() -> void:
     var original := Preferences.DEFAULTS.duplicate()
@@ -54,7 +89,9 @@ func _keyboard() -> void:
             "units and tenths")
     for field in Setup.LEFT + Setup.RIGHT:
         _check(menu._focus == field, "keyboard focus " + field)
-        if Preferences.LIMITS[field][1] == 1:
+        if field == "hud":
+            _hud_keyboard(changed)
+        elif Preferences.LIMITS[field][1] == 1:
             _key(KEY_SPACE)
             _key(KEY_SPACE, false, true)
             changed[field] = 1 - original[field]
@@ -112,7 +149,14 @@ func _limits() -> void:
             values[field] = Preferences.LIMITS[field][side]
         menu.show_setup("free", "Pilot", values)
         for field in Setup.LEFT + Setup.RIGHT:
-            if Preferences.LIMITS[field][1] != 1:
+            if field == "hud":
+                _key(KEY_ENTER)
+                for setting in Preferences.HUD_FIELDS:
+                    if Preferences.LIMITS[setting][1] != 1:
+                        _key(KEY_LEFT if side == 0 else KEY_RIGHT, true)
+                    _key(KEY_DOWN)
+                _key(KEY_ENTER)
+            elif Preferences.LIMITS[field][1] != 1:
                 _key(KEY_LEFT if side == 0 else KEY_RIGHT, true)
             _key(KEY_DOWN)
         _check(menu._draft == values, "clamp numeric values")
@@ -121,6 +165,54 @@ func _limits() -> void:
         _key(KEY_ESCAPE, false, true)
         _key(KEY_ESCAPE)
     _check(cancelled == 2, "escape and echo")
+
+func _hud_fit() -> void:
+    var screen := Rect2(Vector2.ZERO, menu.size)
+    var occupied: Array[Rect2] = []
+    for action in menu._actions:
+        var box := menu._bounds[action]
+        var scaled := Rect2(menu._origin() + box.position * menu._zoom(), box.size * menu._zoom())
+        _check(screen.encloses(scaled), "HUD fits viewport " + action)
+        for other in occupied:
+            _check(not scaled.intersects(other), "HUD targets separate " + action)
+        occupied.append(scaled)
+        if action == "done": continue
+        var title_width := 230 if menu._toggle(action) else 180
+        _check(ThemeDB.fallback_font.get_string_size(Setup.TITLES[action],
+                HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= title_width, "HUD title fits " + action)
+        if menu._toggle(action): continue
+        var available := menu._step_box(action, 1).position.x - menu._step_box(action, -1).end.x
+        if action in ["rail_core", "rail_rings"]: available -= 24
+        var saved: int = menu._draft[action]
+        var bounds: Array = Preferences.LIMITS[action]
+        for value in range(bounds[0], bounds[1] + 1):
+            menu._draft[action] = value
+            _check(menu._bold.get_string_size(menu._display_value(action),
+                    HORIZONTAL_ALIGNMENT_LEFT, -1, 17).x <= available, "HUD choice fits " + action)
+        menu._draft[action] = saved
+
+func _hud_pointer() -> void:
+    _click(890, 322)
+    _mouse(890, 322, true, MOUSE_BUTTON_LEFT, true)
+    _mouse(890, 322, false)
+    _check(menu._focus == "crosshair_style" and menu._draft.rail_core == 4,
+            "double click through HUD entry ignored")
+    _hud_fit()
+    _click(450, 112)
+    _click(155, 238)
+    _click(890, 112)
+    _mouse(620, 112, true, MOUSE_BUTTON_WHEEL_UP)
+    _mouse(620, 112, false, MOUSE_BUTTON_WHEEL_UP)
+    _click(706, 322)
+    _click(890, 364)
+    _check(menu._display_value("crosshair_style") == "1" and menu._draft.timer == 1
+            and menu._display_value("team_overlay") == "Bottom right"
+            and menu._display_value("rail_core") == "Cyan"
+            and menu._display_value("rail_rings") == "Yellow", "HUD pointer edits")
+    _click(820, 442)
+    _mouse(820, 442, true, MOUSE_BUTTON_LEFT, true)
+    _mouse(820, 442, false)
+    _check(menu._focus == "hud" and submissions.is_empty(), "Done double click cannot apply")
 
 func _pointer() -> void:
     menu.show_setup("live", "Pilot", Preferences.DEFAULTS)
@@ -134,6 +226,7 @@ func _pointer() -> void:
     _mouse(315, 112, true)
     _mouse(450, 112, false)
     _check(menu._draft.sensitivity == 31, "drag between steps")
+    _hud_pointer()
     _mouse(820, 442, true)
     menu.show_setup("classic", "Other", Preferences.DEFAULTS)
     _mouse(820, 442, false)
@@ -155,7 +248,24 @@ func _pointer() -> void:
     _click(820, 442)
     _check(cancelled == 4 and submissions.is_empty(), "hidden input")
 
+func _hud_requests() -> void:
+    # Freeze the wire order independently of the encoder, even for equal switches.
+    var legacy := "SETUP 30 0 90 225 1 1 0 1 24 0 1 0 18"
+    _check(Preferences.request(Preferences.DEFAULTS) == legacy, "legacy defaults")
+    var fields := ["crosshair_style", "health_color", "target_names", "timer", "rewards",
+            "attacker", "ammo_warning", "team_overlay", "friend_marks", "lagometer",
+            "reduce_gore", "hide_brass", "rail_core", "rail_rings"]
+    var edits := [10, 0, 0, 1, 0, 0, 0, 3, 0, 0, 1, 1, 7, 3]
+    for i in fields.size():
+        var values := Preferences.DEFAULTS.duplicate()
+        values[fields[i]] = edits[i]
+        var expected := "0 1 1 0 1 1 1 0 1 1 0 0 4 5".split(" ")
+        expected[i] = str(edits[i])
+        _check(Preferences.request(values) == legacy + " 2 " + " ".join(expected),
+                "isolated HUD request " + fields[i])
+
 func _run() -> void:
+    _hud_requests()
     viewport.size = Vector2i(960, 540)
     viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
     root.add_child(viewport)
@@ -179,10 +289,21 @@ func _run() -> void:
     _click(120, 590)
     _click(1347, 485)
     _key(KEY_TAB, true)
+    _check(menu._focus == "hud", "reverse navigation to HUD")
+    _click(1000, 429)
+    await process_frame
+    _hud_fit()
+    _click(754, 149)
+    _click(1040, 205)
+    _click(1253, 590)
+    _check(menu._focus == "hud" and submissions.is_empty(), "scaled Done")
+    _key(KEY_TAB, true)
     _check(menu._focus == "fps", "reverse navigation")
     _click(1253, 590)
     var expected := Preferences.DEFAULTS.duplicate()
     expected.volume += 1
+    expected.crosshair_style = 1
+    expected.friend_marks = 0
     _check(submissions == [expected] and cancelled == 4, "scaled hits and side margin")
     viewport.queue_free()
     await process_frame

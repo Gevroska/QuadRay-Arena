@@ -55,10 +55,24 @@ set cg_marks 1
 set cg_drawFPS 0
 set s_volume 0.18
 """
+HUD = "0 1 1 0 1 1 1 0 1 1 0 0 4 5"
+EXTENDED = DEFAULT + " 2 " + HUD
+HUD_CONFIG = """set cg_crosshairHealth 1
+set cg_drawCrosshairNames 1
+set cg_drawTimer 0
+set cg_drawRewards 1
+set cg_drawAttacker 1
+set cg_drawAmmoWarning 1
+set cg_drawTeamOverlay 0
+set cg_drawFriend 1
+set cg_lagometer 1
+set color1 4
+set color2 5
+"""
 
 
-def changed(index, value):
-    fields = DEFAULT.split()
+def changed(index, value, request=DEFAULT):
+    fields = request.split()
     fields[index] = str(value)
     return " ".join(fields)
 
@@ -122,6 +136,58 @@ class PreferenceTests(unittest.TestCase):
             self.check_request(changed(index, value))
         for index, value in [(0, 0), (2, 74), (3, 99), (8, 7)]:
             self.check_request(changed(index, value))
+
+    def test_hud_defaults_and_message_limit(self):
+        self.check_request(EXTENDED, CONFIG + HUD_CONFIG)
+        padded = EXTENDED.rjust(128, "0")
+        self.check_request(padded, CONFIG + HUD_CONFIG)
+        self.check_request("0" + padded)
+
+    def test_crosshair_switch_overrides_style(self):
+        disabled = CONFIG.replace("set cg_crosshairSize", "set cg_drawCrosshair 0\nset cg_crosshairSize")
+        for style in [0, 1, 10]:
+            suffix = " 2 " + changed(0, style, HUD)
+            self.check_request(changed(7, 0) + suffix, disabled + HUD_CONFIG)
+            setting = f"set cg_drawCrosshair {style}\n" if style else ""
+            self.check_request(DEFAULT + suffix, CONFIG + setting + HUD_CONFIG)
+        self.check_request(changed(7, 0) + " 2 " + changed(0, 11, HUD))
+
+    def test_independent_hud_controls(self):
+        for index, value, old, new in [
+            (1, 0, "cg_crosshairHealth 1", "cg_crosshairHealth 0"),
+            (2, 0, "cg_drawCrosshairNames 1", "cg_drawCrosshairNames 0"),
+            (3, 1, "cg_drawTimer 0", "cg_drawTimer 1"),
+            (4, 0, "cg_drawRewards 1", "cg_drawRewards 0"),
+            (5, 0, "cg_drawAttacker 1", "cg_drawAttacker 0"),
+            (6, 0, "cg_drawAmmoWarning 1", "cg_drawAmmoWarning 0"),
+            (7, 3, "cg_drawTeamOverlay 0", "cg_drawTeamOverlay 3"),
+            (8, 0, "cg_drawFriend 1", "cg_drawFriend 0"),
+            (9, 0, "cg_lagometer 1", "cg_lagometer 0"),
+            (10, 1, "set color1", "set com_blood 0\nset cg_gibs 0\nset color1"),
+            (11, 1, "set color1", "set cg_brassTime 0\nset color1"),
+            (12, 1, "color1 4", "color1 1"),
+            (12, 7, "color1 4", "color1 7"),
+            (13, 1, "color2 5", "color2 1"),
+            (13, 7, "color2 5", "color2 7"),
+        ]:
+            self.check_request(DEFAULT + " 2 " + changed(index, value, HUD),
+                               CONFIG + HUD_CONFIG.replace(old, new))
+
+    def test_hud_bounds(self):
+        for index, value in enumerate([11, 2, 2, 2, 2, 2, 2, 4, 2, 2, 2, 2, 8, 8]):
+            self.check_request(DEFAULT + " 2 " + changed(index, value, HUD))
+        for index in [12, 13]:
+            self.check_request(DEFAULT + " 2 " + changed(index, 0, HUD))
+
+    def test_hud_framing(self):
+        for marker in [" ", " 1 ", " 3 ", " 02 ", " 20 ", "  2 ", " 2  ", "\t2 ", " 2\n"]:
+            self.check_request(DEFAULT + marker + HUD)
+        for count in range(len(HUD.split())):
+            self.check_request(" ".join(EXTENDED.split()[:14 + count]))
+        for extra in [" ", " 0", " 2 " + HUD, "\n", "\0", ";quit"]:
+            self.check_request(EXTENDED + extra)
+        for bad in ["-1", "+1", "4294967296", "1\x1a", "1\nset g_speed 500"]:
+            self.check_request(DEFAULT + " 2 " + changed(13, bad, HUD))
 
     def test_unsigned_ascii_only(self):
         for bad in ["-0", "+0", "0.", "0x0", "0e1", "\u0660", "4294967296", "9" * 80]:

@@ -201,11 +201,15 @@ func _valid_setup(data: Dictionary) -> bool:
         if not _integer(values.get("master"), 0, 100): return false
         values.master = int(values.master)
         return _valid_audio(values)
-    for key in Preferences.DEFAULTS:
+    # Accept only complete schemas. Keep the original fields for the digest.
+    var legacy := values.size() == Preferences.BASE_FIELDS.size()
+    var fields: Array = Preferences.BASE_FIELDS if legacy else Preferences.DEFAULTS.keys()
+    if values.size() != fields.size(): return false
+    for key in fields:
         var limits: Array = Preferences.LIMITS[key]
         if not _integer(values.get(key), limits[0], limits[1]): return false
         values[key] = int(values[key])
-    return Preferences.valid(values)
+    return legacy or Preferences.valid(values)
 
 func _encode(progress: Dictionary) -> String:
     var data := progress.duplicate()
@@ -336,6 +340,10 @@ func _load_banks() -> Error:
             return OK
         _progress = _empty_profile(0)
     settings = _progress.settings.duplicate(true)
+    if _bank == Bank.SETUP:
+        # Only the editable copy gains HUD defaults. Stale checks compare
+        # against the original validated snapshot until a save succeeds.
+        settings.merge(Preferences.DEFAULTS)
     return OK
 
 func _write_new(file_name: String, text: String) -> Error:

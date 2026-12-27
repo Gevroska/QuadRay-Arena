@@ -1,18 +1,30 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 extends RefCounted
 
-# Setup v1. The order is part of the numeric host contract. Sensitivity and
+# Setup v2. The order is part of the numeric host contract. Sensitivity and
 # zoom use tenths, the effects volume uses percent, and switches use 0 or 1.
+const BASE_FIELDS := ["sensitivity", "invert", "fov", "zoom_fov", "autoswitch", "weapon",
+    "simple_items", "crosshair", "crosshair_size", "reduce_bob", "marks", "fps", "volume"]
+const HUD_FIELDS := ["crosshair_style", "health_color", "target_names", "timer", "rewards",
+    "attacker", "ammo_warning", "team_overlay", "friend_marks", "lagometer", "reduce_gore",
+    "hide_brass", "rail_core", "rail_rings"]
 const DEFAULTS := {
     "sensitivity": 30, "invert": 0, "fov": 90, "zoom_fov": 225, "autoswitch": 1,
     "weapon": 1, "simple_items": 0, "crosshair": 1, "crosshair_size": 24,
-    "reduce_bob": 0, "marks": 1, "fps": 0, "volume": 18
+    "reduce_bob": 0, "marks": 1, "fps": 0, "volume": 18,
+    "crosshair_style": 0, "health_color": 1, "target_names": 1, "timer": 0, "rewards": 1,
+    "attacker": 1, "ammo_warning": 1, "team_overlay": 0, "friend_marks": 1, "lagometer": 1,
+    "reduce_gore": 0, "hide_brass": 0, "rail_core": 4, "rail_rings": 5
 }
 const LIMITS := {
     "sensitivity": [1, 300], "invert": [0, 1], "fov": [75, 130], "zoom_fov": [100, 750],
     "autoswitch": [0, 1], "weapon": [0, 1], "simple_items": [0, 1], "crosshair": [0, 1],
     "crosshair_size": [8, 64], "reduce_bob": [0, 1], "marks": [0, 1], "fps": [0, 1],
-    "volume": [0, 100]
+    "volume": [0, 100], "crosshair_style": [0, 10], "health_color": [0, 1],
+    "target_names": [0, 1], "timer": [0, 1], "rewards": [0, 1], "attacker": [0, 1],
+    "ammo_warning": [0, 1], "team_overlay": [0, 3], "friend_marks": [0, 1],
+    "lagometer": [0, 1], "reduce_gore": [0, 1], "hide_brass": [0, 1],
+    "rail_core": [1, 7], "rail_rings": [1, 7]
 }
 
 static func valid(values: Dictionary) -> bool:
@@ -25,6 +37,13 @@ static func valid(values: Dictionary) -> bool:
 static func request(values: Dictionary) -> String:
     if not valid(values): return ""
     var fields := PackedStringArray()
-    for key in DEFAULTS:
+    for key in BASE_FIELDS:
         fields.append(str(values[key]))
+    # Preserve the existing request and mode defaults for untouched players.
+    for key in HUD_FIELDS:
+        if values[key] != DEFAULTS[key]:
+            fields.append("2")
+            for field in HUD_FIELDS:
+                fields.append(str(values[field]))
+            break
     return "SETUP " + " ".join(fields)

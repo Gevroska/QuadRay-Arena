@@ -246,6 +246,7 @@ class Host:
         if request == "SETUP 30 0 90 225 1 1 0 1 24 0 1 0 18": return "READY"
         if request == "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45" and selected == "classic": return "READY"
         if request == "CATALOG_KEY": return catalog_key
+        if request == "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45 2 10 0 1 1 1 1 1 3 1 0 1 1 7 3": return "READY"
         if request == "TRAINING_LIFE": return life
         if request == "STOP": return "IDLE"
         if request == "CLEAR_CATALOG":
@@ -674,6 +675,16 @@ func run() -> void:
     if probe.match_keys != custom:
         quit(22)
         return
+    probe.show_setup("classic", "enhanced")
+    var hud := draft.duplicate()
+    hud.merge({"crosshair_style": 10, "health_color": 0, "timer": 1, "team_overlay": 3,
+            "lagometer": 0, "reduce_gore": 1, "hide_brass": 1, "rail_core": 7, "rail_rings": 3}, true)
+    probe.apply_setup(hud)
+    probe.last_setup = ""
+    if (probe.setup.visible or not probe.prepare_player() or probe.options.settings != hud
+            or probe.last_setup != "SETUP 16 1 103 225 1 1 0 1 24 0 1 0 45 2 10 0 1 1 1 1 1 3 1 0 1 1 7 3"):
+        quit(74)
+        return
     var session := TrainingPlayer.new()
     session.root = root
     session.released = false
@@ -975,11 +986,17 @@ int main() {
         target.mkdir()
         with patch.dict(sys.modules, {"beacon": beacon, "glyphs": glyphs, "build": build}):
             desktop.live_support(target, self.work)
-        allowed = {"gfx/2d/crosshaira.tga", "default.cfg", *beacon.files(),
+        sights = {f"gfx/2d/crosshair{style}.tga" for style in "abcdefghij"}
+        allowed = {*sights, "default.cfg", *beacon.files(),
                    *("vm/" + name for name in build.MODULES)}
         with zipfile.ZipFile(target/"support.pk3") as archive:
             self.assertIsNone(archive.testzip())
             self.assertEqual(set(archive.namelist()), allowed)
             self.assertEqual(len(archive.infolist()), len(allowed))
+            generated = glyphs.resources()
+            self.assertIn(b"seta cg_drawCrosshair 1\n", archive.read("default.cfg"))
+            for key in sights:
+                self.assertEqual(archive.read(key), generated[key])
+            self.assertEqual(len({archive.read(key) for key in sights}), 10)
             for name in build.MODULES:
                 self.assertEqual(archive.read("vm/"+name), (vm/name).read_bytes())

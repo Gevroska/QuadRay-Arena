@@ -12,7 +12,15 @@ signal apply(values: Dictionary)
 
 const Preferences := preload("res://preferences.gd")
 const LEFT := ["sensitivity", "invert", "fov", "zoom_fov", "autoswitch", "weapon", "reduce_bob"]
-const RIGHT := ["crosshair", "crosshair_size", "simple_items", "marks", "fps", "volume"]
+const RIGHT := ["crosshair", "crosshair_size", "simple_items", "marks", "fps", "hud", "volume"]
+const HUD_LEFT := ["crosshair_style", "health_color", "target_names", "timer", "rewards",
+        "attacker", "ammo_warning"]
+const HUD_RIGHT := ["team_overlay", "friend_marks", "lagometer", "reduce_gore", "hide_brass",
+        "rail_core", "rail_rings"]
+const OVERLAYS := ["Off", "Top right", "Bottom right", "Bottom left"]
+const RAIL_NAMES := ["Blue", "Green", "Cyan", "Red", "Magenta", "Yellow", "White"]
+const RAIL_COLORS := [Color.BLUE, Color.GREEN, Color.CYAN, Color.RED, Color.MAGENTA,
+        Color.YELLOW, Color.WHITE]
 const TITLES := {
     "sensitivity": "Mouse sensitivity", "invert": "Invert mouse Y",
     "fov": "Field of view", "zoom_fov": "Zoom field of view",
@@ -20,10 +28,19 @@ const TITLES := {
     "reduce_bob": "Reduce bob (pitch and roll)", "crosshair": "Show crosshair",
     "crosshair_size": "Crosshair size", "simple_items": "Simple item icons",
     "marks": "Impact marks", "fps": "Show frame rate", "volume": "Effects volume",
+    "hud": "HUD & effects", "done": "Done",
+    "crosshair_style": "Crosshair style", "health_color": "Color crosshair by health",
+    "target_names": "Show target names", "timer": "Match timer", "rewards": "Show rewards",
+    "attacker": "Show last attacker", "ammo_warning": "Low ammo warning",
+    "team_overlay": "Team overlay", "friend_marks": "Mark teammates", "lagometer": "Lagometer",
+    "reduce_gore": "Reduce gore", "hide_brass": "Hide shell casings",
+    "rail_core": "Railgun core", "rail_rings": "Railgun rings",
     "controls": "Controls", "calibrate": "Calibrate", "video": "Video", "audio": "Audio", "defaults": "Restore defaults", "cancel": "Cancel", "apply": "Apply",
 }
 
 var _draft: Dictionary = {}
+var _hud := false
+var _first_click := true
 var _player_name := ""
 var _pending := false
 var _error := ""
@@ -32,7 +49,6 @@ func _init() -> void:
     _begin(Page.HOME)
 
 func show_setup(mode: String, player_name: String, values: Dictionary) -> void:
-    _begin(Page.HOME)
     _pending = false
     _profile = mode if mode in PROFILES else ""
     _player_name = player_name if player_name.length() <= 22 else player_name.left(21) + "…"
@@ -40,15 +56,29 @@ func show_setup(mode: String, player_name: String, values: Dictionary) -> void:
     _error = ""
     if _profile.is_empty() or not Preferences.valid(values):
         _error = "Settings unavailable. Return to the menu and try again."
+    else:
+        _draft = values.duplicate()
+    _layout(false, LEFT[0])
+
+# Switching pages replaces only the input targets. Both pages edit one draft.
+func _layout(hud: bool, focus: String) -> void:
+    _begin(Page.HOME)
+    _hud = hud
+    _first_click = true
+    if _draft.is_empty():
         _add("cancel", 748, 420, 160, 46)
         _focus = "cancel"
         return
-    _draft = values.duplicate()
-    for i in LEFT.size():
-        _add(LEFT[i], 52, 94 + i * 42, 414, 36)
-    for i in RIGHT.size():
-        var row := i + 1 if RIGHT[i] == "volume" else i
-        _add(RIGHT[i], 494, 94 + row * 42, 414, 36)
+    _focus = focus
+    var left := HUD_LEFT if hud else LEFT
+    var right := HUD_RIGHT if hud else RIGHT
+    for i in left.size():
+        _add(left[i], 52, 94 + i * 42, 414, 36)
+    for i in right.size():
+        _add(right[i], 494, 94 + i * 42, 414, 36)
+    if hud:
+        _add("done", 748, 420, 160, 46)
+        return
     _add("defaults", 52, 420, 178, 46)
     _add("controls", 240, 420, 106, 46)
     _add("video", 356, 420, 88, 46)
@@ -56,7 +86,6 @@ func show_setup(mode: String, player_name: String, values: Dictionary) -> void:
     _add("audio", 576, 420, 88, 46)
     _add("cancel", 674, 420, 110, 46)
     _add("apply", 794, 420, 114, 46)
-    _focus = LEFT[0]
 
 # Independent banks stay accessible if this player's setup is unreadable.
 func allow_controls() -> void:
@@ -92,6 +121,9 @@ func _display_value(field: String) -> String:
         "fov": return "%d°" % value
         "volume": return "%d%%" % value
         "crosshair_size": return str(value)
+        "crosshair_style": return "Mode default" if value == 0 else str(value)
+        "team_overlay": return OVERLAYS[value]
+        "rail_core", "rail_rings": return RAIL_NAMES[value - 1]
     return "On" if value else "Off"
 
 func _change(field: String, step: int) -> void:
@@ -108,6 +140,10 @@ func _activate(action: String) -> void:
         return
     _release()
     match action:
+        "hud":
+            _layout(true, HUD_LEFT[0])
+        "done":
+            _layout(false, "hud")
         "cancel":
             back.emit()
         "controls":
@@ -146,7 +182,7 @@ func _input(event: InputEvent) -> void:
     _release()
     if key == KEY_ESCAPE:
         if not event.echo:
-            _activate("cancel")
+            _activate("done" if _hud else "cancel")
     elif key in [KEY_ENTER, KEY_KP_ENTER, KEY_SPACE]:
         if not event.echo:
             _activate(_focus)
@@ -160,7 +196,8 @@ func _input(event: InputEvent) -> void:
 
 func _step_box(field: String, step: int) -> Rect2:
     var box := _bounds[field]
-    return Rect2(box.end.x - (168 if step < 0 else 36), box.position.y, 36, 36)
+    var width := 218 if _hud else 168
+    return Rect2(box.end.x - (width if step < 0 else 36), box.position.y, 36, 36)
 
 func _gui_input(event: InputEvent) -> void:
     if _pending or not event is InputEventMouse:
@@ -194,15 +231,18 @@ func _gui_input(event: InputEvent) -> void:
                 else:
                     _activate(row)
         return
+    if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+        # A second click must not edit a new page or apply after Done.
+        var ignore: bool = event.double_click and (_first_click or row not in _draft)
+        _first_click = false
+        if ignore:
+            _release()
+            return
     if not row.is_empty() and _focus != row:
         _focus = row
         queue_redraw()
     if event is InputEventMouseButton:
         if event.button_index == MOUSE_BUTTON_LEFT:
-            # Controls returns to this page on release at the same coordinates.
-            if event.double_click and row not in _draft:
-                _release()
-                return
             _held = hit
             queue_redraw()
         elif row in _draft and not _toggle(row) and event.button_index in [
@@ -222,8 +262,7 @@ func _draw_setting(field: String) -> void:
     var box := _bounds[field]
     var focused := _focus == field
     draw_rect(box, Color("35333a") if focused else Color("202129"))
-    _text(box.position + Vector2(12, 24), TITLES[field], 16, BONE, 230)
-    var at := Vector2(box.end.x - 168, box.position.y + 24)
+    var value_box := Rect2(box.end.x - 168, box.position.y, 168, 36)
     var color := FIRE
     if _toggle(field):
         if _draft[field] == 0:
@@ -231,9 +270,20 @@ func _draw_setting(field: String) -> void:
         var mark := Rect2(box.end.x - 23, box.position.y + 13, 10, 10)
         draw_rect(mark, color, _draft[field] == 1)
     else:
-        _button(_step_box(field, -1), field + "-", "−", false)
-        _button(_step_box(field, 1), field + "+", "+", false)
-    _text(at, _display_value(field), 17, color, 168, true, true)
+        var minus := _step_box(field, -1)
+        var plus := _step_box(field, 1)
+        _button(minus, field + "-", "−", false)
+        _button(plus, field + "+", "+", false)
+        value_box = Rect2(minus.end.x, box.position.y, plus.position.x - minus.end.x, 36)
+        if field in ["rail_core", "rail_rings"]:
+            var swatch := Rect2(value_box.position + Vector2(10, 11), Vector2(14, 14))
+            draw_rect(swatch, RAIL_COLORS[_draft[field] - 1])
+            draw_rect(swatch, STEEL, false, 1)
+            value_box.position.x += 24
+            value_box.size.x -= 24
+    var title_width := 180 if _hud and not _toggle(field) else 230
+    _text(box.position + Vector2(12, 24), TITLES[field], 16, BONE, title_width)
+    _text(value_box.position + Vector2(0, 24), _display_value(field), 17, color, value_box.size.x, true, true)
     if focused:
         draw_rect(box, BONE, false, 2)
         draw_line(box.position, box.position + Vector2(0, 36), FIRE, 4)
@@ -241,21 +291,23 @@ func _draw_setting(field: String) -> void:
 func _draw() -> void:
     _gradient(Rect2(Vector2.ZERO, size), Color("191920"), INK)
     draw_set_transform(_origin(), 0, Vector2.ONE * _zoom())
-    _text(Vector2(52, 50), "SETUP", 30, BONE, 280, false, true)
+    _text(Vector2(52, 50), "HUD & EFFECTS" if _hud else "SETUP", 30, BONE, 310, false, true)
     _text(Vector2(376, 47), _profile.to_upper() + "     /     " + _player_name, 18, FIRE, 532, false, true)
     if not _draft.is_empty():
-        _text(Vector2(52, 82), "CONTROLS & VIEW", 14, FIRE, 414, false, true)
-        _text(Vector2(494, 82), "HUD & EFFECTS", 14, FIRE, 414, false, true)
-        _text(Vector2(494, 334), "AUDIO", 14, FIRE, 414, false, true)
+        _text(Vector2(52, 82), "AIM & FEEDBACK" if _hud else "CONTROLS & VIEW", 14, FIRE, 414, false, true)
+        _text(Vector2(494, 82), "TEAM & EFFECTS" if _hud else "DISPLAY & AUDIO", 14, FIRE, 414, false, true)
     for action in _actions:
         if action in _draft:
             _draw_setting(action)
         else:
-            _button(_bounds[action], action, TITLES[action], action == "apply" and not _pending)
+            _button(_bounds[action], action, TITLES[action], action in ["apply", "done"] and not _pending)
     var status := "Saving…" if _pending else "Changes take effect next match."
+    if _hud:
+        status = "Done keeps your changes in Setup. Choose Apply there to save them."
     _text(Vector2(52, 406), status if _error.is_empty() else _error, 16,
             STEEL if _error.is_empty() else FIRE, 856)
     draw_line(Vector2(52, 484), Vector2(908, 484), Color("4a3836"), 1)
     draw_line(Vector2(52, 484), Vector2(133, 484), RED, 3)
-    var hint := "ESC    Cancel       TAB    Navigate       ENTER    Select       Left / Right    Adjust       SHIFT    ×10"
+    var hint := "ESC    %s       TAB    Navigate       ENTER    Select       Left / Right    Adjust       SHIFT    ×10"
+    hint = hint % ("Back" if _hud else "Cancel")
     _text(Vector2(52, 516), hint, 15, STEEL, 856)

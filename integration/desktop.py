@@ -33,7 +33,11 @@ def live_support(folder, lab):
     files["default.cfg"] = (b"seta model sarge/default\nseta headmodel sarge/default\n"
                             b"seta bot_nochat 1\nseta s_musicvolume 0\nseta com_blood 0\n"
                             b"seta cg_draw3dIcons 0\nseta cg_drawCrosshair 1\n")
-    files["gfx/2d/crosshaira.tga"] = glyphs.resources()["gfx/2d/crosshaira.tga"]
+    # The module indexes ten shaders modulo ten. Style 1 requests b.
+    generated = glyphs.resources()
+    for style in "abcdefghij":
+        key = f"gfx/2d/crosshair{style}.tga"
+        files[key] = generated[key]
     for name in MODULES:
         files["vm/"+name] = (lab/"io-build"/"Debug"/"baseq3"/"vm"/name).read_bytes()
     with zipfile.ZipFile(folder / "support.pk3", "x", compression=zipfile.ZIP_DEFLATED) as z:
