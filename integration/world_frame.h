@@ -25,18 +25,21 @@ static QRWorld *qr_actors;
 
 // A respawning item can start at exactly zero scale. All its vertices
 // coincide at the finite origin, so there is no triangle to intersect.
-// Keep every other singular transform on the normal rejection path.
-static int qr_zero_scale_mesh(const refEntity_t *entity) {
-    if (!entity->nonNormalizedAxes) return 0;
+// An attached hook can also supply just a forward axis. Its transformed
+// triangles are collinear. Retain all other singular-transform checks.
+static int qr_collapsed_mesh(const refEntity_t *entity) {
+    int forward = 0;
     for (int i = 0; i < 3; ++i) {
         if (!qr_world_finite(entity->origin[i])) return 0;
         for (int j = 0; j < 3; ++j) {
             uint32_t bits;
             memcpy(&bits, &entity->axis[i][j], sizeof(bits));
-            if (bits & 0x7fffffffu) return 0;
+            if (!(bits & 0x7fffffffu)) continue;
+            if (i != 0 || !qr_world_finite(entity->axis[i][j])) return 0;
+            forward = 1;
         }
     }
-    return 1;
+    return forward ? (entity->renderfx & RF_NOSHADOW) != 0 : entity->nonNormalizedAxes != 0;
 }
 
 static int qr_collect_actors(QRWorld *out, const trRefdef_t *view) {
@@ -48,13 +51,17 @@ static int qr_collect_actors(QRWorld *out, const trRefdef_t *view) {
         int handle = entity->hModel;
         if (entity->reType != RT_MODEL || handle <= 0 || handle >= tr.numModels ||
             handle >= MAX_MOD_KNOWN || !tr.models[handle] ||
-            (entity->renderfx & (RF_FIRST_PERSON | RF_THIRD_PERSON | RF_DEPTHHACK | RF_NOSHADOW))) {
+            (entity->renderfx & (RF_FIRST_PERSON | RF_DEPTHHACK))) {
             ++qr_frame.skipped;
             continue;
         }
+        lookup.actor_flags = entity->renderfx & RF_THIRD_PERSON ? QR_ACTOR_INDIRECT : 0u;
         const model_t *model = tr.models[handle];
         if (model->type == MOD_MESH) {
-            if (qr_zero_scale_mesh(entity)) {
+            // Solid brush movers suppress legacy stencil shadows too, but
+            // must still block light when a door closes.
+            if (entity->renderfx & RF_NOSHADOW) lookup.actor_flags |= QR_ACTOR_NO_SHADOW;
+            if (qr_collapsed_mesh(entity)) {
                 ++qr_frame.skipped;
                 continue;
             }
@@ -233,7 +240,7 @@ static void qr_write_frame(unsigned char *dst) {
     unsigned map_bytes = qr_frame_lamps * sizeof(QRPoint);
     if (map_bytes) memcpy(dst, qr_lamps, map_bytes);
     if (qr_frame.bytes) {
-        // Keep the per-frame v1 actor payload compact. Only the static
+        // Keep the per-frame actor payload compact. Only the static
         // map copy includes the parallel UV transform table.
         dst += map_bytes;
         memcpy(dst, qr_actors, QR_ACTOR_PREFIX);

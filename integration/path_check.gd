@@ -25,6 +25,7 @@ const RAMP_CODES := [124, 143, 156, 167, 175, 182]
 const RESPONSE_CODES := [146, 136, 143, 150, 156]
 const SUN_CASES := ["no_sun", "miss", "open", "opaque", "recovered", "cutout",
         "solid_mask", "behind", "primary"]
+const ACTOR_MASKS := [0, 0x40000000, 0x80000000, 0xc0000000]
 # White diffuse plus dielectric GGX at normal incidence, (0.96 + 0.01 / 0.7^4) / pi.
 const SUN_RED := 0.31883488
 var scene := Scene.new()
@@ -271,7 +272,11 @@ func _emitter_sample(generation: int, frame: int) -> void:
         base.encode_u32(44, 1)
         var source := base.duplicate()
         source.encode_float(16, 16.0)
+        var blocker := base.duplicate()
+        blocker.encode_float(12, 0.5)
+        blocker.encode_u32(32, 0x80000000)
         base.append_array(source)
+        if generation == 3: base.append_array(blocker)
         var world := _quad(8, 0, 2.1)
         if split > 0: world.append_array(emitter.slice(0, split))
         if not scene.start(generation, SIZE, world, 4 if dynamic else 2, base, atlas):
@@ -282,6 +287,15 @@ func _emitter_sample(generation: int, frame: int) -> void:
     # Keep their slots for the unblocked draw to test nonzero local indices.
     var moving := PackedByteArray()
     if frame == 2: moving = _quad(-1, 0, 16)
+    # A black blocker covers the large static panel. Only frame 5 prevents
+    # the BSDF path from reaching a panel still visible to direct samples.
+    # In 6 the cutout rejects it, and in 7 it is behind the sampled panel.
+    var panel_test := generation == 3 and frame >= 4
+    if panel_test:
+        moving = _quad(-3 if frame == 7 else -1, 0, 16)
+        for p in range(0, moving.size(), Scene.VERTEX_BYTES):
+            moving.encode_u32(p + 20, 0 if frame == 4 else 2)
+            moving.encode_u32(p + 24, 0 if frame == 6 else 0xff000000)
     if dynamic and frame == 3: moving = _quad(-1, 48, 16)
     if dynamic and frame != 4: moving.append_array(emitter.slice(split))
     if not scene.cast_frame(generation, frame, camera, moving, PackedByteArray(), Vector3.ZERO,
@@ -307,8 +321,8 @@ func _emitter_sample(generation: int, frame: int) -> void:
     var mean := red / 256.0
     print("QR_PATH_EMITTER frame=", frame, " lit=", lit, " half_width=", half_width,
             " mean=", mean, " generation=", generation)
-    # With no moving geometry, only the mixed case retains a static triangle.
-    # Reflection across the diagonal gives it exactly half the direct mean.
+    # Frame 4 blocks the static panel or removes the moving emitters.
+    # Only the mixed case retains a visible half of the source.
     var dark := frame == 2 or (frame == 4 and not mixed)
     if (dark and red != 0.0) or (not dark and lit < 240):
         _finish("emitter_shadow")
@@ -317,7 +331,15 @@ func _emitter_sample(generation: int, frame: int) -> void:
     var expected := EMITTER_SMALL_MEAN if small else EMITTER_LARGE_MEAN
     if distant: expected = FAR_SMALL_MEAN if small else FAR_LARGE_MEAN
     if frame == 4 and mixed: expected *= 0.5
-    if not dark and (mean < 0.80 * expected or mean > 1.25 * expected):
+    if panel_test and not dark:
+        # Compare with the unblocked area integral. Missing continuation
+        # energy biases this scene about 30% low, double counting about 30% high.
+        if absf(mean - EMITTER_LARGE_MEAN) > 0.15 * EMITTER_LARGE_MEAN:
+            _finish("emitter_mis_%d" % frame)
+            return
+        if frame == 7:
+            print("QR_PATH_EMITTER_MIS ordinary=dark no_shadow=lit cutout=lit behind=lit")
+    elif not dark and (mean < 0.80 * expected or mean > 1.25 * expected):
         _finish("emitter_energy")
         return
     # Frame 1 keeps the random seed, geometry and emitter ordering identical.
@@ -331,6 +353,7 @@ func _emitter_sample(generation: int, frame: int) -> void:
                 _finish("emitter_split_%d" % generation)
                 return
     var last_frame := 5 if mixed else (6 if dynamic else 3)
+    if generation == 3: last_frame = 7
     if frame < last_frame:
         _next_emitter.call_deferred(generation, frame + 1)
         return
@@ -475,8 +498,12 @@ func _start_sun() -> bool:
     aperture.encode_u32(44, 0x80000001)
     var mask := white.duplicate()
     mask.encode_float(12, 0.5)
+    var actor := white.duplicate()
     white.append_array(aperture)
     white.append_array(mask)
+    for flags: int in ACTOR_MASKS:
+        actor.encode_u32(32, flags)
+        white.append_array(actor)
     # Receiver in front of the camera, marked sky behind it. The sun travels
     # along +X and only reaches points that see the opening along -X.
     var world := _quad(8, 0, 10)
@@ -561,7 +588,116 @@ func _sun_sample(frame: int) -> void:
     if frame < SUN_CASES.size():
         _next_sun.call_deferred(frame + 1)
     else:
+        _next_visibility.call_deferred(0)
+
+func _next_visibility(index: int) -> void:
+    await process_frame
+    RenderingServer.call_on_render_thread(_visibility_sample.bind(index))
+
+func _visibility_sample(index: int) -> void:
+    # Keep generation 8 and its white receiver. Remove the actor after all
+    # four masks to catch a stale moving instance in any of the ray queries.
+    var present := index < ACTOR_MASKS.size()
+    var moving := PackedByteArray()
+    if present:
+        moving = _quad(4, 1.5, 0.5)
+        for p in range(0, moving.size(), Scene.VERTEX_BYTES):
+            moving.encode_u32(p + 20, 3 + index)
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
+    # Green point light and red sun both travel along +X to (8,1.5,0).
+    var lights := PackedFloat32Array([0,1.5,0,0, 0,64,0,0, -1,0,0,0, 1,0,0,0]).to_byte_array()
+    lights.encode_u32(60, 1)
+    if not scene.cast_frame(8, SUN_CASES.size() + index + 1, camera, moving, lights,
+            Vector3.ZERO, Vector2(0.5, 0.5), Vector2(1, 32)):
+        _finish("visibility_" + scene.last_error)
+        return
+    var pixels := rd.texture_get_data(scene.radiance, 0)
+    var z := rd.texture_get_data(scene.depth, 0)
+    var ids := rd.texture_get_data(scene.primary, 0)
+    var reflected := rd.texture_get_data(scene.hit_distance, 0)
+    var count := SIZE.x * SIZE.y
+    if (pixels.size() != count * 8 or z.size() != count * 4
+            or ids.size() != count * 16 or reflected.size() != count * 4):
+        _finish("visibility_readback")
+        return
+    # Column 20 sees the actor center or the receiver directly behind it.
+    var visible := index in [0, 2]
+    var pixel := 32 * SIZE.x + 20
+    var depth := z.decode_float(pixel * 4)
+    var id := ids.decode_u32(pixel * 16)
+    var first_id := scene.world_count if visible else 0
+    if (not is_finite(depth) or absf(depth - (4.0 if visible else 8.0)) > 0.001
+            or id < first_id or id > first_id + 1):
+        _finish("visibility_primary_%d" % index)
+        return
+    # Column 28 reaches the receiver at y=1, then reflects toward the actor
+    # with dy/dx = -1/8. Neither visibility bit may remove this secondary hit.
+    var distance_units := reflected.decode_float((32 * SIZE.x + 28) * 4)
+    var expected := (4.0 - 1.0 / 64.0) * sqrt(1.0 + 1.0 / 64.0) if present else 0.0
+    if not is_finite(distance_units) or absf(distance_units - expected) > 0.001:
+        _finish("visibility_reflection_%d" % index)
+        return
+    # Column 26 misses the actor but lands within its projected shadow.
+    # Take minima over three rays to allow occasional positive indirect light.
+    var lit := index in [2, 3, 4]
+    for channel in 2:
+        var minimum := INF
+        for row in range(31, 34):
+            pixel = row * SIZE.x + 26
+            var value := pixels.decode_half(pixel * 8 + channel * 2)
+            if not is_finite(value) or value < 0.0 or ids.decode_u32(pixel * 16) > 1:
+                _finish("visibility_receiver_%d" % index)
+                return
+            minimum = minf(minimum, value)
+        if (lit and minimum < 0.3) or (not lit and minimum != 0.0):
+            _finish("visibility_shadow_%d_%d_%f" % [index, channel, minimum])
+            return
+    if present:
+        _next_visibility.call_deferred(index + 1)
+    else:
+        print("QR_PATH_VISIBILITY masks=", ACTOR_MASKS.size(), " removed=1")
+        _next_eye.call_deferred(false)
+
+func _next_eye(eye_light: bool) -> void:
+    await process_frame
+    RenderingServer.call_on_render_thread(_eye_sample.bind(eye_light))
+
+func _eye_sample(eye_light: bool) -> void:
+    # The same point source at the camera must shadow normally unless
+    # explicitly marked as the eye light. Material 4 hides only primary hits.
+    var moving := _quad(4, 0, 0.75)
+    for p in range(0, moving.size(), Scene.VERTEX_BYTES):
+        moving.encode_u32(p + 20, 4)
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
+    var lights := PackedFloat32Array([0,0,0,0, 64,0,0,0]).to_byte_array()
+    var frame := SUN_CASES.size() + ACTOR_MASKS.size() + 2 + int(eye_light)
+    if not scene.cast_frame(8, frame, camera, moving, lights, Vector3.ZERO,
+            Vector2(0.5, 0.5), Vector2(1, 32), 0, eye_light):
+        _finish("eye_" + scene.last_error)
+        return
+    var pixels := rd.texture_get_data(scene.radiance, 0)
+    var z := rd.texture_get_data(scene.depth, 0)
+    var count := SIZE.x * SIZE.y
+    if pixels.size() != count * 8 or z.size() != count * 4:
+        _finish("eye_readback")
+        return
+    var minimum := INF
+    for row in range(31, 34):
+        var pixel := row * SIZE.x + 32
+        var depth := z.decode_float(pixel * 4)
+        var red := pixels.decode_half(pixel * 8)
+        if not is_finite(depth) or absf(depth - 8.0) > 0.001 or not is_finite(red) or red < 0.0:
+            _finish("eye_receiver")
+            return
+        minimum = minf(minimum, red)
+    if (eye_light and minimum < 0.3) or (not eye_light and minimum != 0.0):
+        _finish("eye_response_%d_%f" % [int(eye_light), minimum])
+        return
+    if eye_light:
+        print("QR_PATH_EYE_LIGHT ordinary=dark eye=", minimum)
         _next_layered.call_deferred()
+    else:
+        _next_eye.call_deferred(true)
 
 func _next_layered() -> void:
     await process_frame

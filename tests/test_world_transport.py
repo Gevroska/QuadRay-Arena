@@ -197,7 +197,7 @@ int main() {
         assert(peer && !qr_timing && !!qr_view_stamp == enabled);
         if (enabled) {
             assert(!match.world->state && !match.world->generation);
-            assert(QR_WORLD_VERSION == 0x51525702u && QR_ACTOR_VERSION == 0x51525701u);
+            assert(QR_WORLD_VERSION == 0x51525702u && QR_ACTOR_VERSION == 0x51525703u);
             assert(!OpenFileMappingA(FILE_MAP_READ, FALSE, (id + "-world-v1").c_str()));
             HANDLE current = OpenFileMappingA(FILE_MAP_READ, FALSE, (id + "-world-v2").c_str());
             assert(current);

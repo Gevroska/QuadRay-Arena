@@ -172,6 +172,23 @@ func _run() -> String:
         var bad := layered.duplicate()
         bad.encode_u32(pair[0],pair[1])
         if View.Scene._valid_materials(bad, fmt): return "invalid_cover_rect"
+    var actor_rect := PackedByteArray()
+    actor_rect.resize(48)
+    actor_rect.fill(0)
+    actor_rect.encode_u32(40, 8)
+    actor_rect.encode_u32(44, 4)
+    for bits in [0x40000000, 0x80000000, 0xc0000000]:
+        actor_rect.encode_u32(32, bits)
+        if not View.Scene._valid_materials(actor_rect, fmt): return "valid_visibility"
+        actor_rect.encode_u32(44, 0x80000004)
+        if View.Scene._valid_materials(actor_rect, fmt): return "sky_visibility"
+        actor_rect.encode_u32(44, 4)
+        materials.encode_u32(48+32, bits)
+        if View.Scene._valid_mesh(geometry, 4, PackedByteArray(), 0, PackedInt32Array(), materials):
+            return "static_visibility"
+        if not View.Scene._valid_mesh(geometry.slice(120,240), 4, PackedByteArray(), 0,
+                PackedInt32Array(), materials): return "static_unused_visibility"
+    materials.encode_u32(48+32, 0)
     geometry.encode_u32(20, 4)
     if View.Scene._valid_mesh(geometry, 4, mask, 7, ids): return "moving_bad_material"
     var view := View.new()

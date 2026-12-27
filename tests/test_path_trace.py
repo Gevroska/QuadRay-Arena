@@ -162,11 +162,15 @@ def square(x, y, z, radius, material=0):
     return b"".join(vertices[i] for i in [0, 1, 2, 0, 2, 3])
 
 
-def nearest(mesh, origin, direction, limit=math.inf, transparent=(), minimum=.001):
+def nearest(mesh, origin, direction, limit=math.inf, transparent=(), minimum=.001,
+            *, world_count=0, materials=(), skip_mask=0, target=None):
     """Two-sided ray against the actual packed fixture, world triangles first."""
     best = None
     for i in range(len(mesh) // (3 * VERTEX.size)):
         a, b, c = [VERTEX.unpack_from(mesh, (3 * i + j) * VERTEX.size) for j in range(3)]
+        if skip_mask and i >= world_count and i != target:
+            if MATERIAL.unpack(materials[a[5]])[-4] & skip_mask:
+                continue
         if a[5] in transparent:
             continue
         edge1 = sub(b[:3], a[:3])
@@ -224,7 +228,7 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("planes.x, planes.y, sources.size(),", SCENE)
         self.assertIn("_source_buffer, _source_offset, ids.size(), ids", SCENE)
         self.assertIn("emission *= bsdf_term / (hit.distance*hit.distance + bsdf_term)", SHADER)
-        self.assertIn("continuation ? pdf * projected : 0.0", SHADER)
+        self.assertIn("competing ? pdf * projected : 0.0", SHADER)
         self.assertIn("float scale = projected / (d2 + bsdf_term)", SHADER)
         # Uniform selection, then uniform area. Subdividing an emitter into
         # equal triangles preserves its solid-angle density at the same point.
@@ -374,7 +378,99 @@ class PathTraceTests(unittest.TestCase):
         self.assertIsNone(nearest(world + square(-22, 12, 0, 1), origin, direction, distance))
         self.assertIn("geometry.flags = 0", SCENE)
         self.assertLess(SHADER.index("color.a < m.tint_cutoff.a"), SHADER.index("rayQueryConfirmIntersectionEXT"))
-        self.assertIn("distance_to_light-BIAS, true", SHADER)
+        self.assertIn("distance_to_light-BIAS, skip_mask, SKY, true", SHADER)
+
+    def test_only_selected_eye_light_ignores_camera_hidden_blockers(self):
+        selection = SHADER.split("float choose_light(")[1].split("vec3 direct_light(")[0]
+        direct = SHADER.split("vec3 direct_light(")[1].split("vec3 direct_emitter(")[0]
+        self.assertIn("out uint selected_index", selection)
+        self.assertRegex(selection, r"selected = candidate;\s+selected_index = first\+slot;")
+        self.assertIn("choose_light(s,origin,count,random_word(),source,selected_index)", direct)
+        self.assertIn("uint skip_mask = NO_SHADOW;", direct)
+        self.assertIn("if (selected_index + 1u == uint(view.sky.w)) skip_mask |= CAMERA_HIDDEN;", direct)
+        # Two lights may be colocated. Only the tagged index sees through the
+        # local actor. A real blocker still blocks both lights.
+        origin = (8, .25, 0)
+        direction = (-1, 0, 0)
+        actor = square(2, 0, 0, 2, material=1)
+        wall = square(4, 0, 0, 2)
+        materials = [MATERIAL.pack(1, 1, 1, 0, 0, 0, 0, .7, x, 0, 1, 1) for x in (0, 1 << 30)]
+        for eye, selected, lit in ((0, 0, False), (1, 0, True), (2, 0, False), (2, 1, True)):
+            mask = 1 << 31
+            if selected + 1 == eye:
+                mask |= 1 << 30
+            options = dict(limit=8 - 1/64, materials=materials, skip_mask=mask)
+            self.assertEqual(nearest(actor, origin, direction, **options) is None, lit)
+            self.assertIsNotNone(nearest(wall + actor, origin, direction, world_count=2, **options))
+
+    def test_dynamic_visibility_masks_by_ray(self):
+        hidden, unshadowed = 1 << 30, 1 << 31
+        self.assertIn("const uint CAMERA_HIDDEN = 0x40000000u;", SHADER)
+        self.assertIn("const uint NO_SHADOW = 0x80000000u;", SHADER)
+        query = SHADER.split("Hit trace_scene(")[1].split("struct Surface")[0]
+        self.assertIn("any_hit ? gl_RayFlagsTerminateOnFirstHitEXT : gl_RayFlagsNoneEXT", query)
+        self.assertLess(query.index("id >= view.counts.x && id != target && (m.rect.x & skip_mask) != 0u"),
+                        query.index("if (m.tint_cutoff.a > 0.0)"))
+        self.assertIn("bounds.x, bounds.y, bounce == 0 ? CAMERA_HIDDEN : 0u, SKY, false", SHADER)
+        self.assertIn("trace_scene(origin, reflection, 0.001, MAX_DISTANCE, 0u, SKY, false)", SHADER)
+        # A moving square in front of a static wall. Sample off the diagonal
+        # so each hit has a unique triangle ID. Preserve the atlas offset.
+        mesh = square(8, 0, 0, 2) + square(4, 0, 0, 2, material=1)
+        for flags, camera, shadow in ((0, 2, 2), (hidden, 0, 2), (unshadowed, 2, 0),
+                                      (hidden | unshadowed, 0, 0)):
+            records = [MATERIAL.pack(1, 1, 1, 0, 0, 0, 0, .7, x, 0, 1, 1)
+                       for x in (0, flags | 9)]
+            self.assertEqual(MATERIAL.unpack(records[1])[-4] & 0x3fff, 9)
+            for mask, expected in ((hidden, camera), (unshadowed, shadow), (0, 2)):
+                with self.subTest(flags=flags, mask=mask):
+                    hit = nearest(mesh, (0, .25, 0), FORWARD, world_count=2, materials=records, skip_mask=mask)
+                    self.assertEqual(hit[0], expected)
+
+    def test_no_shadow_target_is_per_face_and_still_alpha_tested(self):
+        direct = SHADER.split("vec3 direct_emitter(")[1].split("vec3 direct_sun(")[0]
+        self.assertIn("trace_scene(origin, wi, 0.001, MAX_DISTANCE, NO_SHADOW, id, false)", direct)
+        # A closer face uses the target's material. Only the sampled ID may
+        # survive the mask. A separate solid blocker still wins regardless of order.
+        materials = [MATERIAL.pack(1, 1, 1, .5, 1, 0, 0, .7, 0xc0000000, 0, 1, 1),
+                     MATERIAL.pack(1, 1, 1, 0, 0, 0, 0, .7, 0, 0, 1, 1)]
+        emitters = square(6, 0, 0, 2) + square(4, 0, 0, 2)
+        blocker = square(5, 0, 0, 2, material=1)
+        options = dict(materials=materials, skip_mask=1 << 31, target=0)
+        origin = (0, .25, 0)
+        self.assertEqual(nearest(emitters, origin, FORWARD, **options)[0], 0)
+        self.assertIsNone(nearest(emitters, origin, FORWARD, transparent=(0,), **options))
+        self.assertEqual(nearest(emitters + blocker, origin, FORWARD, **options)[0], 4)
+        self.assertEqual(nearest(blocker + emitters, origin, FORWARD, world_count=2,
+                                 materials=materials, skip_mask=1 << 31, target=2)[0], 0)
+        self.assertIsNone(nearest(emitters, origin, FORWARD, materials=materials, skip_mask=1 << 31))
+
+    def test_emitter_balance_requires_a_competing_bsdf_path(self):
+        query = SHADER.split("Hit trace_scene(")[1].split("struct Surface")[0]
+        direct = SHADER.split("vec3 direct_emitter(")[1].split("vec3 direct_sun(")[0]
+        self.assertEqual(direct.count("trace_scene("), 1)
+        self.assertIn("float first_skipped = limit;", query)
+        self.assertIn("if (skipped && target == SKY) continue;", query)
+        distance = query.index("first_skipped = min(first_skipped, rayQueryGetIntersectionTEXT(query, false))")
+        self.assertLess(query.index("color.a < m.tint_cutoff.a"), distance)
+        self.assertLess(distance, query.index("rayQueryConfirmIntersectionEXT"))
+        self.assertIn("competing = continuation && visible.first_skipped >= visible.distance", direct)
+        # Independently trace both sampling strategies. The direct sample
+        # must account for all radiance if a BSDF ray cannot reach the emitter.
+        origin = (0, .25, 0)
+        emitter = square(6, 0, 0, 2)
+        materials = [MATERIAL.pack(1, 1, 1, 0, 1, 0, 0, .7, 0, 0, 1, 1),
+                     MATERIAL.pack(1, 1, 1, .5, 0, 0, 0, .7, 1 << 31, 0, 1, 1)]
+        for positions, cutout, expected in (((4,), (), 1), ((4, 7), (), 1), ((7, 4), (), 1),
+                                             ((7,), (), .75), ((4,), (1,), .75), ((), (), .75)):
+            with self.subTest(positions=positions, cutout=cutout):
+                mesh = emitter + b"".join(square(x, 0, 0, 2, material=1) for x in positions)
+                visible = nearest(mesh, origin, FORWARD, transparent=cutout, world_count=2,
+                                  materials=materials, skip_mask=1 << 31, target=0)
+                self.assertEqual(visible[0], 0)
+                bsdf = nearest(mesh, origin, FORWARD, transparent=cutout)
+                light_pdf = visible[3] ** 2 / 16  # Two triangles of area eight at normal incidence.
+                bsdf_pdf = .75 if bsdf[0] == visible[0] else 0
+                self.assertAlmostEqual(light_pdf / (light_pdf + bsdf_pdf), expected)
 
     def test_sun_is_separate_from_local_sampling_at_every_bounce(self):
         self.assertIn("pc.encode_u32(84,lights.size()/LIGHT_BYTES - sun_count)", SCENE)
@@ -388,7 +484,7 @@ class PathTraceTests(unittest.TestCase):
         self.assertNotRegex(direct, r"choose_light|random|falloff|previous_pdf")
         loop = SHADER.split("for (int bounce =")[1].split("if (!continuation) break;")[0]
         self.assertIn("if (view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);", loop)
-        self.assertIn("trace_scene(origin,wi,0.001,MAX_DISTANCE,false)", direct)
+        self.assertIn("trace_scene(origin, wi, 0.001, MAX_DISTANCE, NO_SHADOW, SKY, false)", direct)
         self.assertIn("if (!sky_aperture(visible.id)) return vec3(0.0);", direct)
 
     def test_sun_requires_nearest_accepted_sky_face(self):
@@ -494,7 +590,8 @@ class PathTraceTests(unittest.TestCase):
         selection = SHADER.split("float choose_light(")[1].split("vec3 direct_light(")[0]
         direct = SHADER.split("vec3 direct_light(")[1].split("vec3 direct_emitter(")[0]
         self.assertIn("if (count == 0u) return vec3(0.0)", direct)
-        self.assertRegex(selection, r"if \(count == 1u\) \{\s+selected = lights\[0\];\s+return 1.0;")
+        self.assertRegex(selection, r"if \(count == 1u\) \{\s+selected = lights\[0\];\s+"
+                                    r"selected_index = 0u;\s+return 1.0;")
         self.assertNotIn("random", re.sub(r"//.*", "", selection))
         self.assertEqual(direct.count("random_word()"), 1)
         self.assertEqual((selection + direct).count("trace_scene("), 1)

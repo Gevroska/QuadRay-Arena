@@ -352,7 +352,8 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary) -
         _timing_key = _time_key(epoch, seq)
         rd.capture_timestamp(_timing_key + "/start")
     if not _scene.cast_frame(epoch, seq, packet.camera, packet.actors, lights,
-            Vector3(0.1, 0.1, 0.1), _camera.jitter, packet.planes, packet.time_ms):
+            Vector3(0.1, 0.1, 0.1), _camera.jitter, packet.planes, packet.time_ms,
+            lights.size() > packet.lights.size()):
         return _fallback("trace_" + _scene.last_error, epoch)
     if not _timing_key.is_empty(): rd.capture_timestamp(_timing_key + "/cast")
     if not _motion.dispatch(epoch, seq, _camera.params, _camera.poses):

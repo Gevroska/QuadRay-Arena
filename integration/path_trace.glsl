@@ -39,7 +39,7 @@ layout(push_constant, std430) uniform View {
     vec4 forward_tan_y;
     vec4 left_jitter_x;
     vec4 up_jitter_y;
-    vec4 sky;
+    vec4 sky; // environment RGB, one-based eye light index or zero
     uvec4 counts; // world triangles, local light count, low and high frame words
     vec4 planes; // forward near/far distances, moving emitter count, sun present
 } view;
@@ -49,6 +49,9 @@ const float BIAS = 0.015625;
 const float MAX_DISTANCE = 524288.0;
 const int MAX_BOUNCES = 4;
 const uint SKY = 0xffffffffu;
+// Dynamic material rect.x reserves these bits above both atlas coordinates.
+const uint CAMERA_HIDDEN = 0x40000000u;
+const uint NO_SHADOW = 0x80000000u;
 const vec3 F0 = vec3(0.04);
 const float SPECULAR_CHANCE = 0.32;
 uint seed;
@@ -165,6 +168,7 @@ struct Hit {
     uint id;
     vec3 weights;
     float distance;
+    float first_skipped; // nearest BSDF-only obstacle on an emitter query
 };
 
 // A miss sees the environment but cannot prove a path out through the map.
@@ -174,9 +178,11 @@ bool sky_aperture(uint id) {
     return (materials[material].rect.w & 0x80000000u) != 0u;
 }
 
-Hit trace_scene(vec3 origin, vec3 direction, float minimum, float limit, bool shadow) {
+Hit trace_scene(vec3 origin, vec3 direction, float minimum, float limit,
+                uint skip_mask, uint target, bool any_hit) {
     rayQueryEXT query;
-    uint flags = shadow ? gl_RayFlagsTerminateOnFirstHitEXT : gl_RayFlagsNoneEXT;
+    float first_skipped = limit;
+    uint flags = any_hit ? gl_RayFlagsTerminateOnFirstHitEXT : gl_RayFlagsNoneEXT;
     rayQueryInitializeEXT(query, scene, flags, 255u, origin, minimum, direction, limit);
     while (rayQueryProceedEXT(query)) {
         if (rayQueryGetIntersectionTypeEXT(query, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
@@ -184,20 +190,30 @@ Hit trace_scene(vec3 origin, vec3 direction, float minimum, float limit, bool sh
                 + uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false));
         Vertex a = vertex(id, 0u);
         Material m = materials[a.material];
+        // The sampled emitter must still pass its own cutout and nearest-hit
+        // tests even when it casts no shadow. SKY names no target triangle.
+        bool skipped = id >= view.counts.x && id != target && (m.rect.x & skip_mask) != 0u;
+        if (skipped && target == SKY) continue;
         if (m.tint_cutoff.a > 0.0) {
             vec2 uv = rayQueryGetIntersectionBarycentricsEXT(query, false);
             vec3 w = vec3(1.0-uv.x-uv.y, uv);
             vec4 color = surface_color(a, vertex(id, 1u), vertex(id, 2u), w, m);
             if (color.a < m.tint_cutoff.a) continue;
         }
+        // A no-shadow face can still intercept a BSDF ray. Track only solid
+        // texels and compare against the final hit after unordered traversal.
+        if (skipped) {
+            first_skipped = min(first_skipped, rayQueryGetIntersectionTEXT(query, false));
+            continue;
+        }
         rayQueryConfirmIntersectionEXT(query);
     }
     if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT)
-        return Hit(SKY, vec3(0.0), 0.0);
+        return Hit(SKY, vec3(0.0), 0.0, first_skipped);
     vec2 uv = rayQueryGetIntersectionBarycentricsEXT(query, true);
     uint id = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true))
             + uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true));
-    return Hit(id, vec3(1.0-uv.x-uv.y,uv), rayQueryGetIntersectionTEXT(query, true));
+    return Hit(id, vec3(1.0-uv.x-uv.y,uv), rayQueryGetIntersectionTEXT(query, true), first_skipped);
 }
 
 struct Surface {
@@ -305,9 +321,10 @@ float light_importance(Surface s, vec3 origin, Light source) {
 
 // Draw one candidate per nonempty stratum, then resample one for visibility.
 // The caller spends the same one random word as uniform light selection.
-float choose_light(Surface s, vec3 origin, uint count, uint key, out Light selected) {
+float choose_light(Surface s, vec3 origin, uint count, uint key, out Light selected, out uint selected_index) {
     if (count == 1u) {
         selected = lights[0];
+        selected_index = 0u;
         return 1.0;
     }
     const uint LIMIT = 8u;
@@ -337,6 +354,7 @@ float choose_light(Surface s, vec3 origin, uint count, uint key, out Light selec
         float u = float(word >> 9) * (1.0 / 8388608.0);
         if (uniform_slot == i || (uniform_slot >= strata && u*total < weight)) {
             selected = candidate;
+            selected_index = first+slot;
             chosen_weight = weight;
             chosen_mass = mass;
         }
@@ -356,7 +374,8 @@ vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
     uint count = view.counts.y;
     if (count == 0u) return vec3(0.0);
     Light source;
-    float correction = choose_light(s,origin,count,random_word(),source);
+    uint selected_index;
+    float correction = choose_light(s,origin,count,random_word(),source,selected_index);
     if (correction == 0.0) return vec3(0.0);
     vec3 offset = source.center_radius.xyz - origin;
     float d2 = dot(offset,offset);
@@ -384,8 +403,10 @@ vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
     float pdf;
     vec3 bsdf = scatter(s,wo,wi,pdf);
     if (pdf <= 0.0) return vec3(0.0);
+    uint skip_mask = NO_SHADOW;
+    if (selected_index + 1u == uint(view.sky.w)) skip_mask |= CAMERA_HIDDEN;
     if (distance_to_light > 2.0*BIAS &&
-        trace_scene(origin, wi, 0.001, distance_to_light-BIAS, true).id != SKY) return vec3(0.0);
+        trace_scene(origin, wi, 0.001, distance_to_light-BIAS, skip_mask, SKY, true).id != SKY) return vec3(0.0);
     return bsdf * source.intensity.rgb * (correction*falloff);
 }
 
@@ -414,12 +435,14 @@ vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool conti
     if (pdf <= 0.0) return vec3(0.0);
     // Require the sampled face to be the first accepted surface. This shares
     // cutouts with continuation rays and catches blockers right at the light.
-    Hit visible = trace_scene(origin,wi,0.001,MAX_DISTANCE,false);
+    Hit visible = trace_scene(origin, wi, 0.001, MAX_DISTANCE, NO_SHADOW, id, false);
     if (visible.id != id) return vec3(0.0);
     Material m = materials[a.material];
     vec3 emission = surface_color(a,b,c,visible.weights,m).rgb * m.emission_roughness.rgb;
-    // Balance weight divided by p_light. No BSDF ray leaves the final vertex.
-    float bsdf_term = continuation ? pdf * projected : 0.0;
+    // The light sample has no competitor at the final vertex or when the
+    // continuation would hit a nearer no-shadow face instead of this light.
+    bool competing = continuation && visible.first_skipped >= visible.distance;
+    float bsdf_term = competing ? pdf * projected : 0.0;
     float scale = projected / (d2 + bsdf_term);
     vec3 weighted = throughput * (bsdf * emission);
     // A very close, large emitter can have a tiny PDF. Saturate only values
@@ -437,7 +460,7 @@ vec3 direct_sun(Surface s, vec3 origin, vec3 wo) {
     vec3 bsdf = scatter(s,wo,wi,pdf);
     if (pdf <= 0.0) return vec3(0.0);
     // Require the closest accepted triangle, independent of traversal order.
-    Hit visible = trace_scene(origin,wi,0.001,MAX_DISTANCE,false);
+    Hit visible = trace_scene(origin, wi, 0.001, MAX_DISTANCE, NO_SHADOW, SKY, false);
     if (!sky_aperture(visible.id)) return vec3(0.0);
     return bsdf * sun.intensity.rgb;
 }
@@ -448,7 +471,7 @@ void write_guides(ivec2 p, Hit hit, vec3 ray, vec3 origin, Surface s) {
     vec3 reflection = reflect(ray,s.normal);
     float length_spec = 0.0;
     if (dot(reflection,s.geometric) > 0.0) {
-        Hit reflected = trace_scene(origin, reflection, 0.001, MAX_DISTANCE, false);
+        Hit reflected = trace_scene(origin, reflection, 0.001, MAX_DISTANCE, 0u, SKY, false);
         if (!sky_aperture(reflected.id)) length_spec = reflected.distance;
     }
     imageStore(depth, p, vec4(hit.distance * dot(ray,view.forward_tan_y.xyz)));
@@ -488,7 +511,7 @@ void main() {
         // Clip the camera only. Secondary rays still see off-camera geometry.
         vec2 bounds = bounce == 0 ? view.planes.xy / dot(ray,view.forward_tan_y.xyz)
                                   : vec2(0.001,MAX_DISTANCE);
-        Hit hit = trace_scene(origin,ray,bounds.x,bounds.y,false);
+        Hit hit = trace_scene(origin, ray, bounds.x, bounds.y, bounce == 0 ? CAMERA_HIDDEN : 0u, SKY, false);
         if (hit.id == SKY || sky_aperture(hit.id)) {
             if (bounce == 0) sky_guides(p);
             result += throughput * view.sky.rgb;

@@ -329,6 +329,87 @@ static unsigned *ids = texture_ids;
 static volatile LONG64 *qr_view_stamp;
 #include "world_frame.h"
 
+// Exercise the retained frame buffer with one shared mesh and brush texture.
+static void actor_visibility(void) {
+    int indices[] = {0, 1, 2};
+    drawVert_t verts[3] = {{.xyz = {1, 2, 0}}, {.xyz = {2, 2, 0}}, {.xyz = {1, 3, 0}}};
+    srfTriangles_t face = {SF_TRIANGLES, 3, 3, indices, verts};
+    msurface_t surface = {&face.surfaceType, &shaders[1]};
+    bmodel_t terrain = {&surface, 1}, mover = {&surface, 1};
+    world_t map = {&terrain, &surface, 1, "{}"};
+    model_t brush = {.type = MOD_BRUSH, .bmodel = &mover};
+    tr.world = &map;
+    tr.models[2] = &brush;
+    wrapped_t submitted[] = {{entity}, {entity}, {entity}};
+    submitted[1].e.hModel = 2;
+    backEnd.refdef.entities = submitted;
+    backEnd.refdef.num_entities = 3;
+    const int both = RF_THIRD_PERSON | RF_NOSHADOW;
+    const int effects[] = {RF_THIRD_PERSON, RF_NOSHADOW, both};
+    const unsigned masks[] = {0x4000u, 0x8000u, 0xc000u};
+    QRWorld *retained = qr_actors;
+    for (int i = 0; i < 3; ++i) {
+        submitted[0].e.renderfx = effects[i];
+        submitted[1].e.renderfx = effects[i] == both ? RF_NOSHADOW : effects[i];
+        QR_CaptureActors(4, 2048);
+        assert(!qr_frame.failed && !qr_frame.skipped && !qr_frame.approximate && !qr_frame.omitted);
+        assert(qr_actors == retained && qr_actors->triangles == 3 && qr_actors->materials == 2);
+        assert(qr_actors->table[0].texture == 11 && qr_actors->table[0].flags == masks[i]);
+        assert(qr_actors->table[1].texture == 11 && !qr_actors->table[1].flags);
+        // A door still blocks light when the engine suppresses its stencil shadow.
+        int first_plain = effects[i] == RF_THIRD_PERSON ? 6 : 3;
+        for (int j = 0; j < 9; ++j) assert(qr_actors->vertices[j].material == (unsigned)(j >= first_plain));
+        vector(qr_actors->vertices[3].xyz, 8, 21, 30);
+    }
+
+    // Both flags coexist with a shader's emission, approximation and alpha test.
+    submitted[1].e.renderfx = both;
+    shaders[1].qr_surface_light = 17;
+    stages[1].stateBits = GLS_ATEST_GE_80;
+    backEnd.refdef.num_entities = 2;
+    QR_CaptureActors(4, 2048);
+    assert(!qr_frame.failed && qr_frame.approximate == 2 && qr_actors->materials == 2);
+    assert(qr_actors->table[1].flags == ((17u << 16) | 0x4001u));
+    assert(qr_actors->table[0].flags == ((17u << 16) | 0xc001u) && qr_actors->table[0].cutoff == 0.5f);
+    assert(qr_extract_world(&world, &terrain, texture_ids));
+    assert(world.table[0].flags == ((17u << 16) | 1u));
+    shaders[1].qr_surface_light = stages[1].stateBits = 0;
+
+    backEnd.refdef.num_entities = 1;
+    submitted[0].e.renderfx = RF_NOSHADOW;
+    memset(submitted[0].e.axis, 0, sizeof(submitted[0].e.axis));
+    submitted[0].e.axis[0][2] = 1;
+    QR_CaptureActors(4, 2048);
+    assert(!qr_frame.failed && qr_frame.skipped == 1 && !qr_frame.bytes);
+    submitted[0].e.renderfx = 0;
+    QR_CaptureActors(4, 2048);
+    assert(qr_frame.failed && qr_scene_issue == QR_SCENE_AXIS);
+    submitted[0].e.renderfx = RF_NOSHADOW;
+    submitted[0].e.axis[0][2] = NAN;
+    QR_CaptureActors(4, 2048);
+    assert(qr_frame.failed && qr_scene_issue == QR_SCENE_TRANSFORM);
+    submitted[0].e = entity;
+    submitted[0].e.renderfx = both | RF_FIRST_PERSON;
+    submitted[1].e.renderfx = both | RF_DEPTHHACK;
+    submitted[2].e.renderfx = both;
+    submitted[2].e.reType = 0;
+    backEnd.refdef.num_entities = 3;
+    QR_CaptureActors(4, 2048);
+    assert(!qr_frame.failed && qr_frame.skipped == 3 && !qr_frame.bytes && !qr_actors->materials);
+    submitted[0].e.hModel = 0;
+    submitted[0].e.renderfx = both;
+    submitted[1].e.renderfx = both;
+    brush.bmodel = &terrain;
+    submitted[2].e = entity;
+    QR_CaptureActors(4, 2048);
+    assert(!qr_frame.failed && qr_frame.skipped == 2 && !qr_frame.approximate);
+    assert(qr_actors == retained && qr_actors->triangles == 1 && !qr_actors->table[0].flags);
+    tr.models[2] = NULL;
+    tr.world = NULL;
+    backEnd.refdef.entities = NULL;
+    backEnd.refdef.num_entities = 0;
+}
+
 static void frame_packet(void) {
     reset();
     HANDLE handle = NULL;
@@ -357,7 +438,7 @@ static void frame_packet(void) {
     vector(light.xyz, -3, 5, 6);
     vector(light.rgb, 64, 32, 0);
     assert(qr_actors->state == 3 && qr_actors->triangles == 2 && qr_actors->materials == 1);
-    assert(qr_actors->version == 0x51525701u && header.bytes == QR_ACTOR_PREFIX + 240);
+    assert(qr_actors->version == 0x51525703u && header.bytes == QR_ACTOR_PREFIX + 240);
     assert(!memcmp(bytes+80, qr_actors, QR_ACTOR_PREFIX));
     assert(!memcmp(bytes+80+QR_ACTOR_PREFIX, qr_actors->vertices, 240));
     assert(qr_frame_size(sizeof(bytes)-1) == 48 && qr_frame.failed && !qr_frame.bytes);
@@ -523,8 +604,7 @@ static void frame_packet(void) {
     QR_CaptureActors(4, 2048);
     assert(!qr_frame.failed && qr_frame.skipped == 1 && qr_actors->triangles == 2);
     entries[0].e = entity;
-    backEnd.refdef.num_entities = 0;
-    tr.world = NULL;
+    actor_visibility();
     assert(!qr_world_retire(section, (unsigned)shared->epoch + 1));
     assert(qr_world_retire(section, (unsigned)shared->epoch));
     assert(!qr_world_retire(section, (unsigned)shared->epoch));

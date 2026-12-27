@@ -106,7 +106,8 @@ static func _probe(pack: Atlas, epoch: int, sequence: int, camera: PackedByteArr
         # closed rooms. It is not intended to represent arena lighting.
         var exposed := with_eye_light(camera, lights)
         if scene.cast_frame(epoch, sequence, camera, pack.actors, exposed,
-                Vector3(0.1, 0.1, 0.1), Vector2.ZERO, planes, time_ms):
+                Vector3(0.1, 0.1, 0.1), Vector2.ZERO, planes, time_ms,
+                exposed.size() > lights.size()):
             result = _read(rd, scene, planes)
     scene.close()
     rd.free_rid(image)

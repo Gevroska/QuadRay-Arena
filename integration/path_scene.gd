@@ -10,6 +10,7 @@ extends RefCounted
 const VERTEX_BYTES := 40
 const TRIANGLE_BYTES := 3 * VERTEX_BYTES
 const MATERIAL_BYTES := 48
+const ACTOR_VISIBILITY := 0xc0000000
 const UV_BYTES := 32
 const LIGHT_BYTES := 32
 const MAX_LIGHTS := 4096
@@ -166,14 +167,19 @@ static func _rgb(v: Vector3, limit: float) -> bool:
 # A zero normal requests flat shading. All three vertices share a material.
 # Collect moving lights during validation. Never consume a partial list on failure.
 static func _valid_mesh(data: PackedByteArray, material_count: int,
-        mask := PackedByteArray(), offset := 0, sources := PackedInt32Array()) -> bool:
+        mask := PackedByteArray(), offset := 0, sources := PackedInt32Array(),
+        static_table := PackedByteArray()) -> bool:
     if data.size() % TRIANGLE_BYTES != 0 or (not mask.is_empty() and mask.size() != material_count):
+        return false
+    if not static_table.is_empty() and static_table.size() != material_count * MATERIAL_BYTES:
         return false
     var material := 0
     for p in range(0,data.size(),VERTEX_BYTES):
         if p % TRIANGLE_BYTES == 0:
             material = data.decode_u32(p+20)
             if material >= material_count: return false
+            if not static_table.is_empty() and (static_table.decode_u32(material * MATERIAL_BYTES + 32) & ACTOR_VISIBILITY):
+                return false
             var kind := 0 if mask.is_empty() else mask[material]
             if kind == SKY_APERTURE or kind == LAYERED: return false
             if kind == EMISSIVE:
@@ -192,6 +198,7 @@ static func _valid_mesh(data: PackedByteArray, material_count: int,
 # (linear emissive multiplier RGB, roughness), then uint4 atlas xywh in pixels.
 # Bits 0..13 and 16..29 are two atlas rectangles. Width bits 31 and 30
 # are base clamp and cover presence. Height bits 31 and 30 are sky and cover clamp.
+# X bits 30 and 31 hide actors from the camera and direct shadow rays respectively.
 # The atlas is RGBA8 UNORM with sRGB-encoded RGB and linear alpha, mip 0.
 static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> bool:
     if (fmt == null or fmt.texture_type != RenderingDevice.TEXTURE_TYPE_2D
@@ -205,9 +212,10 @@ static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> boo
         var y := data.decode_u32(p+36)
         var width := data.decode_u32(p+40)
         var height := data.decode_u32(p+44)
-        if ((x | y) & 0xc0000000) or ((x | y | width | height) & 0xc000): return false
+        if (y & 0xc0000000) or ((x | y | width | height) & 0xc000): return false
         var sky := (height & 0x80000000) != 0
         var cover := (width & 0x40000000) != 0
+        if (x & ACTOR_VISIBILITY) and (cover or sky): return false
         if sky and (cover or data.decode_float(p+12) != 0.0 or _vector(data,p+16) != Vector3.ZERO):
             return false
         if cover:
@@ -276,7 +284,8 @@ func start(generation: int, extent: Vector2i, world: PackedByteArray, dynamic_ca
         return _fail("unsupported")
     if not device.texture_is_valid(atlas) or not _valid_materials(materials,device.texture_get_format(atlas)):
         return _fail("materials")
-    if not _valid_mesh(world,materials.size()/MATERIAL_BYTES):
+    if not _valid_mesh(world,materials.size()/MATERIAL_BYTES, PackedByteArray(), 0,
+            PackedInt32Array(), materials):
         return _fail("world")
     _rd = device
     _extent = extent
@@ -513,7 +522,7 @@ func _update_uv(time_ms: int) -> bool:
 # reflected objects, even outside the camera frustum. Never truncate a scene.
 func cast_frame(generation: int, frame_id: int, camera: PackedByteArray, moving: PackedByteArray,
         lights: PackedByteArray, sky: Vector3, jitter: Vector2, planes: Vector2,
-        time_ms: int = 0) -> bool:
+        time_ms: int = 0, eye_light: bool = false) -> bool:
     if _rd == null or generation != _generation or frame_id <= _last_frame:
         return _fail("stale_frame")
     var sources := PackedInt32Array()
@@ -530,6 +539,15 @@ func cast_frame(generation: int, frame_id: int, camera: PackedByteArray, moving:
     if not _update_uv(time_ms): return false
     pc.encode_u32(80,world_count)
     var sun_count := _sun_count(lights)
+    # A fallback point at the eye would otherwise sit inside the hidden
+    # local model. Tag only the explicitly appended point, never infer it
+    # from a position shared by a real projectile or muzzle flash.
+    if eye_light:
+        var eye_end := lights.size() - sun_count * LIGHT_BYTES
+        if (eye_end < LIGHT_BYTES or _vector(lights, eye_end - LIGHT_BYTES) != _vector(camera, 0)
+                or lights.decode_float(eye_end - LIGHT_BYTES + 12) != 0.0):
+            return _fail("eye_source")
+        pc.encode_float(76, float(eye_end / LIGHT_BYTES))
     pc.encode_u32(84,lights.size()/LIGHT_BYTES - sun_count)
     pc.encode_u64(88,frame_id)
     # MAX_TRIANGLES is below the exact integer limit of float32.

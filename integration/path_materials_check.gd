@@ -170,8 +170,36 @@ func _run() -> String:
         return "capacity"
     return ""
 
+func _actor_masks() -> String:
+    # Flags must participate in persistent keys even for identical textures.
+    cache = Cache.new()
+    var world := _packet(11, [1])
+    var slots := _packet(11, [2,2,2,2])
+    slots.encode_u32(4, Cache.Atlas.ACTOR_VERSION)
+    for i in 4: slots.encode_u32(36 + 16*i, i << 14)
+    var legacy := slots.duplicate()
+    legacy.encode_u32(4, Cache.Atlas.VERSION)
+    if not _reject(11, slots, empty): return "actor_as_static"
+    if not _frame(11, world, slots, 1, [1,2], [1,2,3,4]): return "actor_masks"
+    if not _reject(11, empty, legacy): return "legacy_mask"
+    for flag in [2, 4, 0x2001, 0xc005]:
+        var bad := slots.duplicate()
+        bad.encode_u32(36, flag)
+        if not _reject(11, empty, bad): return "invalid_actor_mask"
+    if not _frame(11, empty, _packet(11, [3]), 2, [1,2,3], [5]): return "mask_rebuild"
+    if not _frame(11, empty, slots, 2, [], [1,2,3,4]): return "mask_reuse"
+    var table := cache.pack.materials
+    for i in 4:
+        var p := (i+1) * 48
+        if (table.decode_u32(p+32) >> 30 != i
+                or (table.decode_u32(p+40) & 0x40000000)
+                or (table.decode_u32(p+32) & 0x3fff) != table.decode_u32(48+32)):
+            return "actor_mask_packing"
+    return ""
+
 func _initialize() -> void:
     var failure := _run()
+    if failure.is_empty(): failure = _actor_masks()
     if failure.is_empty():
         print("QR_PATH_MATERIALS_OK")
         quit(0)

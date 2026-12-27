@@ -424,7 +424,7 @@
 +              (tess.shader->numUnfoggedPasses>0 && tess.shader->stages[0] &&
 +               (tess.shader->stages[0]->stateBits & (GLS_SRCBLEND_BITS|GLS_DSTBLEND_BITS))))) ||
 +             (entity->e.renderfx &
-+             (RF_FIRST_PERSON | RF_THIRD_PERSON | RF_DEPTHHACK | RF_NOSHADOW)))) d->spare[1]=1;
++             (RF_FIRST_PERSON | RF_DEPTHHACK)))) d->spare[1]=1;
 +    }
 +    d->depth[2]=(float)(h.geometry/32);
 +    d->count=n;

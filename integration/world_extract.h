@@ -157,6 +157,7 @@ static QRWorldUV qr_world_base_uv(const shader_t *source) {
 typedef struct {
     uint16_t first[QR_TEXTURES];
     uint16_t next[QR_WORLD_MATERIALS];
+    unsigned actor_flags; // Replaced per submitted entity. Zero for the static lookup.
 } QRWorldLookup;
 
 static int qr_world_intern_uv(QRWorld *out, QRWorldLookup *lookup, QRWorldMaterial material,
@@ -178,6 +179,9 @@ static int qr_world_intern_uv(QRWorld *out, QRWorldLookup *lookup, QRWorldMateri
 }
 
 static int qr_world_intern(QRWorld *out, QRWorldLookup *lookup, QRWorldMaterial material) {
+    // Apply visibility to the key after static cover selection. The caller
+    // still has the original shader flags for approximation accounting.
+    material.flags |= lookup->actor_flags;
     return qr_world_intern_uv(out, lookup, material, (QRWorldUV){0});
 }
 

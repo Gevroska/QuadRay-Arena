@@ -6,6 +6,8 @@ extends RefCounted
 # immutable values through upload. Failure discards all previous outputs.
 const VERSION := 0x51525701
 const STATIC_VERSION := 0x51525702
+const ACTOR_VERSION := 0x51525703
+const ACTOR_MASK := 0xc000 # Actor v3 only. Bit 14 is a cover ID bit in static snapshots.
 const UV_BYTES := 32
 const MAX_TRIANGLES := 1048576
 const MAX_MATERIALS := 8192
@@ -44,6 +46,8 @@ static func _valid_material(packet: PackedByteArray, pos: int, moving := false) 
     var flags := packet.decode_u32(pos + 4)
     var cutoff := packet.decode_float(pos + 8)
     var roughness := packet.decode_float(pos + 12)
+    if moving and packet.decode_u32(4) == ACTOR_VERSION:
+        flags &= ~ACTOR_MASK
     if flags == 3:
         return not moving and id == 0 and cutoff == 0.0 and roughness == 1.0
     if (flags & OVERLAY_MASK) and (moving or id == 0 or cutoff != 0.0):
@@ -89,7 +93,7 @@ static func _layout(tiles: Array[Tile], width: int) -> Vector2i:
         extent.y = maxi(extent.y, y + tile.size.y)
     return extent
 
-# Only call on a complete header. Actors and legacy snapshots use v1.
+# Only call on a complete header. Actors and legacy snapshots share the compact prefix.
 static func prefix(packet: PackedByteArray) -> int:
     return STATIC_PREFIX if packet.decode_u32(4) == STATIC_VERSION else PREFIX
 
@@ -105,7 +109,8 @@ static func _valid_uv(packet: PackedByteArray, index: int) -> bool:
 func _validate(packet: PackedByteArray, generation: int, moving := false) -> bool:
     if packet.size() < PREFIX: return _fail("world_header")
     var start := prefix(packet)
-    if (packet.decode_u32(0) != 3 or (packet.decode_u32(4) != VERSION and (moving or start != STATIC_PREFIX))
+    var version := packet.decode_u32(4)
+    if (packet.decode_u32(0) != 3 or (version != VERSION and version != (ACTOR_VERSION if moving else STATIC_VERSION))
             or generation <= 0 or packet.decode_u32(8) != generation):
         return _fail("world_header")
     var triangles := packet.decode_u32(12)
@@ -147,7 +152,7 @@ func build_pair(packet: PackedByteArray, moving: PackedByteArray, generation: in
         count += extra
     if table.size() != count * 16:
         return _fail("material_table")
-    if not _build_atlas(table, count, fetch):
+    if not _build_atlas(table, count, base, fetch):
         return false
 
     var start := prefix(packet)
@@ -169,14 +174,14 @@ func build_pair(packet: PackedByteArray, moving: PackedByteArray, generation: in
     last_error = ""
     return true
 
-func _build_atlas(table: PackedByteArray, count: int, fetch: Callable) -> bool:
+func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable) -> bool:
     var tiles: Array[Tile] = []
     var lookup: Dictionary[int, Tile] = {}
     var remaining := POOL_BYTES
     var area := 0
     var widest := 1
     for i in count:
-        var overlay := (table.decode_u32(i * 16 + 4) & OVERLAY_MASK) >> 2
+        var overlay := (table.decode_u32(i * 16 + 4) & OVERLAY_MASK) >> 2 if i < base else 0
         for layer in (2 if overlay else 1):
             var id := overlay if layer else table.decode_u32(i * 16)
             if lookup.has(id):
@@ -242,7 +247,10 @@ func _build_atlas(table: PackedByteArray, count: int, fetch: Callable) -> bool:
         var y := tile.origin.y
         var w := tile.size.x | (0x80000000 if tile.edge_clamp else 0)
         var h := tile.size.y | (0x80000000 if flags == 3 else 0)
-        var overlay := (flags & OVERLAY_MASK) >> 2
+        if i >= base:
+            # Actor flags affect visibility only. Preserve the actual tile origin.
+            x |= (flags & ACTOR_MASK) << 16
+        var overlay := (flags & OVERLAY_MASK) >> 2 if i < base else 0
         if overlay:
             var top := lookup[overlay]
             x |= top.origin.x << 16

@@ -7,7 +7,11 @@
 // material and static UV tables + triangles*120 bytes are copied into a Godot value.
 // All fields are little-endian. No names, paths, pointers or file handles.
 #define QR_WORLD_VERSION 0x51525702u
-#define QR_ACTOR_VERSION 0x51525701u
+// Actor v3 retains the compact vertex layout. Only actor material
+// flags use these two bits. Static v2 keeps its original cover field.
+#define QR_ACTOR_VERSION 0x51525703u
+#define QR_ACTOR_INDIRECT 0x4000u
+#define QR_ACTOR_NO_SHADOW 0x8000u
 #define QR_WORLD_TRIANGLES 1048576u
 #define QR_WORLD_MATERIALS 8192u
 #define QR_ACTOR_PREFIX (32u + QR_WORLD_MATERIALS * 16u)

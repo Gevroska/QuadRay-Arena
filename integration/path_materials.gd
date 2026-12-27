@@ -98,6 +98,9 @@ func update(generation: int, packet: PackedByteArray, moving: PackedByteArray,
     # after we convert the local table to persistent actor slots.
     var merged := moving.duplicate()
     if not merged.is_empty():
+        # Older actor inputs have no visibility flags. Rebuild the union as
+        # v3 so retained flagged materials survive a later legacy frame.
+        merged.encode_u32(4, Atlas.ACTOR_VERSION)
         merged.encode_u32(16, slots.size())
         for key in slots:
             var p := 32 + slots[key] * 16
