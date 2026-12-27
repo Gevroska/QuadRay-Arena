@@ -32,8 +32,8 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 31)
-        self.assertTrue({"players.gd", "slots.gd", "setup.gd", "preferences.gd", "bindings.gd", "controls.gd", "display.gd", "video_session.gd", "video_platform.gd", "sound.gd", "video.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
+        self.assertEqual(len(files), 32)
+        self.assertTrue({"players.gd", "slots.gd", "setup.gd", "preferences.gd", "bindings.gd", "controls.gd", "display.gd", "video_session.gd", "video_platform.gd", "sound.gd", "content.gd", "video.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
         self.assertFalse(any(name.endswith("_check.gd") for name in files))
         self.assertIn("player.tscn", files)
         self.assertIn("match.gd", files)
@@ -133,7 +133,7 @@ int main() {
             env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
                        TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp,
                        QR_SLOT_TEST=str(work / "saves"))
-            for check in ("players", "slots", "campaign", "ui", "skirmish", "setup", "bindings", "controls", "calibration", "preview", "display", "video", "sound"):
+            for check in ("players", "slots", "campaign", "ui", "skirmish", "setup", "bindings", "controls", "calibration", "preview", "display", "video", "sound", "content"):
                 script = check + "_check.gd"
                 shutil.copyfile(desktop.HERE / script, work / script)
                 result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
@@ -183,10 +183,16 @@ class Host:
     var life := "ALIVE"
     var finalized := 0
     var simulated_close := false
+    var checks := 0
+    var adopting := 0
+    var stop_busy := false
+    var checked_mode := 0
+    var reply := ""
 
     func _ready() -> void:
         set_process(false)
         add_child(menu)
+        attach_content()
         add_child(setup)
         setup.hide()
         add_child(controls)
@@ -212,6 +218,17 @@ class Host:
         return "READY"
 
     func control(request: String) -> String:
+        if request.begins_with("CONTENT "):
+            checks += 1
+            checked_mode = int(request.substr(8, 1))
+            return "CHECKING"
+        if request == "CONTENT_STATUS":
+            return reply if reply != "" else "VERIFIED %d" % checked_mode
+        if request == "CONTENT_DISCARD": return "READY"
+        if request == "CONTENT_USE %d" % checked_mode:
+            adopting += 1
+            return "READY"
+        if request == "STOP" and stop_busy: return "STOPPING"
         if request == "SOUND_LIST":
             return "DEVICES" + (String.chr(10) + "b".repeat(64) + " Test speaker" if available else "")
         if request == "SOUND_STOP":
@@ -285,7 +302,41 @@ func run() -> void:
             quit(32)
             return
         first.open_startup(PackedStringArray())
-        if not first.welcoming or not first.calibration.visible or first.menu.visible or first.setup.visible or first.selected != mode:
+        if not first.content.visible or first.menu.visible or first.calibration.visible or first.checks != 0:
+            quit(57)
+            return
+        first.content._activate("check")
+        first.content._activate("cancel")
+        first.stop_busy = true
+        first.poll_content()
+        if not first.stopping_content or first.content._phase != "stopping":
+            quit(58)
+            return
+        first.stop_busy = false
+        first.poll_content()
+        if first.checking_content or first.content._phase != "choose" or first.adopting != 0:
+            quit(59)
+            return
+        first.content._activate("check")
+        first.deadline = 0
+        first.poll_content()
+        if first.content._phase != "error" or first.adopting != 0:
+            quit(60)
+            return
+        first.reply = "VERIFIED 3"
+        first.content._activate("check")
+        first.poll_content()
+        if first.content._phase != "error" or first.adopting != 0:
+            quit(61)
+            return
+        first.reply = ""
+        first.content._activate("check")
+        first.poll_content()
+        if first.content._phase != "verified" or first.adopting != 0:
+            quit(62)
+            return
+        first.content._activate("proceed")
+        if first.adopting != 1 or first.content.visible or not first.welcoming or not first.calibration.visible or first.menu.visible or first.setup.visible or first.selected != mode:
             quit(33)
             return
         first.calibration.back.emit()
@@ -293,6 +344,9 @@ func run() -> void:
             quit(34)
             return
         first.open_startup(PackedStringArray())
+        first.content._activate("check")
+        first.poll_content()
+        first.content._activate("proceed")
         await process_frame
         double_click(first.calibration, Vector2(820, 443))
         if first.setup.visible or not first.sound.visible or first.sound.draft() != {"master": 100, "device": ""}:
@@ -314,6 +368,35 @@ func run() -> void:
         first.open_startup(PackedStringArray())
         if first.calibration.visible or not first.menu.visible:
             quit(37)
+            return
+        first.menu._activate("content")
+        first.content._activate("free")
+        first.content._activate("check")
+        first.poll_content()
+        first.content._activate("proceed")
+        if first.selected != "free" or not first.menu.visible or first.content.visible or first.calibration.visible:
+            quit(63)
+            return
+        if first.Slots.choose(clean, "free", 2, "Pilot", "enhanced", first.supported) != OK:
+            quit(64)
+            return
+        first.open_startup(PackedStringArray())
+        if not first.checking_content or not first.content_auto or first.checked_mode != 2:
+            quit(65)
+            return
+        first.poll_content()
+        if first.selected != "free" or first.preset != "enhanced" or not first.menu.visible or first.content.visible:
+            quit(66)
+            return
+        first.reply = "INPUT_CHANGED"
+        first.open_startup(PackedStringArray())
+        first.poll_content()
+        if first.content._phase != "error" or first.content_auto or first.menu.visible:
+            quit(67)
+            return
+        first.content._activate("back")
+        if not first.menu.visible or first.selected != "free" or first.player_slots.free != 2:
+            quit(68)
             return
         first.free()
     var slot := 0

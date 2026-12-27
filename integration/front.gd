@@ -4,6 +4,7 @@ extends Control
 # Main thread only. The host owns visibility, pointer capture and the simulation.
 # Pass player-facing messages here, never paths, logs or raw exception strings.
 signal launch(profile: String, preset: String)
+signal content_requested(profile: String, preset: String)
 signal setup_requested(profile: String, preset: String)
 signal players_requested(profile: String, preset: String)
 signal single_player(preset: String)
@@ -23,7 +24,7 @@ const PRESETS := ["faithful", "enhanced", "rt"]
 const LABEL := {
     "classic": "Classic", "free": "Free", "live": "Live",
     "faithful": "Faithful", "enhanced": "Enhanced", "rt": "Hardware RT",
-    "players": "Players", "setup": "Setup",
+    "content": "Content", "players": "Players", "setup": "Setup",
     "play": "PLAY", "campaign": "Campaign", "skirmish": "Skirmish", "quit": "Quit", "retry": "Retry", "locate": "Locate content",
     "safe": "Try Faithful", "back": "Back", "resume": "Resume",
     "restart": "Restart match", "leave": "Return to menu", "cancel": "Cancel loading",
@@ -93,6 +94,7 @@ func show_home(profile: String, preset: String) -> void:
     retry_roster = false
     _profile = profile if profile in PROFILES else "classic"
     _preset = preset if preset in PRESETS else "faithful"
+    _add("content", 340, 149, 136, 39)
     if free_only:
         _profile = "free"
         _add("free", 52, 196, 424, 49)
@@ -204,6 +206,8 @@ func _activate(action: String) -> void:
     if action in PROFILES:
         show_home(action, _preset)
         _focus = action
+    elif action == "content":
+        content_requested.emit(_profile, _preset)
     elif action == "setup":
         setup_requested.emit(_profile, _preset)
     elif action == "players":
@@ -296,6 +300,11 @@ func _origin() -> Vector2:
 
 func _gui_input(event: InputEvent) -> void:
     if not event is InputEventMouse:
+        return
+    # The first click may have closed a different screen over this home action.
+    if (_page == Page.HOME and event is InputEventMouseButton and event.double_click
+            and event.pressed and event.button_index == MOUSE_BUTTON_LEFT):
+        _release()
         return
     var point: Vector2 = (event.position - _origin()) / _zoom()
     var hit := ""
@@ -501,7 +510,7 @@ func _draw() -> void:
     var hint := "WASD    Move         SPACE    Jump         LMB    Fire         ESC    Match menu"
     match _page:
         Page.HOME:
-            _text(Vector2(52, 183), "CONTENT", 15, FIRE, 424, false, true)
+            _text(Vector2(52, 174), "GAME PROFILE", 15, FIRE, 280, false, true)
             _text(Vector2(52, 279), "GRAPHICS", 15, FIRE, 424, false, true)
         Page.PAUSE:
             _text(Vector2(52, 171), "MATCH MENU", 18, FIRE, 424, false, true)

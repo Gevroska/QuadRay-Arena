@@ -141,6 +141,14 @@ After catalog completion the owner thread calls the desktop preview method with 
 
 The menu decodes the selected image on demand with a maximum of 1024 pixels per side. Support single-scan baseline color JPEG and uncompressed true-color TGA. The menu holds one selected texture and preserves aspect ratio when drawing it. Missing or unsupported previews leave the normal controls available. The automated Classic campaign and skirmish checks additionally require complete preview coverage, reject the wrong menu and check both index bounds. Keep all image data and captures private.
 
+## Desktop content selection v1
+
+On ordinary first launch, offer the supported profiles before input calibration. A saved player selection triggers a check of that profile on ordinary startup. Return to the menu on success and offer recovery on failure. Safe video and automated launches bypass this page. Match startup still checks the selected files.
+
+Only the Godot owner thread sends commands. After ROOT, send CONTENT followed by a space, mode digit (1 Classic, 2 Free, 3 Live), space and optional private UTF-8 folder. Free accepts an empty folder only. An empty field reuses the active choice for that mode or falls back to its saved installation. A single worker owns copies of its inputs, verifies the runtime manifest and payloads and checks applicable local packages. Poll CONTENT_STATUS until CHECKING becomes VERIFIED with the matching digit or a fixed failure code. Report RUNTIME_INVALID for missing, inaccessible or changed runtime files. Keep paths and raw errors out of UI and logs. The 180,000 ms deadline uses Godot monotonic ticks since startup. On cancellation or timeout, poll STOP until IDLE before another selection.
+
+CONTENT_DISCARD drops the pending result. CONTENT_USE with the verified mode transfers it once into the session and invalidates the catalog. Changing ROOT clears all choices. A failed or cancelled check preserves the previous selection. Compare the selected fingerprint again on catalog, roster and match preparation. Only ACCEPT after a connected, displayed match can replace a saved installation record. Player preferences have a separate save step.
+
 ## Input calibration v1
 
 The Godot owner thread checks the validated state directory on ordinary startup. Look only at direct entry names for supported modes and slots. Any player, campaign, setup, binding, audio or display bank suppresses the welcome page, including damaged banks, retained backups and interrupted writes. Skip the welcome page on discovery failure or an automated launch. Skipping calibration does not save a player or change the selection.

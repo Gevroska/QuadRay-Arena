@@ -3,6 +3,8 @@
 // The worker may hash inputs and create the child, never call a Godot API.
 #pragma once
 #include "desktop_inputs.hpp"
+#include "runtime_check.hpp"
+#include <array>
 #include <runtime_hashes.h>
 #include "skirmish.hpp"
 #include "preferences.hpp"
@@ -158,12 +160,52 @@ struct CancellationScope {
     ~CancellationScope() { qr::cancel_flag = nullptr; }
 };
 
-inline Campaign load_catalog(fs::path state, fs::path selection, bool with_bots) {
+// Content v1. The owner thread alone may adopt a completed check. A worker
+// receives copies, never a reference into the UI or the active selections.
+struct ContentChoice {
+    int mode = 0;
+    fs::path folder;
+    std::string verified;
+};
+inline std::future<ContentChoice> checking;
+inline ContentChoice candidate;
+inline std::array<ContentChoice, 4> selected_content;
+
+inline ContentChoice source_for(int mode, const fs::path &folder) {
+    if (mode < 1 || mode > 3 || (mode == 2 && !folder.empty())) throw Fault("INPUT_MODE");
+    if (folder.empty() && selected_content[mode].mode == mode) return selected_content[mode];
+    return {mode, folder, {}};
+}
+
+inline ContentChoice check_content(fs::path root, ContentChoice source) {
+    CancellationScope cancel;
+    qr::safe_root(root);
+    try { check_runtime(install(), source.mode, runtime_hashes, true); }
+    catch (const Fault &error) {
+        if (std::string(error.what()) == "CANCELLED") throw;
+        throw Fault("RUNTIME_INVALID");
+    }
+    if (source.mode != 2) {
+        // Supplying pending keeps this read-only even for a newly chosen
+        // directory. Only an accepted match may publish a new installation.
+        std::string pending, verified;
+        auto files = qr::inputs(root, source.mode, source.folder, &pending, &verified);
+        if (!source.verified.empty() && source.verified != verified) throw Fault("INPUT_CHANGED");
+        if (source.mode == 1) legacy(files.front().parent_path().parent_path());
+        else for (const auto &file : files) legacy(file);
+        source.verified = std::move(verified);
+    }
+    qr::check_cancel();
+    return source;
+}
+
+inline Campaign load_catalog(fs::path state, ContentChoice source, bool with_bots) {
     CancellationScope cancel;
     Campaign book;
-    book.selection = selection;
+    book.selection = source.folder;
     std::string pending;
-    auto files = qr::inputs(state, 1, selection, &pending, &book.verified);
+    auto files = qr::inputs(state, 1, source.folder, &pending, &book.verified);
+    if (!source.verified.empty() && book.verified != source.verified) throw Fault("INPUT_CHANGED");
     qr::input_detail::pk3::Scripts scripts;
     qr::input_detail::pk3::Selection limits{false};
     for (auto it = files.rbegin(); it != files.rend(); ++it) {
@@ -300,17 +342,7 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     const wchar_t *maps[] = {L"", L"q3dm1", L"relay", L"campgrounds"};
     auto source = install() / L"runtime" / names[mode];
     qr::safe_root(root);
-    if (!runtime_hashes[mode][0]) throw Fault("BUILD_VERSION");
-    qr::verify_file(source / "build.txt", runtime_hashes[mode]);
-    std::ifstream manifest(source / "build.txt");
-    std::string tag, hash, extra;
-    if (!(manifest >> tag) || tag != "QR_DESKTOP_1_"+std::to_string(mode)) throw Fault("BUILD_VERSION");
-    std::vector<std::string> hashes;
-    for (int i = 0; i < (mode == 1 ? 3 : 4); ++i) {
-        if (!(manifest >> hash) || hash.size() != 64) throw Fault("BUILD_VERSION");
-        hashes.push_back(hash);
-    }
-    if (manifest >> extra) throw Fault("BUILD_VERSION");
+    const auto hashes = check_runtime(install(), mode, runtime_hashes, false);
     auto session = std::make_unique<Match>();
     session->mode = mode;
     std::vector<fs::path> media;
@@ -318,9 +350,10 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     const bool custom = !stage.rules.bots.empty();
     std::string verified;
     if (mode != 2) media = qr::inputs(root, mode, selection, &session->pin, &verified);
+    if (!stage.verified.empty() && stage.verified != verified) throw Fault("INPUT_CHANGED");
     if (single || custom) {
         session->rules = stage.rules;
-        if (mode != 1 || stage.verified != verified) throw Fault("INPUT_CHANGED");
+        if (mode != 1 || stage.verified.empty()) throw Fault("INPUT_CHANGED");
         session->stage = stage.index;
         session->skill = stage.skill;
     }

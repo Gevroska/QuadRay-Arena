@@ -52,6 +52,13 @@ var now_closing := false
 var state := ""
 var queue: Array[String] = []
 var picker: FileDialog
+var content := preload("res://content.gd").new()
+var content_mode := ""
+var content_first := false
+var content_auto := false
+var checking_content := false
+var stopping_content := false
+var content_timeout := false
 
 # Catalog indices are resolved by the native host. The menu never supplies an engine command.
 var campaign := preload("res://campaign.gd").new()
@@ -381,6 +388,7 @@ func _ready() -> void:
         menu.free_only = true
         menu.show_home(selected, preset)
     add_child(menu)
+    attach_content()
     add_child(setup)
     setup.hide()
     setup.back.connect(home)
@@ -498,12 +506,149 @@ func initialize_storage() -> String:
     return control("ROOT " + state)
 
 func open_startup(args: PackedStringArray) -> void:
-    restore_selection()
-    if not args.is_empty() or testing or not Slots.is_fresh(state, supported): return
-    show_setup(selected, preset)
-    show_calibration(true)
+    var returning := restore_selection()
+    if not args.is_empty() or testing: return
+    if Slots.is_fresh(state, supported):
+        show_content(selected, preset, true)
+    elif returning:
+        show_content(selected, preset)
+        content_auto = true
+        check_content(selected)
 
-func restore_selection() -> void:
+# Content v1. Only the owner thread changes the active mode. A check
+# never saves a path or starts a match. Native code owns the private draft.
+func attach_content() -> void:
+    add_child(content)
+    content.hide()
+    menu.content_requested.connect(show_content)
+    content.back.connect(close_content)
+    content.check.connect(check_content)
+    content.browse.connect(browse_content)
+    content.cancel_check.connect(cancel_content)
+    content.proceed.connect(use_content)
+
+func show_content(mode: String, graphics: String, first_run := false) -> void:
+    if active or retiring or connecting or reading_catalog or saving or testing or picker: return
+    if mode not in supported or content.visible: return
+    selected = mode
+    preset = graphics
+    content_mode = mode
+    content_first = first_run
+    content_auto = false
+    menu.hide()
+    content.show()
+    content.show_content(mode, supported, first_run, "choose", "")
+
+func close_content() -> void:
+    if not content.visible or checking_content or picker: return
+    control("CONTENT_DISCARD")
+    content.hide()
+    content_auto = false
+    home()
+
+func content_failure(code: String) -> void:
+    checking_content = false
+    content_auto = false
+    var explanation := "Could not check the local files. Check your installation and try again."
+    var diagnostic := "CONTENT_FAILED"
+    match code:
+        "INPUT_MISSING":
+            explanation = "No saved installation. Choose the folder containing baseq3 or select Free."
+        "INPUT_LAYOUT":
+            explanation = "The package layout or contents are unsupported. Choose an unmodified installation."
+        "INPUT_CHANGED":
+            explanation = "Local files changed. Check the original installation before choosing it again."
+        "INPUT_RECORD":
+            explanation = "The saved installation record is unreadable. Choose the installation again."
+        "INPUT_PATH", "ARGUMENT":
+            explanation = "This path is unsupported. Choose a shorter local folder."
+        "ROOT_UNSAFE", "INPUT_OVERLAP", "FILE_UNSAFE":
+            explanation = "Use separate private local folders without links, source control or synchronization."
+        "BUILD_VERSION", "FILE_HASH", "RUNTIME_INVALID":
+            explanation = "Game components are missing, inaccessible or changed. Restore a clean copy of the player."
+        "TIMEOUT":
+            explanation = "Checking timed out. Check your storage and try again."
+    if code in ["INPUT_MISSING", "INPUT_LAYOUT", "INPUT_CHANGED", "INPUT_RECORD", "INPUT_PATH",
+            "ARGUMENT", "ROOT_UNSAFE", "INPUT_OVERLAP", "FILE_UNSAFE", "BUILD_VERSION",
+            "FILE_HASH", "FILE_READ", "RUNTIME_INVALID", "TIMEOUT"]:
+        diagnostic = code
+    print("QR_CONTENT_FAIL ", diagnostic, " stage=preflight")
+    content.show_content(content_mode, supported, content_first, "error", explanation)
+
+func check_content(mode: String, folder := "") -> void:
+    if not content.visible or checking_content or mode not in supported or picker or now_closing: return
+    content_mode = mode
+    if save_folder.is_empty() or save_folder != state or initialize_storage() != "READY":
+        content_failure("ROOT_UNSAFE")
+        return
+    var reply := control("CONTENT %d " % (MODES.find(mode) + 1) + folder)
+    if reply != "CHECKING":
+        content_failure(reply)
+        return
+    checking_content = true
+    stopping_content = false
+    content_timeout = false
+    deadline = Time.get_ticks_msec() + 180000
+    content.show_content(mode, supported, content_first, "checking", "Checking the runtime and local content…")
+
+func cancel_content() -> void:
+    if not checking_content or stopping_content: return
+    stopping_content = true
+    content_auto = false
+    content.show_content(content_mode, supported, content_first, "stopping", "Stopping the check…")
+
+func poll_content() -> void:
+    if not checking_content or now_closing: return
+    if not stopping_content and Time.get_ticks_msec() >= deadline:
+        content_timeout = true
+        cancel_content()
+    if stopping_content:
+        var status := control("STOP")
+        if status == "STOPPING": return
+        checking_content = false
+        stopping_content = false
+        if status != "IDLE" or content_timeout:
+            content_failure("TIMEOUT" if content_timeout else status)
+        else:
+            content.show_content(content_mode, supported, content_first, "choose", "Check cancelled.")
+        return
+    var reply := control("CONTENT_STATUS")
+    if reply == "CHECKING": return
+    checking_content = false
+    if reply != "VERIFIED %d" % (MODES.find(content_mode) + 1):
+        content_failure(reply)
+        return
+    if content_auto:
+        use_content(content_mode)
+    else:
+        var note := "Files verified. A new folder is saved only after a successful match launch."
+        if content_mode == "free": note = "Free is ready. No other installation is required."
+        content.show_content(content_mode, supported, content_first, "verified", note)
+
+func use_content(mode: String) -> void:
+    if not content.visible or checking_content or picker or mode != content_mode or now_closing: return
+    var reply := control("CONTENT_USE %d" % (MODES.find(mode) + 1))
+    if reply != "READY":
+        content_failure(reply)
+        return
+    selected = mode
+    content.hide()
+    content_auto = false
+    menu.show_home(selected, preset)
+    if content_first:
+        show_setup(selected, preset)
+        show_calibration(true)
+    else:
+        menu.show()
+
+func browse_content(mode: String) -> void:
+    if not content.visible or checking_content or mode not in supported or mode == "free" or picker: return
+    content_auto = false
+    content_mode = mode
+    control("CONTENT_DISCARD")
+    pick_installation(mode, true)
+
+func restore_selection() -> bool:
     for mode in supported:
         var saved := Slots.latest(state, [mode])
         if not saved.is_empty():
@@ -514,6 +659,7 @@ func restore_selection() -> void:
         selected = latest.mode
         preset = latest.preset
     menu.show_home(selected, preset)
+    return not latest.is_empty()
 
 func show_players(mode: String, graphics: String) -> void:
     if active or retiring or connecting or reading_catalog or saving or mode not in supported: return
@@ -945,6 +1091,9 @@ func _process(_delta: float) -> void:
     update_video()
     update_sound()
     if retiring: return
+    if checking_content:
+        poll_content()
+        return
     if reading_catalog:
         poll_catalog()
         return
@@ -1112,24 +1261,34 @@ func restart() -> void:
 
 func locate(mode: String) -> void:
     if picker or mode == "free": return
+    pick_installation(mode, false)
+
+func pick_installation(mode: String, checking: bool) -> void:
     picker = FileDialog.new()
     picker.access = FileDialog.ACCESS_FILESYSTEM
     picker.file_mode = FileDialog.FILE_MODE_OPEN_DIR
     picker.title = "Select your trusted " + mode.capitalize() + " installation"
     picker.dir_selected.connect(func(folder: String):
-        dismiss_picker()
-        if menu.retry_roster: request_catalog(preset, folder, true)
+        dismiss_picker(checking)
+        if checking:
+            check_content(mode, folder)
+        elif menu.retry_roster: request_catalog(preset, folder, true)
         elif menu.retry_catalog: request_catalog(preset, folder)
         else: start(mode, preset, folder))
-    picker.canceled.connect(dismiss_picker)
-    menu.hide()
+    picker.canceled.connect(dismiss_picker.bind(checking))
+    if checking: content.hide()
+    else: menu.hide()
     add_child(picker)
     picker.popup_centered_ratio(0.85)
 
-func dismiss_picker() -> void:
+func dismiss_picker(checking: bool) -> void:
     picker.queue_free()
     picker = null
-    menu.show()
+    if checking:
+        content.show_content(content_mode, supported, content_first, "choose", "")
+        content.show()
+    else:
+        menu.show()
 
 func match_closed(code: int) -> void:
     if retiring: return

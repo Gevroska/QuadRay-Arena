@@ -1,0 +1,244 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Read-only desktop runtime checks against synthetic files in the external lab."""
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+import zipfile
+
+from tools import prep
+
+
+HARNESS = r"""// SPDX-License-Identifier: GPL-2.0-or-later
+#include "runtime_check.hpp"
+#include <iostream>
+
+int main(int argc, char **argv) {
+    if (argc != 6) return 1;
+    const int mode = std::stoi(argv[1]);
+    const std::string action = argv[2];
+    const char *expected[] = {"", argv[3], argv[4], argv[5]};
+    const std::atomic_bool cancelled{action == "cancel"};
+    qr::cancel_flag = &cancelled;
+    try {
+        const auto hashes = desktop::check_runtime(std::filesystem::current_path(), mode,
+                                                   expected, action != "manifest");
+        qr::cancel_flag = nullptr;
+        for (const auto &hash : hashes) std::cout << hash << '\n';
+    } catch (const qr::Fault &error) {
+        qr::cancel_flag = nullptr;
+        std::cout << error.what();
+        return 2;
+    }
+}
+"""
+
+CONTROL = r"""// SPDX-License-Identifier: GPL-2.0-or-later
+#include "native.cpp"
+#include <iostream>
+
+static std::string command(const std::string &request) {
+    try { return session_control(request); }
+    catch (const qr::Fault &error) { return error.what(); }
+}
+
+static void expect(int line, const std::string &request, const std::string &result,
+                   const std::string &pending = "") {
+    for (int i = 0; i < 5000; ++i) {
+        const auto reply = command(request);
+        if (reply == result) return;
+        if (pending.empty() || reply != pending) {
+            std::cerr << "line " << line << " expected " << result << " got " << reply << '\n';
+            std::exit(2);
+        }
+        Sleep(1);
+    }
+    std::cerr << "timeout at line " << line << '\n';
+    std::exit(3);
+}
+
+#define CHECK(...) expect(__LINE__, __VA_ARGS__)
+int main() {
+    namespace fs = std::filesystem;
+    owner = std::this_thread::get_id();
+    auto root = fs::current_path();
+    const auto home = "ROOT " + (root / "home").u8string();
+    const auto other = "ROOT " + (root / "other").u8string();
+    const auto select = "CONTENT 1 " + (root / "source folder").generic_u8string();
+    CHECK("CONTENT 2 ", "ROOT_UNSAFE");
+    CHECK(home, "READY");
+    CHECK("CONTENT 1 ", "CHECKING");
+    CHECK("CONTENT_STATUS", "INPUT_MISSING", "CHECKING");
+    CHECK(select, "CHECKING");
+    CHECK(other, "BUSY");
+    CHECK("STOP", "IDLE", "STOPPING");
+    CHECK("CONTENT_USE 1", "INPUT_MODE");
+    CHECK(select, "CHECKING");
+    CHECK("CONTENT_STATUS", "VERIFIED 1", "CHECKING");
+    CHECK("CONTENT_USE 2", "INPUT_MODE");
+    CHECK("CONTENT_DISCARD", "READY");
+    CHECK("CONTENT_USE 1", "INPUT_MODE");
+    CHECK(select, "CHECKING");
+    CHECK("CONTENT_STATUS", "VERIFIED 1", "CHECKING");
+    CHECK("CONTENT_USE 1", "READY");
+    CHECK("CONTENT_USE 1", "INPUT_MODE");
+    CHECK("CONTENT 2 ", "CHECKING");
+    CHECK("CONTENT_STATUS", "VERIFIED 2", "CHECKING");
+    CHECK("CONTENT_USE 2", "READY");
+    fs::remove(root / "runtime/free/support.pk3");
+    CHECK("CONTENT 2 ", "CHECKING");
+    CHECK("CONTENT_STATUS", "RUNTIME_INVALID", "CHECKING");
+    CHECK("STOP", "IDLE", "STOPPING");
+    CHECK(home, "READY");
+    CHECK("CONTENT 1 ", "CHECKING");
+    CHECK("CONTENT_STATUS", "VERIFIED 1", "CHECKING");
+    CHECK("CONTENT_DISCARD", "READY");
+    fs::rename(root / "replacement.pk3", root / "source folder/baseq3/pak0.pk3");
+    CHECK("CONTENT 1 ", "CHECKING");
+    CHECK("CONTENT_STATUS", "INPUT_CHANGED", "CHECKING");
+    CHECK("CATALOG ", "CHECKING");
+    CHECK("CATALOG_STATUS", "INPUT_CHANGED", "CHECKING");
+    CHECK("START 1 ", "CHECKING");
+    CHECK("STATUS", "INPUT_CHANGED", "CHECKING");
+    CHECK(other, "READY");
+    CHECK("CONTENT 1 ", "CHECKING");
+    CHECK("CONTENT_STATUS", "INPUT_MISSING", "CHECKING");
+    CHECK("STOP", "IDLE", "STOPPING");
+}
+"""
+
+
+FILES = ("ioquake3.exe", "renderer_opengl1.dll", "SDL2.dll", "support.pk3")
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+@unittest.skipUnless(os.name == "nt" and os.environ.get("QUADRAY_LAB") and shutil.which("g++"),
+                     "Needs Windows, an external lab and g++")
+class RuntimeCheckTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        lab = prep.external("QUADRAY_LAB")
+        temp = tempfile.TemporaryDirectory(dir=lab, prefix="runtime-")
+        cls.addClassCleanup(temp.cleanup)
+        cls.work = Path(temp.name)
+        cls.runner = cls.work / "check.exe"
+        (cls.work / "check.cpp").write_text(HARNESS, encoding="ascii", newline="\n")
+        include = Path(__file__).resolve().parents[1] / "integration"
+        env = dict(os.environ, TEMP=temp.name, TMP=temp.name, TMPDIR=temp.name)
+        subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-static", "-O1",
+                        "-I", include, "check.cpp", "-o", cls.runner, "-lbcrypt", "-lz"],
+                       cwd=cls.work, env=env, check=True, timeout=120)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=self.work)
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.expected = {}
+        self.hashes = {}
+        for mode, name in enumerate(("classic", "free", "live"), 1):
+            folder = self.root / "runtime" / name
+            folder.mkdir(parents=True)
+            hashes = []
+            for filename in FILES[:3 if mode == 1 else 4]:
+                data = f"{name}/{filename}".encode("ascii")
+                (folder / filename).write_bytes(data)
+                hashes.append(digest(data))
+            manifest = ("\n".join([f"QR_DESKTOP_1_{mode}", *hashes]) + "\n").encode("ascii")
+            (folder / "build.txt").write_bytes(manifest)
+            self.expected[mode] = digest(manifest)
+            self.hashes[mode] = hashes
+
+    def check(self, mode, action="full", fault=None):
+        result = subprocess.run([self.runner, str(mode), action, *self.expected.values()],
+                                cwd=self.root, capture_output=True, timeout=10)
+        self.assertEqual(result.stderr, b"")
+        self.assertEqual(result.returncode, 2 if fault else 0)
+        self.assertEqual(result.stdout.decode("ascii").splitlines(), [fault] if fault else self.hashes[mode])
+
+    def test_all_profiles_read_only(self):
+        def snapshot():
+            return {p: p.read_bytes() if p.is_file() else None for p in self.root.rglob("*")}
+
+        before = snapshot()
+        for mode in (1, 2, 3):
+            self.check(mode)
+            self.check(mode, "manifest")
+        self.assertEqual(snapshot(), before)
+
+    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT"), "Needs the external Godot editor")
+    def test_native_selection_lifetime(self):
+        headers = self.work.parent/"ioq3"/"code"/"thirdparty"/"SDL2-2.32.8"/"include"
+        if not headers.is_dir():
+            self.skipTest("Missing external SDL source tree")
+        for folder in ("home", "other"):
+            (self.root/folder).mkdir()
+        base = self.root/"source folder"/"baseq3"
+        base.mkdir(parents=True)
+        for i in range(10):
+            file = base/f"pak{i}.pk3" if i < 9 else self.root/"replacement.pk3"
+            with zipfile.ZipFile(file, "x") as archive:
+                archive.writestr("asset", bytes([i]))
+        literals = ", ".join(f'"{value}"' for value in self.expected.values())
+        (self.root/"runtime_hashes.h").write_text(
+            'constexpr const char *runtime_hashes[] = {"", ' + literals + '};\n'
+            'constexpr const char sound_hash[] = "";\n', encoding="ascii", newline="\n")
+        (self.root/"control.cpp").write_text(CONTROL, encoding="ascii", newline="\n")
+        env = dict(os.environ, **{key: str(self.root) for key in
+                   ("TEMP", "TMP", "TMPDIR", "APPDATA", "LOCALAPPDATA", "USERPROFILE")})
+        include = Path(__file__).resolve().parents[1]/"integration"
+        subprocess.run([env["QUADRAY_GODOT"], "--headless", "--dump-gdextension-interface"],
+                       cwd=self.root, env=env, check=True, capture_output=True, timeout=30)
+        subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-static", "-O1",
+                        "-DQR_DESKTOP", "-DSDL_MAIN_HANDLED", "-I.", "-I", include, "-I", headers,
+                        "control.cpp", "-o", "control.exe", "-lwinmm", "-lbcrypt", "-lz"],
+                       cwd=self.root, env=env, check=True, timeout=120)
+        subprocess.run([self.root/"control.exe"], cwd=self.root, env=env, check=True, timeout=30)
+        for folder in ("home", "other"):
+            self.assertEqual(list((self.root/folder).iterdir()), [])
+
+    def test_manifest_swap(self):
+        runtime = self.root / "runtime"
+        free = runtime / "free" / "build.txt"
+        free.write_bytes((runtime / "live" / "build.txt").read_bytes())
+        self.check(2, "manifest", "FILE_HASH")
+        self.expected[2] = digest(free.read_bytes())
+        self.check(2, "manifest", "BUILD_VERSION")
+
+    def test_authenticated_malformed_fields(self):
+        file = self.root / "runtime" / "classic" / "build.txt"
+        valid = file.read_bytes()
+        first = self.hashes[1][0].encode("ascii")
+        for data in (valid[:-65], valid + first + b"\n", valid[:-1], valid + b"extra",
+                     valid.replace(first, first[:-1]), valid.replace(first, b"z" * 64),
+                     valid.replace(b"\n", b" ", 1), valid[:-1] + b"\0"):
+            with self.subTest(data=data):
+                file.write_bytes(data)
+                self.expected[1] = digest(data)
+                self.check(1, "manifest", "BUILD_VERSION")
+
+    def test_payload_changes(self):
+        for filename in FILES:
+            with self.subTest(filename=filename):
+                file = self.root / "runtime" / "free" / filename
+                original = file.read_bytes()
+                file.write_bytes(b"changed")
+                self.check(2, "manifest")
+                self.check(2, fault="FILE_HASH")
+                file.write_bytes(original)
+        (self.root / "runtime" / "live" / "support.pk3").unlink()
+        self.check(3, fault="FILE_UNSAFE")
+        self.check(1)
+
+    def test_modes_and_cancellation(self):
+        for mode in (-1, 0, 4):
+            self.check(mode, fault="INPUT_MODE")
+        self.check(3, "cancel", "CANCELLED")
+        self.expected[3] = ""
+        self.check(3, fault="BUILD_VERSION")
+        self.check(2)

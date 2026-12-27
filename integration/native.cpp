@@ -175,6 +175,11 @@ std::string session_control(const std::string &request) {
     if (request == "STOP") {
         sound.close();
         cancelled = true;
+        candidate = {};
+        if (checking.valid()) {
+            if (checking.wait_for(0s) != std::future_status::ready) return "STOPPING";
+            try { checking.get(); } catch (...) {}
+        }
         if (scanning.valid()) {
             if (scanning.wait_for(0s) != std::future_status::ready) return "STOPPING";
             try { scanning.get(); } catch (...) {}
@@ -195,6 +200,14 @@ std::string session_control(const std::string &request) {
         return "IDLE";
     }
     if (stopping.valid()) return "STOPPING";
+    if (checking.valid()) {
+        if (request != "CONTENT_STATUS") return "BUSY";
+        if (checking.wait_for(0s) != std::future_status::ready) return "CHECKING";
+        auto checked = checking.get();
+        if (cancelled) return "CANCELLED";
+        candidate = std::move(checked);
+        return "VERIFIED " + std::to_string(candidate.mode);
+    }
     if (request == "PAUSE 1" || request == "PAUSE 0" || request == "PAUSE_STATUS") {
         if (!game || !bus || !game->live()) return "ENGINE_EXIT";
         auto *controls = reinterpret_cast<QRDesktopBus *>(bus);
@@ -234,6 +247,7 @@ std::string session_control(const std::string &request) {
             game->pin.clear();
             if (game->stage >= 0 || !game->rules.bots.empty()) campaign.selection.clear();
         }
+        selected_content.at(game->mode) = {};
         return "READY";
     }
     if (request == "STATUS") {
@@ -261,6 +275,8 @@ std::string session_control(const std::string &request) {
         qr::safe_root(path);
         if (state != path) {
             campaign = {};
+            candidate = {};
+            selected_content = {};
             player_name = "Player";
             setup_request.clear();
             sound.close();
@@ -270,6 +286,26 @@ std::string session_control(const std::string &request) {
         return "READY";
     }
     if (state.empty()) return "ROOT_UNSAFE";
+    if (request == "CONTENT_DISCARD") {
+        candidate = {};
+        return "READY";
+    }
+    if (request.size() >= 10 && request.compare(0, 8, "CONTENT ") == 0 && request[9] == ' ') {
+        candidate = {};
+        const auto choice = source_for(request[8] - '0', fs::u8path(request.substr(10)));
+        cancelled = false;
+        checking = std::async(std::launch::async, check_content, state, choice);
+        return "CHECKING";
+    }
+    if (request.compare(0, 12, "CONTENT_USE ") == 0) {
+        if (!candidate.mode || request.substr(12) != std::to_string(candidate.mode))
+            return "INPUT_MODE";
+        const int mode = candidate.mode;
+        selected_content.at(mode) = std::move(candidate);
+        candidate = {};
+        campaign = {};
+        return "READY";
+    }
     if (request.compare(0, 6, "SOUND_") == 0) return sound.command(install(), request);
     if (request == "CLEAR_CATALOG") {
         campaign = {};
@@ -296,8 +332,8 @@ std::string session_control(const std::string &request) {
         campaign = {};
         cancelled = false;
         scanning_roster = request.front() == 'R';
-        scanning = std::async(std::launch::async, load_catalog, state,
-                              fs::u8path(request.substr(scanning_roster ? 7 : 8)), scanning_roster);
+        const auto choice = source_for(1, fs::u8path(request.substr(scanning_roster ? 7 : 8)));
+        scanning = std::async(std::launch::async, load_catalog, state, choice, scanning_roster);
         return "CHECKING";
     }
     if (request == "CATALOG_KEY" && !campaign.stages.empty())
@@ -342,8 +378,9 @@ std::string session_control(const std::string &request) {
         stage.player = player_name;
         stage.setup = setup_request;
         stage.output = sound.selected;
-        preparing = std::async(std::launch::async, desktop::prepare, request[6]-'0', state,
-                               fs::u8path(request.substr(8)), stage);
+        const auto choice = source_for(request[6] - '0', fs::u8path(request.substr(8)));
+        stage.verified = choice.verified;
+        preparing = std::async(std::launch::async, desktop::prepare, choice.mode, state, choice.folder, stage);
         return "CHECKING";
     }
     return "UNKNOWN";

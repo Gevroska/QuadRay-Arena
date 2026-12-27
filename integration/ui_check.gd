@@ -32,13 +32,14 @@ func _key(code: Key, echo := false) -> void:
     _key_edge(code, true, echo)
     _key_edge(code, false)
 
-func _mouse(point: Vector2, down: bool) -> void:
+func _mouse(point: Vector2, down: bool, twice := false) -> void:
     var event := InputEventMouseButton.new()
     event.position = point
     event.global_position = point
     event.button_index = MOUSE_BUTTON_LEFT
     event.button_mask = MOUSE_BUTTON_MASK_LEFT if down else 0
     event.pressed = down
+    event.double_click = twice
     stage.push_input(event, true)
 
 func _click(x: int, y: int) -> void:
@@ -55,6 +56,8 @@ func _run() -> void:
     host.add_child(menu)
     menu.launch.connect(func(profile: String, preset: String) -> void:
         events.append(profile + "/" + preset))
+    menu.content_requested.connect(func(profile: String, preset: String) -> void:
+        events.append("content/" + profile + "/" + preset))
     menu.setup_requested.connect(func(profile: String, preset: String) -> void:
         events.append("setup/" + profile + "/" + preset))
     menu.players_requested.connect(func(profile: String, preset: String) -> void:
@@ -70,6 +73,13 @@ func _run() -> void:
     await process_frame
     await process_frame
     _check(menu.size == Vector2(960, 540), "fill host")
+    var content := menu._bounds["content"]
+    _check(content.position.y > 137 and content.end.y <= 188, "Content clears title and profiles")
+    _check(menu._bold.get_string_size(Front.LABEL.content, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x
+            <= content.size.x - 16, "Content label fits")
+    for action in menu._actions:
+        if action != "content":
+            _check(not content.intersects(menu._bounds[action]), "Content clears " + action)
     var rendered := DisplayServer.get_name() != "headless"
     if rendered:
         var image := stage.get_texture().get_image()
@@ -95,14 +105,28 @@ func _run() -> void:
     _key(KEY_ESCAPE)
     for i in 3:
         for j in 3:
+            var selection: String = ["classic", "free", "live"][i] + "/" + ["faithful", "enhanced", "rt"][j]
             _click(120 + i * 144, 220)
             _click(120 + j * 144, 316)
+            _click(408, 168)
+            _expect("content/" + selection)
             _click(850, 380)
-            _expect("setup/" + ["classic", "free", "live"][i] + "/" + ["faithful", "enhanced", "rt"][j])
+            _expect("setup/" + selection)
             _click(640, 380)
-            _expect("players/" + ["classic", "free", "live"][i] + "/" + ["faithful", "enhanced", "rt"][j])
+            _expect("players/" + selection)
             _click(112, 413)
-            _expect(["classic", "free", "live"][i] + "/" + ["faithful", "enhanced", "rt"][j])
+            _expect(selection)
+    _click(408, 220)
+    _key(KEY_UP)
+    _key(KEY_ENTER)
+    _key(KEY_ENTER, true)
+    _expect("content/live/rt")
+    menu.hide()
+    menu.show_home("live", "rt")
+    menu.show()
+    _mouse(content.get_center(), true, true)
+    _mouse(content.get_center(), false)
+    _check(events.is_empty() and menu._focus == "play", "ignore second click on return home")
     _mouse(Vector2(400, 413), true)
     _mouse(Vector2(90, 413), false)
     _key(KEY_ENTER, true)
@@ -269,6 +293,12 @@ func _run() -> void:
     _key(KEY_ENTER)
     _expect("free/faithful")
     _check("classic" not in menu._actions and "live" not in menu._actions, "Free only")
+    _click(704, 224)
+    _expect("content/free/faithful")
+    _key(KEY_LEFT)
+    _key(KEY_TAB)
+    _key(KEY_SPACE)
+    _expect("content/free/faithful")
     stage.queue_free()
     await process_frame
     if not failed:
