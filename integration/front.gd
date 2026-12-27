@@ -12,11 +12,12 @@ signal skirmish_requested(preset: String)
 signal cancel_loading()
 signal exit_game()
 signal resume()
+signal match_controls_requested()
 signal restart()
 signal leave()
 signal locate(profile: String)
 
-enum Page { HOME, LOADING, FAULT, PAUSE, CONFIRM }
+enum Page { HOME, LOADING, FAULT, PAUSE, CONFIRM, CREDITS }
 
 const DESIGN := Vector2(960, 540)
 const PROFILES := ["classic", "free", "live"]
@@ -24,11 +25,20 @@ const PRESETS := ["faithful", "enhanced", "rt"]
 const LABEL := {
     "classic": "Classic", "free": "Free", "live": "Live",
     "faithful": "Faithful", "enhanced": "Enhanced", "rt": "Hardware RT",
-    "content": "Content", "players": "Players", "setup": "Setup",
+    "credits": "Credits", "content": "Content", "players": "Players", "setup": "Setup",
     "play": "PLAY", "campaign": "Campaign", "skirmish": "Skirmish", "quit": "Quit", "retry": "Retry", "locate": "Locate content",
     "safe": "Try Faithful", "back": "Back", "resume": "Resume",
-    "restart": "Restart match", "leave": "Return to menu", "cancel": "Cancel loading",
+    "restart": "Restart match", "match_controls": "Controls",
+    "leave": "Return to menu", "cancel": "Cancel loading",
 }
+const CREDIT_ROWS := [
+    ["Integration", "Gevroska"],
+    ["Original game", "Quake III Arena by id Software"],
+    ["Engine updates", "ioquake3 contributors"],
+    ["Presentation", "Godot Engine"],
+    ["Libraries", "SDL and zlib"],
+    ["Licenses", "NOTICE.md and COPYING"],
+]
 const BONE := Color("fff3dc")
 const STEEL := Color("b8b9bc")
 const FIRE := Color("ff9c51")
@@ -97,6 +107,7 @@ func show_home(profile: String, preset: String) -> void:
     retry_roster = false
     _profile = profile if profile in PROFILES else "classic"
     _preset = preset if preset in PRESETS else "faithful"
+    _add("credits", 210, 149, 122, 39)
     _add("content", 340, 149, 136, 39)
     if free_only:
         _profile = "free"
@@ -144,6 +155,8 @@ func show_fault(code: String, message: String, catalog := false, roster := false
 func set_paused(applied: bool) -> void:
     if _paused != applied:
         _paused = applied
+        if _page == Page.PAUSE:
+            _pause_actions()
         queue_redraw()
 
 func _pause_status() -> String:
@@ -176,11 +189,22 @@ func _fit_field(value: String, width: float) -> String:
 
 func show_pause() -> void:
     _begin(Page.PAUSE)
+    _pause_actions()
+
+func _pause_actions() -> void:
+    _actions.clear()
+    _bounds.clear()
     _add("resume", 52, 214, 424, 62)
-    _add("restart", 52, 287, 424, 49)
+    _add("restart", 52, 287, 208 if _paused else 424, 49)
+    if _paused:
+        _add("match_controls", 268, 287, 208, 49)
     _add("leave", 52, 347, 280, 49)
     _add("quit", 340, 347, 136, 49)
-    _focus = "resume"
+    if _focus not in _actions:
+        _focus = "resume"
+    # A release over the reshaped row must not trigger the replacement action.
+    if _held in ["restart", "match_controls"]:
+        _release()
 
 func is_confirming() -> bool:
     return _page == Page.CONFIRM
@@ -234,6 +258,10 @@ func _activate(action: String) -> void:
     if action in PROFILES:
         show_home(action, _preset)
         _focus = action
+    elif action == "credits" and _page == Page.HOME:
+        _begin(Page.CREDITS)
+        _add("back", 52, 405, 208, 49)
+        _focus = "back"
     elif action == "content":
         content_requested.emit(_profile, _preset)
     elif action == "setup":
@@ -247,7 +275,10 @@ func _activate(action: String) -> void:
     elif action in PRESETS:
         _preset = action
     elif action == "back":
+        var from_credits := _page == Page.CREDITS
         show_home(_profile, _preset)
+        if from_credits:
+            _focus = "credits"
     elif action == "cancel":
         # Send one request. The host decides when it is safe to leave this page.
         _actions.clear()
@@ -265,6 +296,8 @@ func _activate(action: String) -> void:
         locate.emit(_profile)
     elif action == "resume":
         resume.emit()
+    elif action == "match_controls" and _page == Page.PAUSE and _paused:
+        match_controls_requested.emit()
     elif action == "restart":
         restart.emit()
     elif action == "leave":
@@ -308,7 +341,7 @@ func _input(event: InputEvent) -> void:
                 _activate("resume")
             elif not event.echo and _page == Page.LOADING:
                 _activate("cancel")
-            elif not event.echo and _page == Page.FAULT:
+            elif not event.echo and _page in [Page.FAULT, Page.CREDITS]:
                 _activate("back")
         KEY_ENTER, KEY_KP_ENTER, KEY_SPACE:
             if not event.echo:
@@ -543,6 +576,19 @@ func _server_panel() -> void:
         _text(Vector2(532, y + 25), _match_rows[i][0], 16, STEEL, 132)
         _text(Vector2(682, y + 25), _match_rows[i][1], 16, BONE, 218)
 
+func _credits_panel() -> void:
+    _text(Vector2(52, 174), "CREDITS", 18, FIRE, 424, false, true)
+    var panel := Rect2(52, 188, 424, 33 * CREDIT_ROWS.size())
+    _gradient(panel, Color("26272e"), Color("13141a"))
+    draw_rect(panel, Color("585961"), false, 1)
+    draw_rect(Rect2(52, 188, 81, 3), RED)
+    for i in CREDIT_ROWS.size():
+        var y := 188 + i * 33
+        if i > 0:
+            draw_line(Vector2(66, y), Vector2(462, y), Color("45454d"), 1)
+        _text(Vector2(66, y + 22), CREDIT_ROWS[i][0], 16, STEEL, 130)
+        _text(Vector2(204, y + 22), CREDIT_ROWS[i][1], 16, BONE, 258)
+
 func _draw() -> void:
     _gradient(Rect2(Vector2.ZERO, size), Color("191920"), INK)
     draw_set_transform(_origin(), 0, Vector2.ONE * _zoom())
@@ -558,8 +604,11 @@ func _draw() -> void:
     var hint := "WASD    Move         SPACE    Jump         LMB    Fire         ESC    Match menu"
     match _page:
         Page.HOME:
-            _text(Vector2(52, 174), "GAME PROFILE", 15, FIRE, 280, false, true)
+            _text(Vector2(52, 174), "GAME PROFILE", 15, FIRE, 146, false, true)
             _text(Vector2(52, 279), "GRAPHICS", 15, FIRE, 424, false, true)
+        Page.CREDITS:
+            _credits_panel()
+            hint = "ESC or ENTER    Back to main menu"
         Page.PAUSE:
             _text(Vector2(52, 171), "MATCH MENU", 18, FIRE, 424, false, true)
             _text(Vector2(52, 197), _pause_status(), 16, BONE, 424)

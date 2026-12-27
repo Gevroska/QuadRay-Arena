@@ -185,6 +185,17 @@ void publish_selection() {
     game->pending_selection = false;
 }
 
+// Validate the acknowledged hold against the producer, even before the
+// desktop has consumed a frame from a replacement map.
+static bool match_hold(QRDesktopBus &controls, LONG expected) {
+    auto &source = controls.campaign.base;
+    return controls.version == QR_DESKTOP_CONTROLS && expected > 0 && source.connected == 1 &&
+           source.magic == QR_MAGIC && !source.shutdown && !controls.campaign.rejected && source.displayed > 0 &&
+           InterlockedCompareExchange(&controls.pause_request, 0, 0) == 1 &&
+           InterlockedCompareExchange(&controls.pause_applied, 0, 0) == 1 &&
+           InterlockedCompareExchange(&source.epoch, 0, 0) == expected;
+}
+
 std::string session_control(const std::string &request) {
     using namespace desktop;
     using namespace std::chrono_literals;
@@ -248,6 +259,21 @@ std::string session_control(const std::string &request) {
         if (cancelled) return "CANCELLED";
         candidate = std::move(checked);
         return "VERIFIED " + std::to_string(candidate.mode);
+    }
+    // Read-only validation for the current offline session. Never change
+    // storage roots, content selections or game state while editing keys.
+    if (request.compare(0, 14, "MATCH_STORAGE ") == 0) {
+        if (!game || !bus || game->data != bus || !game->live() || !bus->connected) return "ENGINE_EXIT";
+        auto *controls = reinterpret_cast<QRDesktopBus *>(bus);
+        const LONG expected = bus->epoch;
+        const auto prefix = "MATCH_STORAGE " + std::to_string(expected) + " ";
+        if (request.compare(0, prefix.size(), prefix) != 0 || !match_hold(*controls, expected))
+            return "BUSY";
+        auto path = fs::u8path(request.substr(prefix.size()));
+        path.make_preferred();
+        if (path != state) return "ROOT_UNSAFE";
+        qr::safe_root(state);
+        return match_hold(*controls, expected) ? "READY" : "BUSY";
     }
     if (request == "PAUSE 1" || request == "PAUSE 0" || request == "PAUSE_STATUS") {
         if (!game || !bus || !game->live()) return "ENGINE_EXIT";

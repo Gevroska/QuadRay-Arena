@@ -212,7 +212,11 @@ The Godot owner thread checks the validated state directory on ordinary startup.
 
 A calibration session copies the Setup draft and the selected player's binding map into a separate router. Start captures the mouse. Escape, focus loss, hiding the panel or leaving the scene drops held actions and releases capture. The exercise works in a flat 960 × 540 design space and counts individual attack presses. It sends no engine input, starts no match and records no input history. Returning from the panel can update sensitivity and inversion only. Apply in Setup performs the existing validated save.
 
-## Desktop bindings v1
+## Desktop bindings v2
+
+The offline pause menu exposes Controls after the simulation has acknowledged its hold. The owner thread checks the active epoch, displayed camera, mode and slot before applying any edit. `MATCH_STORAGE` takes the decimal epoch and private root. It checks the epoch against the producer before and after the storage check, accepts only the current private root, validates it again and requires the same active, connected and paused session. This command never selects a new folder. It returns `READY` on success.
+
+Keep the cursor released and gameplay input suspended throughout editing. Validate and save the draft before replacing the router. A failed save keeps the old bindings active. Cancel, loss of confirmation, session teardown and a change of epoch discard unsaved edits. Return to the pause menu after Apply or Cancel. Only Resume recaptures input.
 
 The Godot owner thread opens a separate pair of private binding banks per mode and slot. The settings dictionary contains a single keys array with 46 integers. Pair zero maps to action one and each following pair advances one action. Each pair holds a primary and an alternate. Zero is unbound, positive values identify Godot physical keys and negative values identify mouse buttons. Use the supported set in `bindings.gd`. Reject duplicates except zero. A missing or unreadable map uses defaults for play. Preserve damaged files and offer recovery through Controls.
 

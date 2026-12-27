@@ -13,6 +13,7 @@ const TITLES := {
     "cancel": "Cancel", "apply": "Apply", "keep": "Keep bindings", "move": "Reassign",
 }
 
+var _in_match := false
 var _draft: Array = []
 var _player_name := ""
 var _sheet := 0
@@ -26,8 +27,9 @@ var _error := ""
 func _init() -> void:
     _begin(Page.HOME)
 
-func show_controls(mode: String, player_name: String, values: Array) -> void:
+func show_controls(mode: String, player_name: String, values: Array, in_match := false) -> void:
     _begin(Page.HOME)
+    _in_match = in_match
     _pending = false
     _target = -1
     _source = -1
@@ -232,7 +234,8 @@ func _draw() -> void:
         _text(Vector2(52, 254), "Assign to    " + _slot_name(_target), 18, BONE, 856, true, true)
         hint = "ESC    Keep bindings       TAB    Navigate       ENTER    Select"
     else:
-        var status := "Saving…" if _pending else "Changes take effect next match."
+        var status := "Match paused. Apply to use these controls when you resume." if _in_match else "Changes take effect next match."
+        if _pending: status = "Saving…"
         if _draft.is_empty():
             hint = "ESC    Cancel"
         else:

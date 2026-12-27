@@ -53,6 +53,81 @@ func _has_text(image: Image, box: Rect2i) -> bool:
                 return true
     return false
 
+func _check_credits(rendered: bool) -> void:
+    var credits := menu._bounds["credits"]
+    _check(credits.position.y > 137 and credits.end.y <= 188, "Credits clears title and profiles")
+    _check(menu._bold.get_string_size("GAME PROFILE", HORIZONTAL_ALIGNMENT_LEFT, -1, 15).x
+            <= credits.position.x - 52 - 12, "profile heading clears Credits focus")
+    _check(menu._bold.get_string_size(Front.LABEL.credits, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x
+            <= credits.size.x - 16, "Credits label fits")
+    for action in menu._actions:
+        if action != "credits":
+            _check(not credits.intersects(menu._bounds[action]), "Credits clears " + action)
+    for row in Front.CREDIT_ROWS:
+        var font := ThemeDB.fallback_font
+        _check(font.get_string_size(row[0], HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= 130
+                and font.get_string_size(row[1], HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= 258,
+                "credits row fits " + row[0])
+    for i in 4:
+        _key(KEY_UP)
+    _key(KEY_LEFT)
+    _check(menu._focus == "credits", "reach Credits from Play")
+    _key(KEY_ENTER)
+    _key(KEY_ENTER, true)
+    _key(KEY_ESCAPE, true)
+    _click(408, 168)
+    _check(menu._page == Front.Page.CREDITS and menu._actions == ["back"]
+            and menu._focus == "back" and events.is_empty(), "Credits isolates home actions")
+    if rendered:
+        await process_frame
+        await process_frame
+        var image := stage.get_texture().get_image()
+        if image == null or image.get_size() != stage.size:
+            _check(false, "Credits readback")
+        else:
+            _check(_has_text(image, Rect2i(52, 153, 100, 25)), "Credits heading")
+            for i in Front.CREDIT_ROWS.size():
+                var y := 192 + i * 33
+                _check(_has_text(image, Rect2i(66, y, 130, 25))
+                        and _has_text(image, Rect2i(204, y, 258, 25)), "visible credit row %d" % i)
+    _key(KEY_SPACE)
+    _check(menu._page == Front.Page.HOME and menu._focus == "credits"
+            and events.is_empty(), "keyboard Back restores Credits focus")
+
+func _check_match_controls() -> void:
+    var point := Vector2(372, 312)
+    menu.show_pause()
+    menu._activate("match_controls")
+    _check("match_controls" not in menu._actions and events.is_empty(), "wait for applied pause")
+    menu.set_paused(true)
+    _check(menu._bounds["match_controls"].has_point(point)
+            and not menu._bounds["restart"].has_point(point), "separate Controls and Restart")
+    _key(KEY_DOWN)
+    _key(KEY_RIGHT)
+    _key(KEY_ENTER)
+    _key(KEY_ENTER, true)
+    _expect("match_controls")
+    _check(menu._page == Front.Page.PAUSE and menu._paused, "host owns match controls")
+    _mouse(point, true)
+    menu.set_paused(false)
+    _check(menu._focus == "resume" and menu._held.is_empty() and "match_controls" not in menu._bounds
+            and menu._bounds["restart"].has_point(point), "pause loss retires Controls safely")
+    _mouse(point, false)
+    menu._activate("match_controls")
+    _check(events.is_empty(), "pause loss discards Controls press and stale action")
+    _mouse(point, true)
+    menu.set_paused(true)
+    _mouse(point, false)
+    _check(events.is_empty(), "pause acknowledgement discards overlapping Restart press")
+    menu.show_pause()
+    _click(372, 312)
+    _expect("match_controls")
+    menu.show_confirmation("restart")
+    menu._activate("match_controls")
+    _check(menu._focus == "resume" and "match_controls" not in menu._actions
+            and events.is_empty(), "confirmation excludes Controls even while paused")
+    menu.set_paused(false)
+
 func _check_server_panel(rendered: bool) -> void:
     var rows: Array[String] = [
         "Map\t" + "W".repeat(48), "Mode\tPractice", "Players\t4 / 8",
@@ -118,6 +193,7 @@ func _run() -> void:
     menu.locate.connect(func(profile: String) -> void: events.append("locate/" + profile))
     menu.cancel_loading.connect(func() -> void: events.append("cancel"))
     menu.resume.connect(func() -> void: events.append("resume"))
+    menu.match_controls_requested.connect(func() -> void: events.append("match_controls"))
     menu.restart.connect(func() -> void: events.append("restart"))
     menu.leave.connect(func() -> void: events.append("leave"))
     menu.exit_game.connect(func() -> void: events.append("quit"))
@@ -145,6 +221,7 @@ func _run() -> void:
             _check(fill.r > 0.7 and fill.r > fill.g and fill.g > fill.b
                     and lower.r > 0.7 and lower.g < fill.g, "primary action")
             _check(image.get_pixel(20, 20).r < 0.3, "steel background")
+            _check(_has_text(image, Rect2i(224, 155, 94, 26)), "Credits button text")
     _key(KEY_ENTER)
     _expect("classic/faithful")
     _click(338, 413)
@@ -159,11 +236,18 @@ func _run() -> void:
     _key(KEY_ENTER)
     _expect("campaign/faithful")
     _key(KEY_ESCAPE)
+    await _check_credits(rendered)
     for i in 3:
         for j in 3:
             var selection: String = ["classic", "free", "live"][i] + "/" + ["faithful", "enhanced", "rt"][j]
             _click(120 + i * 144, 220)
             _click(120 + j * 144, 316)
+            _click(271, 168)
+            _check(menu._page == Front.Page.CREDITS, "open Credits for " + selection)
+            _key(KEY_ESCAPE)
+            _check(menu._page == Front.Page.HOME and menu._focus == "credits"
+                    and menu._profile + "/" + menu._preset == selection and events.is_empty(),
+                    "Escape preserves " + selection)
             _click(408, 168)
             _expect("content/" + selection)
             _click(850, 380)
@@ -247,6 +331,7 @@ func _run() -> void:
     menu.show_loading("Preparing match")
     _mouse(Vector2(410, 413), false)
     _check(events.is_empty(), "mouse release after page change")
+    _check_match_controls()
     await _check_server_panel(rendered)
     _mouse(Vector2(410, 390), true)
     menu.show_pause()
@@ -352,6 +437,12 @@ func _run() -> void:
     _click(704, 224)
     _expect("content/free/faithful")
     _key(KEY_LEFT)
+    _key(KEY_ENTER)
+    _check(menu._page == Front.Page.CREDITS, "Free only Credits")
+    _click(368, 573)
+    _check(menu._page == Front.Page.HOME and menu._focus == "credits"
+            and "classic" not in menu._actions and "live" not in menu._actions
+            and events.is_empty(), "wide mouse Back preserves Free only")
     _key(KEY_TAB)
     _key(KEY_SPACE)
     _expect("content/free/faithful")

@@ -196,6 +196,8 @@ class Host:
     var checked_mode := 0
     var catalog_key := "b".repeat(64)
     var reply := ""
+    var hold := false
+    var safe_storage := true
 
     func _ready() -> void:
         set_process(false)
@@ -213,6 +215,7 @@ class Host:
         setup.controls_requested.connect(show_controls)
         controls.apply.connect(apply_controls)
         controls.back.connect(return_to_setup)
+        menu.match_controls_requested.connect(show_match_controls)
         add_child(players)
         players.hide()
         attach_appearance()
@@ -232,6 +235,10 @@ class Host:
             checks += 1
             checked_mode = int(request.substr(8, 1))
             return "CHECKING"
+        if request == "PAUSE_STATUS": return "PAUSED 100" if hold else "RUNNING 100"
+        if request == "MATCH_STORAGE 7 " + state:
+            if not hold: return "BUSY"
+            return "READY" if safe_storage else "ROOT_UNSAFE"
         if request == "SERVER_INFO": return reply
         if request == "APPEARANCES": return "CHECKING"
         if request == "APPEARANCE_STATUS": return reply
@@ -863,6 +870,82 @@ func run() -> void:
     if session.packets != [[1, 8, 1], [1, 1, 1]]:
         quit(30)
         return
+    session.packets.clear()
+    session.router.reset()
+    probe.active = session
+    probe.stage = -1
+    probe.ready_for_play = true
+    probe.connecting = true
+    probe.pause_requested = true
+    probe.epoch = 7
+    session.camera_epoch = 7
+    probe.menu.show_pause()
+    probe.menu.show()
+    probe.show_match_controls()
+    if probe.controls.visible:
+        quit(101)
+        return
+    probe.hold = true
+    probe.menu.set_paused(true)
+    probe.menu._activate("match_controls")
+    if (probe.menu.visible or not probe.controls.visible or not probe.controls._in_match
+            or probe.controls._draft != custom or probe.editing_epoch != 7):
+        quit(102)
+        return
+    probe.controls._activate("defaults")
+    probe.controls._activate("cancel")
+    if probe.match_keys != custom or not probe.menu.visible or not session.suspended or probe.setup.visible:
+        quit(103)
+        return
+    probe.menu._activate("match_controls")
+    probe.controls._activate("defaults")
+    probe.safe_storage = false
+    probe.controls._activate("apply")
+    if probe.match_keys != custom or not probe.controls.visible or probe.controls._error.is_empty():
+        quit(104)
+        return
+    probe.safe_storage = true
+    session.camera_epoch = 8
+    probe.controls._activate("apply")
+    if probe.match_keys != custom or probe.controls.visible or probe.editing_epoch != -1:
+        quit(105)
+        return
+    session.camera_epoch = 7
+    probe.menu._activate("match_controls")
+    if probe.controls._draft != custom:
+        quit(109)
+        return
+    probe.controls._activate("defaults")
+    probe.hold = false
+    probe.controls._activate("apply")
+    if probe.controls.visible or probe.match_keys != custom:
+        quit(110)
+        return
+    probe.hold = true
+    probe.menu._activate("match_controls")
+    probe.controls._activate("defaults")
+    probe.controls._activate("apply")
+    if (probe.match_keys != probe.Bindings.defaults() or probe.controls.visible or not session.suspended
+            or not probe.menu.visible or not session.packets.is_empty() or probe.editing_epoch != -1
+            or stored.open_bindings(folder, "classic", probe.player_slots.classic) != OK
+            or stored.settings["keys"] != probe.match_keys):
+        quit(106)
+        return
+    var attack := InputEventMouseButton.new()
+    attack.button_index = MOUSE_BUTTON_LEFT
+    attack.pressed = true
+    if not session.router.route(key).is_empty() or session.router.route(attack) != [Vector2i(8, 1)]:
+        quit(107)
+        return
+    probe.menu._activate("match_controls")
+    probe.clear_pause()
+    if probe.controls.visible or probe.editing_epoch != -1:
+        quit(108)
+        return
+    probe.active = null
+    probe.connecting = false
+    probe.ready_for_play = false
+    probe.home()
     session.free()
     probe.selected = "live"
     if not probe.prepare_player() or probe.match_keys != probe.Bindings.defaults() or probe.options.settings != probe.Preferences.DEFAULTS or probe.last_setup != "SETUP 30 0 90 225 1 1 0 1 24 0 1 0 18":

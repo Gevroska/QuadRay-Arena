@@ -77,10 +77,10 @@ static void campaign_grid() {
     game = std::make_unique<Match>();
     game->mode = 1;
     game->mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-                                       sizeof(QRCampaignBus), nullptr);
+                                       sizeof(QRDesktopBus), nullptr);
     if (!game->mapping) std::exit(4);
     game->data = static_cast<QRBus *>(MapViewOfFile(game->mapping, FILE_MAP_ALL_ACCESS,
-                                                   0, 0, sizeof(QRCampaignBus)));
+                                                   0, 0, sizeof(QRDesktopBus)));
     if (!game->data) std::exit(5);
     auto &s = *reinterpret_cast<QRCampaignBus *>(game->data);
     CHECK("FINALIZE", "RESULT_UNAVAILABLE");
@@ -91,6 +91,23 @@ static void campaign_grid() {
             std::exit(6);
         }
     };
+    auto &hold = *reinterpret_cast<QRDesktopBus *>(game->data);
+    hold.version = QR_DESKTOP_CONTROLS;
+    hold.pause_request = hold.pause_applied = s.base.connected = 1;
+    s.base.epoch = 7;
+    s.base.magic = QR_MAGIC;
+    s.base.displayed = 1;
+    verify(match_hold(hold, 7), __LINE__);
+    for (auto *flag : {&s.base.shutdown, &s.rejected}) {
+        *flag = 1;
+        verify(!match_hold(hold, 7), __LINE__);
+        *flag = 0;
+    }
+    s.base.epoch = 8;
+    verify(!match_hold(hold, 7), __LINE__);
+    hold.pause_applied = 0;
+    verify(!match_hold(hold, 8), __LINE__);
+    hold.pause_request = s.base.connected = 0;
     s.rules = 2;
     s.player = 1;
     s.base.shots = s.base.human_moved = s.base.bot_moved = 1;
@@ -211,6 +228,7 @@ int main() {
     const auto select = "CONTENT 1 " + (root / "source folder").generic_u8string();
     CHECK("CONTENT 2 ", "ROOT_UNSAFE");
     CHECK(home, "READY");
+    CHECK("MATCH_STORAGE 1 " + (root / "home").u8string(), "ENGINE_EXIT");
     CHECK("CONTENT 1 ", "CHECKING");
     CHECK("CONTENT_STATUS", "INPUT_MISSING", "CHECKING");
     CHECK(select, "CHECKING");

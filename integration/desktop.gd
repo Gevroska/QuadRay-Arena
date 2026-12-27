@@ -26,6 +26,9 @@ const Bindings := preload("res://bindings.gd")
 var controls := preload("res://controls.gd").new()
 var bindings := preload("res://profile.gd").new()
 var match_keys := Bindings.defaults()
+var editing_epoch := -1
+var editing_slot := -1
+var editing_mode := ""
 var players := preload("res://players.gd").new()
 var appearance := preload("res://appearance.gd").new()
 var look_bank := preload("res://profile.gd").new()
@@ -453,6 +456,7 @@ func _ready() -> void:
     menu.cancel_loading.connect(cancel_loading)
     menu.exit_game.connect(func(): request_action("quit", true))
     menu.resume.connect(resume_match)
+    menu.match_controls_requested.connect(show_match_controls)
     menu.restart.connect(func(): request_action("restart", true))
     menu.leave.connect(func(): request_action("leave", true))
     menu.locate.connect(locate)
@@ -1091,13 +1095,69 @@ func show_controls() -> void:
     if bindings.recovered:
         controls.show_error("Recovered earlier controls. Apply to save a new copy.")
 
+# Match controls v1. The input router was released on Escape. Only a
+# confirmed hold for this player and map can publish a replacement.
+func show_match_controls() -> void:
+    if (not active or not active.suspended or not ready_for_play or not connecting or retiring
+            or not menu.visible or menu.is_confirming() or controls.visible or testing
+            or not pause_requested or epoch <= 0 or active.camera_epoch != epoch
+            or not control("PAUSE_STATUS").begins_with("PAUSED ") or result_pending()): return
+    editing_epoch = epoch
+    editing_slot = player_slots[selected]
+    editing_mode = selected
+    menu.hide()
+    controls.show()
+    var access := match_storage()
+    if access in ["BUSY", "ENGINE_EXIT"]:
+        return_to_setup()
+        return
+    if access != "READY" or bindings.open_bindings(state, selected, editing_slot) != OK:
+        controls.show_controls(selected, player_name, [], true)
+        controls.show_error("Cannot read controls. Cancel to keep playing with your current bindings.")
+        return
+    controls.show_controls(selected, player_name, match_keys, true)
+    if bindings.recovered:
+        controls.show_error("Recovered earlier controls. Apply to save a new copy.")
+
+func match_storage() -> String:
+    if (not active or not active.suspended or not ready_for_play or not pause_requested
+            or editing_epoch != epoch or active.camera_epoch != epoch or editing_mode != selected
+            or editing_slot != player_slots[selected] or saving or not connecting):
+        return "BUSY"
+    if state.is_empty() or state != save_folder: return "ROOT_UNSAFE"
+    return control("MATCH_STORAGE %d " % editing_epoch + state)
+
+func end_match_controls() -> void:
+    editing_epoch = -1
+    editing_slot = -1
+    editing_mode = ""
+    controls.hide()
+
 func return_to_setup() -> void:
+    if not controls.visible: return
+    if editing_epoch >= 0:
+        end_match_controls()
+        if ready_for_play and not retiring:
+            menu.show_pause()
+            menu.show()
+        return
     controls.hide()
     setup.show()
 
 func apply_controls(values: Array) -> void:
-    if not controls.visible or active or retiring or connecting or reading_catalog or testing: return
-    if save_folder.is_empty() or save_folder != state or initialize_storage() != "READY":
+    if not controls.visible or retiring or reading_catalog or testing: return
+    if editing_epoch >= 0:
+        if result_pending(): return
+        var access := match_storage()
+        if access in ["BUSY", "ENGINE_EXIT"]:
+            return_to_setup()
+            return
+        if access != "READY":
+            controls.show_error("Cannot save controls for this match. Cancel to keep your current bindings.")
+            return
+    elif active or connecting:
+        return
+    elif save_folder.is_empty() or save_folder != state or initialize_storage() != "READY":
         controls.show_error("This save folder is unavailable. Reopen the game with a private folder.")
         return
     if not Bindings.valid(values):
@@ -1107,6 +1167,13 @@ func apply_controls(values: Array) -> void:
     if bindings.save() != OK:
         controls.show_error("Could not save your controls. Check the folder and free space, then retry.")
         return
+    if editing_epoch >= 0:
+        # configure validates the same snapshot as the bank before replacing
+        # any routes. No key presses are synthesized when play resumes.
+        if not active.router.configure(values):
+            controls.show_error("Controls saved for the next match. Cancel to keep playing.")
+            return
+        match_keys = values.duplicate()
     return_to_setup()
 
 func prepare_player() -> bool:
@@ -1236,13 +1303,17 @@ func _process(_delta: float) -> void:
         return
     if not connecting: return
     if pause_requested:
-        menu.set_paused(control("PAUSE_STATUS").begins_with("PAUSED "))
+        var held := control("PAUSE_STATUS").begins_with("PAUSED ")
+        menu.set_paused(held)
+        if editing_epoch >= 0 and not held: return_to_setup()
     var status := control("STATUS")
     if result_pending(status == "ENGINE_EXIT"): return
     if (testing or not ready_for_play) and Time.get_ticks_msec() > deadline:
         fault("TIMEOUT")
         return
-    if status in ["CHECKING", "CONNECTING"]: update_server_panel(0)
+    if status in ["CHECKING", "CONNECTING"]:
+        if editing_epoch >= 0: return_to_setup()
+        update_server_panel(0)
     if status == "CHECKING": return
     if status != "CONNECTING" and not status.begins_with("ACTIVE "):
         fault(status)
@@ -1256,6 +1327,8 @@ func _process(_delta: float) -> void:
         fault("STATUS_FORMAT")
         return
     epoch = int(fields[1])
+    if editing_epoch >= 0 and (editing_epoch != epoch or active.camera_epoch != epoch):
+        return_to_setup()
     if epoch <= after_epoch or active.frames <= minimum_frame or active.camera_epoch != epoch:
         update_server_panel(0)
         return
@@ -1387,6 +1460,7 @@ func request_pause() -> void:
     menu.set_paused(pause_requested and control("PAUSE_STATUS").begins_with("PAUSED "))
 
 func clear_pause() -> void:
+    if editing_epoch >= 0: end_match_controls()
     if pause_requested: control("PAUSE 0")
     pause_requested = false
     menu.set_paused(false)
@@ -1439,6 +1513,7 @@ func open_menu() -> void:
     menu.show()
 
 func request_action(action: String, from_menu := false) -> void:
+    if editing_epoch >= 0: end_match_controls()
     if ready_for_play and not testing and not (from_menu and menu.is_confirming()):
         if result_pending(): return
         active.release_cursor()
@@ -1453,7 +1528,7 @@ func request_action(action: String, from_menu := false) -> void:
         "quit": shutdown()
 
 func resume_match() -> void:
-    if retiring or not ready_for_play: return
+    if retiring or not ready_for_play or editing_epoch >= 0: return
     clear_pause()
     menu.hide()
     active.suspended = false
