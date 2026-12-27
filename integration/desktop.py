@@ -126,10 +126,21 @@ func quit(code: int) -> void:
 # The disposable skirmish slot binds attack to J and alternate forward to Mouse 4.
 # Keep the raw exercise disabled so neither action can come from another source.
 func check_controls() -> void:
-    if entered: return
-    entered = true
+    var now := Time.get_ticks_usec()
+    if not entered:
+        entered = true
+        origin = now
+        tick = 0
+    var phase := int((now - origin) / 1500000)
+    if phase < tick: return
+    tick = phase + 1
     var key := InputEventKey.new()
     key.physical_keycode = KEY_J
+    if phase > 0:
+        # A spawn can face a near wall. Turn and renew attack for respawn
+        # without bypassing the physical bindings or the displacement check.
+        emit_packet(2, 1153, 0)
+        route_control(key)
     key.pressed = true
     route_control(key)
     var button := InputEventMouseButton.new()

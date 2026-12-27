@@ -293,6 +293,13 @@ func run() -> void:
     if session.packets != [[1, 8, 1], [1, 1, 1]]:
         quit(27)
         return
+    session.packets.clear()
+    session.origin = Time.get_ticks_usec() - 1500000
+    session.exercise()
+    session.exercise()
+    if session.packets != [[2, 1153, 0], [1, 8, 0], [1, 8, 1]]:
+        quit(28)
+        return
     session.free()
     probe.selected = "live"
     if not probe.prepare_player() or probe.match_keys != probe.Bindings.defaults() or probe.options.settings != probe.Preferences.DEFAULTS or probe.last_setup != "SETUP 30 0 90 225 1 1 0 1 24 0 1 0 18":
