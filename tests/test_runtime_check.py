@@ -214,6 +214,56 @@ static void campaign_grid() {
     ++s.slots;
     ++s.bot_count;
     ++s.count;
+    // The catalog stays in the host. A held request carries a numeric
+    // selection, never a command, client number or arbitrary bot name.
+    campaign.roster.bots = {"Alpha", "Bravo"};
+    campaign.characters = {"alpha", "bravo"};
+    s.bots[0] = {"Alpha", "alpha", 2, 2};
+    s.bots[1] = {"Bravo", "bravo", 1, 3};
+    hold.lineup_revision = 1;
+    CHECK("LINEUP_STATUS 7", "LINEUP 7 3 1 1 2 2 0 2 2 1 3 1");
+    CHECK("BOT_ADD 7 3 1 1 1 3 1", "BUSY");
+    CHECK("BOT_DROP 7 3 1 1 0", "BUSY");
+    campaign.characters[1] = "ALPHA";
+    s.bots[1] = {"Bravo", "ALPHA", 2, 2};
+    CHECK("LINEUP_STATUS 7", "BUSY");
+    CHECK("BOT_DROP 7 3 1 1 1", "BUSY");
+    campaign.characters[1] = "bravo";
+    s.bots[1] = {"Bravo", "bravo", 1, 3};
+    CHECK("BOT_DROP 7 3 1 1 1", "QUEUED");
+    verify(hold.side_request == qr_bot_code(7, 3, 1, 1) && hold.edit_revision == 1, __LINE__);
+    CHECK("LINEUP_STATUS 7", "BUSY");
+    CHECK("ORDER 7 3 1 3", "BUSY");
+    hold.side_request = 0;
+    --s.bot_count;
+    --s.count;
+    CHECK("LINEUP_STATUS 7", "BUSY");
+    hold.lineup_revision = 2;
+    CHECK("LINEUP_STATUS 7", "LINEUP 7 3 1 2 2 1 0 2 2");
+    for (auto request : {"LINEUP_STATUS 07", "BOT_ADD 7 3 1 1 1 3 1", "BOT_ADD 7 3 1 2 01 3 1",
+                         "BOT_ADD 7 3 1 2 2 3 1", "BOT_ADD 7 3 1 2 1 6 1", "BOT_ADD 7 3 1 2 1 3 0",
+                         "BOT_ADD 7 3 1 2 1 3 1;quit", "BOT_ADD 7 3 1 2 1 3 1 ", "BOT_ADD 7 3 2 2 1 3 1",
+                         "BOT_DROP 7 3 1 2 0", "BOT_DROP 7 3 1 2 1", "BOT_DROP 6 3 1 2 0"}) {
+        verify(command(request) == "BUSY" && !hold.side_request, __LINE__);
+    }
+    hold.pause_applied = 0;
+    CHECK("BOT_ADD 7 3 1 2 1 3 1", "BUSY");
+    hold.pause_applied = 1;
+    campaign.characters[1] = "ALPHA";
+    CHECK("BOT_ADD 7 3 1 2 1 2 2", "BUSY");
+    campaign.characters[1] = "bravo";
+    CHECK("BOT_ADD 7 3 1 2 1 3 1", "QUEUED");
+    verify(hold.side_request == qr_bot_code(7, 3, 1, -1) && hold.edit_revision == 2 &&
+           !std::strcmp(hold.addition.name, "Bravo") && !std::strcmp(hold.addition.character, "bravo") &&
+           hold.addition.skill == 3 && hold.addition.team == 1, __LINE__);
+    CHECK("BOT_ADD 7 3 1 2 0 4 2", "BUSY");
+    verify(!std::strcmp(hold.addition.name, "Bravo"), __LINE__);
+    hold.side_request = 0;
+    ++s.bot_count;
+    ++s.count;
+    hold.lineup_revision = 1;
+    campaign.roster.bots.clear();
+    campaign.characters.clear();
     auto status = command("ORDER_STATUS 7");
     auto queued = command("ORDER 7 3 1 3");
     auto code = hold.side_request;

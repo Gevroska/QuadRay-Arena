@@ -43,6 +43,7 @@ typedef struct {
     struct QRTexture { unsigned start; volatile LONG size; } textures[QR_TEXTURES];
     unsigned char pool[QR_POOL];
 } QRBus;
+struct QRBotSpec { char name[49], character[65]; LONG team, skill; };
 // Classic campaign and skirmish sessions allocate this suffix. The owner
 // fills the request before launch. The child publishes the observed rules
 // on connection and at most one immutable campaign result.
@@ -54,13 +55,13 @@ typedef struct {
     char postgame[1024];
     // Skirmish v1. The host fills these before starting a suspended child.
     LONG count, local_team;
-    struct QRBotSpec { char name[49], character[65]; LONG team, skill; } bots[11];
+    struct QRBotSpec bots[11];
     volatile LONG rejected;
     LONG captures, warmup, friendly, slots, player_team, bot_count;
 } QRCampaignBus;
-// Desktop v4 controls follow the existing campaign region in every desktop
+// Desktop v5 controls follow the existing campaign region in every desktop
 // mapping. Developer sessions retain the unextended scene mapping.
-#define QR_DESKTOP_CONTROLS 0x51524404
+#define QR_DESKTOP_CONTROLS 0x51524405
 typedef struct {
     QRCampaignBus campaign;
     uint32_t version;
@@ -72,6 +73,12 @@ typedef struct {
     // The local server publishes a side with an active teammate and the
     // last dispatched order. Orders and side changes share one request.
     volatile LONG64 order_team, order_dispatched;
+    // Only the server writes the active lineup after launch. The desktop
+    // reads it during an acknowledged hold and publishes the edit payload
+    // before exchanging side_request. Zero disables live edits.
+    volatile LONG lineup_revision;
+    LONG edit_revision;
+    struct QRBotSpec addition;
 } QRDesktopBus;
 static inline LONG64 qr_side_code(LONG epoch, int rule, int side) {
     const int teams = rule == 3 || rule == 4;
@@ -85,6 +92,12 @@ static inline LONG64 qr_order_code(LONG epoch, int rule, int side, int order) {
     if (epoch <= 0 || (rule != 3 && rule != 4) || (side != 1 && side != 2) ||
         order < 0 || order > 7 || (order == 5 && rule != 3) || (order >= 6 && rule != 4)) return 0;
     return ((LONG64)epoch << 32) | 0x10000 | (rule << 12) | (side << 8) | (order + 1);
+}
+// A held skirmish can queue one edit for the next live server tick.
+// Tag it separately from team orders. Index -1 adds the prepared entry.
+static inline LONG64 qr_bot_code(LONG epoch, int rule, int side, int index) {
+    if (!qr_side_code(epoch, rule, side) || index < -1 || index > 10) return 0;
+    return ((LONG64)epoch << 32) | 0x20000 | (rule << 12) | (side << 8) | (index + 2);
 }
 static inline QRBus *qr_connect(void) {
     const char *name = getenv("QR_SESSION");

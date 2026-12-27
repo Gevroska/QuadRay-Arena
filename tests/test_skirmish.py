@@ -205,17 +205,20 @@ int main() {
 SIDE = r"""// SPDX-License-Identifier: GPL-2.0-or-later
 #include "native_bus.h"
 #include <cassert>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
-constexpr int CS_CONNECTED=2, CS_ACTIVE=4, NA_LOOPBACK=0, NA_BOT=1, NA_IP=2;
+constexpr int CS_FREE=0, CS_CONNECTED=2, CS_ACTIVE=4, NA_LOOPBACK=0, NA_BOT=1, NA_IP=2;
 constexpr int MAX_MODELS=256, MAX_SOUNDS=256, local=1;
 constexpr int player_info=32+MAX_MODELS+MAX_SOUNDS+local;
 struct client_t {
     int state;
     struct { struct { int type; } remoteAddress; } netchan;
+    const char *userinfo[2]{};
+    int persistant[4]{};
 };
-struct { client_t clients[3]; } svs{};
+struct { client_t clients[4]; } svs{};
 struct { int integer; } size_limit{3};
 auto sv_maxclients=&size_limit;
 struct { int restartTime; const char *configstrings[1024]; } sv{};
@@ -239,11 +242,138 @@ void SV_ExecuteClientCommand(client_t *client,const char *text,int allowed) {
     commands+=text;
     if (immediate) sv.configstrings[player_info]=immediate;
 }
+auto SV_GameClientNum(int n) { return &svs.clients[n]; }
+const char *Info_ValueForKey(const char *const *values,const char *key) {
+    if (!std::strcmp(key,"skill")) return values[0];
+    assert(!std::strcmp(key,"characterfile"));
+    return values[1];
+}
+#define Q_stricmp _stricmp
+const char *va(const char *format,const char *name,int skill,const char *team) {
+    static char buffer[128];
+    const int n=std::snprintf(buffer,sizeof(buffer),format,name,skill,team);
+    assert(n>0 && n<int(sizeof(buffer)));
+    return buffer;
+}
+std::string pending;
+int attempts, dropped=-1;
+const char *spawn_character;
+void Cmd_TokenizeString(const char *text) {
+    assert(pending.empty());
+    pending=text;
+}
+int SV_GameCommand() {
+    assert(pending=="addbot Scout_2 4 blue 0");
+    pending.clear();
+    ++attempts;
+    if (!spawn_character) return 1; // Handled, but no client joined.
+    assert(svs.clients[3].state==CS_FREE);
+    svs.clients[3]={CS_ACTIVE,{NA_BOT},{"4.00",spawn_character},{0,0,0,2}};
+    sv.configstrings[player_info+2]="2";
+    return 1;
+}
+void SV_DropClient(client_t *client,const char *) {
+    assert(client!=&svs.clients[local] && client->netchan.remoteAddress.type==NA_BOT);
+    assert(client->state==CS_ACTIVE && dropped<0);
+    dropped=int(client-svs.clients);
+    client->state=CS_FREE;
+}
+// LIVE EDITS
 // SIDE FRAME
 
 constexpr LONG64 epoch=17;
 constexpr LONG64 packed(int side) { return (epoch<<32)|(side+1); }
 constexpr LONG64 red_order=(epoch<<32)|0x13101;
+
+void tick(LONG64 request,int slot=local) {
+    controls.side_request=request;
+    commands.clear();
+    QR_SideFrame(&controls,slot);
+    assert(!controls.side_request && pending.empty());
+}
+
+void check_edits() {
+    auto &session=controls.campaign;
+    session.rules=gametype=3;
+    session.slots=size_limit.integer=4;
+    session.count=session.bot_count=2;
+    session.bots[0]={"Scout_2","scout",2,4};
+    session.bots[1]={"Pilot","pilot",1,3};
+    controls.lineup_revision=controls.edit_revision=1;
+    controls.addition=session.bots[0];
+    svs.clients[0]={CS_ACTIVE,{NA_BOT},{"4.00","SCOUT"},{0,0,0,2}};
+    svs.clients[local]={CS_ACTIVE,{NA_LOOPBACK},{},{0,0,0,1}};
+    svs.clients[2]={CS_ACTIVE,{NA_BOT},{"3.00","pilot"},{0,0,0,1}};
+    sv.configstrings[player_info-local]="2";
+    sv.configstrings[player_info]=sv.configstrings[player_info+1]="1";
+    auto edit=[](int index) { return qr_bot_code(epoch,3,1,index); };
+    const LONG64 add=edit(-1);
+    assert(add==((epoch<<32)|0x23101) && edit(10)==add+11 && !edit(-2) && !edit(11));
+    auto unchanged=[&](LONG64 request) {
+        const auto revision=controls.lineup_revision;
+        const auto count=session.count;
+        const int before=attempts;
+        tick(request);
+        assert(commands.empty() && attempts==before && dropped<0 && !session.rejected);
+        assert(controls.lineup_revision==revision && session.count==count && session.bot_count==count);
+    };
+    for (LONG64 bad : {add-(1LL<<32),add+(1LL<<32),add|0x80,add|(1LL<<31),
+                       qr_bot_code(epoch,4,1,-1),qr_bot_code(epoch,3,2,-1),edit(2),edit(10)})
+        unchanged(bad);
+    network=1;
+    unchanged(add);
+    network=0;
+    controls.edit_revision=0;
+    unchanged(add);
+    controls.lineup_revision=0;
+    unchanged(add); // Live edits disabled even if the request revision matches.
+    controls.lineup_revision=controls.edit_revision=1;
+    session.slots=size_limit.integer=3;
+    unchanged(add);
+    session.slots=size_limit.integer=4;
+    unchanged(edit(0)); // The only opponent cannot leave.
+    svs.clients[2].userinfo[0]="5.00";
+    unchanged(edit(1)); // The live slot no longer matches the requested teammate.
+    svs.clients[2].userinfo[0]="3.00";
+    auto &bot=controls.addition;
+    for (const char *bad : {"","a b","a;quit","a\nquit","a\"b"}) {
+        std::strcpy(bot.name,bad);
+        unchanged(add);
+    }
+    std::memset(bot.name,'a',sizeof(bot.name));
+    unchanged(add);
+    bot=session.bots[0];
+    bot.skill=6;
+    unchanged(add);
+    bot.skill=4;
+    bot.team=0;
+    unchanged(add);
+    bot=session.bots[0];
+    tick(add);
+    assert(attempts==1 && !session.rejected && controls.lineup_revision==1);
+    assert(session.count==2 && session.bot_count==2 && svs.clients[3].state==CS_FREE);
+    spawn_character="pilot";
+    tick(add);
+    assert(attempts==2 && dropped==3 && svs.clients[3].state==CS_FREE);
+    assert(controls.lineup_revision==1 && session.count==2 && session.bot_count==2);
+    dropped=-1;
+    spawn_character="scout";
+    tick(add);
+    assert(attempts==3 && session.count==3 && session.bot_count==3);
+    assert(controls.lineup_revision==2 && !controls.order_team && !session.rejected);
+    assert(!std::strcmp(session.bots[2].name,"Scout_2") && session.bots[2].skill==4 && session.bots[2].team==2);
+    unchanged(edit(1)); // Stale revision after a successful addition.
+    controls.edit_revision=2;
+    unchanged(add); // All client slots occupied.
+    tick(edit(1)); // Index one is the local client slot but the teammate occupies slot two.
+    assert(dropped==2 && session.count==2 && session.bot_count==2);
+    assert(controls.lineup_revision==3 && !controls.order_team && !std::strcmp(session.bots[1].name,"Scout_2"));
+    dropped=-1;
+    controls.edit_revision=3;
+    tick(edit(1)); // Resolve the second identical bot across the empty client slot.
+    assert(dropped==3 && svs.clients[0].state==CS_ACTIVE && svs.clients[local].state==CS_ACTIVE);
+    assert(controls.lineup_revision==4 && session.count==1 && session.bot_count==1 && !session.rejected);
+}
 
 int main() {
     controls.version=QR_DESKTOP_CONTROLS;
@@ -257,12 +387,6 @@ int main() {
     sv.configstrings[22]="";
     auto &team=sv.configstrings[player_info];
     auto &bot_team=sv.configstrings[player_info-local];
-    auto tick=[](LONG64 request,int slot=local) {
-        controls.side_request=request;
-        commands.clear();
-        QR_SideFrame(&controls,slot);
-        assert(!controls.side_request);
-    };
     const char *sides[]={"0","1","2","3"};
     const char *expected[]={"team free","team red","team blue","team spectator"};
     for (int rule : {0,1,3,4}) {
@@ -397,6 +521,7 @@ int main() {
     assert(commands.empty() && !controls.side_observed && !controls.order_team && !controls.order_dispatched);
     tick(packed(3));
     assert(commands.empty() && !controls.side_observed);
+    check_edits();
 }
 """
 
@@ -449,10 +574,13 @@ class SkirmishTests(unittest.TestCase):
     def test_side_requests_and_vm_observation(self):
         include = Path(__file__).resolve().parents[1] / "integration"
         source = (include / "campaign.edits").read_text(encoding="utf-8")
+        start = source.index("+// Live bot edits")
+        lines = source[start:source.index("+// Read the roster entry", start)].splitlines()
+        edits = "\n".join(line.removeprefix("+") for line in lines)
         start = source.index("+static int QR_RosterSide(")
         lines = source[start:source.index("+static int QR_VerifyRoster(", start)].splitlines()
         body = "\n".join(line.removeprefix("+") for line in lines)
-        code = SIDE.replace("// SIDE FRAME", body)
+        code = SIDE.replace("// LIVE EDITS", edits).replace("// SIDE FRAME", body)
         (self.work / "side.cpp").write_text(code, encoding="ascii", newline="\n")
         env = dict(os.environ, TEMP=str(self.work), TMP=str(self.work), TMPDIR=str(self.work))
         subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", include,

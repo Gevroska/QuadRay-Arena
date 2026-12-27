@@ -374,6 +374,88 @@ func _check_orders(rendered: bool) -> void:
     _check("orders" not in menu._actions, "new match discards old bot report")
     menu.set_paused(false)
 
+func _check_bot_bounds() -> void:
+    for action in menu._actions:
+        var box := menu._bounds[action]
+        var right := action.begins_with("slot") or action == "bot_drop"
+        var panel := Rect2(512, 64, 408, 390) if right else Rect2(52, 214, 424, 240)
+        _check(box.has_area() and panel.encloses(box), "bot control fits " + action)
+        for other in menu._actions:
+            if other != action:
+                _check(not box.intersects(menu._bounds[other]), action + " clears " + other)
+
+func _check_bots() -> void:
+    var catalog := ["Scout", "Pilot", "Drone"]
+    var rows: Array[Vector3i] = [Vector3i(0, 4, 2), Vector3i(1, 3, 1)]
+    menu.show_home("classic", "faithful")
+    menu.set_paused(false)
+    menu.show_pause()
+    menu.set_sides(3, 1)
+    menu.set_lineup(catalog, rows, 3)
+    menu.set_paused(true)
+    menu._activate("bots")
+    _check("bots" not in menu._actions and not menu.is_managing_bots(), "pause needs a fresh lineup")
+    menu.set_sides(3, 1)
+    menu.set_orders(true)
+    menu.set_lineup(catalog, rows, 3)
+    _check_order_box("bots")
+    _check_order_box("orders")
+    menu._activate("bots")
+    _check(menu.is_managing_bots() and menu._focus == "back", "safe bot editor default")
+    menu._activate("bot_drop")
+    _check("bot_drop" not in menu._actions and events.is_empty(), "keep the last opponent")
+    menu._activate("bot_next")
+    for i in 3:
+        menu._activate("skill_next")
+    menu._activate("team_next")
+    menu._activate("bot_add")
+    _expect("add/1/5/1")
+    _click(650, 107)
+    _check_bot_bounds()
+    _click(650, 430)
+    _expect("drop/1")
+    _key(KEY_ESCAPE)
+    _check(menu._page == Front.Page.PAUSE and menu._focus == "bots" and events.is_empty(),
+            "Escape restores Bots focus without resuming")
+    for change in ["pause", "side", "lineup"]:
+        menu.set_paused(true)
+        menu.set_sides(4, 1)
+        menu.set_lineup(catalog, rows, 3)
+        menu._activate("bots")
+        var point := Vector2(372, 430)
+        _mouse(point, true)
+        _check(menu._held == "bot_add", "hold addition before " + change)
+        match change:
+            "pause": menu.set_paused(false)
+            "side": menu.set_sides(4, 2)
+            "lineup": menu.set_lineup([], [], 0)
+        _mouse(point, false)
+        menu._activate("bot_add")
+        _check(menu._focus == "resume" and "bots" not in menu._actions and events.is_empty(),
+                "discard stale bot request on " + change)
+    var solo: Array[Vector3i] = [Vector3i(1, 2, 0)]
+    for rule in [0, 1]:
+        menu.set_sides(rule, 0)
+        menu.set_lineup(catalog, solo, 2)
+        menu._activate("bots")
+        _check("team_next" not in menu._actions and "team_prev" not in menu._actions
+                and "bot_drop" not in menu._actions, "solo bot cannot leave or choose a team")
+        menu._activate("bot_prev")
+        menu._activate("bot_add")
+        _expect("add/2/3/0")
+        _key(KEY_ESCAPE)
+    var full: Array[Vector3i] = []
+    for i in 11:
+        full.append(Vector3i(i % 3, 3, 0))
+    menu.set_lineup(catalog, full, 11)
+    menu._activate("bots")
+    menu._activate("bot_add")
+    _check("slot10" in menu._actions and "bot_add" not in menu._actions and events.is_empty(),
+            "full lineup offers all eleven slots without addition")
+    _check_bot_bounds()
+    menu.set_paused(false)
+    menu.set_sides(-1, -1)
+
 func _check_server_panel(rendered: bool) -> void:
     var rows: Array[String] = [
         "Map\t" + "W".repeat(48), "Mode\tPractice", "Players\t4 / 8",
@@ -442,6 +524,9 @@ func _run() -> void:
     menu.match_controls_requested.connect(func() -> void: events.append("match_controls"))
     menu.side_requested.connect(func(side: int) -> void: events.append("side/%d" % side))
     menu.order_requested.connect(func(order: int) -> void: events.append("order/%d" % order))
+    menu.bot_add_requested.connect(func(index: int, skill: int, team: int) -> void:
+        events.append("add/%d/%d/%d" % [index, skill, team]))
+    menu.bot_drop_requested.connect(func(slot: int) -> void: events.append("drop/%d" % slot))
     menu.restart.connect(func() -> void: events.append("restart"))
     menu.leave.connect(func() -> void: events.append("leave"))
     menu.exit_game.connect(func() -> void: events.append("quit"))
@@ -582,6 +667,7 @@ func _run() -> void:
     _check_match_controls()
     await _check_sides(rendered)
     await _check_orders(rendered)
+    _check_bots()
     await _check_server_panel(rendered)
     _mouse(Vector2(410, 390), true)
     menu.show_pause()

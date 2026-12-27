@@ -103,6 +103,7 @@ var pause_requested := false
 # -1 outside the menu, 0 awaiting a matching frame, otherwise sampled once.
 var panel_epoch := -1
 var panel_valid := false
+var panel_held := false
 enum PauseCheck { START, REQUESTED, HELD, RESUMING, DONE }
 var pause_check := PauseCheck.START
 var pause_clock := 0
@@ -469,6 +470,8 @@ func _ready() -> void:
     menu.match_controls_requested.connect(show_match_controls)
     menu.side_requested.connect(request_side)
     menu.order_requested.connect(request_order)
+    menu.bot_add_requested.connect(request_bot_add)
+    menu.bot_drop_requested.connect(request_bot_drop)
     menu.restart.connect(func(): request_action("restart", true))
     menu.leave.connect(func(): request_action("leave", true))
     menu.locate.connect(locate)
@@ -1198,7 +1201,8 @@ func show_controls() -> void:
 # confirmed hold for this player and map can publish a replacement.
 func show_match_controls() -> void:
     if (not active or not active.suspended or not ready_for_play or not connecting or retiring
-            or not menu.visible or menu.is_confirming() or menu.is_ordering() or controls.visible or testing
+            or not menu.visible or menu.is_confirming() or menu.is_ordering() or menu.is_managing_bots()
+            or controls.visible or testing
             or not pause_requested or epoch <= 0 or active.camera_epoch != epoch
             or not control("PAUSE_STATUS").begins_with("PAUSED ") or result_pending()): return
     editing_epoch = epoch
@@ -1552,6 +1556,7 @@ func update_server_panel(displayed: int) -> void:
     if testing and panel_valid: print("QR_SERVER_INFO_OK ", selected)
 
 func request_pause() -> void:
+    panel_held = false
     panel_epoch = 0
     panel_valid = false
     menu.set_match_info([])
@@ -1579,6 +1584,7 @@ func side_snapshot() -> Vector2i:
     return Vector2i(rule, current)
 
 var order_context := ""
+var lineup_context := ""
 
 func available_orders(snapshot: Vector2i) -> String:
     if snapshot.x not in [3, 4] or snapshot.y not in [1, 2]: return ""
@@ -1586,7 +1592,58 @@ func available_orders(snapshot: Vector2i) -> String:
     if control("ORDER_STATUS %d" % epoch) != "ORDERS " + context: return ""
     return context
 
+# Keep the complete canonical report for the activation check. Only bounded
+# numeric selections cross back to the server. Names stay in the local catalog.
+func available_lineup(snapshot: Vector2i) -> String:
+    if snapshot.x < 0 or skirmish._bots.is_empty() or skirmish._bots.size() > 1024: return ""
+    var report := control("LINEUP_STATUS %d" % epoch)
+    if report.length() > 192 or not report.begins_with("LINEUP %d %d %d " % [epoch, snapshot.x, snapshot.y]):
+        return ""
+    var fields := report.split(" ")
+    if fields.size() < 10: return ""
+    for i in range(4, fields.size()):
+        var field := fields[i]
+        if (field.length() > 10 or not field.is_valid_int() or field != str(int(field))
+                or int(field) < 0 or int(field) > 2147483647):
+            return ""
+    var capacity := int(fields[5])
+    var count := int(fields[6])
+    if (fields[4] == "0" or capacity > 11 or count < 1 or count > capacity
+            or fields.size() != 7 + 3 * count): return ""
+    for i in range(7, fields.size(), 3):
+        if (int(fields[i]) >= skirmish._bots.size() or int(fields[i + 1]) not in range(1, 6)
+                or not valid_bot_team(snapshot.x, int(fields[i + 2]))): return ""
+    return report
+
+func valid_bot_team(rule: int, team: int) -> bool:
+    return team == 0 if rule < 3 else team in [1, 2]
+
+func clear_lineup() -> void:
+    if not lineup_context.is_empty():
+        lineup_context = ""
+        menu.set_lineup([], [], 0)
+
+func update_lineup(snapshot: Vector2i) -> void:
+    var report := available_lineup(snapshot)
+    if report.is_empty():
+        clear_lineup()
+        return
+    if report == lineup_context and menu.has_lineup(skirmish._bots): return
+    lineup_context = report
+    var fields := report.split(" ")
+    var rows: Array[Vector3i] = []
+    for i in range(7, fields.size(), 3):
+        rows.append(Vector3i(int(fields[i]), int(fields[i + 1]), int(fields[i + 2])))
+    menu.set_lineup(skirmish._bots, rows, int(fields[5]))
+
 func update_sides(held: bool) -> void:
+    # A previous edit may have landed between opening the menu and the
+    # server acknowledging this hold, without changing the map epoch.
+    if held and selecting_roster and active and active.camera_epoch == epoch and epoch > 0:
+        if not panel_held or not panel_valid:
+            panel_epoch = 0
+            update_server_panel(epoch)
+    panel_held = held
     var snapshot := side_snapshot() if held else Vector2i(-1, -1)
     var context := available_orders(snapshot)
     if context != order_context:
@@ -1594,6 +1651,37 @@ func update_sides(held: bool) -> void:
         order_context = context
     menu.set_sides(snapshot.x, snapshot.y)
     menu.set_orders(not context.is_empty())
+    update_lineup(snapshot)
+
+func checked_lineup() -> PackedStringArray:
+    if (testing or editing_epoch >= 0 or not menu.is_visible_in_tree() or not menu.is_managing_bots()
+            or lineup_context.is_empty()): return PackedStringArray()
+    if (not pause_requested or not control("PAUSE_STATUS").begins_with("PAUSED ")
+            or not menu.has_lineup(skirmish._bots) or available_lineup(side_snapshot()) != lineup_context):
+        clear_lineup()
+        return PackedStringArray()
+    return lineup_context.split(" ")
+
+func request_bot_add(index: int, difficulty: int, team: int) -> void:
+    var fields := checked_lineup()
+    if (fields.is_empty() or int(fields[6]) >= int(fields[5]) or index < 0 or index >= skirmish._bots.size()
+            or difficulty < 1 or difficulty > 5 or not valid_bot_team(int(fields[2]), team)): return
+    var context := " ".join(fields.slice(1, 5))
+    finish_bot_change(control("BOT_ADD %s %d %d %d" % [context, index, difficulty, team]))
+
+func request_bot_drop(slot: int) -> void:
+    var fields := checked_lineup()
+    if fields.is_empty() or not menu.can_drop_bot(slot): return
+    finish_bot_change(control("BOT_DROP %s %d" % [" ".join(fields.slice(1, 5)), slot]))
+
+# A queued change takes effect only after the simulation resumes and
+# revalidates the live slots. Leave the launch request intact for Restart.
+func finish_bot_change(reply: String) -> void:
+    if reply == "QUEUED":
+        active.discard_menu_double = true
+        resume_match()
+    else:
+        menu.lineup_busy()
 
 # Check the displayed side and epoch again at activation. A queued order
 # resumes play so that the local server can process it on a live tick.
@@ -1610,6 +1698,7 @@ func request_order(order: int) -> void:
 
 func request_side(side: int) -> void:
     if (testing or editing_epoch >= 0 or not menu.visible or menu.is_confirming() or menu.is_ordering()
+            or menu.is_managing_bots()
             or not pause_requested or not control("PAUSE_STATUS").begins_with("PAUSED ")): return
     var snapshot := side_snapshot()
     if snapshot.x < 0 or side == snapshot.y or side not in [0, 1, 2, 3]: return
@@ -1620,6 +1709,7 @@ func request_side(side: int) -> void:
 
 func clear_pause() -> void:
     order_context = ""
+    clear_lineup()
     menu.set_orders(false)
     menu.set_sides(-1, -1)
     if editing_epoch >= 0: end_match_controls()

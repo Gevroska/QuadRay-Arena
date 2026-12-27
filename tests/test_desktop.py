@@ -206,6 +206,8 @@ class Host:
     var allow_side := false
     var order_state := ""
     var order_command := ""
+    var lineup_report := ""
+    var bot_command := ""
 
     func _ready() -> void:
         set_process(false)
@@ -227,6 +229,8 @@ class Host:
         menu.match_controls_requested.connect(show_match_controls)
         menu.side_requested.connect(request_side)
         menu.order_requested.connect(request_order)
+        menu.bot_add_requested.connect(request_bot_add)
+        menu.bot_drop_requested.connect(request_bot_drop)
         add_child(players)
         players.hide()
         attach_appearance()
@@ -247,6 +251,10 @@ class Host:
             checked_mode = int(request.substr(8, 1))
             return "CHECKING"
         if request == "PAUSE_STATUS": return "PAUSED 100" if hold else "RUNNING 100"
+        if request == "LINEUP_STATUS 7": return lineup_report
+        if request.begins_with("BOT_"):
+            bot_command = request
+            return "QUEUED" if allow_side else "BUSY"
         if request == "ORDER_STATUS 7": return order_state
         if request.begins_with("ORDER "):
             order_command = request
@@ -1142,7 +1150,49 @@ func run() -> void:
             quit(121)
             return
     probe.side_state = "SIDE 7 3 1"
+    # Opening the panel before the hold can race the previous bot edit.
+    probe.reply = "SERVER_UNAVAILABLE"
     probe.update_sides(true)
+    if probe.panel_valid or "join_blue" in probe.menu._actions:
+        quit(151)
+        return
+    probe.reply = "SERVER 1 7 skirmish yard-b 3 10 5 0 4 2 0 1"
+    probe.update_sides(true)
+    if not probe.panel_valid or probe.menu._match_rows[4][1] != "2":
+        quit(152)
+        return
+    probe.skirmish._bots = ["Scout", "Pilot"]
+    var lineup := "LINEUP 7 3 1 1 3 2 0 3 2 1 4 1"
+    for bad in [lineup + " ", lineup.left(-2), lineup.replace(" 4 ", " 04 "),
+            lineup.replace(" 7 ", " 8 "), lineup.left(-1) + "0", lineup.replace(" 0 ", " 2 ")]:
+        probe.lineup_report = bad
+        probe.update_sides(true)
+        if "bots" in probe.menu._actions:
+            quit(153)
+            return
+    probe.lineup_report = lineup
+    probe.update_sides(true)
+    probe.menu._activate("bots")
+    probe.menu._activate("bot_add")
+    if probe.bot_command != "BOT_ADD 7 3 1 1 0 3 2" or not probe.menu.is_managing_bots():
+        quit(154)
+        return
+    probe.bot_command = ""
+    probe.menu._activate("slot1")
+    probe.lineup_report = "LINEUP 7 3 1 2 3 1 0 3 2"
+    probe.menu._activate("bot_drop")
+    if not probe.bot_command.is_empty() or probe.menu.is_managing_bots() or not session.suspended:
+        quit(155)
+        return
+    probe.lineup_report = lineup
+    probe.update_sides(true)
+    probe.menu._activate("bots")
+    probe.menu._activate("slot1")
+    probe.menu._activate("bot_drop")
+    if probe.bot_command != "BOT_DROP 7 3 1 1 1" or not probe.menu.is_managing_bots():
+        quit(156)
+        return
+    probe.menu._activate("back")
     if "join_blue" not in probe.menu._actions or "join_red" in probe.menu._actions:
         quit(122)
         return

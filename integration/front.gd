@@ -15,17 +15,20 @@ signal resume()
 signal match_controls_requested()
 signal side_requested(side: int)
 signal order_requested(order: int)
+signal bot_add_requested(index: int, difficulty: int, team: int)
+signal bot_drop_requested(slot: int)
 signal restart()
 signal leave()
 signal locate(profile: String)
 
-enum Page { HOME, LOADING, FAULT, PAUSE, CONFIRM, CREDITS, ORDERS }
+enum Page { HOME, LOADING, FAULT, PAUSE, CONFIRM, CREDITS, ORDERS, BOTS }
 
 const DESIGN := Vector2(960, 540)
 const PROFILES := ["classic", "free", "live"]
 const PRESETS := ["faithful", "enhanced", "rt"]
 const SIDE_ACTIONS := ["join_play", "join_red", "join_blue", "spectate"]
 const SIDE_STATUS := ["Playing", "Red team", "Blue team", "Spectating"]
+const BOT_TEAMS := ["Free", "Red", "Blue"]
 const SIDE_HINT := "Requests resume play. Match rules may block a change."
 const LABEL := {
     "classic": "Classic", "free": "Free", "live": "Live",
@@ -34,6 +37,9 @@ const LABEL := {
     "play": "PLAY", "campaign": "Campaign", "skirmish": "Skirmish", "quit": "Quit", "retry": "Retry", "locate": "Locate content",
     "safe": "Try Faithful", "back": "Back", "resume": "Resume",
     "restart": "Restart match", "match_controls": "Controls",
+    "bots": "Bots", "bot_add": "Add bot", "bot_drop": "Remove bot",
+    "bot_prev": "−", "bot_next": "+", "skill_prev": "−", "skill_next": "+",
+    "team_prev": "−", "team_next": "+",
     "orders": "Team orders", "order0": "Claim leadership", "order1": "Follow me",
     "order2": "Camp here", "order3": "Report status", "order4": "Step down as leader",
     "order5": "Roam", "order6": "Defend our base", "order7": "Get the enemy flag",
@@ -70,6 +76,12 @@ var _paused := false
 var _side_rule := -1
 var _current_side := -1
 var _orders_available := false
+var _bot_catalog: Array = []
+var _lineup: Array[Vector3i] = []
+var _bot_capacity := 0
+var _bot_new := Vector3i.ZERO
+var _bot_target := 0
+var _bot_busy := false
 var _match_rows: Array[PackedStringArray] = []
 var _code := ""
 var _lines: Array[String] = []
@@ -89,9 +101,9 @@ func _ready() -> void:
     get_window().focus_exited.connect(_reset_input)
 
 func _reset_input() -> void:
-    if is_ordering():
+    if is_ordering() or is_managing_bots():
         show_pause()
-    if (is_confirming() or _focus in SIDE_ACTIONS or _focus == "orders") and "resume" in _actions:
+    if (is_confirming() or _focus in SIDE_ACTIONS or _focus in ["orders", "bots"]) and "resume" in _actions:
         _focus = "resume"
     _release()
 
@@ -101,7 +113,7 @@ func _release() -> void:
 
 func _begin(page: Page) -> void:
     _page = page
-    if page not in [Page.PAUSE, Page.CONFIRM, Page.ORDERS]:
+    if page not in [Page.PAUSE, Page.CONFIRM, Page.ORDERS, Page.BOTS]:
         _match_rows.clear()
         set_sides(-1, -1)
     _confirmation = ""
@@ -172,7 +184,8 @@ func set_paused(applied: bool) -> void:
         _paused = applied
         if not applied:
             _orders_available = false
-        if is_ordering():
+            _forget_lineup()
+        if is_ordering() or is_managing_bots():
             show_pause()
         elif _page == Page.PAUSE:
             _pause_actions()
@@ -193,7 +206,8 @@ func set_sides(rule: int, current: int) -> void:
     _side_rule = rule
     _current_side = current
     _orders_available = false
-    if is_ordering():
+    _forget_lineup()
+    if is_ordering() or is_managing_bots():
         show_pause()
     elif _page == Page.PAUSE and _paused:
         if _focus in SIDE_ACTIONS:
@@ -244,7 +258,10 @@ func show_pause() -> void:
 func _pause_actions() -> void:
     _actions.clear()
     _bounds.clear()
-    _add("resume", 52, 214, 280 if _orders_available else 424, 62)
+    var extra := int(_orders_available) + int(not _lineup.is_empty())
+    _add("resume", 52, 214, 424 - 144 * extra, 62)
+    if not _lineup.is_empty():
+        _add("bots", 196 if _orders_available else 340, 214, 136, 62)
     if _orders_available:
         _add("orders", 340, 214, 136, 62)
     _add("restart", 52, 287, 208 if _paused else 424, 49)
@@ -275,6 +292,94 @@ func _show_orders() -> void:
     else:
         _add("back", 268, 394, 208, 49)
     _focus = "back"
+
+func is_managing_bots() -> bool:
+    return _page == Page.BOTS
+
+func _forget_lineup() -> void:
+    _bot_catalog = []
+    _lineup = []
+    _bot_capacity = 0
+
+# The host replaces this snapshot on any revision or context change. Borrow
+# the immutable catalog only for this pause. Each row is index, skill, team.
+func has_lineup(catalog: Array) -> bool:
+    return not _lineup.is_empty() and is_same(catalog, _bot_catalog)
+
+func set_lineup(catalog: Array, rows: Array[Vector3i], capacity: int) -> void:
+    _forget_lineup()
+    if _paused and _current_side >= 0 and not rows.is_empty():
+        _bot_catalog = catalog
+        _lineup = rows
+        _bot_capacity = capacity
+    if is_managing_bots():
+        show_pause()
+    elif _page == Page.PAUSE:
+        _pause_actions()
+
+func can_drop_bot(slot: int) -> bool:
+    if slot < 0 or slot >= _lineup.size() or _lineup.size() <= 1:
+        return false
+    if _current_side not in [1, 2]:
+        return true
+    for i in _lineup.size():
+        if i != slot and _lineup[i].z != _current_side:
+            return true
+    return false
+
+func _show_bots() -> void:
+    _begin(Page.BOTS)
+    var team := 0 if _side_rule < 3 else (2 if _current_side == 1 else 1)
+    _bot_new = Vector3i(0, 3, team)
+    _bot_target = 0
+    _bot_busy = false
+    _focus = "back"
+    _bot_actions()
+
+func _bot_actions() -> void:
+    _actions.clear()
+    _bounds.clear()
+    if _lineup.size() < _bot_capacity:
+        for i in (3 if _side_rule >= 3 else 2):
+            var field: String = ["bot", "skill", "team"][i]
+            _add(field + "_prev", 52, 214 + 47 * i, 46, 38)
+            _add(field + "_next", 430, 214 + 47 * i, 46, 38)
+        _add("bot_add", 268, 405, 208, 49)
+    for i in _lineup.size():
+        _add("slot%d" % i, 512, 64 + 30 * i, 408, 26)
+    if can_drop_bot(_bot_target):
+        _add("bot_drop", 512, 405, 408, 49)
+    _add("back", 52, 405, 208 if "bot_add" in _actions else 424, 49)
+    _release()
+
+func lineup_busy() -> void:
+    _bot_busy = true
+    _focus = "back"
+    _release()
+
+func _activate_bot(action: String) -> void:
+    if not is_visible_in_tree() or _lineup.is_empty():
+        return
+    _bot_busy = false
+    _release()
+    var step := -1 if action.ends_with("_prev") else 1
+    match action:
+        "back":
+            show_pause()
+            _focus = "bots"
+        "bot_prev", "bot_next":
+            _bot_new.x = posmod(_bot_new.x + step, _bot_catalog.size())
+        "skill_prev", "skill_next":
+            _bot_new.y = clampi(_bot_new.y + step, 1, 5)
+        "team_prev", "team_next":
+            _bot_new.z = 3 - _bot_new.z
+        "bot_add":
+            bot_add_requested.emit(_bot_new.x, _bot_new.y, _bot_new.z)
+        "bot_drop":
+            bot_drop_requested.emit(_bot_target)
+        _:
+            _bot_target = action.trim_prefix("slot").to_int()
+            _bot_actions()
 
 func is_confirming() -> bool:
     return _page == Page.CONFIRM
@@ -318,6 +423,9 @@ func _scroll_by(step: int) -> void:
 
 func _activate(action: String) -> void:
     if action not in _actions:
+        return
+    if is_managing_bots():
+        _activate_bot(action)
         return
     if is_ordering():
         if not is_visible_in_tree() or not _orders_available:
@@ -380,6 +488,8 @@ func _activate(action: String) -> void:
         match_controls_requested.emit()
     elif action == "orders" and _orders_available and is_visible_in_tree():
         _show_orders()
+    elif action == "bots" and not _lineup.is_empty() and is_visible_in_tree():
+        _show_bots()
     elif action in SIDE_ACTIONS and _page == Page.PAUSE and _paused and is_visible_in_tree():
         side_requested.emit(SIDE_ACTIONS.find(action))
     elif action == "restart":
@@ -393,7 +503,11 @@ func _move_row(direction: int) -> void:
     var start := _bounds[_focus].get_center()
     var best := INF
     for action in _actions:
-        var offset := _bounds[action].get_center() - start
+        var target := _bounds[action].get_center()
+        # The editor and the lineup use different row heights.
+        if is_managing_bots() and (target.x < 512) != (start.x < 512):
+            continue
+        var offset := target - start
         if offset.y * direction <= 0:
             continue
         var distance := absf(offset.y) * DESIGN.x + absf(offset.x)
@@ -412,6 +526,11 @@ func _input(event: InputEvent) -> void:
         return
     get_viewport().set_input_as_handled()
     if key in [KEY_PAGEUP, KEY_PAGEDOWN]:
+        if is_managing_bots() and "bot_add" in _actions:
+            _release()
+            _bot_busy = false
+            _bot_new.x = clampi(_bot_new.x + (-10 if key == KEY_PAGEUP else 10), 0, _bot_catalog.size() - 1)
+            return
         _scroll_by(-_capacity() if key == KEY_PAGEUP else _capacity())
         return
     if _actions.is_empty():
@@ -425,7 +544,7 @@ func _input(event: InputEvent) -> void:
                 _activate("resume")
             elif not event.echo and _page == Page.LOADING:
                 _activate("cancel")
-            elif not event.echo and _page in [Page.FAULT, Page.CREDITS, Page.ORDERS]:
+            elif not event.echo and _page in [Page.FAULT, Page.CREDITS, Page.ORDERS, Page.BOTS]:
                 _activate("back")
         KEY_ENTER, KEY_KP_ENTER, KEY_SPACE:
             if not event.echo:
@@ -447,7 +566,7 @@ func _gui_input(event: InputEvent) -> void:
     if not event is InputEventMouse:
         return
     # A second click can land on an unrelated action after a page change.
-    if (_page in [Page.HOME, Page.PAUSE, Page.CONFIRM, Page.ORDERS] and event is InputEventMouseButton
+    if (_page in [Page.HOME, Page.PAUSE, Page.CONFIRM, Page.ORDERS, Page.BOTS] and event is InputEventMouseButton
             and event.double_click and event.pressed and event.button_index == MOUSE_BUTTON_LEFT):
         _release()
         return
@@ -495,6 +614,8 @@ func _plate(action: String) -> void:
     var e := box.end
     var primary := action in ["play", "resume", "retry"]
     var chosen := action == _profile or action == _preset
+    if is_managing_bots():
+        chosen = action == "slot%d" % _bot_target
     var focused := action == _focus
     var high := Color("35333a") if focused else Color("26272e")
     var low := Color("18191e")
@@ -514,12 +635,23 @@ func _plate(action: String) -> void:
     if focused:
         draw_polyline(shape, BONE, 2.0, true)
         draw_line(p + Vector2(-4, 10), Vector2(p.x - 4, e.y - 7), FIRE, 3)
+    if is_managing_bots() and action.begins_with("slot"):
+        var index := action.trim_prefix("slot").to_int()
+        var row := _lineup[index]
+        var y := p.y + 19
+        _text(Vector2(524, y), str(index + 1), 16, FIRE, 28, true, true)
+        _text(Vector2(562, y), _fit_field(_bot_catalog[row.x], 186), 16, BONE, 186)
+        _text(Vector2(760, y), "Skill %d" % row.y, 16, BONE, 74)
+        _text(Vector2(844, y), BOT_TEAMS[row.z], 16, BONE, 64)
+        return
     if chosen:
         var mark := Vector2(box.get_center().x, e.y - 3)
         draw_line(mark - Vector2(14, 0), mark + Vector2(14, 0), FIRE, 3)
     var pixels := 24 if action == "play" else (19 if primary else 16)
     var pos := Vector2(p.x, box.get_center().y + pixels * 0.35)
     var title: String = "Keep playing" if is_confirming() and action == "resume" else LABEL[action]
+    if action == "bot_drop":
+        title += " #%d" % (_bot_target + 1)
     if action == "players":
         var label: String = player_labels.get(_profile, "Player")
         title = "Players    /    " + (label if label.length() <= 12 else label.left(11) + "…")
@@ -660,6 +792,26 @@ func _server_panel() -> void:
         _text(Vector2(532, y + 25), _match_rows[i][0], 16, STEEL, 132)
         _text(Vector2(682, y + 25), _match_rows[i][1], 16, BONE, 218)
 
+func _bots_panel() -> void:
+    _text(Vector2(512, 46), "CURRENT BOTS    /    Select a bot to remove", 16, FIRE, 408, false, true)
+    var status := "BOTS    /    %d of %d slots used" % [_lineup.size(), _bot_capacity]
+    _text(Vector2(52, 171), status, 18, FIRE, 424, false, true)
+    _text(Vector2(52, 197), SIDE_STATUS[_current_side] + "    /    Changes resume play.", 16, BONE, 424)
+    if "bot_add" in _actions:
+        var name_text := _fit_field("%d / %d    %s" % [
+                _bot_new.x + 1, _bot_catalog.size(), _bot_catalog[_bot_new.x]], 308)
+        _text(Vector2(106, 239), name_text, 16, BONE, 316, true)
+        _text(Vector2(106, 286), "Skill %d / 5" % _bot_new.y, 16, BONE, 316, true)
+        if _side_rule >= 3:
+            _text(Vector2(106, 333), BOT_TEAMS[_bot_new.z] + " team", 16, BONE, 316, true)
+    else:
+        _text(Vector2(52, 260), "All bot slots are full.", 18, BONE, 424, true, true)
+    if "bot_drop" not in _actions:
+        var reason := "Keep at least one bot." if _lineup.size() == 1 else "Keep at least one opponent."
+        _text(Vector2(512, 435), reason, 16, STEEL, 408, true)
+    var note := "Request busy. Try again." if _bot_busy else "Restart restores the original lineup."
+    _text(Vector2(52, 380), note, 16, FIRE if _bot_busy else STEEL, 424)
+
 func _credits_panel() -> void:
     _text(Vector2(52, 174), "CREDITS", 18, FIRE, 424, false, true)
     var panel := Rect2(52, 188, 424, 33 * CREDIT_ROWS.size())
@@ -676,15 +828,18 @@ func _credits_panel() -> void:
 func _draw() -> void:
     _gradient(Rect2(Vector2.ZERO, size), Color("191920"), INK)
     draw_set_transform(_origin(), 0, Vector2.ONE * _zoom())
-    if _page in [Page.PAUSE, Page.CONFIRM, Page.ORDERS] and not _match_rows.is_empty():
+    if is_managing_bots():
+        _bots_panel()
+    elif _page in [Page.PAUSE, Page.CONFIRM, Page.ORDERS] and not _match_rows.is_empty():
         _server_panel()
     else:
         var center := Vector2(716, 220)
         _horizon(center)
         _seal(center)
     _masthead()
-    _text(Vector2(512, 427), LABEL[_profile].to_upper() + "   /   " + LABEL[_preset].to_upper(),
-            16, BONE, 408, true, true)
+    if not is_managing_bots():
+        _text(Vector2(512, 427), LABEL[_profile].to_upper() + "   /   " + LABEL[_preset].to_upper(),
+                16, BONE, 408, true, true)
     var hint := "WASD    Move         SPACE    Jump         LMB    Fire         ESC    Match menu"
     match _page:
         Page.HOME:
@@ -704,6 +859,10 @@ func _draw() -> void:
             _text(Vector2(52, 171), "TEAM ORDERS", 18, FIRE, 424, false, true)
             _text(Vector2(52, 197), SIDE_STATUS[_current_side] + "    /    All friendly bots", 16, BONE, 424)
             hint = "ESC    Back to match menu         TAB    Navigate         ENTER    Select"
+        Page.BOTS:
+            hint = "ESC    Back to match menu         TAB    Navigate         ENTER    Select"
+            if "bot_add" in _actions:
+                hint += "         PgUp / PgDn    Skip 10 bots"
         Page.CONFIRM:
             _text(Vector2(52, 242), LABEL[_confirmation].to_upper() + "?", 20, FIRE, 424, false, true)
             _text(Vector2(52, 280), "You will lose your progress in this match.", 16, BONE, 424)

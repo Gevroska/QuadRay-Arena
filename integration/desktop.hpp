@@ -335,9 +335,13 @@ inline bool skirmish_rules() {
     const bool later = game->skirmish_epoch > 0 && epoch > game->skirmish_epoch;
     if (epoch < game->skirmish_epoch || !qr_side_code(epoch, r.rule, info.player_team) ||
         (!later && info.player_team != r.team)) return false;
+    const auto &controls = *reinterpret_cast<const QRDesktopBus *>(game->data);
+    const bool edited = game->skirmish_epoch > 0 && controls.lineup_revision > 1;
+    const LONG expected = edited ? info.count : count;
+    if (expected < 1 || expected >= info.slots) return false;
     return info.rules == r.rule && info.frags == r.frags && info.minutes == r.minutes &&
            info.captures == r.captures && info.warmup == r.warmup && info.friendly == r.friendly &&
-           info.slots == 1 + r.open + count && info.bot_count == count &&
+           info.slots == 1 + r.open + count && info.bot_count == expected &&
            !info.map[sizeof(info.map)-1] && qr::catalog_detail::lower(info.map) ==
                qr::catalog_detail::lower(campaign.roster.arenas.at(r.arena).map);
 }
@@ -522,6 +526,7 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     session->data->magic = QR_MAGIC;
     auto &controls = *reinterpret_cast<QRDesktopBus *>(session->data);
     controls.version = QR_DESKTOP_CONTROLS;
+    if (custom) controls.lineup_revision = 1;
     if (stage.output.size() >= sizeof(controls.output)) throw Fault("SOUND_DEVICE");
     std::memcpy(controls.output, stage.output.c_str(), stage.output.size() + 1);
     if (single || custom) {

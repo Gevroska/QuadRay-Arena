@@ -196,6 +196,94 @@ static bool match_hold(QRDesktopBus &controls, LONG expected) {
            InterlockedCompareExchange(&source.epoch, 0, 0) == expected;
 }
 
+// The desktop main thread owns the catalog and is the only request writer.
+// Resolve names here. The menu exchanges only decimal selections, never VM text.
+static std::string lineup_control(QRDesktopBus &controls, int rule, const std::string &request) {
+    auto &info = controls.campaign;
+    const auto &names = desktop::campaign.roster.bots;
+    const auto &characters = desktop::campaign.characters;
+    const LONG epoch = info.base.epoch;
+    if (!match_hold(controls, epoch) || info.rules != rule || names.empty() ||
+        names.size() != characters.size() || names.size() > 1024 ||
+        InterlockedCompareExchange64(&controls.side_request, 0, 0)) return "BUSY";
+    const LONG64 observed = InterlockedCompareExchange64(&controls.side_observed, 0, 0);
+    const LONG revision = InterlockedCompareExchange(&controls.lineup_revision, 0, 0);
+    if (!observed || revision < 1 || revision >= 2147483647 || info.slots < 2 || info.slots > 12 ||
+        info.count < 1 || info.count >= info.slots || info.count != info.bot_count) return "BUSY";
+    int side = 0;
+    while (side <= 3 && observed != qr_side_code(epoch, rule, side)) ++side;
+    if (side > 3) return "BUSY";
+    const auto team_ok = [rule](int team) { return rule < 3 ? team == 0 : team == 1 || team == 2; };
+    const auto id = std::to_string(epoch);
+    const auto context = id + " " + std::to_string(rule) + " " + std::to_string(side) +
+                         " " + std::to_string(revision);
+    std::string reply = "LINEUP " + context + " " + std::to_string(info.slots - 1) +
+                        " " + std::to_string(info.count);
+    // The VM identifies each bot by character file, skill and team.
+    // Two catalog names for the same tuple cannot be distinguished on
+    // slot reuse. Keep identical duplicates but reject ambiguous targets.
+    const auto ambiguous = [&](const QRBotSpec &bot, int limit) {
+        for (int j = 0; j < limit; ++j) {
+            const auto &prior = info.bots[j];
+            if (prior.skill == bot.skill && prior.team == bot.team &&
+                std::strcmp(prior.name, bot.name) &&
+                qr::catalog_detail::lower(prior.character) == qr::catalog_detail::lower(bot.character))
+                return true;
+        }
+        return false;
+    };
+    int opponents = 0;
+    for (int i = 0; i < info.count; ++i) {
+        const auto &bot = info.bots[i];
+        if (bot.name[48] || bot.character[64] || bot.skill < 1 || bot.skill > 5 || !team_ok(bot.team))
+            return "BUSY";
+        const auto it = std::find(names.begin(), names.end(), bot.name);
+        if (it == names.end() || characters[it - names.begin()] != bot.character || ambiguous(bot, i))
+            return "BUSY";
+        reply += " " + std::to_string(it - names.begin()) + " " + std::to_string(bot.skill) +
+                 " " + std::to_string(bot.team);
+        if (bot.team != side) ++opponents;
+    }
+    const auto current = [&]() {
+        return match_hold(controls, epoch) && controls.lineup_revision == revision &&
+               InterlockedCompareExchange64(&controls.side_observed, 0, 0) == observed;
+    };
+    if (request == "LINEUP_STATUS " + id) return current() ? reply : "BUSY";
+
+    int target = -1;
+    const auto prefix = "BOT_ADD " + context + " ";
+    if (request.compare(0, prefix.size(), prefix) == 0) {
+        if (info.count + 1 >= info.slots) return "BUSY";
+        int index, skill, team;
+        std::istringstream input(request.substr(prefix.size()));
+        input.imbue(std::locale::classic());
+        if (!(input >> index >> skill >> team) || index < 0 || static_cast<size_t>(index) >= names.size() ||
+            skill < 1 || skill > 5 || !team_ok(team) ||
+            request != prefix + std::to_string(index) + " " + std::to_string(skill) + " " + std::to_string(team))
+            return "BUSY";
+        const auto &name = names[index];
+        const auto &ai = characters[index];
+        if (name.size() > 48 || !qr::catalog_detail::identifier(name) || ai.empty() || ai.size() >= 64)
+            return "BUSY";
+        auto &bot = controls.addition;
+        bot = {};
+        std::memcpy(bot.name, name.c_str(), name.size());
+        std::memcpy(bot.character, ai.c_str(), ai.size());
+        bot.team = team;
+        bot.skill = skill;
+        if (ambiguous(bot, info.count)) return "BUSY";
+    } else {
+        for (int i = 0; i < info.count; ++i)
+            if (request == "BOT_DROP " + context + " " + std::to_string(i)) target = i;
+        if (target < 0 || info.count == 1 ||
+            (rule >= 3 && side != 3 && opponents <= int(info.bots[target].team != side))) return "BUSY";
+    }
+    const LONG64 code = qr_bot_code(epoch, rule, side, target);
+    if (!code || !current()) return "BUSY";
+    controls.edit_revision = revision;
+    return InterlockedCompareExchange64(&controls.side_request, code, 0) ? "BUSY" : "QUEUED";
+}
+
 // Only exact, numeric requests from a held skirmish can occupy the single
 // slot. A queued command is not evidence that the game changed the roster.
 static std::string side_control(QRDesktopBus &controls, int rule, const std::string &request) {
@@ -313,12 +401,16 @@ std::string session_control(const std::string &request) {
         qr::safe_root(state);
         return match_hold(*controls, expected) ? "READY" : "BUSY";
     }
-    if (request.compare(0, 5, "SIDE ") == 0 || request.compare(0, 12, "SIDE_STATUS ") == 0 ||
+    const bool lineup = request.compare(0, 14, "LINEUP_STATUS ") == 0 ||
+                        request.compare(0, 8, "BOT_ADD ") == 0 || request.compare(0, 9, "BOT_DROP ") == 0;
+    if (lineup || request.compare(0, 5, "SIDE ") == 0 || request.compare(0, 12, "SIDE_STATUS ") == 0 ||
         request.compare(0, 6, "ORDER ") == 0 || request.compare(0, 13, "ORDER_STATUS ") == 0) {
         if (!game || !bus || game->data != bus || !game->live() || game->mode != 1 ||
             game->stage >= 0 || game->rules.bots.empty() || !game->skirmish_epoch ||
             !skirmish_rules()) return "BUSY";
-        return side_control(*reinterpret_cast<QRDesktopBus *>(bus), game->rules.rule, request);
+        auto &controls = *reinterpret_cast<QRDesktopBus *>(bus);
+        if (lineup) return lineup_control(controls, game->rules.rule, request);
+        return side_control(controls, game->rules.rule, request);
     }
     if (request == "PAUSE 1" || request == "PAUSE 0" || request == "PAUSE_STATUS") {
         if (!game || !bus || !game->live()) return "ENGINE_EXIT";

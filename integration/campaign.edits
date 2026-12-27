@@ -39,6 +39,87 @@
 +    }
 +    return 1;
 +}
++// Live bot edits are exclusive to the isolated local skirmish server.
++// Resolve the whole requested lineup against actual active slots before
++// acting. Match equal entries in slot order, even after a slot was reused.
++static int QR_MatchesBot(int slot,int rule,const struct QRBotSpec *bot) {
++    const client_t *client=&svs.clients[slot];
++    const int team=SV_GameClientNum(slot)->persistant[3];
++    if (bot->team!=team && !(rule==1 && team==3)) return 0;
++    if (bot->character[64] || !bot->character[0] || bot->skill<1 || bot->skill>5) return 0;
++    if (atof(Info_ValueForKey(client->userinfo,"skill"))!=bot->skill) return 0;
++    return !Q_stricmp(Info_ValueForKey(client->userinfo,"characterfile"),bot->character);
++}
++static void QR_EditBots(QRDesktopBus *controls,LONG64 request,int side) {
++    QRCampaignBus *session=&controls->campaign;
++    const int rule=session->rules, count=session->count, slots=session->slots;
++    const LONG epoch=session->base.epoch, revision=controls->lineup_revision;
++    if (!request || revision<1 || revision>=2147483647 || controls->edit_revision!=revision ||
++        slots!=sv_maxclients->integer || slots<2 || slots>12 || count<1 || count>=slots ||
++        session->bot_count!=count || session->rejected) return;
++    int index=-1;
++    while (index<count && request!=qr_bot_code(epoch,rule,side,index)) ++index;
++    if (index==count || (index<0 ? count+1>=slots : count==1)) return;
++
++    int mapped[11]={0}, opponents=0, local=0;
++    unsigned vacant=0;
++    for (int slot=0;slot<slots;slot++) {
++        const client_t *client=&svs.clients[slot];
++        if (client->state==CS_FREE) vacant|=1u<<slot;
++        if (client->state<CS_CONNECTED) continue;
++        if (client->state!=CS_ACTIVE) return;
++        if (slot==session->player && client->netchan.remoteAddress.type==NA_LOOPBACK) {
++            local=1;
++            continue;
++        }
++        if (client->netchan.remoteAddress.type!=NA_BOT) return;
++        int i=0;
++        for (;i<count;i++) {
++            if (mapped[i] || !QR_MatchesBot(slot,rule,&session->bots[i])) continue;
++            mapped[i]=slot+1;
++            if (i!=index && session->bots[i].team!=side) ++opponents;
++            break;
++        }
++        if (i==count) return;
++    }
++    if (!local) return;
++    for (int i=0;i<count;i++) if (!mapped[i]) return;
++    if (index>=0) {
++        if (rule>=3 && side!=3 && !opponents) return;
++        client_t *client=&svs.clients[mapped[index]-1];
++        SV_DropClient(client,"was kicked");
++        if (client->state>=CS_CONNECTED) return;
++        for (int i=index;i<count-1;i++) session->bots[i]=session->bots[i+1];
++        session->count=count-1;
++    } else {
++        const struct QRBotSpec bot=controls->addition;
++        const char *teams[]={"free","red","blue"};
++        if (!vacant || bot.skill<1 || bot.skill>5 || !bot.name[0] || bot.name[48] ||
++            !bot.character[0] || bot.character[64] ||
++            (rule>=3 ? (bot.team!=1 && bot.team!=2) : bot.team!=0) ||
++            strspn(bot.name,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")!=strlen(bot.name)) return;
++        // Dispatch directly to this game VM, never to the command queue.
++        Cmd_TokenizeString(va("addbot %s %d %s 0",bot.name,(int)bot.skill,teams[bot.team]));
++        SV_GameCommand();
++        int slot=0;
++        for (;slot<slots;slot++) {
++            client_t *client=&svs.clients[slot];
++            if (!(vacant&(1u<<slot)) || client->state!=CS_ACTIVE ||
++                client->netchan.remoteAddress.type!=NA_BOT) continue;
++            if (!QR_MatchesBot(slot,rule,&bot)) {
++                SV_DropClient(client,"bot unavailable");
++                return;
++            }
++            break;
++        }
++        if (slot==slots) return;
++        session->bots[count]=bot;
++        session->count=count+1;
++    }
++    session->bot_count=session->count;
++    InterlockedExchange64(&controls->order_team,0);
++    InterlockedExchange(&controls->lineup_revision,revision+1);
++}
 +// Read the roster entry even when a spectator's snapshot follows a bot.
 +static int QR_RosterSide(int slot) {
 +    if (slot<0 || slot>=sv_maxclients->integer || svs.clients[slot].state!=CS_ACTIVE) return -1;
@@ -81,6 +162,10 @@
 +    }
 +    InterlockedExchange64(&controls->order_team,eligible);
 +    if (!request || !observed || request==observed) return;
++    if (request&0x20000) {
++        QR_EditBots(controls,request,team);
++        return;
++    }
 +    if (eligible) {
 +        // Fixed team messages only, never caller text. The game VM owns
 +        // team chat, leadership, throttling and the actual bot response.
