@@ -6,6 +6,10 @@ extends Node
 const MODES := ["classic", "free", "live"]
 const Play := preload("res://match.gd")
 var menu := preload("res://front.gd").new()
+const Slots := preload("res://slots.gd")
+var players := preload("res://players.gd").new()
+var player_slots := {"classic": 0, "live": 0, "free": 0}
+var player_name := "Player"
 var profile := preload("res://profile.gd").new()
 var active: Play
 var selected := "classic"
@@ -66,9 +70,7 @@ func read_roster(reply: String) -> void:
     if not items is Dictionary or not items.get("arenas") is Array or not items.get("bots") is Array:
         fault("ROSTER_INVALID")
         return
-    if profile.open_profile(save_folder, selected, 0) != OK:
-        fault("PROFILE_READ")
-        return
+    if not prepare_player(): return
     arenas = items.arenas
     bots = items.bots
     for arena in arenas:
@@ -153,9 +155,12 @@ func poll_catalog() -> void:
         fault("CATALOG_INVALID")
         return
     version_key = control("CATALOG_KEY")
-    if version_key.length() != 64 or profile.open_profile(save_folder, selected, 0, version_key) != OK:
+    if not prepare_player(): return
+    if version_key.length() != 64 or profile.open_profile(save_folder, selected, player_slots[selected], version_key) != OK:
         fault("PROFILE_READ")
         return
+    profile.settings.name = player_name
+    profile.settings.preset = preset
     records = items
     for entry in records:
         for field in ["index", "timelimit", "fraglimit"]:
@@ -178,6 +183,7 @@ func home() -> void:
     if testing:
         shutdown()
         return
+    players.hide()
     campaign.hide()
     skirmish.hide()
     selecting_roster = false
@@ -262,13 +268,13 @@ func save_result() -> void:
             shutdown()
             return
     if test_campaign:
-        if not saved or profile.open_profile(save_folder, selected, 0, version_key) != OK or profile.best_rank(stage, skill) != result.rank:
+        if not saved or profile.open_profile(save_folder, selected, player_slots[selected], version_key) != OK or profile.best_rank(stage, skill) != result.rank:
             fault("SAVE_REPLAY")
             return
         if not result.get("activity", false):
             fault("INPUT_DELIVERY")
             return
-        if profile.medal_totals() != result.awards or profile.is_unlocked(1) != (result.rank == 1):
+        if profile.settings.name != "Test Pilot" or profile.medal_totals() != result.awards or profile.is_unlocked(1) != (result.rank == 1):
             fault("SAVE_REPLAY")
             return
         print("QR_CAMPAIGN_RESULT stage=", stage, " skill=", skill, " rank=", result.rank,
@@ -288,6 +294,11 @@ func _ready() -> void:
         menu.free_only = true
         menu.show_home(selected, preset)
     add_child(menu)
+    add_child(players)
+    players.hide()
+    players.back.connect(home)
+    players.choose.connect(choose_player)
+    menu.players_requested.connect(show_players)
     add_child(campaign)
     campaign.hide()
     campaign.back.connect(home)
@@ -333,6 +344,10 @@ func _ready() -> void:
         if "classic" not in supported or DirAccess.make_dir_absolute(save_folder) != OK:
             get_tree().quit(2)
             return
+        player_slots.classic = 3
+        if Slots.choose(save_folder, "classic", 3, "Test Pilot", "faithful", supported) != OK:
+            fault("STATE_WRITE")
+            return
         request_catalog.call_deferred("faithful", "", test_skirmish)
         return
     if not testing:
@@ -365,18 +380,53 @@ func initialize_storage() -> String:
     return control("ROOT " + state)
 
 func restore_selection() -> void:
-    var latest := 0
-    var directory := DirAccess.open(state)
     for mode in supported:
-        for bank in ["a", "b"]:
-            var name := "profile-%s-0.%s.json" % [mode, bank]
-            if directory == null or directory.is_link(name) or not directory.file_exists(name): continue
-            var stamp := FileAccess.get_modified_time(state.path_join(name))
-            if stamp > latest and profile.open_profile(state, mode, 0) == OK:
-                latest = stamp
-                selected = mode
-                preset = profile.settings.preset
+        var saved := Slots.latest(state, [mode])
+        if not saved.is_empty():
+            player_slots[mode] = saved.slot
+            menu.player_labels[mode] = saved.name
+    var latest := Slots.latest(state, supported)
+    if not latest.is_empty():
+        selected = latest.mode
+        preset = latest.preset
     menu.show_home(selected, preset)
+
+func show_players(mode: String, graphics: String) -> void:
+    if active or retiring or connecting or reading_catalog or saving or mode not in supported: return
+    selected = mode
+    preset = graphics
+    if save_folder.is_empty() or save_folder != state or initialize_storage() != "READY":
+        fault("ROOT_UNSAFE")
+        return
+    menu.hide()
+    players.show()
+    players.show_players(mode, player_slots[mode], Slots.entries(save_folder, mode))
+
+func choose_player(slot: int, label: String) -> void:
+    if not players.visible or testing or active or retiring or connecting or reading_catalog: return
+    if save_folder.is_empty() or save_folder != state or initialize_storage() != "READY":
+        players.show_error("This save folder is no longer available. Reopen the game with a private folder.")
+        return
+    if Slots.choose(save_folder, selected, slot, label, preset, supported) != OK:
+        players.show_error("Could not save this player. Check the name, free space and folder permissions.")
+        return
+    player_slots[selected] = slot
+    menu.player_labels[selected] = label
+    home()
+
+func prepare_player() -> bool:
+    var prefs := preload("res://profile.gd").new()
+    if prefs.open_profile(save_folder, selected, player_slots[selected]) != OK:
+        fault("PROFILE_READ")
+        return false
+    player_name = prefs.settings.name
+    if (test_campaign or test_skirmish) and player_name != "Test Pilot":
+        fault("PLAYER_INVALID")
+        return false
+    if control("PLAYER " + player_name) != "READY":
+        fault("PLAYER_INVALID")
+        return false
+    return true
 
 func next_test() -> void:
     if queue.is_empty():
@@ -397,9 +447,7 @@ func start(mode: String, graphics: String, folder := "") -> void:
     if answer != "READY":
         fault(answer)
         return
-    if profile.open_profile(state, mode, 0) != OK:
-        fault("PROFILE_READ")
-        return
+    if not prepare_player(): return
     epoch = 0
     ended = false
     after_epoch = 0
@@ -477,15 +525,7 @@ func _process(_delta: float) -> void:
             fault(answer)
             return
         if not testing and after_epoch == 0:
-            # Shared menu preferences stay separate from versioned career records.
-            var preferences := profile
-            if stage >= 0:
-                preferences = preload("res://profile.gd").new()
-                if preferences.open_profile(state, selected, 0) != OK:
-                    fault("PROFILE_READ")
-                    return
-            preferences.settings.preset = active.mode
-            if preferences.save() != OK:
+            if Slots.choose(state, selected, player_slots[selected], player_name, active.mode, supported) != OK:
                 fault("STATE_WRITE")
                 return
         ready_for_play = true

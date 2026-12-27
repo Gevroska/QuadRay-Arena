@@ -193,11 +193,17 @@ std::string session_control(const std::string &request) {
         auto path = fs::u8path(request.substr(5));
         path.make_preferred();
         qr::safe_root(path);
-        if (state != path) campaign = {};
+        if (state != path) { campaign = {}; player_name = "Player"; }
         state = path;
         return "READY";
     }
     if (state.empty()) return "ROOT_UNSAFE";
+    if (request.compare(0, 7, "PLAYER ") == 0) {
+        auto label = request.substr(7);
+        if (!valid_player(label)) return "PLAYER_INVALID";
+        player_name = label;
+        return "READY";
+    }
     if (request.compare(0, 8, "CATALOG ") == 0 || request.compare(0, 7, "ROSTER ") == 0) {
         campaign = {};
         cancelled = false;
@@ -210,6 +216,7 @@ std::string session_control(const std::string &request) {
         return qr::input_detail::campaign_key(campaign.verified);
     if (request.compare(0, 6, "MATCH ") == 0) {
         StageRequest stage;
+        stage.player = player_name;
         const auto &list = campaign.roster;
         try { stage.rules = qr::skirmish(list, request.substr(6)); }
         catch (const std::invalid_argument &) { return "SKIRMISH_INVALID"; }
@@ -226,6 +233,7 @@ std::string session_control(const std::string &request) {
     if (request.compare(0, 6, "STAGE ") == 0) {
         std::istringstream input(request.substr(6));
         StageRequest stage;
+        stage.player = player_name;
         std::string more;
         if (!(input >> stage.index >> stage.skill) || input >> more || stage.skill < 1 || stage.skill > 5 ||
             stage.index < 0 || static_cast<size_t>(stage.index) >= campaign.stages.size()) return "STAGE_INVALID";
@@ -237,8 +245,10 @@ std::string session_control(const std::string &request) {
     }
     if (request.size() >= 8 && request.compare(0, 6, "START ") == 0 && request[7] == ' ') {
         cancelled = false;
+        StageRequest stage;
+        stage.player = player_name;
         preparing = std::async(std::launch::async, desktop::prepare, request[6]-'0', state,
-                               fs::u8path(request.substr(8)), StageRequest{});
+                               fs::u8path(request.substr(8)), stage);
         return "CHECKING";
     }
     return "UNKNOWN";

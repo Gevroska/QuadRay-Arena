@@ -56,6 +56,8 @@ using Game = std::unique_ptr<Match>;
 inline Game game;
 inline std::future<Game> preparing;
 inline fs::path state;
+// Owner-thread selection. Copy the validated label into each launch request.
+inline std::string player_name = "Player";
 inline std::atomic_bool cancelled{false};
 inline std::future<void> stopping;
 
@@ -94,12 +96,19 @@ inline std::wstring legacy(const fs::path &path) {
     return s;
 }
 
-inline void settings(const fs::path &file, int mode, const qr::Skirmish &rules) {
+inline bool valid_player(const std::string &name) {
+    return !name.empty() && name.size() <= 31 && name.front() != ' ' && name.back() != ' ' &&
+           name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _.-") ==
+               std::string::npos;
+}
+
+inline void settings(const fs::path &file, int mode, const qr::Skirmish &rules, const std::string &player) {
+    if (!valid_player(player)) throw Fault("PLAYER_INVALID");
     std::ofstream out(file);
     out << "set s_musicvolume 0\nset s_volume 0.18\nset cg_autoswitch 1\nset sensitivity 3\n"
            "set s_muteWhenUnfocused 0\nset s_muteWhenMinimized 0\nset timelimit 0\nset fraglimit 3\n"
            "set g_doWarmup 0\nset g_gravity 800\nset g_speed 320\nset pmove_fixed 0\nset pmove_msec 8\n"
-           "set name Player\nbind w +forward\nbind a +moveleft\nbind s +back\nbind d +moveright\n"
+           "set name \"" << player << "\"\nbind w +forward\nbind a +moveleft\nbind s +back\nbind d +moveright\n"
            "bind SPACE +moveup\nbind CTRL +movedown\nbind SHIFT +speed\nbind MOUSE1 +attack\n"
            "bind MOUSE2 +zoom\nbind MWHEELUP weapnext\nbind MWHEELDOWN weapprev\nbind TAB +scores\n"
            "bind e +button2\n";
@@ -270,7 +279,7 @@ inline std::string standings(bool finish) {
 
 struct StageRequest {
     int index = -1, skill = 0;
-    std::string map, verified;
+    std::string map, verified, player;
     qr::Skirmish rules{};
     std::vector<std::string> names, characters;
 };
@@ -316,7 +325,7 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     session->work = work;
     auto home = work / "home" / games[mode];
     fs::create_directories(home);
-    settings(home / "local.cfg", mode, stage.rules);
+    settings(home / "local.cfg", mode, stage.rules, stage.player);
     const wchar_t *files[] = {L"ioquake3.exe", L"renderer_opengl1.dll", L"SDL2.dll"};
     for (int i = 0; i < 3; i++) checked_copy(source/files[i], work/files[i], hashes[i]);
     std::wstring base = L"inputs";

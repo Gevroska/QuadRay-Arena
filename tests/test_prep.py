@@ -141,6 +141,14 @@ class BoundaryTests(unittest.TestCase):
                      "skirmish.hpp.bak", "bot.aas", "script.cfg", "portrait.tga"):
             self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
 
+    def test_player_manifest(self):
+        for name in ("players.gd", "players_check.gd", "slots.gd", "slots_check.gd"):
+            guard.check("integration/" + name, b"source")
+            self.assertRaises(ValueError, guard.check, "integration/" + name, b"text", "120000")
+            self.assertRaises(ValueError, guard.check, "integration/" + name, b"MZfixture")
+        for path in ("players.json", "profile-free-0.a.json", "slots.gd.uid", "name.cfg", "players.gd.bak"):
+            self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
+
     def test_disguised_content(self):
         guard.check("README.md", b"Asset-free instructions")
         for payload in (b"MZtext", b"PK\x03\x04", b"\x00", b"\xff", b"IDP3",

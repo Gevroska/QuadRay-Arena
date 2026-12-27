@@ -32,7 +32,9 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 17)
+        self.assertEqual(len(files), 19)
+        self.assertTrue({"players.gd", "slots.gd"}.issubset(files))
+        self.assertFalse(any(name.endswith("_check.gd") for name in files))
         self.assertIn("player.tscn", files)
         self.assertIn("match.gd", files)
         self.assertNotIn("play.gd", files)
@@ -45,6 +47,27 @@ class DesktopTests(unittest.TestCase):
         desktop.project(self.work, free_only=True)
         project = (self.work/"project.godot").read_text(encoding="utf-8")
         self.assertIn("free_only=true", project)
+
+    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
+                         "Needs the external Godot editor and lab")
+    def test_player_slots_and_selector(self):
+        lab = desktop.external("QUADRAY_LAB")
+        with tempfile.TemporaryDirectory(dir=lab, prefix="slots-") as tmp:
+            work = Path(tmp)
+            desktop.project(work)
+            (work / "saves").mkdir()
+            env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
+                       TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp,
+                       QR_SLOT_TEST=str(work / "saves"))
+            for check in ("players", "slots"):
+                script = check + "_check.gd"
+                shutil.copyfile(desktop.HERE / script, work / script)
+                result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
+                                         "--path", ".", "--script", script, "--log-file", check + ".log"],
+                                        cwd=work, env=env, capture_output=True, timeout=30)
+                log = (work / (check + ".log")).read_text(encoding="utf-8")
+                self.assertEqual(result.returncode, 0, check)
+                self.assertTrue("ERROR:" not in log and "QR_" + check.upper() + "_OK" in log, check)
 
     @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
                          "Needs the external Godot editor and lab")
@@ -71,12 +94,21 @@ class Host:
     func _ready() -> void:
         set_process(false)
         add_child(menu)
+        add_child(players)
+        players.hide()
+        add_child(skirmish)
+        skirmish.hide()
         add_child(campaign)
         stage = 0
         ready_for_play = true
         connecting = true
 
+    func initialize_storage() -> String:
+        return "READY"
+
     func control(request: String) -> String:
+        if request == "PLAYER Test Pilot" and selected == "classic": return "READY"
+        if request == "PLAYER Pilot Two" and selected == "live": return "READY"
         if request == "TRAINING_LIFE": return life
         if request == "STATUS": return "ENGINE_EXIT"
         if request == "FINALIZE":
@@ -116,6 +148,30 @@ func run() -> void:
         slot += 1
     var probe := Host.new()
     root.add_child(probe)
+    probe.connecting = false
+    probe.state = folder
+    probe.players.show()
+    probe.choose_player(4, "No storage")
+    if probe.player_slots.classic != 0 or probe.Slots.latest(folder, ["classic"]) != {}:
+        quit(9)
+        return
+    probe.save_folder = folder
+    probe.show_players("classic", "enhanced")
+    probe.choose_player(4, "Test Pilot")
+    probe.show_players("live", "faithful")
+    probe.choose_player(5, "Pilot Two")
+    probe.player_slots = {"classic": 0, "live": 0, "free": 0}
+    probe.restore_selection()
+    if probe.selected != "live" or probe.player_slots.classic != 4 or probe.player_slots.live != 5:
+        quit(7)
+        return
+    if not probe.prepare_player() or probe.menu.player_labels.get("classic") != "Test Pilot":
+        quit(8)
+        return
+    probe.selected = "classic"
+    if not probe.prepare_player():
+        quit(10)
+        return
     var player := TrainingPlayer.new()
     probe.active = player
     player.entered = true
@@ -154,9 +210,8 @@ func run() -> void:
                                      "--path", ".", "--script", "transitions.gd", "--log-file", "test.log"],
                                     cwd=work, env=env, capture_output=True, timeout=30)
             log = (work / "test.log").read_text(encoding="utf-8")
-            self.assertEqual(result.returncode, 0, log)
-            self.assertNotIn("ERROR:", log)
-            self.assertIn("QR_TRANSITIONS_OK", log)
+            self.assertEqual(result.returncode, 0, "transition check")
+            self.assertTrue("ERROR:" not in log and "QR_TRANSITIONS_OK" in log, "transition check")
 
     def test_child_window_contract(self):
         text = (desktop.HERE/"native.gd").read_text(encoding="utf-8")
