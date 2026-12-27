@@ -9,6 +9,10 @@ signal setup_requested(profile: String, preset: String)
 signal players_requested(profile: String, preset: String)
 signal single_player(preset: String)
 signal skirmish_requested(preset: String)
+signal demos_requested()
+signal demo_requested(id: String)
+signal demo_back()
+signal record_requested(start: bool)
 signal cancel_loading()
 signal exit_game()
 signal resume()
@@ -21,7 +25,7 @@ signal restart()
 signal leave()
 signal locate(profile: String)
 
-enum Page { HOME, LOADING, FAULT, PAUSE, CONFIRM, CREDITS, ORDERS, BOTS }
+enum Page { HOME, LOADING, FAULT, PAUSE, CONFIRM, CREDITS, ORDERS, BOTS, DEMOS }
 
 const DESIGN := Vector2(960, 540)
 const PROFILES := ["classic", "free", "live"]
@@ -30,10 +34,16 @@ const SIDE_ACTIONS := ["join_play", "join_red", "join_blue", "spectate"]
 const SIDE_STATUS := ["Playing", "Red team", "Blue team", "Spectating"]
 const BOT_TEAMS := ["Free", "Red", "Blue"]
 const SIDE_HINT := "Requests resume play. Match rules may block a change."
+const DEMO_ROWS := 8
+const RECORD_LABEL := {
+    "READY": "Record", "RECORDING": "Stop recording", "SAVING": "Saving demo…",
+    "SAVED": "Demo saved", "FAILED": "Recording failed",
+}
 const LABEL := {
     "classic": "Classic", "free": "Free", "live": "Live",
     "faithful": "Faithful", "enhanced": "Enhanced", "rt": "Hardware RT",
     "credits": "Credits", "content": "Content", "players": "Players", "setup": "Setup",
+    "demos": "Demos", "play_demo": "Play demo", "demo_prev": "Previous", "demo_next": "Next",
     "play": "PLAY", "campaign": "Campaign", "skirmish": "Skirmish", "quit": "Quit", "retry": "Retry", "locate": "Locate content",
     "safe": "Try Faithful", "back": "Back", "resume": "Resume",
     "restart": "Restart match", "match_controls": "Controls",
@@ -73,6 +83,9 @@ var _focus := ""
 var _held := ""
 var _confirmation := ""
 var _paused := false
+var _record_status := ""
+var _demo_ids: Array = []
+var _demo_index := 0
 var _side_rule := -1
 var _current_side := -1
 var _orders_available := false
@@ -103,7 +116,7 @@ func _ready() -> void:
 func _reset_input() -> void:
     if is_ordering() or is_managing_bots():
         show_pause()
-    if (is_confirming() or _focus in SIDE_ACTIONS or _focus in ["orders", "bots"]) and "resume" in _actions:
+    if (is_confirming() or _focus in SIDE_ACTIONS or _focus in ["orders", "bots", "record"]) and "resume" in _actions:
         _focus = "resume"
     _release()
 
@@ -113,7 +126,10 @@ func _release() -> void:
 
 func _begin(page: Page) -> void:
     _page = page
+    _demo_ids.clear()
+    _demo_index = 0
     if page not in [Page.PAUSE, Page.CONFIRM, Page.ORDERS, Page.BOTS]:
+        _record_status = ""
         _match_rows.clear()
         set_sides(-1, -1)
     _confirmation = ""
@@ -134,8 +150,9 @@ func show_home(profile: String, preset: String) -> void:
     retry_roster = false
     _profile = profile if profile in PROFILES else "classic"
     _preset = preset if preset in PRESETS else "faithful"
-    _add("credits", 210, 149, 122, 39)
-    _add("content", 340, 149, 136, 39)
+    _add("demos", 158, 149, 94, 39)
+    _add("credits", 260, 149, 98, 39)
+    _add("content", 366, 149, 110, 39)
     if free_only:
         _profile = "free"
         _add("free", 52, 196, 424, 49)
@@ -156,12 +173,77 @@ func show_home(profile: String, preset: String) -> void:
     _add("setup", 808, 354, 110, 44)
     _focus = "play"
 
+func is_browsing_demos() -> bool:
+    return _page == Page.DEMOS
+
+# Copy the host's validated, newest-first snapshot. Only the UTC prefix is drawn.
+func show_demos(ids: Array, message: String = "") -> void:
+    _begin(Page.DEMOS)
+    _demo_ids = ids.slice(0, 256)
+    if not message.is_empty():
+        _wrap(message)
+    elif _demo_ids.is_empty():
+        _wrap("No demos yet. Pause a match and choose Record to save your first demo.")
+    _demo_actions()
+
+func _demo_stamp(index: int) -> String:
+    var id: String = _demo_ids[index]
+    return "%s-%s-%s    %s:%s:%s UTC" % [id.left(4), id.substr(4, 2), id.substr(6, 2),
+            id.substr(8, 2), id.substr(10, 2), id.substr(12, 2)]
+
+func _demo_first() -> int:
+    return _demo_index - _demo_index % DEMO_ROWS
+
+func _demo_actions() -> void:
+    _actions.clear()
+    _bounds.clear()
+    _add("back", 52, 405, 208, 49)
+    _focus = "back"
+    if not _demo_ids.is_empty():
+        _add("play_demo", 268, 405, 208, 49)
+        var first := _demo_first()
+        for i in mini(DEMO_ROWS, _demo_ids.size() - first):
+            _add("demo%d" % (first + i), 512, 64 + 42 * i, 408, 36)
+        if first > 0:
+            _add("demo_prev", 512, 405, 200, 49)
+        if first + DEMO_ROWS < _demo_ids.size():
+            _add("demo_next", 720, 405, 200, 49)
+        _focus = "demo%d" % _demo_index
+    _release()
+
+func _demo_page(step: int) -> void:
+    var first := _demo_first() + step * DEMO_ROWS
+    if first >= 0 and first < _demo_ids.size():
+        _demo_index = first
+        _demo_actions()
+
+func _activate_demo(action: String) -> void:
+    if not is_visible_in_tree():
+        return
+    match action:
+        "back": demo_back.emit()
+        "demo_prev": _demo_page(-1)
+        "demo_next": _demo_page(1)
+        "play_demo": demo_requested.emit(_demo_ids[_demo_index])
+        _:
+            _demo_index = action.trim_prefix("demo").to_int()
+            _focus = "play_demo"
+            _release()
+
 func show_loading(message: String, cancellable: bool = true) -> void:
     _begin(Page.LOADING)
     _wrap(message)
     if cancellable:
         _add("cancel", 268, 394, 208, 49)
         _focus = "cancel"
+
+# Preserve focus and any held Cancel press while the decoder advances.
+func update_loading(message: String) -> void:
+    if _page != Page.LOADING: return
+    _lines.clear()
+    _scroll = 0
+    _wrap(message)
+    queue_redraw()
 
 func show_fault(code: String, message: String, catalog := false, roster := false) -> void:
     retry_roster = roster
@@ -183,6 +265,7 @@ func set_paused(applied: bool) -> void:
     if _paused != applied:
         _paused = applied
         if not applied:
+            _record_status = ""
             _orders_available = false
             _forget_lineup()
         if is_ordering() or is_managing_bots():
@@ -193,6 +276,15 @@ func set_paused(applied: bool) -> void:
 
 func _pause_status() -> String:
     return "Match paused." if _paused else "Gameplay continues while this menu is open."
+
+# A fresh host report is required for every confirmed pause.
+func set_demo_recording(status: String) -> void:
+    if not _paused or status not in RECORD_LABEL:
+        status = ""
+    if status != _record_status:
+        _record_status = status
+        if _page == Page.PAUSE:
+            _pause_actions()
 
 # The host supplies the local player's actual side. Keep the snapshot through
 # temporary pause loss, but never offer a change until the pause is applied.
@@ -258,6 +350,10 @@ func show_pause() -> void:
 func _pause_actions() -> void:
     _actions.clear()
     _bounds.clear()
+    if _paused and not _record_status.is_empty():
+        _bounds["record"] = Rect2(268, 149, 208, 34)
+        if _record_status in ["READY", "RECORDING"]:
+            _actions.append("record")
     var extra := int(_orders_available) + int(not _lineup.is_empty())
     _add("resume", 52, 214, 424 - 144 * extra, 62)
     if not _lineup.is_empty():
@@ -415,7 +511,7 @@ func _wrap(message: String) -> void:
         _lines.append(line)
 
 func _capacity() -> int:
-    return 4 if _page == Page.FAULT else 7
+    return 4 if _page in [Page.FAULT, Page.DEMOS] else 7
 
 func _scroll_by(step: int) -> void:
     _scroll = clampi(_scroll + step, 0, maxi(0, _lines.size() - _capacity()))
@@ -423,6 +519,9 @@ func _scroll_by(step: int) -> void:
 
 func _activate(action: String) -> void:
     if action not in _actions:
+        return
+    if is_browsing_demos():
+        _activate_demo(action)
         return
     if is_managing_bots():
         _activate_bot(action)
@@ -456,6 +555,8 @@ func _activate(action: String) -> void:
         setup_requested.emit(_profile, _preset)
     elif action == "players":
         players_requested.emit(_profile, _preset)
+    elif action == "demos" and is_visible_in_tree():
+        demos_requested.emit()
     elif action == "skirmish":
         skirmish_requested.emit(_preset)
     elif action == "campaign":
@@ -484,6 +585,8 @@ func _activate(action: String) -> void:
         locate.emit(_profile)
     elif action == "resume":
         resume.emit()
+    elif action == "record" and _page == Page.PAUSE and _paused and is_visible_in_tree():
+        record_requested.emit(_record_status == "READY")
     elif action == "match_controls" and _page == Page.PAUSE and _paused:
         match_controls_requested.emit()
     elif action == "orders" and _orders_available and is_visible_in_tree():
@@ -526,6 +629,9 @@ func _input(event: InputEvent) -> void:
         return
     get_viewport().set_input_as_handled()
     if key in [KEY_PAGEUP, KEY_PAGEDOWN]:
+        if is_browsing_demos() and not _demo_ids.is_empty():
+            _demo_page(-1 if key == KEY_PAGEUP else 1)
+            return
         if is_managing_bots() and "bot_add" in _actions:
             _release()
             _bot_busy = false
@@ -544,7 +650,7 @@ func _input(event: InputEvent) -> void:
                 _activate("resume")
             elif not event.echo and _page == Page.LOADING:
                 _activate("cancel")
-            elif not event.echo and _page in [Page.FAULT, Page.CREDITS, Page.ORDERS, Page.BOTS]:
+            elif not event.echo and _page in [Page.FAULT, Page.CREDITS, Page.ORDERS, Page.BOTS, Page.DEMOS]:
                 _activate("back")
         KEY_ENTER, KEY_KP_ENTER, KEY_SPACE:
             if not event.echo:
@@ -566,7 +672,7 @@ func _gui_input(event: InputEvent) -> void:
     if not event is InputEventMouse:
         return
     # A second click can land on an unrelated action after a page change.
-    if (_page in [Page.HOME, Page.PAUSE, Page.CONFIRM, Page.ORDERS, Page.BOTS] and event is InputEventMouseButton
+    if (_page in [Page.HOME, Page.PAUSE, Page.CONFIRM, Page.ORDERS, Page.BOTS, Page.DEMOS] and event is InputEventMouseButton
             and event.double_click and event.pressed and event.button_index == MOUSE_BUTTON_LEFT):
         _release()
         return
@@ -594,7 +700,11 @@ func _gui_input(event: InputEvent) -> void:
             _held = hit
             queue_redraw()
         elif event.button_index in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN]:
-            _scroll_by(-1 if event.button_index == MOUSE_BUTTON_WHEEL_UP else 1)
+            var step := -1 if event.button_index == MOUSE_BUTTON_WHEEL_UP else 1
+            if is_browsing_demos() and point.x >= 512:
+                _demo_page(step)
+            else:
+                _scroll_by(step)
 
 func _text(at: Vector2, value: String, pixels: int, color: Color, width: float,
         centered := false, bold := false) -> void:
@@ -612,10 +722,12 @@ func _plate(action: String) -> void:
     var box := _bounds[action]
     var p := box.position
     var e := box.end
-    var primary := action in ["play", "resume", "retry"]
+    var primary := action in ["play", "resume", "retry", "play_demo"]
     var chosen := action == _profile or action == _preset
     if is_managing_bots():
         chosen = action == "slot%d" % _bot_target
+    elif is_browsing_demos():
+        chosen = action == "demo%d" % _demo_index
     var focused := action == _focus
     var high := Color("35333a") if focused else Color("26272e")
     var low := Color("18191e")
@@ -635,6 +747,17 @@ func _plate(action: String) -> void:
     if focused:
         draw_polyline(shape, BONE, 2.0, true)
         draw_line(p + Vector2(-4, 10), Vector2(p.x - 4, e.y - 7), FIRE, 3)
+    if action == "record":
+        var color := BONE if action in _actions else STEEL
+        if _record_status == "FAILED":
+            color = FIRE
+        _text(Vector2(p.x, p.y + 23), RECORD_LABEL[_record_status], 16, color, box.size.x, true, true)
+        return
+    if is_browsing_demos() and action.begins_with("demo") and not action.begins_with("demo_"):
+        var index := action.trim_prefix("demo").to_int()
+        _text(Vector2(524, p.y + 24), "#%d" % (index + 1), 16, FIRE, 56, true, true)
+        _text(Vector2(600, p.y + 24), _demo_stamp(index), 16, BONE, 304)
+        return
     if is_managing_bots() and action.begins_with("slot"):
         var index := action.trim_prefix("slot").to_int()
         var row := _lineup[index]
@@ -812,6 +935,21 @@ func _bots_panel() -> void:
     var note := "Request busy. Try again." if _bot_busy else "Restart restores the original lineup."
     _text(Vector2(52, 380), note, 16, FIRE if _bot_busy else STEEL, 424)
 
+func _demos_panel() -> void:
+    _text(Vector2(52, 174), "DEMOS    /    " + LABEL[_profile].to_upper(), 18, FIRE, 424, false, true)
+    _text(Vector2(52, 201), "Private recordings for this profile only.", 16, STEEL, 424)
+    for i in mini(_lines.size(), _capacity()):
+        _text(Vector2(52, 235 + 23 * i), _lines[_scroll + i], 16, BONE, 424)
+    if _lines.size() > _capacity():
+        _text(Vector2(52, 328), "Scroll here to read more", 14, STEEL, 424)
+    if _demo_ids.is_empty():
+        return
+    var first := _demo_first()
+    var span := "%d–%d of %d" % [first + 1, mini(first + DEMO_ROWS, _demo_ids.size()), _demo_ids.size()]
+    _text(Vector2(512, 46), "NEWEST FIRST    /    " + span, 16, FIRE, 408, false, true)
+    _text(Vector2(52, 358), "DEMO #%d" % (_demo_index + 1), 16, FIRE, 424, false, true)
+    _text(Vector2(52, 384), _demo_stamp(_demo_index), 18, BONE, 424)
+
 func _credits_panel() -> void:
     _text(Vector2(52, 174), "CREDITS", 18, FIRE, 424, false, true)
     var panel := Rect2(52, 188, 424, 33 * CREDIT_ROWS.size())
@@ -830,6 +968,8 @@ func _draw() -> void:
     draw_set_transform(_origin(), 0, Vector2.ONE * _zoom())
     if is_managing_bots():
         _bots_panel()
+    elif is_browsing_demos() and not _demo_ids.is_empty():
+        _gradient(Rect2(496, 16, 440, 452), Color("17181e"), INK)
     elif _page in [Page.PAUSE, Page.CONFIRM, Page.ORDERS] and not _match_rows.is_empty():
         _server_panel()
     else:
@@ -837,14 +977,19 @@ func _draw() -> void:
         _horizon(center)
         _seal(center)
     _masthead()
-    if not is_managing_bots():
+    if not is_managing_bots() and not (is_browsing_demos() and not _demo_ids.is_empty()):
         _text(Vector2(512, 427), LABEL[_profile].to_upper() + "   /   " + LABEL[_preset].to_upper(),
                 16, BONE, 408, true, true)
     var hint := "WASD    Move         SPACE    Jump         LMB    Fire         ESC    Match menu"
     match _page:
         Page.HOME:
-            _text(Vector2(52, 174), "GAME PROFILE", 15, FIRE, 146, false, true)
+            _text(Vector2(52, 174), "PROFILE", 15, FIRE, 94, false, true)
             _text(Vector2(52, 279), "GRAPHICS", 15, FIRE, 424, false, true)
+        Page.DEMOS:
+            _demos_panel()
+            hint = "ESC    Back to main menu"
+            if not _demo_ids.is_empty():
+                hint += "         ENTER    Select or play         PgUp / PgDn    Change page"
         Page.CREDITS:
             _credits_panel()
             hint = "ESC or ENTER    Back to main menu"
@@ -855,6 +1000,10 @@ func _draw() -> void:
                 _text(Vector2(52, 435), SIDE_STATUS[_current_side], 16, FIRE, 136, true, true)
                 _text(Vector2(512, 454), SIDE_HINT, 14, STEEL, 408, true)
             hint = "ESC    Resume         TAB    Navigate         ENTER    Select"
+            if "record" in _bounds:
+                hint += "         One private demo per match"
+                if "record" not in _actions:
+                    _plate("record")
         Page.ORDERS:
             _text(Vector2(52, 171), "TEAM ORDERS", 18, FIRE, 424, false, true)
             _text(Vector2(52, 197), SIDE_STATUS[_current_side] + "    /    All friendly bots", 16, BONE, 424)

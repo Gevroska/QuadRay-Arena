@@ -53,6 +53,12 @@ In Classic, open **Players**, select a slot and choose **Model and skin**. Use t
 
 **Credits** on the main menu lists the project, engine and library contributors and identifies the local license files. Back returns to the same mode and graphics choice.
 
+To record an offline match, press Escape and choose **Record**. Play resumes. Pause again and choose **Stop recording** to save the clip, or leave the match to finish it automatically. Allow time for the first full snapshot before stopping. Each match can save one recording. If a save fails, check storage space and keep the private session folder for recovery.
+
+Open **Demos** on the main menu for the selected mode. Select a UTC timestamp and choose **Play demo**. Escape returns to the list. The browser shows up to 256 recent recordings. It uses the current Windows account, the private state folder and compatible local game content. Recordings can include player names and in-game messages. Keep the whole folder private. The demo data is unencrypted. Only recordings saved through this player have the local receipt used for playback.
+
+Press **Space** to pause or resume a demo. **Up** and **Down** change speed from ¼× to 4×. **Left** and **Right** seek five seconds. **Home** or **F5** restarts playback. **Tab** toggles the controls display. Each seek reloads the recording and rebuilds playback from the start, preserving your speed and pause selection. Longer seeks can take time. Escape cancels loading. Seeking beyond the recording returns to the list.
+
 In a paused Classic skirmish, choose **Bots** to change the lineup. Reserve open slots when setting up the match or remove a bot to make room. Choose a bot, skill and, in team games, side before selecting **Add bot**. To remove a bot, select its numbered row and confirm with **Remove bot**. Keep at least one bot and, when playing on a team, at least one opponent. Each request resumes play. Open **Bots** again to check the result. Restart restores the starting lineup.
 
 In a paused Classic Team Deathmatch or Capture the Flag skirmish, choose **Team orders** when a friendly bot is playing. Orders address the whole team. You can ask bots to follow, camp or report, claim leadership or step down. Team Deathmatch adds roaming. Capture the Flag adds base defense and flag retrieval. Escape returns without sending anything. Choosing an order resumes the match. The game module decides how bots respond.

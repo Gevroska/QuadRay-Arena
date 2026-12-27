@@ -1,5 +1,91 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // QuadRay Arena changes to ioquake3, 2026-12-27. See NOTICE.md and COPYING.
+@@ client/cl_main.c 969 0
++        if (getenv("QR_DESKTOP") && getenv("QR_DEMO_PLAY")) {
++            extern void QR_DemoEnd(void);
++            QR_DemoEnd();
++        }
+@@ client/cl_main.c 3008 0
++// The demo client owns elapsed time, relative to its first active snapshot.
++// Publish only applied steps. Fractional rates retain quarter milliseconds.
++// A seek starts a fresh client. It decodes the stream from the beginning
++// using bounded steps and reports the requested time before resuming.
++volatile LONG qr_demo_muted;
++static QRDesktopBus *qr_player;
++static int QR_DemoMsec(int msec) {
++    static LONG elapsed, fraction;
++    if (!qr_player || qr_player->playback!=2) return msec;
++    const LONG speed=InterlockedCompareExchange(&qr_player->demo_rate,0,0);
++    const LONG remaining=qr_player->demo_target-elapsed;
++    // Delayed frames from a rebuilding session still carry epoch zero.
++    // Only the first frame at the target and later frames can be shown.
++    if (remaining<=0 && !qr_player->campaign.base.epoch)
++        InterlockedExchange(&qr_player->campaign.base.epoch,1);
++    InterlockedExchange(&qr_player->demo_ms,elapsed);
++    InterlockedExchange(&qr_demo_muted,remaining>0 || !speed);
++    LONG step=0;
++    if (remaining>0) {
++        step=remaining>200 ? 200 : remaining;
++    } else if (speed>0 && speed<=16 && msec>0) {
++        const LONG scaled=(msec>200 ? 200 : msec)*speed+fraction;
++        step=scaled/4;
++        fraction=scaled%4;
++    }
++    if (step>2147483647L-elapsed) step=2147483647L-elapsed;
++    elapsed+=step;
++    return step;
++}
++void QR_DemoEnd(void) {
++    QRDesktopBus *controls=(QRDesktopBus *)qr_connect();
++    if (!controls) return;
++    InterlockedExchange(&controls->playback,controls->playback==2 ? 3 : -1);
++    UnmapViewOfFile(controls);
++}
++// The client thread alone drives the recorder. No console text, path or
++// engine pointer enters from the menu. A match can create one private clip.
++static void QR_DemoFrame(QRDesktopBus *controls) {
++    QRBus *bus=&controls->campaign.base;
++    if (controls->playback) {
++        if (controls->playback==1 && clc.demoplaying && clc.state==CA_ACTIVE && cl.snap.valid) {
++            InterlockedExchange(&bus->connected,1);
++            InterlockedExchange(&controls->playback,2);
++        } else if (controls->playback==2 && !clc.demoplaying) {
++            InterlockedExchange(&controls->playback,-1);
++        }
++        return;
++    }
++    const LONG64 request=InterlockedCompareExchange64(&controls->record_request,0,0);
++    const LONG epoch=bus->epoch;
++    const int offline=epoch>0 && bus->connected && !bus->shutdown && !clc.demoplaying &&
++        clc.state==CA_ACTIVE && cl.snap.valid && NET_IsLocalAddress(clc.serverAddress) &&
++        !Cvar_VariableIntegerValue("net_enabled");
++    if (request && request==qr_record_code(epoch,1) && controls->record_state==0) {
++        if (offline && !clc.demorecording) {
++            Cmd_TokenizeString("record qrcapture");
++            CL_Record_f();
++            InterlockedExchange(&controls->record_state,clc.demorecording ? 1 : -1);
++        } else InterlockedExchange(&controls->record_state,-1);
++    }
++    if (controls->record_state==1) {
++        if (clc.demorecording && (bus->shutdown || (request && request==qr_record_code(epoch,0))))
++            CL_StopRecord_f();
++        // On disconnect the normal client may already have closed the file.
++        if (!clc.demorecording) InterlockedExchange(&controls->record_state,2);
++    }
++    if (request) InterlockedExchange64(&controls->record_request,0);
++}
+@@ client/cl_main.c 3016 1
++    // Sample shutdown before the recorder. A later request waits for the
++    // next client frame so a new quit cannot skip finalization.
++    const LONG closing=InterlockedCompareExchange(&bus->shutdown,0,0);
++    if (getenv("QR_DESKTOP")) {
++        QRDesktopBus *desktop=(QRDesktopBus *)bus;
++        if (desktop->playback) qr_player=desktop;
++        QR_DemoFrame(desktop);
++    }
++    if (closing) { Cbuf_AddText("quit\n"); return; }
+@@ client/cl_main.c 3038 0
++    if (clc.demoplaying) msec=QR_DemoMsec(msec);
 @@ renderergl1/tr_backend.c 914 2
 +extern void QR_Start(void);
 @@ renderergl1/tr_backend.c 933 9
@@ -215,6 +301,13 @@
 +    if (paused) {
 @@ sdl/sdl_snd.c 1 0
 +#include "play_bus.h"
+@@ sdl/sdl_snd.c 99 0
++    // Let the DMA cursor advance while pause or seek silences the output.
++    extern volatile LONG qr_demo_muted;
++    if (InterlockedCompareExchange(&qr_demo_muted,0,0)) {
++        memset(stream,dma.samplebits==8 ? 128 : 0,len);
++        return;
++    }
 @@ sdl/sdl_snd.c 246 1
 +    // Desktop audio v1. The launch snapshot is immutable. No device name
 +    // enters an environment string, console variable or diagnostic.

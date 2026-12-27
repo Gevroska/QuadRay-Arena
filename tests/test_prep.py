@@ -141,6 +141,16 @@ class BoundaryTests(unittest.TestCase):
                      "skirmish.hpp.bak", "bot.aas", "script.cfg", "portrait.tga"):
             self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
 
+    def test_demo_manifest(self):
+        for name in ("integration/demo_store.hpp", "tests/test_demo_store.py"):
+            guard.check(name, b"source")
+            self.assertRaises(ValueError, guard.check, name, b"text", "120000")
+            self.assertRaises(ValueError, guard.check, name, b"PK\x03\x04")
+        for path in ("integration/demo_store.hpp.bak", "integration/demo_store.cpp",
+                     "integration/replay.dm_71", "tests/recording.dm_68",
+                     "integration/demos/clip.dm_71", "tests/demo.receipt"):
+            self.assertRaises(ValueError, guard.check, path, b"text")
+
     def test_player_manifest(self):
         for name in ("players.gd", "players_check.gd", "slots.gd", "slots_check.gd"):
             guard.check("integration/" + name, b"source")

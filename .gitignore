@@ -144,6 +144,7 @@
 !/integration/content.gd
 !/integration/content_check.gd
 !/integration/runtime_check.hpp
+!/integration/demo_store.hpp
 !/integration/display_check.gd
 !/integration/arena_menu.gd
 !/integration/preview.gd

@@ -146,6 +146,12 @@
 +    }
 @@ qcommon/files.c 1 0
 +// Local QuadRay experiment, changed 2026-12-26. See COPYING.txt.
+@@ qcommon/files.c 1348 0
++        // The private demo must come from this launch's verified home copy.
++        // Never resolve it from a package or a different game directory.
++        if (!Q_stricmpn(filename,"demos/",6) && getenv("QR_DEMO_PLAY") &&
++            (!search->dir || Q_stricmp(search->dir->path,fs_homedatapath->string) ||
++             Q_stricmp(search->dir->gamedir,fs_gamedir))) continue;
 @@ qcommon/files.c 3386 3
 +	fs_steampath = Cvar_Get ("fs_steampath", "", CVAR_INIT|CVAR_PROTECTED );
 +	fs_gogpath = Cvar_Get ("fs_gogpath", "", CVAR_INIT|CVAR_PROTECTED );

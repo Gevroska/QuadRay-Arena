@@ -57,6 +57,7 @@ integration/display.gd integration/video.gd integration/video_session.gd integra
 integration/video_check.gd integration/display_check.gd
 integration/sound.gd integration/sound_check.gd integration/sound_output.hpp integration/sound_session.hpp
 integration/content.gd integration/content_check.gd integration/runtime_check.hpp tests/test_runtime_check.py
+integration/demo_store.hpp tests/test_demo_store.py
 """.split())
 MAX_SIZE = 128 * 1024
 OWNER = re.compile(rb"Gevroska <(?:[0-9]+\+)?Gevroska@users\.noreply\.github\.com> [0-9]+ [+-][0-9]{4}")

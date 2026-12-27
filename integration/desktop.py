@@ -81,6 +81,7 @@ signal quit_requested()
 var training_test := false
 var binding_test := false
 var live_test := false
+var demo_input: Callable
 var camera_epoch := 0
 var submitted_epoch := 0
 func quit(code: int) -> void:
@@ -97,6 +98,7 @@ func quit(code: int) -> void:
     edit('validating = "--exercise" in OS.get_cmdline_user_args()', 'validating = false')
     edit('func handle(event: InputEvent) -> void:', '''func handle(event: InputEvent) -> void:
     if suspended: return
+    if demo_input.is_valid() and demo_input.call(event): return
     if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
         release_cursor()
         suspended = true
@@ -265,7 +267,7 @@ def main():
         run(editor, "--headless", "--dump-gdextension-interface", cwd=work, quiet=True)
         run("g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-static", "-O2",
             "-DQR_DESKTOP", "-DSDL_MAIN_HANDLED", "-I.", "-I", headers, "-shared", HERE/"native.cpp", "-o", "native.dll",
-            "-lwinmm", "-lbcrypt", "-lz", cwd=work)
+            "-lwinmm", "-lbcrypt", "-lcrypt32", "-lz", cwd=work)
         shutil.copyfile(work/"native.dll", out/"native.dll")
         scene = work/"project"
         scene.mkdir()

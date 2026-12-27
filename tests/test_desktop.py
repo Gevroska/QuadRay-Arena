@@ -314,6 +314,136 @@ class Host:
         else:
             super.shutdown()
 
+class DemoHost:
+    extends Host
+    const ID := "20260101123456-0123456789abcdef"
+    var calls: Array[String] = []
+    var answers := {
+        "PAUSE 1": "READY", "PAUSE 0": "READY", "PAUSE_STATUS": "PAUSED 100",
+        "SERVER_INFO": "SERVER_UNAVAILABLE", "RECORD_STATUS 7": "READY",
+        "RECORD_START 7": "QUEUED", "RECORD_STOP 7": "QUEUED", "STOP": "DEMO_WRITE",
+        "CLEAR_CATALOG": "READY", "DEMO_LIST_STATUS": "DEMOS " + ID,
+        "PLAYER Player": "READY", "PLAY_DEMO 1 " + ID: "CHECKING", "ACCEPT": "READY",
+        "DEMO_TIME": "TIME 2300", "DEMO_RATE 0": "READY", "DEMO_RATE 4": "READY", "DEMO_RATE 8": "READY",
+    }
+
+    func _ready() -> void:
+        super._ready()
+        menu.demos_requested.connect(browse_demos)
+        menu.demo_requested.connect(play_demo)
+        menu.demo_back.connect(home)
+        menu.record_requested.connect(request_record)
+        menu.cancel_loading.connect(cancel_loading)
+        answers[Preferences.request(Preferences.DEFAULTS)] = "READY"
+        loaded = true
+        home()
+
+    # Reject any campaign, content adoption or other unexpected host command.
+    func control(request: String) -> String:
+        calls.append(request)
+        if not answers.has(request): push_error("Unexpected demo request")
+        return answers.get(request, "UNEXPECTED")
+
+    func check_demos(folder: String, sample: TrainingPlayer) -> int:
+        state = folder
+        save_folder = folder
+        if DirAccess.make_dir_absolute(folder) != OK: return 160
+        active = sample
+        epoch = 7
+        sample.camera_epoch = epoch
+        sample.suspended = true
+        open_menu()
+        sample.camera_epoch = 8
+        menu._activate("record")
+        if "RECORD_START 7" in calls or not sample.suspended: return 161
+        sample.camera_epoch = epoch
+        menu._activate("record")
+        if calls.count("RECORD_START 7") != 1 or sample.suspended or not sample.captured or menu.visible:
+            return 162
+        answers["RECORD_STATUS 7"] = "RECORDING"
+        sample.suspended = true
+        open_menu()
+        menu._activate("record")
+        if calls.count("RECORD_STOP 7") != 1 or menu._record_status != "SAVING" or not sample.suspended:
+            return 163
+        answers["RECORD_STATUS 7"] = "FAILED"
+        update_sides(true)
+        if menu._record_status != "FAILED" or "record" in menu._actions: return 164
+        # The stand-in owns no renderer callbacks. Detach it before teardown.
+        active = null
+        leave()
+        answers["STOP"] = "IDLE"
+        var lists := {"free": "DEMO_LIST 2", "live": "DEMO_LIST 3", "classic": "DEMO_LIST 1"}
+        for mode in ["free", "live", "classic"]:
+            menu._activate(mode)
+            answers[lists[mode]] = "CHECKING"
+            menu._activate("demos")
+            if not listing_demos or selected != mode or calls.back() != lists[mode]: return 165
+            if mode == "live":
+                menu._activate("cancel")
+                if listing_demos or "demos" not in menu._actions or calls.count("STOP") != 2: return 174
+                continue
+            _process(0.0)
+            if not menu.is_browsing_demos() or ("could not be saved" in " ".join(menu._lines)) != (mode == "classic"):
+                return 166
+            if mode == "free": menu._activate("back")
+        menu.demo_requested.emit("20260101123456-fedcba9876543210")
+        if playing_demo or connecting: return 167
+        menu._activate("play_demo")
+        if not playing_demo or not connecting: return 168
+        menu._activate("cancel")
+        if playing_demo or connecting or not menu.is_browsing_demos() or calls.back() != "STOP": return 169
+        menu._activate("play_demo")
+        answers["STATUS"] = "DEMO_VERSION"
+        _process(0.0)
+        if not menu.is_browsing_demos() or "compatible" not in " ".join(menu._lines): return 170
+        menu._activate("play_demo")
+        active = sample
+        sample.frames = 1
+        sample.camera_epoch = 0
+        demo_target = 2300
+        answers["STATUS"] = "CONNECTING"
+        _process(0.0)
+        if demo_progress != 2300 or ready_for_play: return 179
+        answers["STATUS"] = "ACTIVE 7 0 0 0 0 0 0 0 0 0"
+        sample.frames += 1
+        _process(0.0)
+        if ready_for_play or "ACCEPT" in calls: return 180
+        sample.camera_epoch = 7
+        sample.frames += 1
+        _process(0.0)
+        if not ready_for_play or sample.suspended or menu.visible or calls.count("ACCEPT") != 1: return 171
+        var first_control := calls.size()
+        var key := InputEventKey.new()
+        key.pressed = true
+        for code in [KEY_SPACE, KEY_SPACE, KEY_UP, KEY_DOWN]:
+            key.keycode = code
+            key.physical_keycode = code
+            key.echo = false
+            if not demo_input(key): return 175
+            key.echo = true
+            demo_input(key)
+        key.keycode = KEY_TAB
+        key.physical_keycode = KEY_TAB
+        key.echo = false
+        if demo_pinned or not demo_input(key) or not demo_pinned: return 176
+        if not demo_input(key) or demo_pinned: return 177
+        _process(0.0)
+        var rates: Array[String] = []
+        for request in calls.slice(first_control):
+            if request.begins_with("DEMO_RATE "): rates.append(request)
+        if "DEMO_TIME" not in calls or rates != ["DEMO_RATE 0", "DEMO_RATE 4", "DEMO_RATE 8", "DEMO_RATE 4"]:
+            return 178
+        active = null
+        answers["STATUS"] = "DEMO_END"
+        _process(0.0)
+        if (playing_demo or connecting or ready_for_play or not menu.is_browsing_demos()
+                or menu._lines != ["Playback complete."] or calls.count("STOP") != 5
+                or not DirAccess.get_files_at(folder).is_empty()): return 172
+        menu._activate("back")
+        if not demo_ids.is_empty() or "demos" not in menu._actions: return 173
+        return 0
+
 func _initialize() -> void:
     run.call_deferred()
 
@@ -347,6 +477,15 @@ func command_line(input: String) -> void:
 
 func run() -> void:
     var folder := ProjectSettings.globalize_path("res://").trim_suffix("/")
+    var demos := DemoHost.new()
+    root.add_child(demos)
+    var sample := TrainingPlayer.new()
+    var failure := demos.check_demos(folder.path_join("demo-state"), sample)
+    sample.free()
+    demos.free()
+    if failure:
+        quit(failure)
+        return
     for mode in ["classic", "free"]:
         var clean := folder.path_join("clean-" + mode)
         if DirAccess.make_dir_absolute(clean) != OK:

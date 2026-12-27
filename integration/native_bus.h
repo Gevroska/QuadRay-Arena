@@ -59,9 +59,9 @@ typedef struct {
     volatile LONG rejected;
     LONG captures, warmup, friendly, slots, player_team, bot_count;
 } QRCampaignBus;
-// Desktop v5 controls follow the existing campaign region in every desktop
+// Desktop v7 controls follow the existing campaign region in every desktop
 // mapping. Developer sessions retain the unextended scene mapping.
-#define QR_DESKTOP_CONTROLS 0x51524405
+#define QR_DESKTOP_CONTROLS 0x51524407
 typedef struct {
     QRCampaignBus campaign;
     uint32_t version;
@@ -79,7 +79,19 @@ typedef struct {
     volatile LONG lineup_revision;
     LONG edit_revision;
     struct QRBotSpec addition;
+    // Client demo v1. The host queues one epoch-tagged action, the client
+    // writes recorder state (0 idle, 1 open, 2 closed, -1 error).
+    volatile LONG64 record_request;
+    volatile LONG record_state, playback; // Playback 1 loading, 2 active, 3 EOF, -1 error.
+    // Demo transport. Host supplies a fixed seek target and quarter-speed
+    // multiplier. Only the client publishes elapsed playback milliseconds.
+    LONG demo_target;
+    volatile LONG demo_rate, demo_ms;
 } QRDesktopBus;
+static inline LONG64 qr_record_code(LONG epoch, int start) {
+    if (epoch <= 0 || (start != 0 && start != 1)) return 0;
+    return ((LONG64)epoch << 32) | (start + 1);
+}
 static inline LONG64 qr_side_code(LONG epoch, int rule, int side) {
     const int teams = rule == 3 || rule == 4;
     if (epoch <= 0 || (!teams && rule != 0 && rule != 1)) return 0;

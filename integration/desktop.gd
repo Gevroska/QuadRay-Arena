@@ -278,6 +278,7 @@ func drop_catalog() -> void:
     match_request = ""
 
 func home() -> void:
+    demo_ids.clear()
     if testing:
         shutdown()
         return
@@ -464,6 +465,10 @@ func _ready() -> void:
     menu.skirmish_requested.connect(func(graphics: String): request_catalog(graphics, "", true))
     menu.single_player.connect(request_catalog)
     menu.launch.connect(start)
+    menu.demos_requested.connect(browse_demos)
+    menu.demo_requested.connect(play_demo)
+    menu.demo_back.connect(home)
+    menu.record_requested.connect(request_record)
     menu.cancel_loading.connect(cancel_loading)
     menu.exit_game.connect(func(): request_action("quit", true))
     menu.resume.connect(resume_match)
@@ -749,6 +754,14 @@ func request_appearance(slot: int) -> void:
     menu.show()
 
 func cancel_loading() -> void:
+    if playing_demo:
+        finish_demo()
+        return
+    if listing_demos:
+        listing_demos = false
+        await release_match()
+        if not now_closing: home()
+        return
     if not loading_looks:
         leave()
         return
@@ -1328,6 +1341,201 @@ func next_test() -> void:
     else:
         start(queue.pop_front(), "faithful")
 
+# Only the native host touches recordings. The browser holds opaque UTC
+# identifiers for the active mode until it returns to the main menu.
+var demo_ids: Array[String] = []
+var listing_demos := false
+var playing_demo := false
+var demo_save_failed: Dictionary[String, bool] = {}
+
+var demo_id := ""
+var demo_target := -1
+var demo_progress := -1
+var demo_paused := false
+var demo_speed := 2
+var demo_pinned := false
+var demo_hint: Label
+var demo_until := 0
+const DEMO_RATES := [1, 2, 4, 8, 16]
+const DEMO_LABELS := ["0.25×", "0.5×", "1×", "2×", "4×"]
+
+func demo_rate() -> int:
+    return 0 if demo_paused else DEMO_RATES[demo_speed]
+
+func demo_time() -> int:
+    var reply := control("DEMO_TIME")
+    if not reply.begins_with("TIME ") or not reply.substr(5).is_valid_int(): return -1
+    return int(reply.substr(5))
+
+func update_demo_hint() -> void:
+    if not playing_demo or not ready_for_play or not active or retiring: return
+    if not is_instance_valid(demo_hint):
+        demo_hint = Label.new()
+        demo_hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
+        demo_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+        demo_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+        var style := StyleBoxFlat.new()
+        style.bg_color = Color(0.055, 0.06, 0.075, 0.88)
+        style.set_content_margin_all(8.0)
+        demo_hint.add_theme_stylebox_override("normal", style)
+        active.add_child(demo_hint)
+        demo_hint.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
+        demo_until = Time.get_ticks_msec() + 4500
+    demo_hint.visible = demo_pinned or demo_paused or Time.get_ticks_msec() < demo_until
+    if not demo_hint.visible: return
+    var ms := demo_time()
+    if ms < 0: return
+    var speed: String = DEMO_LABELS[demo_speed]
+    if demo_paused: speed = "Paused  ·  " + speed
+    @warning_ignore("integer_division")
+    demo_hint.text = "DEMO   %02d:%02d.%d   %s" % [ms / 60000, (ms / 1000) % 60, (ms / 100) % 10, speed]
+    demo_hint.text += "     Space  Pause / resume     ↑ ↓  Speed     ← →  Seek 5 s     Home  Restart     Tab  Controls     Esc  Back"
+
+# Only the replay adapter routes these keys here. Escape and F10 follow
+# the normal lifecycle. The native host rejects gameplay input on replay.
+func demo_input(event: InputEvent) -> bool:
+    if not playing_demo or not ready_for_play or retiring or not active: return false
+    if event is not InputEventKey or not event.pressed or event.echo: return false
+    match event.keycode:
+        KEY_TAB:
+            demo_pinned = not demo_pinned
+            demo_until = 0
+        KEY_HOME, KEY_F5, KEY_LEFT, KEY_RIGHT:
+            var ms := demo_time()
+            if ms < 0: return true
+            var target := 0
+            if event.keycode in [KEY_LEFT, KEY_RIGHT]:
+                target = clampi(ms + (5000 if event.keycode == KEY_RIGHT else -5000), 0, 2147483647)
+            rebuild_demo(target)
+            return true
+        KEY_SPACE, KEY_UP, KEY_DOWN:
+            var paused := demo_paused
+            var index := demo_speed
+            if event.keycode == KEY_SPACE:
+                paused = not paused
+            else:
+                index = clampi(index + (1 if event.keycode == KEY_UP else -1), 0, DEMO_RATES.size() - 1)
+            var rate: int = 0 if paused else DEMO_RATES[index]
+            if control("DEMO_RATE %d" % rate) == "READY":
+                demo_paused = paused
+                demo_speed = index
+                demo_until = Time.get_ticks_msec() + 3000
+        _: return false
+    update_demo_hint()
+    return true
+
+func rebuild_demo(target: int) -> void:
+    menu.show_loading("Closing playback…", false)
+    menu.show()
+    await release_match()
+    if now_closing: return
+    demo_target = target
+    start_demo()
+
+func browse_demos() -> void:
+    if active or retiring or connecting or testing or listing_demos: return
+    selected = menu._profile
+    preset = menu._preset
+    if selected not in supported: return
+    drop_catalog()
+    selecting_roster = false
+    demo_ids.clear()
+    if initialize_storage() != "READY" or control("DEMO_LIST %d" % (MODES.find(selected) + 1)) != "CHECKING":
+        menu.show_demos([], "Could not read the private demo folder.")
+        return
+    listing_demos = true
+    deadline = Time.get_ticks_msec() + 30000
+    menu.show_loading("Reading private demos…")
+
+func poll_demos() -> void:
+    if Time.get_ticks_msec() > deadline:
+        cancel_loading()
+        return
+    var report := control("DEMO_LIST_STATUS")
+    if report == "CHECKING": return
+    listing_demos = false
+    var fields := report.split(" ")
+    if fields[0] != "DEMOS" or fields.size() > 257:
+        menu.show_demos([], "Could not read the private demo folder.")
+        return
+    for i in range(1, fields.size()):
+        var id := fields[i]
+        if id.length() != 31 or id[14] != "-" or not id.left(14).is_valid_int() or not id.right(16).is_valid_hex_number(false):
+            demo_ids.clear()
+            menu.show_demos([], "Invalid demo list.")
+            return
+        demo_ids.append(id)
+    var message := "A recording could not be saved. Check your storage." if demo_save_failed.has(selected) else ""
+    demo_save_failed.erase(selected)
+    menu.show_demos(demo_ids, message)
+
+func play_demo(id: String) -> void:
+    if (testing or retiring or active or connecting or listing_demos or not menu.is_browsing_demos()
+            or id not in demo_ids or selected not in supported): return
+    playing_demo = true
+    demo_target = -1
+    demo_paused = false
+    demo_speed = 2
+    demo_pinned = false
+    demo_id = id
+    start_demo()
+
+func start_demo() -> void:
+    demo_progress = -1
+    if not prepare_player() or not route_sound(): return
+    epoch = 0
+    ended = false
+    after_epoch = 0
+    minimum_frame = 0
+    menu.show_loading("Checking the demo and local content…")
+    var command := "PLAY_DEMO %d %s" % [MODES.find(selected) + 1, demo_id]
+    if demo_target >= 0:
+        command = "SEEK_DEMO %d %s %d %d" % [MODES.find(selected) + 1, demo_id, demo_target, demo_rate()]
+    var answer := control(command)
+    if answer != "CHECKING":
+        finish_demo(answer)
+        return
+    connecting = true
+    deadline = Time.get_ticks_msec() + 180000
+
+func finish_demo(reason: String = "") -> void:
+    if retiring or not playing_demo: return
+    var message := ""
+    if reason == "DEMO_VERSION" or reason.begins_with("INPUT_") or reason == "BUILD_VERSION":
+        message = "This demo needs the original content and a compatible game version."
+    elif reason == "DEMO_END":
+        message = "Playback complete." if ready_for_play else "This demo ended before a playable frame."
+        if demo_target >= 0 and not ready_for_play: message = "The demo ended before the requested position."
+    elif reason == "SOUND_DEVICE":
+        message = "Choose an available sound device in Setup before playing the demo."
+    elif not reason.is_empty():
+        message = "Playback failed. Check this recording and the local installation."
+    menu.show_loading("Closing playback…", false)
+    menu.show()
+    await release_match()
+    playing_demo = false
+    demo_id = ""
+    if not now_closing: menu.show_demos(demo_ids, message)
+
+func record_status() -> String:
+    if (not active or not active.suspended or not ready_for_play or not connecting or retiring
+            or playing_demo or testing or editing_epoch >= 0 or epoch <= 0 or active.camera_epoch != epoch
+            or not pause_requested): return ""
+    var status := control("RECORD_STATUS %d" % epoch)
+    if status == "SAVED": demo_save_failed.erase(selected)
+    return status
+
+func request_record(start_recording: bool) -> void:
+    if not menu.is_visible_in_tree() or menu._page != menu.Page.PAUSE: return
+    if record_status() != ("READY" if start_recording else "RECORDING"): return
+    var command := "RECORD_START" if start_recording else "RECORD_STOP"
+    if control("%s %d" % [command, epoch]) != "QUEUED": return
+    if start_recording:
+        active.discard_menu_double = true
+        resume_match()
+    else:
+        menu.set_demo_recording("SAVING")
+
 func start(mode: String, graphics: String, folder := "") -> void:
     if active or retiring or connecting or mode not in supported: return
     stage = -1
@@ -1360,6 +1568,7 @@ func open_match() -> void:
         active = null
         fault("SETUP_INVALID")
         return
+    if playing_demo: active.demo_input = demo_input
     active.selected = preset
     active.suspended = true
     active.menu_requested.connect(open_menu)
@@ -1368,7 +1577,10 @@ func open_match() -> void:
     active.close_requested.connect(match_closed)
     add_child(active)
     move_child(active, 0)
-    menu.show_loading("Entering the arena…")
+    if playing_demo and demo_target >= 0:
+        menu.show_loading("Rebuilding the demo from the first snapshot…")
+    else:
+        menu.show_loading("Entering the arena…")
 
 # Only used by the offline training check. A respawn restores the camera
 # direction. Restart the walking pattern at that boundary, never the game.
@@ -1395,6 +1607,9 @@ func _process(_delta: float) -> void:
     update_video()
     update_sound()
     if retiring: return
+    if listing_demos:
+        poll_demos()
+        return
     if loading_looks:
         poll_appearance()
         return
@@ -1411,11 +1626,23 @@ func _process(_delta: float) -> void:
         update_sides(held)
         if editing_epoch >= 0 and not held: return_to_setup()
     var status := control("STATUS")
+    if playing_demo and status == "DEMO_END":
+        finish_demo(status)
+        return
+    if playing_demo and status == "CONNECTING" and demo_target > 0:
+        var ms := demo_time()
+        if ms > demo_progress:
+            # Long rebuilds may need many minutes. Only a stalled client times out.
+            deadline = Time.get_ticks_msec() + 180000
+            if demo_progress < 0 or floori(ms / 1000.0) > floori(demo_progress / 1000.0):
+                menu.update_loading("Rebuilding the demo…   %.1f / %.1f s" % [ms / 1000.0, demo_target / 1000.0])
+            demo_progress = ms
     if result_pending(status == "ENGINE_EXIT"): return
     if (testing or not ready_for_play) and Time.get_ticks_msec() > deadline:
         fault("TIMEOUT")
         return
     if status in ["CHECKING", "CONNECTING"]:
+        if playing_demo and active: minimum_frame = active.frames
         if editing_epoch >= 0: return_to_setup()
         update_server_panel(0)
     if status == "CHECKING": return
@@ -1442,7 +1669,7 @@ func _process(_delta: float) -> void:
         if answer != "READY":
             fault(answer)
             return
-        if not testing and after_epoch == 0:
+        if not testing and not playing_demo and after_epoch == 0:
             if Slots.choose(state, selected, player_slots[selected], player_name, active.mode, supported) != OK:
                 fault("STATE_WRITE")
                 return
@@ -1461,6 +1688,7 @@ func _process(_delta: float) -> void:
         else:
             active.capture()
         print("QR_DESKTOP_READY ", selected)
+    if playing_demo: update_demo_hint()
     if testing:
         if test_campaign and not quick_campaign: training_input()
         if int(fields[9]) or int(fields[10]):
@@ -1644,6 +1872,7 @@ func update_sides(held: bool) -> void:
             panel_epoch = 0
             update_server_panel(epoch)
     panel_held = held
+    menu.set_demo_recording(record_status() if held else "")
     var snapshot := side_snapshot() if held else Vector2i(-1, -1)
     var context := available_orders(snapshot)
     if context != order_context:
@@ -1757,6 +1986,9 @@ func verify_pause() -> bool:
 
 func open_menu() -> void:
     if retiring or not ready_for_play: return
+    if playing_demo:
+        finish_demo()
+        return
     if testing and not ended and pause_check != PauseCheck.REQUESTED:
         shutdown()
         return
@@ -1765,6 +1997,10 @@ func open_menu() -> void:
     menu.show()
 
 func request_action(action: String, from_menu := false) -> void:
+    if playing_demo:
+        if action == "quit": shutdown()
+        else: finish_demo()
+        return
     if editing_epoch >= 0: end_match_controls()
     if ready_for_play and not testing and not (from_menu and menu.is_confirming()):
         if result_pending(): return
@@ -1844,6 +2080,9 @@ func match_closed(code: int) -> void:
 
 func fault(code: String) -> void:
     if retiring: return
+    if playing_demo:
+        finish_demo(code)
+        return
     var message := "Check that all player files are present and match this version. Restore a clean copy if needed."
     if code.begins_with("INPUT_") and code != "INPUT_DELIVERY":
         message = "Select your trusted local installation. Check the original files before accepting a new selection."
@@ -1891,10 +2130,16 @@ func release_match() -> void:
         active.retire()
         await RenderingServer.frame_post_draw
         active.queue_free()
+        demo_hint = null
         active = null
     if loaded:
-        while control("STOP") == "STOPPING":
+        var stopped := control("STOP")
+        while stopped == "STOPPING":
             await get_tree().process_frame
+            stopped = control("STOP")
+        if stopped == "DEMO_WRITE":
+            demo_save_failed[selected] = true
+            print("QR_DEMO_WRITE_FAILED")
     retiring = false
     if now_closing: get_tree().quit(1 if testing and not verified else 0)
 

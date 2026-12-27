@@ -347,7 +347,152 @@ int main(void) {
 """
 
 
+DEMO_FRAME = r"""// SPDX-License-Identifier: GPL-2.0-or-later
+#include "native_bus.h"
+#include <assert.h>
+
+enum { CA_ACTIVE = 1, LOCAL, REMOTE };
+static struct { int state, serverAddress, demorecording, demoplaying; } clc;
+static struct { struct { int valid; } snap; } cl;
+// Keep the full production mapping off the stack. Only touch control fields.
+static QRDesktopBus controls;
+static QRBus *const bus = &controls.campaign.base;
+static int network, commands, starts, stops, fail_start;
+
+static int NET_IsLocalAddress(int address) { return address == LOCAL; }
+static int Cvar_VariableIntegerValue(const char *key) {
+    assert(!strcmp(key, "net_enabled"));
+    return network;
+}
+static void Cmd_TokenizeString(const char *command) {
+    assert(!strcmp(command, "record qrcapture"));
+    ++commands;
+}
+static void CL_Record_f(void) {
+    assert(!clc.demorecording && commands == starts + 1);
+    ++starts;
+    clc.demorecording = !fail_start;
+}
+static void CL_StopRecord_f(void) {
+    assert(clc.demorecording);
+    ++stops;
+    clc.demorecording = 0;
+}
+
+// CLIENT FRAME
+
+static void reset(void) {
+    controls.version = QR_DESKTOP_CONTROLS;
+    controls.record_request = controls.record_state = controls.playback = 0;
+    bus->epoch = 7;
+    bus->connected = cl.snap.valid = 1;
+    bus->shutdown = clc.demorecording = clc.demoplaying = 0;
+    clc.state = CA_ACTIVE;
+    clc.serverAddress = LOCAL;
+    network = commands = starts = stops = fail_start = 0;
+}
+static void request(LONG epoch, int start, LONG expected) {
+    controls.record_request = qr_record_code(epoch, start);
+    assert(controls.record_request);
+    QR_DemoFrame(&controls);
+    assert(!controls.record_request && controls.record_state == expected);
+}
+static void rejected(void) {
+    const int recording = clc.demorecording;
+    request(7, 1, -1);
+    assert(!commands && !starts && !stops && clc.demorecording == recording);
+}
+
+int main(void) {
+    reset();
+    request(6, 1, 0); // Stale epoch.
+    request(7, 0, 0);
+    assert(!commands && !starts && !stops);
+    request(7, 1, 1);
+    request(7, 1, 1); // Duplicate start.
+    request(6, 0, 1);
+    assert(clc.demorecording && commands == 1 && starts == 1 && !stops);
+    request(7, 0, 2);
+    request(7, 0, 2);
+    request(7, 1, 2); // One recording per session.
+    assert(!clc.demorecording && commands == 1 && starts == 1 && stops == 1);
+
+    reset(); clc.serverAddress = REMOTE; rejected();
+    reset(); network = 1; rejected();
+    reset(); bus->connected = 0; rejected();
+    reset(); bus->shutdown = 1; rejected();
+    reset(); cl.snap.valid = 0; rejected();
+    reset(); clc.state = 0; rejected();
+    reset(); clc.demoplaying = 1; rejected();
+    reset(); clc.demorecording = 1; rejected(); // Already busy outside this request.
+    reset();
+    fail_start = 1;
+    request(7, 1, -1);
+    assert(starts == 1 && !clc.demorecording && !stops);
+
+    reset();
+    request(7, 1, 1);
+    bus->shutdown = 1;
+    QR_DemoFrame(&controls);
+    QR_DemoFrame(&controls);
+    assert(controls.record_state == 2 && stops == 1 && !clc.demorecording);
+    reset();
+    request(7, 1, 1);
+    clc.demorecording = 0; // Client disconnected and closed its own file.
+    QR_DemoFrame(&controls);
+    assert(controls.record_state == 2 && !stops);
+
+    reset();
+    assert(QR_DemoMsec(15) == 15);
+    controls.playback = 1;
+    qr_player = &controls;
+    assert(QR_DemoMsec(15) == 15);
+    bus->epoch = bus->connected = cl.snap.valid = 0;
+    clc.demoplaying = 1;
+    QR_DemoFrame(&controls);
+    assert(controls.playback == 1 && !bus->connected && !bus->epoch);
+    cl.snap.valid = 1;
+    QR_DemoFrame(&controls);
+    assert(controls.playback == 2 && bus->connected && !bus->epoch);
+    controls.demo_rate = 0;
+    controls.demo_target = 437;
+    assert(QR_DemoMsec(15) == 200 && controls.demo_ms == 0 && qr_demo_muted);
+    assert(QR_DemoMsec(15) == 200 && controls.demo_ms == 200);
+    assert(QR_DemoMsec(15) == 37 && controls.demo_ms == 400 && !bus->epoch);
+    assert(QR_DemoMsec(15) == 0 && controls.demo_ms == 437 && qr_demo_muted && bus->epoch == 1);
+    assert(QR_DemoMsec(90) == 0 && controls.demo_ms == 437);
+    controls.demo_rate = 1;
+    assert(QR_DemoMsec(15) == 3 && !qr_demo_muted);
+    assert(QR_DemoMsec(13) == 4 && controls.demo_ms == 440);
+    controls.demo_rate = 8;
+    assert(QR_DemoMsec(15) == 30 && controls.demo_ms == 444);
+    controls.demo_rate = 16;
+    assert(QR_DemoMsec(250) == 800 && controls.demo_ms == 474);
+    clc.demoplaying = 0; // Playback vanished without a normal EOF notification.
+    QR_DemoFrame(&controls);
+    assert(controls.playback == -1 && !commands && !starts && !stops);
+}
+"""
+
+
 class DesktopControlTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt" and os.environ.get("QUADRAY_LAB") and shutil.which("gcc"),
+                         "Needs Windows, gcc and an external lab")
+    def test_client_demo_frame(self):
+        source = (build.HERE / "native.edits").read_text(encoding="utf-8")
+        start = source.index("+static void QR_DemoFrame(")
+        lines = source[start:source.index("\n+}", start) + 3].splitlines()
+        clock = source[source.index("+volatile LONG qr_demo_muted;"):source.index("+void QR_DemoEnd(")]
+        frame = "\n".join(line.removeprefix("+") for line in clock.splitlines() + lines)
+        with tempfile.TemporaryDirectory(dir=build.external("QUADRAY_LAB"), prefix="demo-frame-") as temp:
+            work = Path(temp)
+            env = dict(os.environ, TEMP=temp, TMP=temp, TMPDIR=temp)
+            (work / "frame.c").write_text(DEMO_FRAME.replace("// CLIENT FRAME", frame),
+                                          encoding="ascii", newline="\n")
+            subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", build.HERE,
+                            "frame.c", "-o", "frame.exe"], cwd=work, env=env, check=True, timeout=90)
+            subprocess.run([work / "frame.exe"], cwd=work, env=env, check=True, timeout=10)
+
     @unittest.skipUnless(os.environ.get("QUADRAY_LAB") and shutil.which("gcc"),
                          "Needs gcc and an external lab")
     def test_engine_playback_selection(self):

@@ -106,6 +106,9 @@ void send_event(void *,GDExtensionClassInstancePtr,const GDExtensionConstVariant
         error->error=GDEXTENSION_CALL_ERROR_INVALID_METHOD;
         return;
     }
+#ifdef QR_DESKTOP
+    if (desktop::game && desktop::game->replay) return;
+#endif
     const DWORD stamp=qr_stamp();
     auto type=api<GDExtensionInterfaceVariantGetType>("variant_get_type");
     auto decode=api<GDExtensionInterfaceGetVariantToTypeConstructor>(
@@ -340,6 +343,10 @@ std::string session_control(const std::string &request) {
         cancelled = true;
         candidate = {};
         looks = {};
+        if (demo_listing.valid()) {
+            if (demo_listing.wait_for(0s) != std::future_status::ready) return "STOPPING";
+            try { demo_listing.get(); } catch (...) {}
+        }
         if (looking.valid()) {
             if (looking.wait_for(0s) != std::future_status::ready) return "STOPPING";
             try { looking.get(); } catch (...) {}
@@ -359,15 +366,51 @@ std::string session_control(const std::string &request) {
         bus = nullptr;
         last = 0;
         if (game) {
-            stopping = std::async(std::launch::async, [](Game ended) { ended.reset(); }, std::move(game));
+            stopping = std::async(std::launch::async, [](Game ended) { return ended->close(); }, std::move(game));
         }
         if (stopping.valid()) {
             if (stopping.wait_for(0s) != std::future_status::ready) return "STOPPING";
-            stopping.get();
+            if (!stopping.get()) return "DEMO_WRITE";
         }
         return "IDLE";
     }
     if (stopping.valid()) return "STOPPING";
+    if (demo_listing.valid()) {
+        if (request != "DEMO_LIST_STATUS") return "BUSY";
+        if (demo_listing.wait_for(0s) != std::future_status::ready) return "CHECKING";
+        auto ids = demo_listing.get();
+        if (cancelled) return "CANCELLED";
+        std::string result = "DEMOS";
+        for (const auto &id : ids) result += " " + id;
+        return result;
+    }
+    const auto demo_rate = [](LONG n) { return n == 0 || n == 1 || n == 2 || n == 4 || n == 8 || n == 16; };
+    if (request == "DEMO_TIME" || request.compare(0, 10, "DEMO_RATE ") == 0) {
+        if (!game || !game->replay || !bus || game->data != bus || !game->live()) return "BUSY";
+        auto &controls = *reinterpret_cast<QRDesktopBus *>(bus);
+        if (InterlockedCompareExchange(&controls.playback, 0, 0) != 2) return "BUSY";
+        const LONG position = InterlockedCompareExchange(&controls.demo_ms, 0, 0);
+        if (request == "DEMO_TIME") return "TIME " + std::to_string(position);
+        LONG rate = 0;
+        if (!(std::istringstream(request.substr(10)) >> rate) || request != "DEMO_RATE " + std::to_string(rate)
+                || !demo_rate(rate) || position < controls.demo_target) return "BUSY";
+        InterlockedExchange(&controls.demo_rate, rate);
+        return "READY";
+    }
+    if (request.compare(0, 7, "RECORD_") == 0) {
+        if (!game || !bus || game->data != bus || game->replay || !game->live()) return "BUSY";
+        auto &controls = *reinterpret_cast<QRDesktopBus *>(bus);
+        const LONG epoch = bus->epoch;
+        if (!match_hold(controls, epoch)) return "BUSY";
+        const auto id = std::to_string(epoch);
+        const auto status = game->record_status();
+        if (request == "RECORD_STATUS " + id) return status;
+        const bool start = request == "RECORD_START " + id;
+        if (!start && request != "RECORD_STOP " + id) return "BUSY";
+        if (status != (start ? "READY" : "RECORDING") || !match_hold(controls, epoch)) return "BUSY";
+        return InterlockedCompareExchange64(&controls.record_request, qr_record_code(epoch, start), 0)
+                   ? "BUSY" : "QUEUED";
+    }
     if (looking.valid()) {
         if (request != "APPEARANCE_STATUS") return "BUSY";
         if (looking.wait_for(0s) != std::future_status::ready) return "CHECKING";
@@ -448,6 +491,12 @@ std::string session_control(const std::string &request) {
         auto *controls = reinterpret_cast<QRDesktopBus *>(bus);
         if (controls->output[0] && InterlockedCompareExchange(&controls->sound_ready, 0, 0) != 1)
             return "SOUND_DEVICE";
+        // A replay cannot commit a pending installation choice or credit a stage.
+        if (game->replay) {
+            if (InterlockedCompareExchange(&controls->playback, 0, 0) != 2) return "DEMO_INVALID";
+            return InterlockedCompareExchange(&controls->demo_ms, 0, 0) >= controls->demo_target
+                       ? "READY" : "CONNECTING";
+        }
         if (!accept_campaign_frame()) return "STAGE_RULES";
         const LONG initial = bus->epoch;
         if (!skirmish_rules()) return "SKIRMISH_RULES";
@@ -467,6 +516,14 @@ std::string session_control(const std::string &request) {
         }
         if (!game) return "IDLE";
         if (!game->live()) return "ENGINE_EXIT";
+        if (game->replay) {
+            auto &controls = *reinterpret_cast<QRDesktopBus *>(bus);
+            const auto phase = InterlockedCompareExchange(&controls.playback, 0, 0);
+            if (phase == 3) return "DEMO_END";
+            if (phase == 2 && InterlockedCompareExchange(&controls.demo_ms, 0, 0) < controls.demo_target)
+                return "CONNECTING";
+            if (phase < 1 || phase > 3) return "DEMO_INVALID";
+        }
         if (!game->rules.bots.empty() && reinterpret_cast<QRCampaignBus *>(bus)->rejected)
             return "SKIRMISH_INVALID";
         if (game->stage >= 0 && reinterpret_cast<QRCampaignBus *>(bus)->rejected)
@@ -500,6 +557,39 @@ std::string session_control(const std::string &request) {
         return "READY";
     }
     if (state.empty()) return "ROOT_UNSAFE";
+    if (request.size() == 11 && request.compare(0, 10, "DEMO_LIST ") == 0) {
+        const int mode = request[10] - '0';
+        if (mode < 1 || mode > 3) return "DEMO_INVALID";
+        cancelled = false;
+        demo_listing = std::async(std::launch::async, [root = state, mode] {
+            CancellationScope cancel;
+            return demos::list(root, mode);
+        });
+        return "CHECKING";
+    }
+    if (request.compare(0, 10, "PLAY_DEMO ") == 0 || request.compare(0, 10, "SEEK_DEMO ") == 0) {
+        const bool rebuilding = request.front() == 'S';
+        if (request.size() < 43 || request[11] != ' ' || request[10] < '1' || request[10] > '3' ||
+            !demos::valid_id(request.substr(12, 31))) return "DEMO_INVALID";
+        StageRequest stage;
+        if (rebuilding) {
+            const auto suffix = request.substr(43);
+            if (!(std::istringstream(suffix) >> stage.demo_target >> stage.demo_rate) ||
+                stage.demo_target < 0 || !demo_rate(stage.demo_rate) ||
+                suffix != " " + std::to_string(stage.demo_target) + " " + std::to_string(stage.demo_rate))
+                return "DEMO_INVALID";
+        } else if (request.size() != 43) return "DEMO_INVALID";
+        const auto choice = source_for(request[10] - '0', {});
+        campaign = {};
+        cancelled = false;
+        stage.player = player_name;
+        stage.setup = setup_request;
+        stage.output = sound.selected;
+        stage.verified = choice.verified;
+        stage.demo_id = request.substr(12, 31);
+        preparing = std::async(std::launch::async, desktop::prepare, choice.mode, state, choice.folder, stage);
+        return "CHECKING";
+    }
     if (request == "CONTENT_DISCARD") {
         candidate = {};
         return "READY";

@@ -16,7 +16,7 @@
 @@ qcommon/files.c 1 0
 +// Local 47 presentation adapters 2026-12-26.
 +// Local 47 reader 2026-12-26.
-@@ qcommon/files.c 1982 0
+@@ qcommon/files.c 1987 0
 +// GPL-2.0-or-later. Local offline compatibility experiment 2026-12-26.
 +// Called only for a pair of read-only archives supplied for this launch.
 +// Reject unknown paths and executable, settings and service files.
@@ -37,9 +37,9 @@
 +}
 +static int qr_material_only;
 +
-@@ qcommon/files.c 2046 1
+@@ qcommon/files.c 2051 1
 +	pack->numfiles = 0;
-@@ qcommon/files.c 2059 3
+@@ qcommon/files.c 2064 3
 +		if(qr_material_only && !QR_Material(filename_inzip)) {
 +            unzGoToNextFile(uf); continue;
 +        }
@@ -47,12 +47,12 @@
 +        hash = FS_HashFileName(filename_inzip, pack->hashSize);
 +		buildBuffer[kept].name = namePtr;
 +		strcpy( buildBuffer[kept].name, filename_inzip );
-@@ qcommon/files.c 2064 4
+@@ qcommon/files.c 2069 4
 +		buildBuffer[kept].pos = unzGetOffset(uf);
 +		buildBuffer[kept].len = file_info.uncompressed_size;
 +		buildBuffer[kept].next = pack->hashTable[hash];
 +		pack->hashTable[hash] = &buildBuffer[kept];
-@@ qcommon/files.c 3422 1
+@@ qcommon/files.c 3427 1
 +	if (Q_stricmp(gameName,"local47") || *fs_basegame->string || *fs_gamedirvar->string)
 +        Com_Error(ERR_FATAL,"Unsupported content selection");
 +    for(int m=0;m<2;m++){

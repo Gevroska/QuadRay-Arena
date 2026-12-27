@@ -56,8 +56,8 @@ func _has_text(image: Image, box: Rect2i) -> bool:
 func _check_credits(rendered: bool) -> void:
     var credits := menu._bounds["credits"]
     _check(credits.position.y > 137 and credits.end.y <= 188, "Credits clears title and profiles")
-    _check(menu._bold.get_string_size("GAME PROFILE", HORIZONTAL_ALIGNMENT_LEFT, -1, 15).x
-            <= credits.position.x - 52 - 12, "profile heading clears Credits focus")
+    _check(menu._bold.get_string_size("PROFILE", HORIZONTAL_ALIGNMENT_LEFT, -1, 15).x
+            <= menu._bounds["demos"].position.x - 52 - 12, "profile heading clears Demos focus")
     _check(menu._bold.get_string_size(Front.LABEL.credits, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x
             <= credits.size.x - 16, "Credits label fits")
     for action in menu._actions:
@@ -93,6 +93,155 @@ func _check_credits(rendered: bool) -> void:
     _key(KEY_SPACE)
     _check(menu._page == Front.Page.HOME and menu._focus == "credits"
             and events.is_empty(), "keyboard Back restores Credits focus")
+
+func _check_demo_bounds() -> void:
+    for action in menu._bounds:
+        var box := menu._bounds[action]
+        _check(box.has_area() and Rect2(52, 16, 868, 448).encloses(box), "visible " + action)
+        for other in menu._bounds:
+            if other != action:
+                _check(not box.intersects(menu._bounds[other]), action + " clears " + other)
+        if action in ["demos", "demo_prev", "demo_next", "back", "play_demo", "record"]:
+            var title: String = Front.RECORD_LABEL[menu._record_status] if action == "record" else Front.LABEL[action]
+            var pixels := 19 if action == "play_demo" else 16
+            _check(menu._bold.get_string_size(title, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels).x
+                    <= box.size.x - (90 if action == "play_demo" else 16), "label fits " + action)
+
+func _check_demos(rendered: bool) -> void:
+    for profile in ["classic", "live", "free"]:
+        menu.show_home(profile, "enhanced")
+        _check_demo_bounds()
+        _click(205, 168)
+        _expect("demos")
+        menu.show_demos([])
+        _key(KEY_ESCAPE, true)
+        menu._activate("play_demo")
+        _check(menu.is_browsing_demos() and menu._actions == ["back"] and not menu._lines.is_empty()
+                and menu._profile == profile and menu._preset == "enhanced" and events.is_empty(),
+                "empty browser for " + profile)
+        _key(KEY_ESCAPE)
+        _expect("demo_back")
+    var ids: Array[String] = []
+    for i in 256:
+        ids.append("20260101123456-%016d" % (255 - i))
+    menu.show_demos(ids)
+    var last := ids[255]
+    ids.clear()
+    _check(menu._demo_ids.size() == 256 and menu._demo_stamp(0) == "2026-01-01    12:34:56 UTC"
+            and menu._focus == "demo0" and "demo_prev" not in menu._bounds,
+            "copy the list and show only the UTC prefix")
+    _check_demo_bounds()
+    if rendered:
+        await process_frame
+        await process_frame
+        var image := stage.get_texture().get_image()
+        if image == null or image.get_size() != stage.size:
+            _check(false, "Demos readback")
+        else:
+            for i in Front.DEMO_ROWS:
+                var y := 70 + 42 * i
+                _check(_has_text(image, Rect2i(524, y, 56, 24))
+                        and _has_text(image, Rect2i(600, y, 304, 24)), "visible demo row %d" % i)
+    _key(KEY_PAGEUP)
+    _click(820, 430)
+    menu._activate("demo0")
+    _check(menu._focus == "demo8" and menu._demo_index == 8 and events.is_empty(),
+            "Next retires previous page rows")
+    _check_demo_bounds()
+    _click(612, 430)
+    _check(menu._focus == "demo0", "Previous returns to the first row")
+    for i in 32:
+        _key(KEY_PAGEDOWN)
+    _check("demo_next" not in menu._bounds and menu._focus == "demo248", "last full page")
+    _key(KEY_DOWN)
+    _key(KEY_ENTER)
+    _key(KEY_ENTER, true)
+    _check(menu._demo_index == 249 and menu._focus == "play_demo" and events.is_empty(),
+            "selection requires explicit playback")
+    _click(716, 376)
+    _key(KEY_SPACE)
+    _check(events == [last], "play the last ID even when timestamps match")
+    events.clear()
+    var play := menu._bounds["play_demo"].get_center()
+    _mouse(play, true)
+    menu.show_demos([last], "This demo is incompatible.")
+    _mouse(play, false)
+    _mouse(play, true, true)
+    _mouse(play, false)
+    menu._activate("demo255")
+    _check(menu._demo_index == 0 and menu._lines == ["This demo is incompatible."]
+            and "demo1" not in menu._actions and events.is_empty(), "refresh cancels a held play request")
+    _mouse(play, true)
+    menu.hide()
+    menu._activate("play_demo")
+    menu.show()
+    _mouse(play, false)
+    menu.show_demos([], "Checking demos…")
+    _click(372, 430)
+    _check(menu._actions == ["back"] and menu._lines == ["Checking demos…"] and events.is_empty(),
+            "hidden and checking states retire playback")
+    _click(150, 430)
+    _expect("demo_back")
+    menu.show_home("classic", "faithful")
+    _check(not menu.is_browsing_demos() and menu._demo_ids.is_empty(), "home drops browser snapshot")
+
+func _check_recording(rendered: bool) -> void:
+    var point := Vector2(372, 166)
+    menu.show_pause()
+    menu.set_demo_recording("READY")
+    menu.set_paused(true)
+    menu._activate("record")
+    _check("record" not in menu._bounds and events.is_empty(), "record needs a fresh held pause report")
+    menu.set_sides(3, 1)
+    menu.set_orders(true)
+    menu.set_lineup(["Scout"], [Vector3i(0, 3, 2)], 2)
+    menu.set_demo_recording("READY")
+    _check_demo_bounds()
+    _key(KEY_UP)
+    _key(KEY_ENTER)
+    _key(KEY_ENTER, true)
+    _expect("record")
+    _mouse(point, true)
+    menu.set_demo_recording("RECORDING")
+    _mouse(point, false)
+    _mouse(point, true, true)
+    _mouse(point, false)
+    _check(events.is_empty(), "changing record action retires the held press and second click")
+    _mouse(point, true)
+    menu.set_demo_recording("RECORDING")
+    _mouse(point, false)
+    _expect("stop")
+    _check(menu._paused and menu._page == Front.Page.PAUSE, "host decides whether to resume")
+    for status in ["SAVING", "SAVED", "FAILED"]:
+        menu.set_demo_recording(status)
+        _check_demo_bounds()
+        _click(372, 166)
+        menu._activate("record")
+        _check("record" in menu._bounds and "record" not in menu._actions and events.is_empty(),
+                "disabled recording status " + status)
+        if rendered:
+            await process_frame
+            await process_frame
+            var image := stage.get_texture().get_image()
+            _check(image != null and _has_text(image, Rect2i(280, 154, 184, 24)), "visible " + status)
+    menu.set_demo_recording("UNKNOWN")
+    _check("record" not in menu._bounds, "unknown status hides recording")
+    menu.set_demo_recording("READY")
+    _mouse(point, true)
+    menu.set_paused(false)
+    menu.set_paused(true)
+    _mouse(point, false)
+    menu._activate("record")
+    _check("record" not in menu._bounds and menu._focus == "resume" and events.is_empty(),
+            "pause loss retires recording")
+    menu.set_demo_recording("READY")
+    menu.show_confirmation("leave")
+    menu._activate("record")
+    menu.show_loading("Preparing match")
+    menu.show_pause()
+    menu._activate("record")
+    _check("record" not in menu._bounds and events.is_empty(), "confirmation and new match block recording")
+    menu.set_paused(false)
 
 func _check_match_controls() -> void:
     var point := Vector2(372, 312)
@@ -518,6 +667,10 @@ func _run() -> void:
         events.append("players/" + profile + "/" + preset))
     menu.single_player.connect(func(preset: String) -> void: events.append("campaign/" + preset))
     menu.skirmish_requested.connect(func(preset: String) -> void: events.append("skirmish/" + preset))
+    menu.demos_requested.connect(func() -> void: events.append("demos"))
+    menu.demo_requested.connect(func(id: String) -> void: events.append(id))
+    menu.demo_back.connect(func() -> void: events.append("demo_back"))
+    menu.record_requested.connect(func(start: bool) -> void: events.append("record" if start else "stop"))
     menu.locate.connect(func(profile: String) -> void: events.append("locate/" + profile))
     menu.cancel_loading.connect(func() -> void: events.append("cancel"))
     menu.resume.connect(func() -> void: events.append("resume"))
@@ -554,7 +707,8 @@ func _run() -> void:
             _check(fill.r > 0.7 and fill.r > fill.g and fill.g > fill.b
                     and lower.r > 0.7 and lower.g < fill.g, "primary action")
             _check(image.get_pixel(20, 20).r < 0.3, "steel background")
-            _check(_has_text(image, Rect2i(224, 155, 94, 26)), "Credits button text")
+            _check(_has_text(image, Rect2i(268, 155, 82, 26)), "Credits button text")
+            _check(_has_text(image, Rect2i(166, 155, 78, 26)), "Demos button text")
     _key(KEY_ENTER)
     _expect("classic/faithful")
     _click(338, 413)
@@ -664,6 +818,8 @@ func _run() -> void:
     menu.show_loading("Preparing match")
     _mouse(Vector2(410, 413), false)
     _check(events.is_empty(), "mouse release after page change")
+    await _check_demos(rendered)
+    await _check_recording(rendered)
     _check_match_controls()
     await _check_sides(rendered)
     await _check_orders(rendered)

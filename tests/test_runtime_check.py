@@ -209,6 +209,52 @@ static void campaign_grid() {
     verify(running != nullptr, __LINE__);
     game->process = running;
     bus = game->data;
+    CHECK("RECORD_STATUS 7", "READY");
+    for (auto bad : {"RECORD_START 6", "RECORD_START 07", "RECORD_START 7 path",
+                     "RECORD_STOP 7", "RECORD_START 7;quit", "RECORD_START 7 "})
+        CHECK(bad, "BUSY");
+    hold.pause_applied = 0;
+    CHECK("RECORD_START 7", "BUSY");
+    hold.pause_applied = 1;
+    CHECK("RECORD_START 7", "QUEUED");
+    verify(hold.record_request == qr_record_code(7, 1), __LINE__);
+    CHECK("RECORD_START 7", "BUSY");
+    hold.record_request = 0;
+    hold.record_state = 1;
+    CHECK("RECORD_STATUS 7", "RECORDING");
+    CHECK("RECORD_STOP 7", "QUEUED");
+    verify(hold.record_request == qr_record_code(7, 0), __LINE__);
+    hold.record_request = hold.record_state = 0;
+    game->replay = true;
+    game->pin = "uncommitted";
+    selected_content[1].mode = 1;
+    selected_content[1].verified = "candidate";
+    hold.playback = 2;
+    hold.demo_target = 875;
+    hold.demo_ms = 800;
+    CHECK("STATUS", "CONNECTING");
+    CHECK("ACCEPT", "CONNECTING");
+    CHECK("DEMO_RATE 2", "BUSY");
+    hold.demo_ms = 875;
+    CHECK("DEMO_TIME", "TIME 875");
+    for (auto bad : {"DEMO_RATE 3", "DEMO_RATE 17", "DEMO_RATE -1", "DEMO_RATE 04",
+                     "DEMO_RATE 2;quit", "DEMO_RATE 0 ", "DEMO_RATE 99999999999"})
+        CHECK(bad, "BUSY");
+    for (LONG rate : {0, 1, 2, 4, 8, 16}) {
+        CHECK("DEMO_RATE " + std::to_string(rate), "READY");
+        verify(hold.demo_rate == rate, __LINE__);
+    }
+    CHECK("ACCEPT", "READY");
+    verify(game->pin == "uncommitted" && selected_content[1].verified == "candidate", __LINE__);
+    game->pin.clear();
+    selected_content[1] = {};
+    CHECK("RECORD_START 7", "BUSY");
+    hold.playback = 3;
+    CHECK("STATUS", "DEMO_END");
+    hold.playback = -1;
+    CHECK("STATUS", "DEMO_INVALID");
+    game->replay = false;
+    hold.playback = 0;
     hold.side_observed = hold.order_team = qr_side_code(7, 3, 1);
     game->rules.bots.push_back({1, 3, 1});
     ++s.slots;
@@ -435,6 +481,16 @@ int main() {
     const auto select = "CONTENT 1 " + (root / "source folder").generic_u8string();
     CHECK("CONTENT 2 ", "ROOT_UNSAFE");
     CHECK(home, "READY");
+    CHECK("DEMO_LIST 4", "DEMO_INVALID");
+    CHECK("DEMO_LIST 1", "CHECKING");
+    CHECK(other, "BUSY");
+    CHECK("DEMO_LIST_STATUS", "DEMOS", "CHECKING");
+    CHECK("PLAY_DEMO 1 ../source", "DEMO_INVALID");
+    CHECK("PLAY_DEMO 1 20260230090909-0000000000000000", "DEMO_INVALID");
+    for (auto suffix : {"", " 0", " -1 4", " 01 4", " 777 5", " 0 04", " 2147483648 4", " 0 0 quit"})
+        CHECK(std::string("SEEK_DEMO 1 20260201090909-0000000000000000") + suffix, "DEMO_INVALID");
+    CHECK("DEMO_LIST 2", "CHECKING");
+    CHECK("STOP", "IDLE", "STOPPING");
     CHECK("MATCH_STORAGE 1 " + (root / "home").u8string(), "ENGINE_EXIT");
     CHECK("CONTENT 1 ", "CHECKING");
     CHECK("CONTENT_STATUS", "INPUT_MISSING", "CHECKING");
@@ -562,7 +618,7 @@ class RuntimeCheckTests(unittest.TestCase):
                        cwd=self.root, env=env, check=True, capture_output=True, timeout=30)
         subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-static", "-O1",
                         "-DQR_DESKTOP", "-DSDL_MAIN_HANDLED", "-I.", "-I", include, "-I", headers,
-                        "control.cpp", "-o", "control.exe", "-lwinmm", "-lbcrypt", "-lz"],
+                        "control.cpp", "-o", "control.exe", "-lwinmm", "-lbcrypt", "-lcrypt32", "-lz"],
                        cwd=self.root, env=env, check=True, timeout=120)
         subprocess.run([self.root/"control.exe"], cwd=self.root, env=env, check=True, timeout=30)
         for folder in ("home", "other"):

@@ -4,6 +4,7 @@
 #pragma once
 #include "desktop_inputs.hpp"
 #include "runtime_check.hpp"
+#include "demo_store.hpp"
 #include <array>
 #include <runtime_hashes.h>
 #include "skirmish.hpp"
@@ -37,17 +38,69 @@ struct Match {
     LONG skirmish_epoch = 0;
     bool pending_selection = false;
     qr::Skirmish rules{};
+    fs::path demo_root, demo_folder;
+    std::string demo_key;
+    bool replay = false;
+    std::unique_ptr<qr::input_detail::Reader> demo_lock;
+    bool archive_done = false, archive_ok = false;
+    std::future<bool> archiving;
+
+    // The client has closed the recorder before publishing state 2.
+    // Only the session worker may copy or hash its private file. The
+    // session folder outlives that worker, including on early leave.
+    bool archive() const noexcept {
+        try {
+            qr::safe_root(demo_folder);
+            for (const int protocol : {71, 68}) {
+                const auto source = demo_folder / ("qrcapture.dm_" + std::to_string(protocol));
+                if (!qr::input_detail::exists_at(source)) continue;
+                return !demos::save(demo_root, mode, demo_key, source, protocol).empty();
+            }
+        } catch (...) {}
+        return false;
+    }
+    std::string record_status() {
+        using namespace std::chrono_literals;
+        auto &controls = *reinterpret_cast<QRDesktopBus *>(data);
+        if (InterlockedCompareExchange64(&controls.record_request, 0, 0)) return "SAVING";
+        const LONG status = InterlockedCompareExchange(&controls.record_state, 0, 0);
+        if (!status) return "READY";
+        if (status == 1) return "RECORDING";
+        if (status != 2) return "FAILED";
+        if (!archive_done) {
+            if (!archiving.valid()) archiving = std::async(std::launch::async, [this] { return archive(); });
+            if (archiving.wait_for(0s) != std::future_status::ready) return "SAVING";
+            archive_ok = archiving.get();
+            archive_done = true;
+        }
+        return archive_ok ? "SAVED" : "FAILED";
+    }
     bool live() const { return process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT; }
-    ~Match() {
+    // Called on the shutdown worker. The destructor also covers setup
+    // failures and a cancelled match that never reached the main thread.
+    bool close() noexcept {
         if (data) InterlockedExchange(&data->shutdown, 1);
         if (process && WaitForSingleObject(process, 4000) == WAIT_TIMEOUT)
             TerminateProcess(process, 1);
         if (job) CloseHandle(job);
         bool stopped = !process || WaitForSingleObject(process, 1000) == WAIT_OBJECT_0;
         if (process) CloseHandle(process);
+        process = job = nullptr;
+        demo_lock.reset();
+        bool saved = true;
+        if (archiving.valid()) {
+            archive_ok = archiving.get();
+            archive_done = true;
+        }
+        if (data && !demo_folder.empty() && !replay) {
+            const auto &control = *reinterpret_cast<const QRDesktopBus *>(data);
+            if (control.record_state == 2) saved = archive_done ? archive_ok : (stopped && archive());
+            else if (control.record_state || control.record_request) saved = false;
+        }
         // Only a newly-created random match directory is ever assigned to work.
-        // Leave it for recovery if its identity or the child exit is uncertain.
-        if (stopped && !work.empty()) {
+        // Retain a failed recording in its private session for recovery.
+        // Never clean up when the folder identity or child exit is uncertain.
+        if (stopped && saved && !work.empty()) {
             try {
                 qr::safe_root(work);
                 std::error_code ec;
@@ -56,7 +109,12 @@ struct Match {
         }
         if (data) UnmapViewOfFile(data);
         if (mapping) CloseHandle(mapping);
+        data = nullptr;
+        mapping = nullptr;
+        work.clear();
+        return saved;
     }
+    ~Match() { close(); }
     Match() = default;
     Match(const Match &) = delete;
 };
@@ -68,7 +126,8 @@ inline fs::path state;
 inline std::string player_name = "Player";
 inline std::string setup_request;
 inline std::atomic_bool cancelled{false};
-inline std::future<void> stopping;
+inline std::future<bool> stopping;
+inline std::future<std::vector<std::string>> demo_listing;
 
 inline fs::path install() {
     wchar_t file[32768];
@@ -460,7 +519,8 @@ inline std::string standings(bool finish) {
 struct StageRequest {
     int index = -1, skill = 0;
     std::string map, verified, player, setup, look;
-    std::string output;
+    std::string output, demo_id;
+    LONG demo_target = 0, demo_rate = 4;
     qr::Skirmish rules{};
     std::vector<std::string> names, characters;
 };
@@ -503,6 +563,24 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     auto home = work / "home" / games[mode];
     fs::create_directories(home);
     settings(home / "local.cfg", mode, stage.rules, stage.player, stage.setup, stage.look);
+    session->demo_root = root;
+    session->demo_folder = home / "demos";
+    // Bind recordings to content and VM support, independent of install
+    // paths, player preferences and presentation-only engine updates.
+    std::string material = "QR_DEMO_1 " + std::to_string(mode);
+    if (mode != 2) material += " " + qr::input_detail::campaign_key(verified);
+    if (mode != 1) material += " " + hashes.at(3);
+    qr::input_detail::Sha256 sha;
+    qr::input_detail::start_hash(sha);
+    if (BCryptHashData(sha.hash, reinterpret_cast<PUCHAR>(material.data()),
+                       static_cast<ULONG>(material.size()), 0) < 0) throw Fault("HASH_FAILED");
+    session->demo_key = qr::input_detail::finish_hash(sha);
+    session->replay = !stage.demo_id.empty();
+    int protocol = 0;
+    if (session->replay) {
+        if (single || custom || !fs::create_directory(session->demo_folder)) throw Fault("DEMO_INVALID");
+        protocol = demos::prepare(root, mode, session->demo_key, stage.demo_id, session->demo_folder, &session->demo_lock);
+    }
     const wchar_t *files[] = {L"ioquake3.exe", L"renderer_opengl1.dll", L"SDL2.dll"};
     for (int i = 0; i < 3; i++) checked_copy(source/files[i], work/files[i], hashes[i]);
     std::wstring base = L"inputs";
@@ -527,6 +605,12 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     auto &controls = *reinterpret_cast<QRDesktopBus *>(session->data);
     controls.version = QR_DESKTOP_CONTROLS;
     if (custom) controls.lineup_revision = 1;
+    if (session->replay) {
+        controls.playback = 1;
+        controls.demo_target = stage.demo_target;
+        controls.demo_rate = stage.demo_rate;
+        controls.demo_ms = -1;
+    }
     if (stage.output.size() >= sizeof(controls.output)) throw Fault("SOUND_DEVICE");
     std::memcpy(controls.output, stage.output.c_str(), stage.output.size() + 1);
     if (single || custom) {
@@ -561,6 +645,7 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     }
     if (single) vars[L"QR_CAMPAIGN"] = L"2";
     if (custom) vars[L"QR_SKIRMISH"] = L"1";
+    if (session->replay) vars[L"QR_DEMO_PLAY"] = L"1";
     std::wstring env;
     for (const auto &item : vars) {
         env += item.first + L"=" + item.second;
@@ -578,7 +663,9 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
         L" +set fraglimit " + std::to_wstring(launch_defaults::frags) +
         L" +set sv_maxclients " + std::to_wstring(launch_defaults::slots) +
         L" +set bot_enable 1 +exec local.cfg";
-    if (single) {
+    if (session->replay) {
+        cmd += protocol == 71 ? L" +demo qrplay.dm_71" : L" +demo qrplay.dm_68";
+    } else if (single) {
         // Only a validated catalog identifier reaches the engine console.
         cmd += L" +set g_spSkill " + std::to_wstring(stage.skill) + L" +spmap " +
                std::wstring(stage.map.begin(), stage.map.end());
