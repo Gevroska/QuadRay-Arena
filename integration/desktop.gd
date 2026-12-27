@@ -686,7 +686,7 @@ func restore_selection() -> bool:
     menu.show_home(selected, preset)
     return not latest.is_empty()
 
-# Appearance v1. Keep the player name draft while a read-only worker
+# Appearance v2. Keep the player name draft while a read-only worker
 # validates the Classic installation. Only this thread can save a selection.
 func attach_appearance() -> void:
     add_child(appearance)
@@ -694,7 +694,15 @@ func attach_appearance() -> void:
     appearance.back.connect(close_appearance)
     appearance.apply.connect(apply_appearance)
     appearance.portrait_source = portrait_texture
+    appearance.pose_source = pose_bytes
     players.appearance_requested.connect(request_appearance)
+
+func pose_bytes(index: int, part: int) -> PackedByteArray:
+    if (not loaded or selected != "classic" or active or loading_looks or not appearance.visible
+            or index < 0 or index >= choices.size() or part < 0 or part > 135):
+        return PackedByteArray()
+    var data: Variant = ClassDB.class_call_static("ArenaTransport", "preview", PackedByteArray(), 3 + part, index)
+    return data if data is PackedByteArray else PackedByteArray()
 
 func portrait_texture(index: int) -> Texture2D:
     if not loaded or selected != "classic" or active or loading_looks or index < 0 or index >= choices.size():

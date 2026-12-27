@@ -44,6 +44,9 @@ integration/catalog.hpp integration/standings.h integration/campaign.gd
 integration/campaign_check.gd integration/campaign.edits tests/test_catalog.py tests/test_standings.py
 integration/skirmish.hpp integration/skirmish.gd integration/skirmish_check.gd tests/test_skirmish.py
 integration/appearance.hpp integration/appearance.gd integration/appearance_check.gd tests/test_appearance.py
+integration/pose_mesh.gd integration/pose_mesh_check.gd
+integration/pose_config.gd integration/pose_config_check.gd
+integration/pose_paint.hpp integration/pose_view.gd integration/pose_view_check.gd
 integration/players.gd integration/players_check.gd integration/slots.gd integration/slots_check.gd
 integration/arena_menu.gd integration/preview.gd integration/preview_check.gd
 integration/bindings.gd integration/bindings_check.gd integration/controls.gd integration/controls_check.gd

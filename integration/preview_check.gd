@@ -65,6 +65,27 @@ func _check_tga() -> bool:
     _changed(tga, 16, 16, "TGA depth")
     _changed(tga, 17, 8, "invalid TGA alpha")
     _changed(tga, 17, 64, "interleaved TGA")
+    var runs := tga.slice(0, 18)
+    runs[2] = 10
+    runs.append_array(PackedByteArray([129, 1, 2, 3, 1, 4, 5, 6, 7, 8, 9]))
+    _reject(runs, "RLE limited to model paint")
+    var decoded := Preview.decode_paint(runs)
+    _check(decoded != null and decoded.get_data() ==
+            PackedByteArray([6, 5, 4, 9, 8, 7, 3, 2, 1, 3, 2, 1]), "mixed TGA packets")
+    for n in runs.size():
+        _check(Preview.decode_paint(runs.slice(0, n)) == null, "truncated TGA packet")
+    runs[18] = 132
+    _check(Preview.decode_paint(runs) == null, "oversized TGA run")
+    var paint := tga.duplicate()
+    paint.encode_u16(12, 512)
+    paint.encode_u16(14, 512)
+    paint.resize(18 + 512 * 512 * 3)
+    _reject(paint, "portrait budget")
+    _check(Preview.decode_paint(paint) != null, "model paint budget")
+    paint.encode_u16(12, 1024)
+    paint.encode_u16(14, 1024)
+    paint.resize(18 + 1024 * 1024 * 3)
+    _check(Preview.decode_paint(paint) == null, "oversized model paint")
     var large := tga.duplicate()
     large.encode_u16(12, 1024)
     large.resize(18 + 1024 * 2 * 3)
@@ -77,6 +98,15 @@ func _check_tga() -> bool:
     tga.append(0)
     _check(Preview.decode(tga) != null, "TGA footer")
     _changed(tga, -1, 1, "invalid TGA footer")
+    var end := tga.size() - 26
+    var extended := tga.slice(0, end)
+    extended.resize(end + 495)
+    extended.encode_u16(end, 495)
+    extended.append_array(tga.slice(end))
+    extended.encode_u32(end + 495, end)
+    _check(Preview.decode_paint(extended) != null, "TGA extension")
+    for offset in [0, 482, 486, 490, 494, 495, 499]:
+        _changed(extended, end + offset, 1, "invalid TGA extension")
     return true
 
 func _marker(jpg: PackedByteArray, code: int) -> int:

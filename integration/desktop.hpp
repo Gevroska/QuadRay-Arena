@@ -216,9 +216,9 @@ inline ContentChoice check_content(fs::path root, ContentChoice source) {
 }
 
 // The same highest-priority-first walk drives the menu and match validation.
-// No virtual name becomes a path. Portraits live only in the menu snapshot.
-inline qr::AppearanceCatalog scan_looks(const std::vector<fs::path> &files) {
-    qr::AppearanceCatalog result;
+// No virtual name becomes a path. Only the menu needs animation data.
+inline qr::AppearanceCatalog scan_looks(const std::vector<fs::path> &files, bool with_pose = false) {
+    qr::AppearanceCatalog result(with_pose);
     qr::input_detail::pk3::Selection limits{false};
     for (auto it = files.rbegin(); it != files.rend(); ++it) {
         qr::check_cancel();
@@ -234,7 +234,7 @@ inline qr::AppearanceCatalog load_looks(fs::path root, ContentChoice source) {
     std::string pending, verified;
     auto files = qr::inputs(root, 1, source.folder, &pending, &verified);
     if (!source.verified.empty() && source.verified != verified) throw Fault("INPUT_CHANGED");
-    return scan_looks(files);
+    return scan_looks(files, true);
 }
 
 inline std::future<qr::AppearanceCatalog> looking;

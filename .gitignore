@@ -107,6 +107,13 @@
 !/integration/appearance.hpp
 !/integration/appearance.gd
 !/integration/appearance_check.gd
+!/integration/pose_mesh.gd
+!/integration/pose_mesh_check.gd
+!/integration/pose_config.gd
+!/integration/pose_config_check.gd
+!/integration/pose_paint.hpp
+!/integration/pose_view.gd
+!/integration/pose_view_check.gd
 !/integration/players.gd
 !/integration/players_check.gd
 !/integration/slots.gd

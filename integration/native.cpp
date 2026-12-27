@@ -145,12 +145,14 @@ void preview(void *, GDExtensionClassInstancePtr, const GDExtensionConstVariantP
     GDExtensionInt menu = 0, index = 0;
     decode(&menu, const_cast<void *>(args[1]));
     decode(&index, const_cast<void *>(args[2]));
-    if (menu == 2) {
-        const auto *icon = index >= 0 && size_t(index) < looks.choices.size()
-                         ? looks.portrait(size_t(index)) : nullptr;
-        if (icon && !icon->empty())
-            copy_bytes(args[0], result, reinterpret_cast<const unsigned char *>(icon->data()),
-                       static_cast<unsigned>(icon->size()));
+    // Appearance v2. Selectors identify parts within a verified menu snapshot.
+    if (menu >= 2 && menu <= 138) {
+        const std::string *data = nullptr;
+        if (index >= 0 && size_t(index) < looks.choices.size())
+            data = menu == 2 ? looks.portrait(size_t(index)) : looks.pose(size_t(index), size_t(menu - 3));
+        if (data && !data->empty())
+            copy_bytes(args[0], result, reinterpret_cast<const unsigned char *>(data->data()),
+                       static_cast<unsigned>(data->size()));
         else nil(result);
         return;
     }

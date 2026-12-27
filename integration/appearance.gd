@@ -7,6 +7,11 @@ signal back()
 signal apply(index: int)
 
 var portrait_source := Callable()
+var pose_source := Callable()
+
+const Pose := preload("res://pose_view.gd")
+var _view: Pose
+var _delay := -1.0
 
 const DESIGN := Vector2(960, 540)
 const ROWS := 8
@@ -43,6 +48,7 @@ var _bold := FontVariation.new()
 
 func _init() -> void:
     process_mode = Node.PROCESS_MODE_ALWAYS
+    set_process(false)
     mouse_filter = Control.MOUSE_FILTER_STOP
     mouse_force_pass_scroll_events = false
     _bold.base_font = ThemeDB.fallback_font
@@ -62,6 +68,7 @@ func _release() -> void:
 
 # Drop the texture and all slot state, but retain the host's lookup callback.
 func clear_choices() -> void:
+    _drop_view()
     _portrait = null
     _choices.clear()
     _slot = -1
@@ -109,13 +116,45 @@ func _select(index: int) -> void:
     _focus = index
     if index == _selected:
         return
+    _drop_view()
     _selected = index
+    if index >= 0 and pose_source.is_valid():
+        _delay = 0.12
+        set_process(true)
     _message = ""
     _portrait = null
     if index >= 0 and portrait_source.is_valid():
         var texture: Variant = portrait_source.call(index)
         if texture is Texture2D and texture.get_width() > 0 and texture.get_height() > 0:
             _portrait = texture
+
+func _drop_view() -> void:
+    set_process(false)
+    _delay = -1.0
+    if _view != null:
+        _view.render_target_update_mode = SubViewport.UPDATE_DISABLED
+        _view.queue_free()
+        _view = null
+        queue_redraw()
+
+func _read_part(part: int) -> PackedByteArray:
+    return pose_source.call(_selected, part)
+
+# Wait for browsing to settle before decoding the selected model. Retain the
+# portrait if any part is missing or a later animation segment is invalid.
+func _process(delta: float) -> void:
+    if not is_visible_in_tree() or _selected < 0:
+        _drop_view()
+    elif _view != null:
+        if not _view.advance(delta): _drop_view()
+    elif _delay >= 0.0:
+        _delay -= delta
+        if _delay > 0.0: return
+        _view = Pose.new()
+        add_child(_view)
+        if not _view.prepare(_choices[_selected].get_slice("/", 0), _read_part):
+            _drop_view()
+        queue_redraw()
 
 func _first() -> int:
     var index := maxi(0, _selected)
@@ -280,7 +319,12 @@ func _image_rect() -> Rect2:
 func _draw_portrait() -> void:
     _gradient(FRAME, Color("35232a"), INK)
     var center := FRAME.get_center()
-    if _portrait != null:
+    if _view != null:
+        draw_texture_rect(_view.get_texture(), Rect2(592, 70, 230, 230), false)
+        if _portrait != null:
+            draw_texture_rect(_portrait, Rect2(518, 82, 56, 56), false)
+            draw_rect(Rect2(518, 82, 56, 56), Color("765450"), false)
+    elif _portrait != null:
         draw_texture_rect(_portrait, _image_rect(), false)
     else:
         var tint := Color("765450")

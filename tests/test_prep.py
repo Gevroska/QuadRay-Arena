@@ -203,12 +203,16 @@ class BoundaryTests(unittest.TestCase):
 
     def test_appearance_manifest(self):
         for path in ("integration/appearance.hpp", "integration/appearance.gd",
-                     "integration/appearance_check.gd", "tests/test_appearance.py"):
+                     "integration/appearance_check.gd", "tests/test_appearance.py",
+                     "integration/pose_mesh.gd", "integration/pose_mesh_check.gd",
+                     "integration/pose_config.gd", "integration/pose_config_check.gd",
+                     "integration/pose_paint.hpp", "integration/pose_view.gd", "integration/pose_view_check.gd"):
             guard.check(path, b"source")
             self.assertRaises(ValueError, guard.check, path, b"source", "120000")
             self.assertRaises(ValueError, guard.check, path, b"MZfixture")
         for path in ("appearance-classic-0.a.json", "appearance.gd.uid", "appearance.gd.bak",
-                     "integration/icon_default.tga", "models/players/probe/lower.md3", "upper_default.skin"):
+                     "integration/pose_view.gd.uid", "integration/pose_mesh.gd.bak",
+                     "integration/pose_config.cfg", "integration/icon_default.tga", "models/players/probe/lower.md3", "upper_default.skin"):
             self.assertRaises(ValueError, guard.check, path, b"text")
 
     def test_setup_manifest(self):
