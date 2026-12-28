@@ -46,6 +46,7 @@ enum { GLS_ATEST_GT_0 = 0x10000000, GLS_ATEST_LT_80 = 0x20000000, GLS_ATEST_GE_8
        GLS_DEPTHMASK_TRUE = 0x100,
        GLS_SRCBLEND_SRC_ALPHA = 0x05, GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA = 0x60 };
 typedef struct { unsigned texnum; } image_t;
+enum { GF_SIN = 1 };
 enum { TMOD_SCROLL = 1, TMOD_TURBULENT, TMOD_SCALE, TMOD_ROTATE, TMOD_STRETCH };
 typedef struct {
     int type;
@@ -57,11 +58,14 @@ typedef struct {
     int isLightmap, isVideoMap, numTexMods, tcGen, numImageAnimations;
     texModInfo_t *texMods;
 } textureBundle_t;
-enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, AGEN_IDENTITY = 0, AGEN_SKIP = 1, AGEN_VERTEX = 2 };
+typedef struct { float base, amplitude, phase, frequency; int func; } waveForm_t;
+enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, CGEN_WAVEFORM = 2,
+       AGEN_IDENTITY = 0, AGEN_SKIP = 1, AGEN_VERTEX = 2 };
 typedef struct {
     unsigned stateBits;
     textureBundle_t bundle[NUM_TEXTURE_BUNDLES];
     int rgbGen, alphaGen;
+    waveForm_t rgbWave;
 } shaderStage_t;
 typedef struct shader {
     shaderStage_t *stages[MAX_SHADER_STAGES];

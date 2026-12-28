@@ -268,7 +268,7 @@ func _panel_layers() -> String:
     var different := packet.duplicate()
     different.encode_float(64 + 20 * 32 + 4, 11)
     if Renderer._surface_detail(different, pass_offset, DRAWS): return "unrelated triangles"
-    for i in 4:
+    for i in 12:
         # Project a diagonal panel. The simulated nearest input sample is
         # displaced by up to 1.4 output pixels per axis at threefold scaling.
         if i >= 2:
@@ -277,9 +277,15 @@ func _panel_layers() -> String:
                 var p: int = DRAWS + 144 * index
                 packet.encode_float(p + 8, 0.0004)
                 packet.encode_float(p + 24, 0.0004)
-                if index == 1: packet.encode_float(p + 56, delta * (-2.8 if i == 2 else 2.8))
+                if index == 1: packet.encode_float(p + 56, delta * (-2.8 if i == 2 or i >= 8 else 2.8))
         var phase := i % 2
-        _quad(packet, 3, Rect2(0,0,640,480), 0xffff0000 if phase else 0xff00ff00)
+        var tint := 0xffff0000 if phase else 0xff00ff00
+        # Hold the white texture, UVs and depth fixed through each grayscale sweep.
+        if i >= 4:
+            var intensity: int = [0, 64, 160, 255][i % 4]
+            tint = 0xff000000 | (intensity * 0x010101)
+        _quad(packet, 3, Rect2(0,0,640,480), tint)
+        packet.encode_u32(52, 9 + i)
         RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "path"))
         var drawn: int = await completed
         if drawn != 9 + i: return "panel draw"
@@ -291,7 +297,14 @@ func _panel_layers() -> String:
         var front := image.get_pixel(340, 382)
         var panel := image.get_pixel(1020, 382)
         if front.r < 0.9 or front.g > 0.1 or front.b > 0.1: return "panel covered foreground"
-        if panel.r > 0.1 or absf(panel.g - (1 - phase)) > 0.1 or absf(panel.b - phase) > 0.1:
+        if i >= 4:
+            if front.g8 > 2 or front.b8 > 2: return "panel intensity leaked over foreground"
+            # Account for the kind 3 gain in scene.frag before UNORM rounding.
+            var expected: int = [0, 68, 183, 255][i % 4]
+            if (absi(panel.r8 - expected) > 2 or absi(panel.g8 - expected) > 2
+                    or absi(panel.b8 - expected) > 2):
+                return "panel intensity %d" % i
+        elif panel.r > 0.1 or absf(panel.g - (1 - phase)) > 0.1 or absf(panel.b - phase) > 0.1:
             return "panel animation"
     print("QR_PANEL_LAYER_OK")
     return ""
@@ -299,7 +312,7 @@ func _panel_layers() -> String:
 func _alpha_layers() -> String:
     # A rotating red ring over green is visible through a fixed ring mask.
     # Blue base and cover passes and the black lightmap must stay filtered.
-    var packet := _packet(13, 32, false)
+    var packet := _packet(21, 32, false)
     var surface := Rect2(0, 0, 640, 480)
     for i in 5:
         var p := DRAWS + 144 * i
@@ -341,7 +354,7 @@ func _alpha_layers() -> String:
         if Renderer._alpha_cover(packet, lightmap, DRAWS) != cover: return "alpha cover pairing"
         RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "path"))
         var drawn: int = await completed
-        if drawn != 13 + phase: return "alpha draw"
+        if drawn != 21 + phase: return "alpha draw"
         canvas.render_target_update_mode = SubViewport.UPDATE_ONCE
         await process_frame
         await RenderingServer.frame_post_draw

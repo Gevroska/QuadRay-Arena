@@ -68,6 +68,21 @@ static int qr_world_light_only(const shader_t *shader, const unsigned *texture_i
     return 1;
 }
 
+// A still texture can pulse through vertex color. Require a bounded sine
+// and no shader time clamp. GL1 supplies the tint on the additive draw.
+static int qr_world_pulse(const shader_t *shader, const shaderStage_t *stage) {
+    if (stage->rgbGen != CGEN_WAVEFORM ||
+        (stage->alphaGen != AGEN_IDENTITY && stage->alphaGen != AGEN_SKIP) ||
+        !qr_world_uv_value(shader->clampTime) || shader->clampTime != 0 ||
+        !qr_world_uv_value(shader->timeOffset)) return 0;
+    const waveForm_t *wave = &stage->rgbWave;
+    return wave->func == GF_SIN &&
+           qr_world_finite(wave->base) && wave->base >= 0 && wave->base <= 1 &&
+           qr_world_finite(wave->amplitude) && wave->amplitude > 0 && wave->amplitude <= 1 &&
+           qr_world_finite(wave->phase) && fabsf(wave->phase) <= 1 &&
+           qr_world_finite(wave->frequency) && wave->frequency > 0 && wave->frequency <= 8;
+}
+
 // The compiler light describes the composite. Only recognize an immediate
 // additive animation over a depth-writing diffuse and lightmap draw.
 static int qr_world_composited(const shader_t *shader, const textureBundle_t *base,
@@ -85,7 +100,9 @@ static int qr_world_composited(const shader_t *shader, const textureBundle_t *ba
     if (!light || light >= QR_TEXTURES) return 0;
     const textureBundle_t *glow = shader->stages[1]->bundle, *extra = glow + 1;
     if (extra->image[0] || extra->isVideoMap || extra->isLightmap || extra->numImageAnimations ||
-        extra->numTexMods || glow->numImageAnimations < 2) return 0;
+        extra->numTexMods) return 0;
+    if (glow->numImageAnimations < 2 &&
+        (glow->numImageAnimations != 0 || !qr_world_pulse(shader, shader->stages[1]))) return 0;
     return qr_world_emission_image(glow, texture_ids) != 0;
 }
 

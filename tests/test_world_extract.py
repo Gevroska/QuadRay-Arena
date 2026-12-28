@@ -49,11 +49,14 @@ typedef struct {
     int isLightmap, isVideoMap, numTexMods, tcGen, numImageAnimations;
     texModInfo_t *texMods;
 } textureBundle_t;
-enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, AGEN_IDENTITY = 0, AGEN_SKIP = 1, AGEN_VERTEX = 2 };
+typedef struct { float base, amplitude, phase, frequency; int func; } waveForm_t;
+enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, CGEN_WAVEFORM = 2,
+       AGEN_IDENTITY = 0, AGEN_SKIP = 1, AGEN_VERTEX = 2 };
 typedef struct {
     unsigned stateBits;
     textureBundle_t bundle[NUM_TEXTURE_BUNDLES];
     int rgbGen, alphaGen;
+    waveForm_t rgbWave;
 } shaderStage_t;
 typedef struct shader {
     shaderStage_t *stages[MAX_SHADER_STAGES];
@@ -444,6 +447,73 @@ static void check_composited(surfaceType_t *face) {
     first.bundle[0] = baked;
     first.bundle[1] = base;
     check_lamp(&shader, composite);
+
+    // A stationary map can pulse through vertex color instead of image changes.
+    shaderStage_t pulse = {.stateBits = add, .rgbGen = CGEN_WAVEFORM, .alphaGen = AGEN_SKIP,
+                           .rgbWave = {0, 1, -1, 8, GF_SIN},
+                           .bundle = {{.image = {&frame}, .tcGen = TCGEN_TEXTURE}}};
+    shader.stages[1] = &pulse;
+    check_lamp(&shader, composite);
+    first.bundle[0] = base;
+    first.bundle[1] = baked;
+    pulse.alphaGen = AGEN_IDENTITY;
+    pulse.rgbWave = (waveForm_t){1, 0.25f, 1, 0.5f, GF_SIN};
+    check_lamp(&shader, composite);
+    assert(extract(&model) && world.materials == 2 && world.table[0].texture == 12);
+    assert(world.table[0].flags == composite && world.table[1].flags == plain);
+    lookup = (QRWorldLookup){0};
+    world.materials = world.surfaces = world.triangles = world.approximate = 0;
+    assert(qr_world_brush(&world, &lookup, &model, texture_ids));
+    assert(world.materials == 1 && world.table[0].flags == plain);
+
+    pulse.rgbWave = (waveForm_t){0.5f, 0.5f, 0, 1, GF_SIN};
+    check_lamp(&shader, composite);
+    const shaderStage_t valid = pulse;
+    #define REJECT_PULSE(field, value) do { pulse.field = (value); check_lamp(&shader, plain); pulse = valid; } while (0)
+    REJECT_PULSE(rgbGen, CGEN_VERTEX);
+    REJECT_PULSE(alphaGen, AGEN_VERTEX);
+    REJECT_PULSE(rgbWave.func, 0);
+    REJECT_PULSE(rgbWave.base, -0.01f);
+    REJECT_PULSE(rgbWave.base, 1.01f);
+    REJECT_PULSE(rgbWave.base, NAN);
+    REJECT_PULSE(rgbWave.amplitude, 0);
+    REJECT_PULSE(rgbWave.amplitude, -0.25f);
+    REJECT_PULSE(rgbWave.amplitude, 1.01f);
+    REJECT_PULSE(rgbWave.amplitude, NAN);
+    REJECT_PULSE(rgbWave.amplitude, INFINITY);
+    REJECT_PULSE(rgbWave.phase, -1.01f);
+    REJECT_PULSE(rgbWave.phase, 1.01f);
+    REJECT_PULSE(rgbWave.phase, NAN);
+    REJECT_PULSE(rgbWave.frequency, 0);
+    REJECT_PULSE(rgbWave.frequency, -1);
+    REJECT_PULSE(rgbWave.frequency, 8.01f);
+    REJECT_PULSE(rgbWave.frequency, NAN);
+    REJECT_PULSE(bundle[0].numImageAnimations, 1);
+    REJECT_PULSE(bundle[0].numImageAnimations, -1);
+    REJECT_PULSE(bundle[0].image[0], NULL);
+    REJECT_PULSE(bundle[0].numTexMods, 1);
+    REJECT_PULSE(bundle[0].isVideoMap, 1);
+    REJECT_PULSE(bundle[0].isLightmap, 1);
+    REJECT_PULSE(bundle[0].tcGen, 0);
+    REJECT_PULSE(bundle[1], baked);
+    REJECT_PULSE(stateBits, add | GLS_DEPTHFUNC_EQUAL);
+    #undef REJECT_PULSE
+    shader.clampTime = 1;
+    check_lamp(&shader, plain);
+    shader.clampTime = NAN;
+    check_lamp(&shader, plain);
+    shader.clampTime = 0;
+    shader.timeOffset = -4096;
+    check_lamp(&shader, composite);
+    shader.timeOffset = 4096;
+    check_lamp(&shader, composite);
+    const double invalid_offsets[] = {-4096.5, 4096.5, NAN, INFINITY, -INFINITY};
+    for (size_t i = 0; i < sizeof(invalid_offsets) / sizeof(*invalid_offsets); ++i) {
+        shader.timeOffset = invalid_offsets[i];
+        check_lamp(&shader, plain);
+    }
+    shader.timeOffset = 0;
+    shader.stages[1] = &glow;
     first.bundle[0] = base;
     first.bundle[1] = (textureBundle_t){0};
     check_lamp(&shader, plain);
