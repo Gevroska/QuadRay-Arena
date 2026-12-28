@@ -205,6 +205,36 @@ func _check_reconstruction() -> String:
     if provider.retired != provider.configured: return "provider_close"
     return ""
 
+func _check_spin_clock() -> String:
+    # First active record at byte 32. Leave a stationary gap before the
+    # pair. The packed upload starts at 32, not at the start of the table.
+    var scene := View.Scene.new()
+    var source := PackedByteArray()
+    source.resize(96)
+    source.fill(0)
+    source.encode_float(32, 0.5)
+    source.append_array(PackedFloat32Array([-23.5,120,1,0.5,
+            129.0/1024,385.0/1024,0,0.25]).to_byte_array())
+    scene._uv_source = source.duplicate()
+    scene._uv_slots = PackedInt32Array([32,96])
+    scene._spin_slots[96] = true
+    scene._uv_values = source.slice(32)
+    # Signed time -250 ms, paired elapsed time -0.5 s. Truncate
+    # -33.42 and 170.66, then wrap the negative sine indices.
+    scene._resolve_uv(0xffffff06)
+    var out := scene._uv_values
+    if (out.decode_float(0) != 0.875 or out.slice(32,64) != source.slice(64,96)
+            or scene._uv_source != source): return "paired_clock_gap"
+    for layer in 2:
+        var stretch := 1.0 + 0.5 * sin((960.0 - 128.0 * layer) * TAU / 1023.0)
+        var turn := 991 if layer == 0 else 170
+        for axis in 2:
+            var slot := (turn + (256 if axis == 0 else 0)) & 1023
+            var value := out.decode_float(64 + 8 * layer + 4 * axis)
+            if not is_finite(value) or absf(value - sin(slot * TAU / 1023.0) / stretch) > 0.000001:
+                return "paired_signed_phase"
+    return ""
+
 func _check_desktop() -> String:
     var view := View.new()
     var full := Vector2i(1920, 1080)
@@ -354,6 +384,8 @@ func _check_daylight(rgb: Vector3, tint: Vector3, weight: float) -> String:
     return ""
 
 func _run() -> String:
+    var spin_error := _check_spin_clock()
+    if not spin_error.is_empty(): return spin_error
     var desktop_error := _check_desktop()
     if not desktop_error.is_empty(): return desktop_error
     var provider_error := _check_reconstruction()
@@ -525,12 +557,25 @@ func _run() -> String:
     layered.encode_u32(40, 0xc0040004)
     layered.encode_u32(44, 0x40020004)
     if not View.Scene._valid_materials(layered, fmt): return "cover_rect"
-    for pair in [[32, 5 << 16], [36, 3 << 16], [32, 0x40040000], [36, 0x8000], [36, 0x40020000],
+    for pair in [[32, 5 << 16], [36, 3 << 16], [32, 0x40040000], [36, 0xc000], [36, 0x40020000],
             [40, 0x80040004], [40, 0xc0000004], [44, 0x40000004], [44, 0xc0020004],
             [40, 0xc0040009], [44, 0x40020005], [12, 0x3f000000]]:
         var bad := layered.duplicate()
         bad.encode_u32(pair[0],pair[1])
         if View.Scene._valid_materials(bad, fmt): return "invalid_cover_rect"
+    var spin := layered.duplicate()
+    spin.encode_u32(36, 0x8000)
+    var paired := PackedFloat32Array([-45,60,0.5,-0.375,2,1,-1,0.25]).to_byte_array()
+    if not View.Scene._valid_materials(spin, fmt) or not View.Scene._valid_uv(spin, paired):
+        return "paired_rotation"
+    for pair in [[32, 0], [36, 0x40008000], [40, 4], [16, 0x3f800000]]:
+        var bad := spin.duplicate()
+        bad.encode_u32(pair[0], pair[1])
+        if View.Scene._valid_materials(bad, fmt): return "paired_material"
+    for value in [0.49, NAN, INF]:
+        var bad := paired.duplicate()
+        bad.encode_float(8, value)
+        if View.Scene._valid_uv(spin, bad): return "paired_stretch"
     var actor_rect := PackedByteArray()
     actor_rect.resize(48)
     actor_rect.fill(0)

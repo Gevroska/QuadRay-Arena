@@ -14,6 +14,7 @@ const ACTOR_UNLIT := 0x4000
 const ABSORBER := 0x8000
 const ACTOR_VISIBILITY := 0xc0000000
 const LIGHT_ONLY := 0x4000 # Y bit 14. Static additive area source.
+const SPIN_PAIR := 0x8000 # Y bit 15. Two centered transforms and a stationary cover.
 const UV_BYTES := 32
 const LIGHT_BYTES := 32
 const MAX_LIGHTS := 4096
@@ -67,6 +68,7 @@ var _uv_buffer: RID
 var _uv_source := PackedByteArray()
 var _uv_values := PackedByteArray()
 var _uv_slots := PackedInt32Array()
+var _spin_slots := {}
 var _uv_time := -1
 var _source_buffer: RID
 var _source_offset := 0
@@ -138,6 +140,7 @@ func close() -> void:
     _uv_source = PackedByteArray()
     _uv_values = PackedByteArray()
     _uv_slots.clear()
+    _spin_slots.clear()
     _uv_time = -1
     _source_buffer = RID()
     _source_offset = 0
@@ -215,6 +218,7 @@ static func _valid_mesh(data: PackedByteArray, material_count: int,
 # Bits 0..13 and 16..29 are two atlas rectangles. Width bits 31 and 30
 # are base clamp and cover presence. Height bits 31 and 30 are sky and cover clamp.
 # Y bit 14 permits emission only during explicit area sampling.
+# Y bit 15 identifies paired rotation with a shared inner and outer image.
 # Y bit 30 marks a transformed base without a cover. Bit 31 reserves
 # primary emission for a separately composited animation.
 # X bit 15 marks a static black absorber. It still occludes all rays.
@@ -232,7 +236,7 @@ static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> boo
         var y := data.decode_u32(p+36)
         var width := data.decode_u32(p+40)
         var height := data.decode_u32(p+44)
-        if ((width | height) & 0xc000) or (y & 0x8000): return false
+        if (width | height) & 0xc000: return false
         var light_only := (y & LIGHT_ONLY) != 0
         var composited := (y & 0x80000000) != 0
         var sky := (height & 0x80000000) != 0
@@ -245,6 +249,9 @@ static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> boo
         if light_only and composited: return false
         if (composited or light_only) and (cover or sky or standalone or (x & ACTOR_VISIBILITY)
                 or data.decode_float(p+12) != 0.0 or _vector(data,p+16) == Vector3.ZERO):
+            return false
+        if (y & SPIN_PAIR) and (not cover or _vector(data,p+16) != Vector3.ZERO
+                or ((x >> 16) == (x & 0x3fff) and (y >> 16) == (y & 0x3fff))):
             return false
         if standalone and (cover or sky): return false
         if (x & ACTOR_VISIBILITY) and (cover or sky or standalone): return false
@@ -316,6 +323,10 @@ static func _valid_uv(materials: PackedByteArray, uv: PackedByteArray) -> bool:
             active = active or value != 0.0
         var standalone := (materials.decode_u32(i * MATERIAL_BYTES + 36) & 0x40000000) != 0
         var cover := (materials.decode_u32(i * MATERIAL_BYTES + 40) & 0x40000000) != 0
+        if materials.decode_u32(i * MATERIAL_BYTES + 36) & SPIN_PAIR:
+            var at := i * UV_BYTES
+            if not cover or uv.decode_float(at+8) - absf(uv.decode_float(at+12)) < 0.125:
+                return false
         if standalone and cover or not cover and active != standalone: return false
     return true
 
@@ -513,6 +524,8 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID,
     var emitters := _own(_rd.storage_buffer_create(table.size(), table))
     _uv_buffer = transforms
     for p in range(0, uv.size(), UV_BYTES):
+        if materials.decode_u32((p / UV_BYTES) * MATERIAL_BYTES + 36) & SPIN_PAIR:
+            _spin_slots[p] = true
         for offset in range(0, UV_BYTES, 4):
             if uv.decode_float(p + offset) != 0.0:
                 _uv_slots.append(p)
@@ -589,15 +602,30 @@ static func _view(camera: PackedByteArray, sky: Vector3, jitter: Vector2) -> Pac
         left.x,left.y,left.z,jitter.x, up.x,up.y,up.z,jitter.y,
         sky.x,sky.y,sky.z,0.0, 0.0,0.0,0.0,0.0]).to_byte_array()
 
+# Truncate signed indices before wrapping. Both ends of the sine table
+# are present. The quarter-cycle offset is measured in table entries.
+static func _spin_coefficients(source: PackedByteArray, p: int, elapsed: float,
+        values: PackedByteArray, dst: int) -> void:
+    const SLOTS_PER_DEGREE := 2.844444513320923 # 1024 / 360 rounded to binary32
+    for axis in [0, 4]:
+        var turn := int(-elapsed * source.decode_float(p + axis) * SLOTS_PER_DEGREE)
+        var phase := source.decode_float(p + 24) + elapsed * source.decode_float(p + 16 + axis)
+        var wave := sin(float(int(phase * 1024.0) & 1023) * TAU / 1023.0)
+        var stretch := source.decode_float(p + 8) + source.decode_float(p + 12) * wave
+        values.encode_float(dst + 2 * axis, sin(float((turn + 256) & 1023) * TAU / 1023.0) / stretch)
+        values.encode_float(dst + 2 * axis + 4, sin(float(turn & 1023) * TAU / 1023.0) / stretch)
+
 # Resolve only active slots on the render thread. A negative scroll can be
 # just below an integer in double precision yet round up before a float
 # shader wraps it. A fractional final scale makes that a visible jump.
-func _update_uv(time_ms: int) -> bool:
-    if _uv_slots.is_empty() or time_ms == _uv_time: return true
+func _resolve_uv(time_ms: int) -> void:
     var seconds := float(time_ms if time_ms <= 0x7fffffff else time_ms - 0x100000000) * 0.001
     for p in _uv_slots:
         var elapsed := seconds - _uv_source.decode_float(p + 28)
         var dst := p - _uv_slots[0]
+        if _spin_slots.has(p):
+            _spin_coefficients(_uv_source, p, elapsed, _uv_values, dst)
+            continue
         for axis in [0,4]:
             var delta := elapsed * _uv_source.decode_float(p + axis)
             _uv_values.encode_float(dst + axis, delta - floorf(delta))
@@ -610,6 +638,10 @@ func _update_uv(time_ms: int) -> bool:
         _uv_values.encode_float(dst + 20, floorf(slots))
         _uv_values.encode_float(dst + 24, slots - floorf(slots))
         _uv_values.encode_float(dst + 28, 1.0)
+
+func _update_uv(time_ms: int) -> bool:
+    if _uv_slots.is_empty() or time_ms == _uv_time: return true
+    _resolve_uv(time_ms)
     if _rd.buffer_update(_uv_buffer, _uv_slots[0], _uv_values.size(), _uv_values) != OK:
         return _fail("uv_upload")
     _uv_time = time_ms

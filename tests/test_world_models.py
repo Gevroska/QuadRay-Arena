@@ -51,7 +51,7 @@ enum { TMOD_SCROLL = 1, TMOD_TURBULENT, TMOD_SCALE, TMOD_ROTATE, TMOD_STRETCH };
 typedef struct {
     int type;
     float scroll[2], scale[2], rotateSpeed;
-    struct { float base, amplitude, phase, frequency; } wave;
+    struct { float base, amplitude, phase, frequency; int func; } wave;
 } texModInfo_t;
 typedef struct {
     image_t *image[3];

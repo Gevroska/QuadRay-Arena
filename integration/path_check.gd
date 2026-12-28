@@ -1783,6 +1783,63 @@ func _animated_sample(camera: PackedByteArray, covered: bool) -> void:
         _animated_sample(camera, false)
         return
     print("QR_PATH_BASE_UV samples=15")
+    _paired_rotation(camera)
+
+# Two adjacent 2x2 ramps. The base encodes (u,v,0), the cover (v,0,u)
+# with straight alpha rising from 64 to 192 down the rows.
+func _paired_rotation(camera: PackedByteArray) -> void:
+    scene.close()
+    if scene.last_error == "release_hit_range":
+        _finish(scene.last_error)
+        return
+    rd.free_rid(atlas)
+    var texels := PackedByteArray([
+        0,0,0,255, 255,0,0,255, 0,0,0,64, 0,0,255,64,
+        0,255,0,255, 255,255,0,255, 255,0,0,192, 255,0,255,192])
+    var fmt := RDTextureFormat.new()
+    fmt.width = 4
+    fmt.height = 2
+    fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    atlas = rd.texture_create(fmt, RDTextureView.new(), [texels])
+    if not atlas.is_valid():
+        _finish("paired_atlas")
+        return
+    var layer := PackedFloat32Array([1,1,1,0, 0,0,0,0.7, 0,0,0,0]).to_byte_array()
+    layer.encode_u32(32, 2 << 16)
+    layer.encode_u32(36, 0x8000)
+    layer.encode_u32(40, 2 | (2 << 16) | 0x40000000)
+    layer.encode_u32(44, 2 | (2 << 16))
+    var uv := PackedFloat32Array([90,-90,1.5,0.5, 0.75,0.25,0.5,2]).to_byte_array()
+    if not scene.start(16, SIZE, _quad(8, 0, 0.75), 0, layer, atlas, uv):
+        _finish("paired_start_" + scene.last_error)
+        return
+    # Pixel (20,44) has UV (0.75,0.25), the stationary blue texel.
+    # At elapsed 1 s the base turns -90 degrees and stretches by 2,
+    # the inner turns +90 with unit stretch. At 3 s they exchange UVs.
+    # UV (0.375,0.375) is a quarter of the way along each texel ramp.
+    var times := [3000, 5000]
+    var base := [Vector3(0.25,0.25,0), Vector3(1,1,0)]
+    var inner := [Vector3(1,0,1), Vector3(0.25,0,0.25)]
+    var alpha := [192.0/255, 96.0/255]
+    for i in times.size():
+        if not scene.cast_frame(16, i+1, camera, PackedByteArray(), PackedByteArray(),
+                Vector3.ZERO, Vector2(0.5,0.5), Vector2(1,32), times[i]):
+            _finish("paired_cast_" + scene.last_error)
+            return
+        var diffuse := rd.texture_get_data(scene.diffuse, 0)
+        if diffuse.size() != SIZE.x * SIZE.y * 8:
+            _finish("paired_readback")
+            return
+        var blended: Vector3 = base[i].lerp(inner[i], alpha[i])
+        var expected := 0.96 * blended.lerp(Vector3(0,0,1), 64.0/255)
+        for channel in 3:
+            var actual := diffuse.decode_half((44 * SIZE.x + 20) * 8 + channel * 2)
+            # Allow for the inclusive 1024-entry sine table and half storage.
+            if not is_finite(actual) or absf(actual - expected[channel]) > 0.004:
+                _finish("paired_%d_%d_%f_%f" % [times[i],channel,actual,expected[channel]])
+                return
+    print("QR_PATH_PAIRED_ROTATION samples=2")
     _scrolling_mask(camera)
 
 # A two-texel mask crosses the view axis. The forward camera sees a

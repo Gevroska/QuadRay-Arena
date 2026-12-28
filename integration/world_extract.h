@@ -177,6 +177,47 @@ static int qr_world_middle_uv(const textureBundle_t *bundle) {
     return 1;
 }
 
+// Paired rotation v1 uses the two atlas rectangles three times. The
+// rotating inner image and the stationary cover must share an image ID.
+// Reject uncertain stage combinations before writing any UV fields.
+static unsigned qr_world_spinning_pair(const shader_t *shader, const unsigned *ids, QRWorldUV *out) {
+    if (shader->numUnfoggedPasses != 4 || shader->sort != SS_OPAQUE ||
+        shader->defaultShader || shader->numDeforms || shader->qr_surface_light ||
+        !qr_world_uv_value(shader->clampTime) || shader->clampTime != 0 ||
+        !qr_world_uv_value(shader->timeOffset)) return 0;
+    const unsigned alpha = GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+    const unsigned states[4] = {GLS_DEPTHMASK_TRUE, alpha, alpha,
+                                GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE_MINUS_DST_ALPHA};
+    unsigned image[4];
+    for (int i = 0; i < 4; ++i) {
+        const shaderStage_t *stage = shader->stages[i];
+        const textureBundle_t *bundle = stage->bundle, *extra = bundle + 1;
+        image[i] = qr_world_texture_id(bundle->image[0], ids);
+        if (!image[i] || image[i] >= QR_TEXTURES || stage->stateBits != states[i] ||
+            bundle->isVideoMap || bundle->numImageAnimations ||
+            !!bundle->isLightmap != (i == 3) || bundle->tcGen != (i == 3 ? TCGEN_LIGHTMAP : TCGEN_TEXTURE) ||
+            extra->isVideoMap || extra->isLightmap || extra->numImageAnimations || extra->numTexMods ||
+            bundle->numTexMods != (i < 2 ? 2 : 0)) return 0;
+        for (size_t j = 0; j < sizeof(bundle->image) / sizeof(bundle->image[0]); ++j)
+            if ((j && bundle->image[j]) || extra->image[j]) return 0;
+        if (i < 3 && (stage->rgbGen != CGEN_IDENTITY ||
+            (stage->alphaGen != AGEN_IDENTITY && stage->alphaGen != AGEN_SKIP))) return 0;
+        if (i < 2 && (!qr_world_middle_uv(bundle) ||
+            bundle->texMods[0].type != TMOD_ROTATE || bundle->texMods[1].type != TMOD_STRETCH ||
+            bundle->texMods[1].wave.func != GF_SIN)) return 0;
+    }
+    if (image[1] != image[2] || image[0] == image[1] ||
+        image[3] == image[0] || image[3] == image[1]) return 0;
+    const texModInfo_t *a = shader->stages[0]->bundle[0].texMods;
+    const texModInfo_t *b = shader->stages[1]->bundle[0].texMods;
+    if (a[1].wave.base != b[1].wave.base || a[1].wave.amplitude != b[1].wave.amplitude ||
+        a[1].wave.phase != b[1].wave.phase || a[1].wave.base - fabs(a[1].wave.amplitude) < 0.125)
+        return 0;
+    *out = (QRWorldUV){{a->rotateSpeed, b->rotateSpeed}, {a[1].wave.base, a[1].wave.amplitude},
+                       a[1].wave.frequency, b[1].wave.frequency, a[1].wave.phase, (float)shader->timeOffset};
+    return image[1];
+}
+
 // Keep the outermost stationary cover of a contiguous straight-alpha chain.
 // On an unrelated or malformed pass preserve the original first-pair fallback.
 static unsigned qr_world_cover(const shader_t *shader, const unsigned *texture_ids, int base_uv) {
@@ -293,6 +334,10 @@ static int qr_world_material(const shader_t *shader, const unsigned *texture_ids
     unsigned cover = 0;
     if (static_uv && !mask && passes > 1 && selected == shader->stages[0]->bundle)
         cover = qr_world_cover(shader, texture_ids, !selected->numTexMods || has_uv);
+    if (!cover && !has_uv && static_uv && !mask && selected == shader->stages[0]->bundle) {
+        cover = qr_world_spinning_pair(shader, texture_ids, static_uv);
+        if (cover) material->flags |= QR_WORLD_BASE_UV;
+    }
     if (cover) material->flags |= 1u | (cover << 2);
     else if (has_uv) material->flags |= 1u | QR_WORLD_BASE_UV;
     if (shader->qr_surface_light) {

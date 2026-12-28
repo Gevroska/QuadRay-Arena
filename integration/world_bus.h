@@ -10,7 +10,8 @@
 // Static v2 only. Low word 3 with positive surface light identifies
 // a separately composited glow. Exact flags 3 still denote sky.
 #define QR_WORLD_COMPOSITED 2u
-// Static v2 extension. A transformed base without a cover sets bit 15.
+// Static v2 extension. Bit 15 with a cover selects paired rotation v1.
+// Alone it selects a transformed base.
 // Older readers reject the previously reserved bit. Actor v3 assigns
 // bits 14 and 15 independently to visibility in its compact table.
 #define QR_WORLD_BASE_UV 0x8000u
@@ -42,6 +43,9 @@ typedef struct {
 // Static base UVs with or without a cover. All zero disables the transform.
 // Apply scroll, turbulence and scale in order at each vertex. The offset
 // is subtracted from the engine's frame time in seconds.
+// For paired rotation v1 the same eight floats store the two rotation
+// speeds (degrees/s), shared sine base and amplitude, two rates (Hz),
+// common phase (cycles) and time offset (seconds), in that order.
 typedef struct {
     float scroll[2], scale[2], amplitude, phase, frequency, offset;
 } QRWorldUV;

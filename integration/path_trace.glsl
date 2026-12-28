@@ -145,13 +145,22 @@ vec2 background_uv(Vertex v, LayerUV uv, vec2 scroll, float phase) {
     return st * uv.scroll_scale.zw;
 }
 
+vec2 spin_uv(vec2 st, vec2 cs) {
+    return mat2(cs, vec2(-cs.y, cs.x)) * (st - 0.5) + 0.5;
+}
+
 vec4 surface_color(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
     vec2 st = w.x*a.uv + w.y*b.uv + w.z*c.uv;
     vec2 base = st;
+    vec2 inner = st;
+    bool spin = (m.rect.y & 0x8000u) != 0u;
     bool layered = (m.rect.z & 0x40000000u) != 0u;
     if (layered || (m.rect.y & 0x40000000u) != 0u) {
         LayerUV uv = transforms[a.material];
-        if (uv.wave.w != 0.0) {
+        if (spin) {
+            base = spin_uv(st, uv.scroll_scale.xy);
+            inner = spin_uv(st, uv.scroll_scale.zw);
+        } else if (uv.wave.w != 0.0) {
             vec2 scroll = uv.scroll_scale.xy;
             float phase = uv.wave.y;
             // Turbulence is nonlinear. Interpolate the three modified UVs.
@@ -164,7 +173,12 @@ vec4 surface_color(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
     if (layered) {
         // Blend straight coverage in linear space before any lighting, for
         // camera, reflection and indirect hits alike. The base is opaque.
-        vec4 cover = atlas_layer(st,m.rect >> 16u,(m.rect.w & 0x40000000u) != 0u);
+        bool clamp_cover = (m.rect.w & 0x40000000u) != 0u;
+        if (spin) {
+            vec4 detail = atlas_layer(inner, m.rect >> 16u, clamp_cover);
+            color.rgb = mix(color.rgb, detail.rgb, detail.a);
+        }
+        vec4 cover = atlas_layer(st,m.rect >> 16u,clamp_cover);
         color = vec4(mix(color.rgb,cover.rgb,cover.a),1.0);
     }
     return color * (a.tint*w.x + b.tint*w.y + c.tint*w.z) * vec4(m.tint_cutoff.rgb,1.0);

@@ -16,7 +16,7 @@ const PREFIX := 32 + MAX_MATERIALS * 16
 const STATIC_PREFIX := PREFIX + MAX_MATERIALS * UV_BYTES
 const TEXTURE_SLOTS := 8192
 const OVERLAY_MASK := 0x7ffc # Static material bits 2..14 hold a second texture ID.
-const BASE_UV := 0x8000 # Static v2 transform bit unless the low word is LIGHT_ONLY.
+const BASE_UV := 0x8000 # With a cover, select paired rotation v1.
 const LIGHT_ONLY := 0x8003 # Static v2 additive area source with no visible surface.
 const POOL_BYTES := 256 * 1024 * 1024
 const MAX_SIDE := 8192
@@ -69,7 +69,8 @@ static func _valid_material(packet: PackedByteArray, pos: int, moving := false) 
         return (not moving and packet.decode_u32(4) == STATIC_VERSION and id > 0 and cutoff == 0.0
             and (_separate_emission(flags) or _light_only(flags)))
     if (flags & BASE_UV) and (moving or packet.decode_u32(4) != STATIC_VERSION
-            or id == 0 or (flags & OVERLAY_MASK)):
+            or id == 0 or ((flags & OVERLAY_MASK) and
+                ((flags >> 16) != 0 or ((flags & OVERLAY_MASK) >> 2) == id))):
         return false
     if (flags & OVERLAY_MASK) and (moving or id == 0 or cutoff != 0.0):
         return false
@@ -143,6 +144,9 @@ static func _valid_uv(packet: PackedByteArray, index: int) -> bool:
         if not is_finite(value) or absf(value) > 4096.0:
             return false
         active = active or value != 0.0
+    if (flags & BASE_UV) and (flags & OVERLAY_MASK):
+        # Both layers share one sine envelope. Bound its reciprocal.
+        return packet.decode_float(start + 8) - absf(packet.decode_float(start + 12)) >= 0.125
     # A cover may have a stationary or animated base. Otherwise require an exact match.
     return (flags & OVERLAY_MASK) != 0 or active == ((flags & BASE_UV) != 0)
 
@@ -303,7 +307,7 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
         elif _light_only(flags):
             y |= 0x4000
         elif flags & BASE_UV:
-            y |= 0x40000000
+            y |= 0x8000 if flags & OVERLAY_MASK else 0x40000000
         elif _separate_emission(flags):
             y |= 0x80000000
         var overlay := (flags & OVERLAY_MASK) >> 2 if i < base else 0

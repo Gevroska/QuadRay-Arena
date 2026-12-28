@@ -890,6 +890,97 @@ static void check_light_only(surfaceType_t *face) {
     check_proxy(&shader, 0);
 }
 
+static void check_spin_cover(surfaceType_t *face) {
+    image_t background = {7}, overlay = {65535}, light = {8}, other = {9};
+    texture_ids[9] = 47;
+    texModInfo_t mods[2][2] = {
+        {{.type = TMOD_ROTATE, .rotateSpeed = 17.5f},
+         {.type = TMOD_STRETCH, .wave = {0.5f, -0.375f, 0.25f, 1.75f, GF_SIN}}},
+        {{.type = TMOD_ROTATE, .rotateSpeed = -26},
+         {.type = TMOD_STRETCH, .wave = {0.5f, -0.375f, 0.25f, 3.5f, GF_SIN}}}
+    };
+    const unsigned alpha = GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+    shaderStage_t passes[] = {
+        {.stateBits = GLS_DEPTHMASK_TRUE, .alphaGen = AGEN_SKIP,
+         .bundle = {{.image = {&background}, .tcGen = TCGEN_TEXTURE, .numTexMods = 2, .texMods = mods[0]}}},
+        {.stateBits = alpha,
+         .bundle = {{.image = {&overlay}, .tcGen = TCGEN_TEXTURE, .numTexMods = 2, .texMods = mods[1]}}},
+        {.stateBits = alpha, .alphaGen = AGEN_SKIP,
+         .bundle = {{.image = {&overlay}, .tcGen = TCGEN_TEXTURE}}},
+        {.stateBits = GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE_MINUS_DST_ALPHA,
+         .bundle = {{.image = {&light}, .tcGen = TCGEN_LIGHTMAP, .isLightmap = 1}}}
+    };
+    shader_t shader = {.sort = SS_OPAQUE, .numUnfoggedPasses = 4, .timeOffset = -2.125,
+                       .stages = {passes, passes + 1, passes + 2, passes + 3}};
+    msurface_t surface = {face, &shader};
+    bmodel_t model = {&surface, 1};
+    // The minimum stretch is exactly 1/8, including for negative amplitude.
+    const float expected[8] = {17.5f, -26, 0.5f, -0.375f, 1.75f, 3.5f, 0.25f, -2.125f};
+    assert(extract(&model) && world.materials == 1 && world.approximate == 1);
+    assert(world.table[0].texture == 12 && world.table[0].flags == (1u | QR_WORLD_BASE_UV | (31u << 2)));
+    assert(!memcmp(&world.uv[0], expected, sizeof(expected)));
+    QRWorldMaterial actor;
+    assert(qr_world_source(&shader, texture_ids, &actor) == 1);
+    assert(actor.flags == 1u && actor.texture == 12);
+
+    // Change one field at a time. A rejected chain keeps the ordinary approximation.
+    #define REJECT_SPIN(field, value) do { \
+        unsigned char saved[sizeof(field)]; \
+        memcpy(saved, &(field), sizeof(saved)); \
+        (field) = (value); \
+        assert(extract(&model) && world.materials == 1); \
+        assert(world.table[0].flags == (1u | (shader.qr_surface_light << 16))); \
+        assert(!memcmp(&world.uv[0], &(QRWorldUV){0}, sizeof(QRWorldUV))); \
+        memcpy(&(field), saved, sizeof(saved)); \
+    } while (0)
+    REJECT_SPIN(shader.numUnfoggedPasses, 3);
+    REJECT_SPIN(shader.numDeforms, 1);
+    REJECT_SPIN(shader.qr_surface_light, 73);
+    REJECT_SPIN(shader.clampTime, 0.5);
+    REJECT_SPIN(shader.clampTime, NAN);
+    REJECT_SPIN(shader.timeOffset, INFINITY);
+    REJECT_SPIN(passes[0].stateBits, 0);
+    REJECT_SPIN(passes[1].stateBits, alpha | GLS_DEPTHMASK_TRUE);
+    REJECT_SPIN(passes[2].stateBits, alpha | GLS_ATEST_GT_0);
+    REJECT_SPIN(passes[2].bundle[0].numTexMods, 1);
+    REJECT_SPIN(passes[2].bundle[0].image[0], &other);
+    REJECT_SPIN(passes[3].stateBits, GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ZERO);
+    REJECT_SPIN(passes[3].bundle[0].isLightmap, 0);
+    REJECT_SPIN(passes[3].bundle[0].tcGen, TCGEN_TEXTURE);
+    REJECT_SPIN(passes[3].bundle[0].numTexMods, 1);
+    for (int i = 0; i < 4; ++i) {
+        REJECT_SPIN(passes[i].bundle[1].image[0], &other);
+        REJECT_SPIN(passes[i].bundle[0].numImageAnimations, 1);
+        REJECT_SPIN(passes[i].bundle[0].isVideoMap, 1);
+        if (i == 3) continue;
+        REJECT_SPIN(passes[i].rgbGen, CGEN_IDENTITY_LIGHTING);
+        REJECT_SPIN(passes[i].alphaGen, AGEN_VERTEX);
+        REJECT_SPIN(passes[i].bundle[0].tcGen, TCGEN_LIGHTMAP);
+    }
+    for (int i = 0; i < 2; ++i) {
+        REJECT_SPIN(passes[i].bundle[0].numTexMods, 1);
+        REJECT_SPIN(passes[i].bundle[0].texMods, NULL);
+        REJECT_SPIN(mods[i][0].type, TMOD_SCROLL);
+        REJECT_SPIN(mods[i][1].type, TMOD_SCALE);
+        REJECT_SPIN(mods[i][0].rotateSpeed, NAN);
+        REJECT_SPIN(mods[i][1].wave.func, 0);
+        REJECT_SPIN(mods[i][1].wave.frequency, INFINITY);
+    }
+    REJECT_SPIN(mods[1][1].wave.base, 0.75f);
+    REJECT_SPIN(mods[1][1].wave.amplitude, 0.375f);
+    REJECT_SPIN(mods[1][1].wave.phase, -0.25f);
+    REJECT_SPIN(texture_ids[7], 0);
+    REJECT_SPIN(texture_ids[65535], 0);
+    REJECT_SPIN(texture_ids[8], 0);
+    REJECT_SPIN(texture_ids[65535], 12);
+    REJECT_SPIN(texture_ids[8], 12);
+    REJECT_SPIN(texture_ids[8], 31);
+    #undef REJECT_SPIN
+    mods[0][1].wave.base = mods[1][1].wave.base = 0.484375f;
+    check_unlayered(&shader);
+    texture_ids[9] = 0;
+}
+
 static void check_outer_cover(surfaceType_t *face) {
     image_t background = {7}, moving = {9}, cover = {65535}, light = {8};
     texture_ids[9] = 23;
@@ -1113,6 +1204,7 @@ int main(void) {
     check_split_pulse(&face.surfaceType);
     check_light_only(&face.surfaceType);
     check_outer_cover(&face.surfaceType);
+    check_spin_cover(&face.surfaceType);
     drawVert_t verts[] = {
         {{-500, 0, 0}, {0, 0}, {1, 0, 0}},
         {{-500, 3, 0}, {4, -1}, {1, 0, 0}},

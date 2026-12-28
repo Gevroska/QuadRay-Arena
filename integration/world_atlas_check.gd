@@ -219,18 +219,30 @@ func _base_uv(packet: PackedByteArray) -> String:
             or result.materials != expected or result.uv != world.slice(PREFIX, PREFIX + 8 * 32)
             or result.world != packet.slice(PREFIX)):
         return "base_uv_pack"
+    var spin := world.duplicate()
+    spin.encode_u32(52, 0x8001 | (3 << 2))
+    spin.encode_float(PREFIX + 40, 0.5)
+    spin.encode_float(PREFIX + 44, -0.375)
+    expected.encode_u32(48 + 36, expected.decode_u32(48 + 36) | 0x8000)
+    if (not result.build_pair(spin, moving, 7, _fetch) or result.materials != expected
+            or result.uv != spin.slice(PREFIX, PREFIX + 8 * 32)): return "spin_pack"
+    for pair in [[52, 0x8001 | (5 << 2)], [52, 0x18001 | (3 << 2)],
+            [PREFIX + 40, 0x3effffff], [PREFIX + 44, 0x7f800000]]:
+        var bad := spin.duplicate()
+        bad.encode_u32(pair[0], pair[1])
+        if not _reject(bad) or not calls.is_empty(): return "spin_invalid"
     sources.erase(7)
     var sky := world.duplicate()
     sky.encode_u32(84, 0x8003)
     sky.encode_float(PREFIX + 96, 1.0)
     if not _reject(sky) or not calls.is_empty() or result.last_error != "world_material":
         return "base_uv_sky"
-    for pair in [[32, 0], [36, 0x8000], [36, 0x8003], [36, 0x8001 | (3 << 2)]]:
+    for pair in [[32, 0], [36, 0x8000], [36, 0x8003]]:
         var bad := world.duplicate()
         bad.encode_u32(pair[0], pair[1])
         if not _reject(bad) or not calls.is_empty() or result.last_error != "world_material":
             return "base_uv_flags"
-    for pair in [[36, 1], [PREFIX + 28, 0], [PREFIX + 28, 0x80000000],
+    for pair in [[36, 1], [36, 0x8001 | (3 << 2)], [PREFIX + 28, 0], [PREFIX + 28, 0x80000000],
             [PREFIX, 0x7fc00000], [PREFIX + 92, 0x7f800000], [PREFIX + 92, 0x45800800]]:
         var bad := world.duplicate()
         bad.encode_u32(pair[0], pair[1])
