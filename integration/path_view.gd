@@ -414,7 +414,7 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary) -
         if not _present.start(rd, fb, _resolve.color, _scene.depth, _motion.device_depth):
             return _fallback("present_" + _present.last_error, epoch)
         _bound = true
-    if not _present.meter(): return _fallback("meter", epoch)
+    if not _present.meter(_camera.jitter): return _fallback("meter", epoch)
     if _check_targets and _submitted < Images.TARGETS.size() and not _check_images(epoch, seq, output):
         return _fallback("target_images", epoch)
     if _exercise and _submitted == 0 and not _sample(extent, packet):

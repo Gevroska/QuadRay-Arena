@@ -3,10 +3,12 @@
 
 These tests inspect shader source. They do not execute GLSL or measure image quality.
 """
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
-from math import floor
+from math import floor, inf, isfinite, log2, nan
 from pathlib import Path
 import re
+from statistics import geometric_mean
 import unittest
 
 
@@ -21,7 +23,10 @@ def shader(name: str) -> str:
 MOTION = shader("motion")
 TEMPORAL = shader("path_temporal")
 SPATIAL = shader("path_spatial")
+METER = shader("path_exposure")
 HOST = (SOURCE / "path_resolve.gd").read_text(encoding="utf-8")
+PRESENTER = (SOURCE / "path_present.gd").read_text(encoding="utf-8")
+VIEW = (SOURCE / "path_view.gd").read_text(encoding="utf-8")
 
 
 def descriptors(source: str) -> list[tuple[int, str, str]]:
@@ -133,6 +138,164 @@ def connected(steps: list[tuple[Guide, ...]]) -> bool:
             return False
         reference = replace(WALL, depth=cells[-1].depth)
     return True
+
+
+def meter_grid(width: int, height: int) -> Iterator[tuple[int, int]]:
+    """Map the 64 by 32 cell centers to texels using exact integer arithmetic."""
+    for row in range(32):
+        for column in range(64):
+            yield (2 * column + 1) * width // 128, (2 * row + 1) * height // 64
+
+
+def meter_guide(pixel: tuple[int, int], color_size: tuple[int, int],
+                jitter: tuple[float, float]) -> tuple[int, int]:
+    """Find the sampled color texel's primary hit on a 720p guide."""
+    guide_size = (1280, 720)
+    if color_size == guide_size:
+        return pixel
+    x, y = (floor((p + .5) * size / extent + delta)
+            for p, size, extent, delta in zip(pixel, guide_size, color_size, jitter))
+    return min(1279, max(0, x)), min(719, max(0, y))
+
+
+@dataclass(frozen=True)
+class Exposure:
+    stops: float = 0.
+    measured: bool = False
+
+    def update(self, samples: Iterable[tuple[float, float]], seconds: float = 0.) -> "Exposure":
+        levels = [min(1., max(1 / 4096, luma)) for depth, luma in samples
+                  if depth > 0 and isfinite(depth) and isfinite(luma)]
+        if len(levels) < 128:
+            return self
+        target = min(6., max(-2.5, log2(.021 / geometric_mean(levels))))
+        if not self.measured:
+            return Exposure(target, True)
+        dt = min(.1, max(0., seconds))
+        return Exposure(min(self.stops + 2 * dt, max(self.stops - 3 * dt, target)), True)
+
+
+class PathExposureTests(unittest.TestCase):
+    def assert_source(self, source: str, *snippets: str):
+        compact = "".join(source.split())
+        for snippet in snippets:
+            self.assertTrue("".join(snippet.split()) in compact, f"Missing source fragment: {snippet}")
+
+    def test_meter_bindings_and_dispatch(self):
+        self.assertEqual(descriptors(METER), [(0, "sampler2D", "lighting"),
+                                              (2, "sampler2D", "linear_depth")])
+        self.assert_source(METER,
+            "layout(set=0, binding=1, std430) buffer Exposure { float stops; uint initialized; };",
+            "layout(push_constant, std430) uniform Frame { float seconds; uint first; vec2 jitter; } frame;")
+        self.assert_source(VIEW, "_present.meter(_camera.jitter)")
+        self.assert_source(PRESENTER,
+            "for image: RID in [color, depth, device_depth]",
+            "storage.binding = 1 storage.add_id(_exposure)",
+            "guide.binding = 2 guide.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE "
+            "guide.add_id(_nearest) guide.add_id(depth)",
+            "_meter_set = rd.uniform_set_create([entries[0], storage, guide], _meter_shader, 0)",
+            "func meter(jitter: Vector2) -> bool:",
+            "if not jitter.is_finite(): return _fail(\"meter_jitter\")",
+            "params.resize(16)",
+            "params.encode_float(0, clampf(float(now - _last_us) * 0.000001, 0.0, 0.1))",
+            "params.encode_u32(4, int(_last_us == 0))",
+            "params.encode_float(8, jitter.x)",
+            "params.encode_float(12, jitter.y)",
+            "_rd.compute_list_dispatch(list, 1, 1, 1)")
+
+    def test_meter_sampling_and_reduction(self):
+        self.assert_source(METER,
+            "layout(local_size_x=16, local_size_y=8) in;",
+            "for (int y=0; y<4; ++y) for (int x=0; x<4; ++x)",
+            "cell = vec2(gl_LocalInvocationID.xy) + vec2(16*x, 8*y);",
+            "uv = (cell+0.5)/vec2(64,32);")
+        self.assert_source(METER,
+            "guide_size = textureSize(linear_depth, 0);",
+            "color_size = textureSize(lighting, 0);",
+            "pixel = ivec2(uv * vec2(color_size));",
+            "guide = pixel; if (color_size != guide_size) { "
+            "vec2 center = (vec2(pixel)+0.5)*vec2(guide_size)/vec2(color_size); "
+            "guide = clamp(ivec2(floor(center+frame.jitter)), ivec2(0), guide_size-1); }",
+            "texelFetch(linear_depth, guide, 0)",
+            "if (!(z > 0.0) || isinf(z)) continue;",
+            "texelFetch(lighting, pixel, 0)",
+            "luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));",
+            "if (isnan(luma) || isinf(luma)) continue;",
+            "sample_sum += vec2(log2(clamp(luma, 1.0 / 4096.0, 1.0)), 1.0);",
+            "values[id] = sample_sum; barrier();",
+            "for (uint stride=64u; stride>0u; stride>>=1u) { "
+            "if (id < stride) values[id] += values[id+stride]; barrier(); }")
+
+    def test_meter_reset_precedes_coverage_gate(self):
+        self.assertEqual(constants(METER)["MIDDLE_GRAY"], .021)
+        self.assertEqual(constants(METER)["MIN_SURFACES"], 128)
+        self.assert_source(METER,
+            "if (frame.first != 0u) { stops = 0.0; initialized = 0u; } "
+            "if (values[0].y < MIN_SURFACES) return;",
+            "target = clamp(log2(MIDDLE_GRAY) - values[0].x/values[0].y, -2.5, 6.0);",
+            "if (initialized == 0u) stops = target; "
+            "else stops += clamp(target-stops, -3.0*frame.seconds, 2.0*frame.seconds); "
+            "initialized = 1u;")
+
+    def test_grid_matches_reconstructed_color_to_primary_hits(self):
+        # Only the first two grid rows hit geometry. Adjacent color texels
+        # are bright sky, including those next to exact texel boundaries.
+        for width, height, rows, stride in ((1280, 720, (11, 33), 20),
+                                            (2560, 1440, (22, 67), 40),
+                                            (3840, 2160, (33, 101), 60)):
+            with self.subTest(width=width):
+                pixels = list(meter_grid(width, height))
+                guides = [meter_guide(p, (width, height), (-.3, .3)) for p in pixels]
+                hit_x, hit_rows = (10, (11, 33)) if width == 1280 else (9, (11, 34))
+                depths = [8 if y in hit_rows and x % 20 == hit_x else 0 for x, y in guides]
+                self.assertEqual(len(depths), 2048)
+                self.assertEqual(depths.count(8), 128)
+                colors = (.00525 if y in rows and x % stride == stride // 2 else 100 for x, y in pixels)
+                result = Exposure().update(zip(depths, colors, strict=True))
+                self.assertAlmostEqual(result.stops, 2.)
+
+    def test_jitter_crosses_reconstructed_texel_boundaries_only(self):
+        self.assertEqual(meter_guide((10, 33), (1280, 720), (.5, .5)), (10, 33))
+        # The second grid row lands a quarter or a sixth of a guide texel
+        # below y=34. Its first column is the same distance above x=10.
+        for size, pixel, offset in (((2560, 1440), (20, 67), .25),
+                                    ((3840, 2160), (30, 101), 1 / 6)):
+            with self.subTest(size=size):
+                inside, outside = offset - .001, offset + .001
+                self.assertEqual(meter_guide(pixel, size, (-inside, inside)), (10, 33))
+                self.assertEqual(meter_guide(pixel, size, (-outside, outside)), (9, 34))
+                self.assertEqual(meter_guide((0, 0), size, (-.5, -.5)), (0, 0))
+                last = size[0] - 1, size[1] - 1
+                self.assertEqual(meter_guide(last, size, (.5, .5)), (1279, 719))
+        self.assertEqual(meter_guide((20, 67), (2560, 1440), (-.25, .25)), (10, 34))
+
+    def test_coverage_counts_only_finite_hits_and_holds_prior_measurement(self):
+        hits = [(8, .084)] * 127
+        for invalid in ((0, 1), (-1, 1), (nan, 1), (inf, 1), (8, nan), (8, inf), (8, -inf)):
+            with self.subTest(invalid=invalid):
+                sparse = hits + [invalid] * (2048 - len(hits))
+                initial = Exposure().update(sparse, .1)
+                self.assertEqual(initial, Exposure(0., False))
+                measured = initial.update(hits + [(8, .084)], 0.)
+                self.assertTrue(measured.measured)
+                self.assertAlmostEqual(measured.stops, -2.)
+                self.assertEqual(measured.update(sparse, .1), measured)
+
+    def test_clamp_each_sample_before_geometric_mean(self):
+        mixed = [(8, -1), (8, 1000)] * 64
+        self.assertAlmostEqual(Exposure().update(mixed).stops, log2(.021 * 64))
+        self.assertEqual(Exposure().update([(8, 0)] * 128).stops, 6.)
+        self.assertEqual(Exposure().update([(8, 1)] * 128).stops, -2.5)
+
+    def test_adaptation_after_neutral_first_measurement(self):
+        neutral = Exposure().update([(8, .021)] * 128)
+        self.assertTrue(neutral.measured)
+        self.assertAlmostEqual(neutral.stops, 0.)
+        for seconds, decrease, increase in ((0, 0, 0), (.05, -.15, .10), (2., -.30, .20)):
+            with self.subTest(seconds=seconds):
+                self.assertAlmostEqual(neutral.update([(8, 1)] * 128, seconds).stops, decrease)
+                self.assertAlmostEqual(neutral.update([(8, 0)] * 128, seconds).stops, increase)
+        self.assertAlmostEqual(neutral.update([(8, .021 / 2**.05)] * 128, .1).stops, .05)
 
 
 class PathResolveTests(unittest.TestCase):

@@ -138,7 +138,13 @@ func _bind(rd: RenderingDevice, color: RID, depth: RID, device_depth: RID) -> bo
     storage.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
     storage.binding = 1
     storage.add_id(_exposure)
-    _meter_set = rd.uniform_set_create([entries[0], storage], _meter_shader, 0)
+    # Meter binding 2 takes linear distance. Draw binding 2 takes device depth.
+    var guide := RDUniform.new()
+    guide.binding = 2
+    guide.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+    guide.add_id(_nearest)
+    guide.add_id(depth)
+    _meter_set = rd.uniform_set_create([entries[0], storage, guide], _meter_shader, 0)
     if not _meter_set.is_valid(): return _fail("meter_set")
     storage.binding = 3
     entries.append(storage)
@@ -149,13 +155,16 @@ func _bind(rd: RenderingDevice, color: RID, depth: RID, device_depth: RID) -> bo
 
 # Render thread only, between resolve and presentation. Reuse exposure on
 # motion-history breaks. A new presenter starts fresh on map or target changes.
-func meter() -> bool:
+func meter(jitter: Vector2) -> bool:
     if not _rd or not _rd.uniform_set_is_valid(_meter_set): return false
+    if not jitter.is_finite(): return _fail("meter_jitter")
     var now := Time.get_ticks_usec()
     var params := PackedByteArray()
-    params.resize(8)
+    params.resize(16)
     params.encode_float(0, clampf(float(now - _last_us) * 0.000001, 0.0, 0.1))
     params.encode_u32(4, int(_last_us == 0))
+    params.encode_float(8, jitter.x)
+    params.encode_float(12, jitter.y)
     var list := _rd.compute_list_begin()
     if list == RenderingDevice.INVALID_ID: return false
     _rd.compute_list_bind_compute_pipeline(list, _meter_pipeline)

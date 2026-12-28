@@ -24,6 +24,14 @@ const RAMP_CODES := [124, 143, 156, 167, 175, 182]
 # The 4/512 patch under two bright and three dark 100 ms meter updates.
 # Exposure goes from +6 stops to +5.7, +5.4, +5.6, +5.8 and back to +6.
 const RESPONSE_CODES := [146, 136, 143, 150, 156]
+# Empty sky at unit gain, first valid surface, bright sky, sparse hold,
+# then one 100 ms darkening step after sufficient coverage returns.
+const METER_CODES := [94, 57, 57, 57, 51]
+# Reconstructed color stays aligned while the guide footprint moves.
+# These phases select 96, 0, 128, 0 and 128 valid surface samples.
+const MIXED_JITTER := [Vector2(0, -0.375), Vector2(0.375, -0.125),
+        Vector2(0.375, -0.375), Vector2(0.375, -0.125), Vector2(0.375, -0.375)]
+const MIXED_CODES := [13, 13, 57, 57, 51]
 const SUN_CASES := ["no_sun", "miss", "open", "opaque", "recovered", "cutout",
         "solid_mask", "behind", "primary"]
 const ACTOR_MASKS := [0, 0x40000000, 0x80000000, 0xc0000000]
@@ -43,6 +51,7 @@ var presenter := Present.new()
 var attachments: Array[RID] = []
 var framebuffer: RID
 var response: Array[int] = []
+var meter_codes: Array[int] = []
 var resolved_energy: Array[float] = []
 var static_means: Array[float] = []
 var rd: RenderingDevice
@@ -723,7 +732,7 @@ func _start_present() -> void:
     if not framebuffer.is_valid():
         _finish("present_framebuffer")
         return
-    # The first uniform midtone meters to 0.035 before the display curve.
+    # The first uniform midtone meters to 0.021 before the display curve.
     var inputs := _present_inputs(Vector2.ZERO, false, 8.0, true)
     var reason := _present_draw(inputs, Vector2.ZERO)
     var color := PackedByteArray()
@@ -731,11 +740,84 @@ func _start_present() -> void:
     presenter.close()
     for image in inputs:
         if image.is_valid(): rd.free_rid(image)
-    if color.size() != SIZE.x * SIZE.y * 4 or absi(color[0] - 52) > 1:
+    if color.size() != SIZE.x * SIZE.y * 4 or absi(color[0] - 39) > 1:
         _finish("present_midtone")
         return
     print("QR_PATH_MIDTONE code=", color[0])
-    _present_sample(0)
+    _meter_sample(0)
+
+func _meter_inputs(frame: int) -> Array[RID]:
+    # The 64 x 32 grid selects odd rows. Keep intervening rows at sky
+    # depth to catch filtering of the proxy environment into surface taps.
+    var hdr := Image.create_empty(SIZE.x, SIZE.y, false, Image.FORMAT_RGBAH)
+    var depth := Image.create_empty(SIZE.x, SIZE.y, false, Image.FORMAT_RF)
+    var device := Image.create_empty(SIZE.x, SIZE.y, false, Image.FORMAT_RF)
+    var sky := 0.125 if frame == 0 else (0.0 if frame == 1 else 2.0)
+    hdr.fill(Color(sky, sky, sky))
+    depth.fill(Color.BLACK)
+    device.fill(Color.WHITE)
+    if frame > 0:
+        # 128 equal-weight hits. The geometric mean of 1/256 and 1/1024
+        # is 1/512, so the fixed patch at (0,1) reaches 2 * 0.021.
+        for y in range(1, SIZE.y, 2):
+            for x in 4:
+                if frame == 3 and x == 3 and y == 63: continue
+                var gray := 1.0 / 256.0 if x < 2 else 1.0 / 1024.0
+                if frame >= 3 and (x != 0 or y != 1): gray = 0.5
+                hdr.set_pixel(x, y, Color(gray, gray, gray))
+                depth.set_pixel(x, y, Color(2, 0, 0))
+                device.set_pixel(x, y, Color(0.5, 0, 0))
+    return _present_images(hdr, depth, device)
+
+func _mixed_inputs(frame: int) -> Array[RID]:
+    # The meter selects (2x+1, 4y+2) in the 128-square color texture.
+    # Its texel center maps to (x+0.75, 2y+1.25) before guide jitter.
+    var hdr := Image.create_empty(SIZE.x * 2, SIZE.y * 2, false, Image.FORMAT_RGBAH)
+    var depth := Image.create_empty(SIZE.x, SIZE.y, false, Image.FORMAT_RF)
+    var device := Image.create_empty(SIZE.x, SIZE.y, false, Image.FORMAT_RF)
+    hdr.fill(Color(1.0 / 256, 1.0 / 256, 1.0 / 256))
+    depth.fill(Color.BLACK)
+    device.fill(Color.WHITE)
+    var gray := 1.0 / 512 if frame < 3 else 0.5
+    for y in 32:
+        # A right shift makes both of the last two columns hit guide
+        # column 63 after clamping, reaching the 128-sample threshold.
+        for x in range(61, 64):
+            depth.set_pixel(x, 2 * y, Color(2, 0, 0))
+            device.set_pixel(x, 2 * y, Color(0.5, 0, 0))
+        for x in range(60, 64):
+            hdr.set_pixel(2 * x + 1, 4 * y + 2, Color(gray, gray, gray))
+    return _present_images(hdr, depth, device)
+
+func _meter_sample(frame: int, mixed := false) -> void:
+    var inputs := _mixed_inputs(frame) if mixed else _meter_inputs(frame)
+    var jitter: Vector2 = MIXED_JITTER[frame] if mixed else Vector2.ZERO
+    var expected := MIXED_CODES if mixed else METER_CODES
+    var reason := _present_draw(inputs, jitter)
+    var color := PackedByteArray()
+    if reason.is_empty(): color = rd.texture_get_data(attachments[0], 0)
+    presenter.release_inputs()
+    for image in inputs:
+        if image.is_valid(): rd.free_rid(image)
+    if not reason.is_empty():
+        _finish(reason)
+        return
+    if color.size() != SIZE.x * SIZE.y * 4:
+        _finish("meter_readback")
+        return
+    var code := color[SIZE.x * 4]
+    meter_codes.append(code)
+    if absi(code - expected[frame]) > 1:
+        _finish("meter_%s_%d_%d" % ["mixed" if mixed else "response", frame, code])
+        return
+    if frame + 1 == expected.size():
+        print("QR_PATH_METER_MIXED codes=" if mixed else "QR_PATH_METER codes=", meter_codes)
+        meter_codes.clear()
+        presenter.close()
+        if mixed: _present_sample(0)
+        else: _meter_sample(0, true)
+        return
+    _next_present.call_deferred(_meter_sample.bind(frame + 1, mixed), 100000)
 
 func _present_inputs(jitter: Vector2, bright: bool, distance_units: float, uniform_gray := false) -> Array[RID]:
     # A dark field pins the initial meter at +6 stops. Only the surrounding
@@ -752,30 +834,39 @@ func _present_inputs(jitter: Vector2, bright: bool, distance_units: float, unifo
         hdr.fill_rect(Rect2i(16 + i, 16, 1, 8), Color(a, a, a))
         hdr.fill_rect(Rect2i(40, 40 + i, 8, 1), Color(b, b, b))
         hdr.set_pixel(32, 28 + i, Color(b, b, b))
-    if uniform_gray: hdr.fill(Color(0.125, 0.125, 0.125))
+    if uniform_gray: hdr.fill(Color(0.0625, 0.0625, 0.0625))
+    var depth := Image.create_empty(SIZE.x, SIZE.y, false, Image.FORMAT_RF)
+    var device := Image.create_empty(SIZE.x, SIZE.y, false, Image.FORMAT_RF)
+    # The flashing field is a real surface. Only the two sky strips
+    # bordering the one-pixel ramp have miss guides.
+    depth.fill(Color(2, 0, 0))
+    device.fill(Color(0.5, 0, 0))
+    if not uniform_gray:
+        for x in [31, 33]:
+            depth.fill_rect(Rect2i(x, 28, 1, 8), Color.BLACK)
+            device.fill_rect(Rect2i(x, 28, 1, 8), Color.WHITE)
+    depth.set_pixel(19, 20, Color(distance_units, 0, 0))
+    device.set_pixel(19, 20, Color(1.0 - 1.0 / distance_units, 0, 0))
+    return _present_images(hdr, depth, device)
+
+func _present_images(hdr: Image, depth: Image, device: Image) -> Array[RID]:
     var fmt := RDTextureFormat.new()
-    fmt.width = SIZE.x
-    fmt.height = SIZE.y
+    fmt.width = hdr.get_width()
+    fmt.height = hdr.get_height()
     fmt.format = RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
     fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
     var inputs: Array[RID] = [rd.texture_create(fmt, RDTextureView.new(), [hdr.get_data()])]
+    fmt.width = SIZE.x
+    fmt.height = SIZE.y
     fmt.format = RenderingDevice.DATA_FORMAT_R32_SFLOAT
-    var guide := Image.create_empty(SIZE.x, SIZE.y, false, Image.FORMAT_RF)
-    for device: bool in [false, true]:
-        var value := 1.0 - 1.0 / distance_units if device else distance_units
-        var surface := Color(0.5 if device else 2.0, 0, 0)
-        guide.fill(Color(1.0 if device else 0.0, 0, 0))
-        guide.fill_rect(Rect2i(16, 16, 8, 8), surface)
-        guide.fill_rect(Rect2i(40, 40, 8, 8), surface)
-        guide.fill_rect(Rect2i(32, 28, 1, 8), surface)
-        guide.set_pixel(19, 20, Color(value, 0, 0))
+    for guide: Image in [depth, device]:
         inputs.append(rd.texture_create(fmt, RDTextureView.new(), [guide.get_data()]))
     return inputs
 
 func _present_draw(inputs: Array[RID], jitter: Vector2) -> String:
     if not presenter.start(rd, framebuffer, inputs[0], inputs[1], inputs[2]):
         return "present_" + presenter.last_error
-    if not presenter.meter(): return "present_meter"
+    if not presenter.meter(jitter): return "present_meter"
     var list := rd.draw_list_begin(framebuffer, RenderingDevice.DRAW_CLEAR_ALL,
             PackedColorArray([Color.BLACK, Color.BLACK]), 1.0, 0)
     if list == RenderingDevice.INVALID_ID: return "present_list"
@@ -834,16 +925,16 @@ func _present_sample(frame: int) -> void:
             print("QR_PATH_PRESENT phases=", PHASES.size(), " response=", response)
             _next_sun.call_deferred(1)
             return
-    _next_present.call_deferred(frame + 1)
+    var delay_us := 100000 if frame + 1 >= PHASES.size() else 0
+    _next_present.call_deferred(_present_sample.bind(frame + 1), delay_us)
 
-func _next_present(frame: int) -> void:
+func _next_present(sample: Callable, delay_us: int) -> void:
     # Reach the meter's 100 ms clamp without sleeping on the render thread.
-    var delay := 100000 if frame >= PHASES.size() else 0
-    var deadline := Time.get_ticks_usec() + delay
+    var deadline := Time.get_ticks_usec() + delay_us
     await process_frame
     while Time.get_ticks_usec() < deadline:
         await process_frame
-    RenderingServer.call_on_render_thread(_present_sample.bind(frame))
+    RenderingServer.call_on_render_thread(sample)
 
 func _next_sun(frame: int) -> void:
     await process_frame
