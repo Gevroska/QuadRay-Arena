@@ -27,11 +27,11 @@ SOURCE = r"""// SPDX-License-Identifier: GPL-2.0-or-later
 #define QR_TEXTURES 8192
 enum { MAX_MAP_DRAW_SURFS = 64, MAX_MAP_DRAW_VERTS = 256, MAX_MAP_DRAW_INDEXES = 512,
        MAX_FACE_POINTS = 16, MAX_GRID_SIZE = 8, MAX_SHADER_STAGES = 8, TR_MAX_TEXMODS = 4,
-       NUM_TEXTURE_BUNDLES = 2, TCGEN_TEXTURE = 1, GL_ADD = 0x104,
+       NUM_TEXTURE_BUNDLES = 2, TCGEN_TEXTURE = 1, TCGEN_LIGHTMAP = 3, GL_ADD = 0x104,
        SS_OPAQUE = 3, SS_SEE_THROUGH = 5, SS_BLEND0 = 9, SS_BLEND1 = 10 };
 enum { GLS_ATEST_GT_0 = 0x10000000, GLS_ATEST_LT_80 = 0x20000000, GLS_ATEST_GE_80 = 0x40000000,
        GLS_ATEST_BITS = 0x70000000, GLS_SRCBLEND_BITS = 0x0f, GLS_DSTBLEND_BITS = 0xf0,
-       GLS_SRCBLEND_ONE = 0x02, GLS_DSTBLEND_ONE = 0x20,
+       GLS_SRCBLEND_ONE = 0x02, GLS_DSTBLEND_ONE = 0x20, GLS_DSTBLEND_SRC_ALPHA = 0x50,
        GLS_SRCBLEND_DST_COLOR = 3, GLS_DSTBLEND_ZERO = 0x10, GLS_DSTBLEND_ONE_MINUS_DST_ALPHA = 0x80,
        GLS_SRCBLEND_ZERO = 1, GLS_DSTBLEND_SRC_COLOR = 0x30, GL_MODULATE = 0x2100,
        GLS_DEPTHMASK_TRUE = 0x100, GLS_DEPTHFUNC_EQUAL = 0x20000,
@@ -51,7 +51,7 @@ typedef struct {
 } textureBundle_t;
 typedef struct { float base, amplitude, phase, frequency; int func; } waveForm_t;
 enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, CGEN_WAVEFORM = 2, CGEN_IDENTITY_LIGHTING = 3,
-       AGEN_IDENTITY = 0, AGEN_SKIP = 1, AGEN_VERTEX = 2 };
+       AGEN_IDENTITY = 0, AGEN_SKIP = 1, AGEN_VERTEX = 2, AGEN_LIGHTING_SPECULAR = 3 };
 typedef struct {
     unsigned stateBits;
     textureBundle_t bundle[NUM_TEXTURE_BUNDLES];
@@ -654,6 +654,139 @@ static void check_composited(surfaceType_t *face) {
     check_lamp(&shader, plain);
 }
 
+static void check_split_pulse(surfaceType_t *face) {
+    image_t light = {8}, diffuse = {7}, glow = {65535};
+    const unsigned filter = GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_SRC_ALPHA;
+    const unsigned add = GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE;
+    shaderStage_t passes[] = {
+        {.stateBits = GLS_DEPTHMASK_TRUE, .rgbGen = CGEN_IDENTITY, .alphaGen = AGEN_SKIP,
+         .bundle = {{.image = {&light}, .tcGen = TCGEN_LIGHTMAP, .isLightmap = 1}}},
+        {.stateBits = filter, .rgbGen = CGEN_IDENTITY, .alphaGen = AGEN_IDENTITY,
+         .bundle = {{.image = {&diffuse}, .tcGen = TCGEN_TEXTURE}}},
+        {.stateBits = add, .rgbGen = CGEN_WAVEFORM, .alphaGen = AGEN_SKIP,
+         .rgbWave = {0.375f, 0.125f, -0.75f, 16, GF_SIN},
+         .bundle = {{.image = {&glow}, .tcGen = TCGEN_TEXTURE}}}
+    };
+    shader_t shader = {.sort = SS_OPAQUE, .stages = {passes, passes + 1, passes + 2},
+                       .numUnfoggedPasses = 3, .qr_surface_light = 29};
+    const unsigned plain = (29u << 16) | 1u, composite = plain | QR_WORLD_COMPOSITED;
+    check_lamp(&shader, composite);
+
+    // Both surfaces select the middle image. Only the static composite
+    // needs a separate material key, even when the diffuse texture is shared.
+    shader_t fallback = shader;
+    fallback.multitextureEnv = GL_MODULATE;
+    check_lamp(&fallback, plain);
+    msurface_t surfaces[] = {{face, &shader}, {face, &fallback}};
+    bmodel_t model = {surfaces, 2};
+    assert(extract(&model) && world.materials == 2 && world.approximate == 2);
+    assert(world.table[0].texture == 12 && world.table[0].flags == composite);
+    assert(world.table[1].texture == 12 && world.table[1].flags == plain);
+    assert(world.vertices[0].material == 0 && world.vertices[3].material == 1);
+    assert(world.vertices[0].uv[0] == -2.5f && world.vertices[0].uv[1] == 3.25f);
+    QRWorldLookup lookup = {0};
+    world.materials = world.surfaces = world.triangles = world.approximate = 0;
+    assert(qr_world_brush(&world, &lookup, &model, texture_ids));
+    assert(world.materials == 1 && world.table[0].texture == 12 && world.table[0].flags == plain);
+
+    passes[1].alphaGen = AGEN_LIGHTING_SPECULAR;
+    check_lamp(&shader, composite);
+    passes[0].alphaGen = passes[2].alphaGen = AGEN_IDENTITY;
+    passes[1].alphaGen = AGEN_SKIP;
+    passes[2].rgbWave = (waveForm_t){1, 1, 1, 0.25f, GF_SIN};
+    shader.timeOffset = -4096;
+    check_lamp(&shader, composite);
+    passes[2].rgbWave = (waveForm_t){0, 0.25f, -1, 11, GF_SIN};
+    shader.timeOffset = 4096;
+    check_lamp(&shader, composite);
+    shader.timeOffset = 0;
+    const shader_t valid = shader;
+    shader.numUnfoggedPasses = 2;
+    check_lamp(&shader, plain);
+    shader.numUnfoggedPasses = 4;
+    shader.stages[3] = passes + 2;
+    check_lamp(&shader, plain);
+    shader = valid;
+    shader.qr_surface_light = 0;
+    check_lamp(&shader, 1u);
+    shader = valid;
+    shader.defaultShader = 1;
+    check_lamp(&shader, plain);
+    shader = valid;
+    shader.numDeforms = 1;
+    check_lamp(&shader, plain);
+    shader = valid;
+    shader.clampTime = 0.25;
+    check_lamp(&shader, plain);
+    shader = valid;
+    shader.timeOffset = 4096.25;
+    check_lamp(&shader, plain);
+    shader.timeOffset = NAN;
+    check_lamp(&shader, plain);
+    shader = valid;
+
+    #define REJECT_SPLIT(index, field, value) do { \
+        shaderStage_t saved = passes[index]; \
+        passes[index].field = (value); \
+        check_lamp(&shader, plain); \
+        passes[index] = saved; \
+    } while (0)
+    REJECT_SPLIT(0, stateBits, 0);
+    REJECT_SPLIT(0, stateBits, GLS_DEPTHMASK_TRUE | GLS_DEPTHFUNC_EQUAL);
+    REJECT_SPLIT(1, stateBits, GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ZERO);
+    REJECT_SPLIT(1, stateBits, GLS_SRCBLEND_ONE | GLS_DSTBLEND_SRC_ALPHA);
+    REJECT_SPLIT(1, stateBits, filter | GLS_DEPTHMASK_TRUE);
+    REJECT_SPLIT(2, stateBits, filter);
+    REJECT_SPLIT(2, stateBits, add | GLS_ATEST_GT_0);
+    REJECT_SPLIT(0, bundle[0].tcGen, TCGEN_TEXTURE);
+    REJECT_SPLIT(0, bundle[0].isLightmap, 0);
+    REJECT_SPLIT(0, alphaGen, AGEN_LIGHTING_SPECULAR);
+    REJECT_SPLIT(2, alphaGen, AGEN_LIGHTING_SPECULAR);
+    REJECT_SPLIT(2, rgbGen, CGEN_IDENTITY);
+    REJECT_SPLIT(2, rgbWave.func, 0);
+    REJECT_SPLIT(2, rgbWave.base, -0.01f);
+    REJECT_SPLIT(2, rgbWave.base, 1.01f);
+    REJECT_SPLIT(2, rgbWave.amplitude, 0);
+    REJECT_SPLIT(2, rgbWave.amplitude, 1.01f);
+    REJECT_SPLIT(2, rgbWave.phase, -1.01f);
+    REJECT_SPLIT(2, rgbWave.phase, 1.01f);
+    REJECT_SPLIT(2, rgbWave.frequency, 0);
+    REJECT_SPLIT(2, rgbWave.frequency, 16.01f);
+    REJECT_SPLIT(2, rgbWave.frequency, NAN);
+    for (int i = 0; i < 3; ++i) {
+        REJECT_SPLIT(i, rgbGen, CGEN_IDENTITY_LIGHTING);
+        REJECT_SPLIT(i, alphaGen, AGEN_VERTEX);
+        if (i) {
+            REJECT_SPLIT(i, bundle[0].tcGen, TCGEN_LIGHTMAP);
+            REJECT_SPLIT(i, bundle[0].isLightmap, 1);
+        }
+        REJECT_SPLIT(i, bundle[0].image[0], NULL);
+        REJECT_SPLIT(i, bundle[0].image[1], &glow);
+        REJECT_SPLIT(i, bundle[0].numImageAnimations, 1);
+        REJECT_SPLIT(i, bundle[0].numTexMods, 1);
+        REJECT_SPLIT(i, bundle[0].isVideoMap, 1);
+        REJECT_SPLIT(i, bundle[1].image[0], &diffuse);
+        REJECT_SPLIT(i, bundle[1].image[1], &glow);
+        REJECT_SPLIT(i, bundle[1].numImageAnimations, 1);
+        REJECT_SPLIT(i, bundle[1].numTexMods, 1);
+        REJECT_SPLIT(i, bundle[1].isVideoMap, 1);
+        REJECT_SPLIT(i, bundle[1].isLightmap, 1);
+
+        // Distinct image pointers may still alias the same registered ID.
+        unsigned *id = &texture_ids[passes[i].bundle[0].image[0]->texnum], original = *id;
+        *id = texture_ids[passes[(i + 1) % 3].bundle[0].image[0]->texnum];
+        check_lamp(&shader, plain);
+        *id = 0;
+        check_lamp(&shader, plain);
+        *id = QR_TEXTURES;
+        if (i == 0) check_lamp(&shader, plain);
+        else assert(!extract(&model));
+        *id = original;
+    }
+    #undef REJECT_SPLIT
+    check_lamp(&shader, composite);
+}
+
 static void check_proxy(const shader_t *shader, unsigned expected) {
     QRWorldMaterial material;
     QRWorldUV uv = {.offset = 1};
@@ -977,6 +1110,7 @@ int main(void) {
     check_uv_modifiers(&face.surfaceType);
     check_selected_uv(&face.surfaceType);
     check_composited(&face.surfaceType);
+    check_split_pulse(&face.surfaceType);
     check_light_only(&face.surfaceType);
     check_outer_cover(&face.surfaceType);
     drawVert_t verts[] = {

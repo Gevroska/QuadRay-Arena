@@ -162,6 +162,14 @@ static func _surface_detail(data: PackedByteArray, p: int, first: int) -> bool:
     if p <= first or data.decode_u32(p+92) != 3 or data.decode_u32(p+132) != 0:
         return false
     var prev := p - 144
+    if data.decode_u32(prev + 80) == 0x53:
+        # Split lightmap and diffuse. Bias only the glow on this surface.
+        if p < first + 288 or p + 144 > data.size(): return false
+        var diffuse := data.decode_u32(prev + 96)
+        var baked := data.decode_u32(prev - 144 + 96)
+        var glow := data.decode_u32(p + 96)
+        return (baked != diffuse and baked != glow and diffuse != glow
+                and _static_layers(data, p - 288, first, [0x100, 0x53, 0x22], 3))
     var count := data.decode_u32(p+112)
     if ((data.decode_u32(p+80) & 0x301ff) != 0x22 or data.decode_u32(p+136) != 0
             or data.decode_u32(prev+92) != 0 or data.decode_u32(prev+136) != 0
@@ -188,17 +196,26 @@ static func _alpha_cover(data: PackedByteArray, p: int, first: int) -> int:
     # World layer v1. A zero from a legacy packet or an omitted cover
     # cannot authorize replay just because the draws use matching states.
     if data.decode_float(p + 76) != data.decode_u32(p - 144 + 96): return -1
-    var base := p - 4 * 144
+    if _static_layers(data, p - 576, first, [0x100, 0x65, 0x65, 0x65, 0x83], 0):
+        return p - 144
+    return -1
+
+# Callers supply a bounded draw range. Require consecutive static triangles
+# with identical positions and projections. UVs, colors and images may differ.
+static func _static_layers(data: PackedByteArray, base: int, first: int,
+        states: Array, last_kind: int) -> bool:
+    var layers := states.size()
     var count := data.decode_u32(base + 112)
     var start := data.decode_float(base + 72)
     if (count == 0 or count % 3 or not is_finite(start) or start != floorf(start)
-            or start < 0 or start + count * 5 > (first - 64) / 32):
-        return -1
-    for i in 5:
+            or start < 0 or start + count * layers > (first - 64) / 32):
+        return false
+    for i in layers:
         var q := base + i * 144
-        if (data.decode_u32(q + 80) != [0x100, 0x65, 0x65, 0x65, 0x83][i]
+        if (data.decode_u32(q + 80) != states[i]
                 or data.decode_float(q + 72) != start + i * count
-                or data.decode_u32(q + 112) != count or data.decode_u32(q + 92) != 0
+                or data.decode_u32(q + 112) != count
+                or data.decode_u32(q + 92) != (last_kind if i == layers - 1 else 0)
                 or data.decode_u32(q + 132) or data.decode_u32(q + 136)
                 or data.decode_u32(q + 84) or data.decode_u32(q + 100)
                 or not data.decode_u32(q + 96) or data.decode_u32(q + 108)
@@ -206,15 +223,15 @@ static func _alpha_cover(data: PackedByteArray, p: int, first: int) -> int:
                 or data.decode_float(q + 64) != 0.0 or data.decode_float(q + 68) != 1.0
                 or data.slice(q, q + 64) != data.slice(base, base + 64)
                 or data.slice(q + 116, q + 132) != data.slice(base + 116, base + 132)):
-            return -1
+            return false
     var a := 64 + int(start) * 32
-    for i in range(1, 5):
+    for i in range(1, layers):
         var b := a + i * count * 32
         for offset in range(0, count * 32, 32):
             for axis in [0, 4, 8]:
                 if data.decode_u32(a + offset + axis) != data.decode_u32(b + offset + axis):
-                    return -1
-    return p - 144
+                    return false
+    return true
 
 func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot: Dictionary = {}) -> void:
     if failed: return

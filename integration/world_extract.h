@@ -70,7 +70,7 @@ static int qr_world_light_only(const shader_t *shader, const unsigned *texture_i
 
 // A still texture can pulse through vertex color. Require a bounded sine
 // and no shader time clamp. GL1 supplies the tint on the additive draw.
-static int qr_world_pulse(const shader_t *shader, const shaderStage_t *stage) {
+static int qr_world_pulse(const shader_t *shader, const shaderStage_t *stage, float max_hz) {
     if (stage->rgbGen != CGEN_WAVEFORM ||
         (stage->alphaGen != AGEN_IDENTITY && stage->alphaGen != AGEN_SKIP) ||
         !qr_world_uv_value(shader->clampTime) || shader->clampTime != 0 ||
@@ -80,13 +80,49 @@ static int qr_world_pulse(const shader_t *shader, const shaderStage_t *stage) {
            qr_world_finite(wave->base) && wave->base >= 0 && wave->base <= 1 &&
            qr_world_finite(wave->amplitude) && wave->amplitude > 0 && wave->amplitude <= 1 &&
            qr_world_finite(wave->phase) && fabsf(wave->phase) <= 1 &&
-           qr_world_finite(wave->frequency) && wave->frequency > 0 && wave->frequency <= 8;
+           qr_world_finite(wave->frequency) && wave->frequency > 0 && wave->frequency <= max_hz;
+}
+
+// A destination-color / source-alpha blend leaves the lightmap and
+// diffuse in separate passes. Keep the final native glow over the traced
+// diffuse. Its compiler light still contributes to indirect and direct rays.
+static int qr_world_split_lamp(const shader_t *shader, const textureBundle_t *base,
+                               const unsigned *texture_ids) {
+    if (shader->defaultShader || shader->numDeforms || shader->multitextureEnv ||
+        base != shader->stages[1]->bundle ||
+        shader->stages[0]->stateBits != GLS_DEPTHMASK_TRUE ||
+        shader->stages[1]->stateBits != (GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_SRC_ALPHA) ||
+        shader->stages[2]->stateBits != (GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE) ||
+        !qr_world_pulse(shader, shader->stages[2], 16.0f)) return 0;
+
+    unsigned ids[3];
+    for (int i = 0; i < 3; ++i) {
+        const shaderStage_t *stage = shader->stages[i];
+        const textureBundle_t *map = stage->bundle, *extra = map + 1;
+        // A generated specular alpha here adds lightmap intensity without
+        // masking geometry. The traced material supplies its own highlights.
+        if (i < 2 && stage->rgbGen != CGEN_IDENTITY) return 0;
+        if (stage->alphaGen != AGEN_IDENTITY && stage->alphaGen != AGEN_SKIP &&
+            !(i == 1 && stage->alphaGen == AGEN_LIGHTING_SPECULAR)) return 0;
+        if (!!map->isLightmap != (i == 0) ||
+            map->tcGen != (i ? TCGEN_TEXTURE : TCGEN_LIGHTMAP) ||
+            map->isVideoMap || map->numTexMods || map->numImageAnimations ||
+            extra->isLightmap || extra->isVideoMap || extra->numTexMods ||
+            extra->numImageAnimations || extra->image[0]) return 0;
+        for (size_t j = 1; j < sizeof(map->image) / sizeof(map->image[0]); ++j)
+            if (map->image[j] || extra->image[j]) return 0;
+        ids[i] = qr_world_texture_id(map->image[0], texture_ids);
+        if (!ids[i] || ids[i] >= QR_TEXTURES) return 0;
+    }
+    return ids[0] != ids[1] && ids[0] != ids[2] && ids[1] != ids[2];
 }
 
 // The compiler light describes the composite. Only recognize an immediate
 // additive glow over a depth-writing diffuse and lightmap draw.
 static int qr_world_composited(const shader_t *shader, const textureBundle_t *base,
                                const unsigned *texture_ids) {
+    if (shader->numUnfoggedPasses == 3)
+        return qr_world_split_lamp(shader, base, texture_ids);
     if (shader->defaultShader || shader->numDeforms || shader->numUnfoggedPasses != 2 ||
         shader->multitextureEnv != GL_MODULATE || shader->stages[0]->stateBits != GLS_DEPTHMASK_TRUE ||
         shader->stages[1]->stateBits != (GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE)) return 0;
@@ -106,7 +142,7 @@ static int qr_world_composited(const shader_t *shader, const textureBundle_t *ba
     if (glow->numImageAnimations >= 2) return 1;
     if (glow->numImageAnimations != 0) return 0;
     const shaderStage_t *stage = shader->stages[1];
-    if (qr_world_pulse(shader, stage)) return 1;
+    if (qr_world_pulse(shader, stage, 8.0f)) return 1;
 
     // A constant glow already supplies the visible lamp detail. Keep the
     // area source for other rays without lighting the entire camera tile.

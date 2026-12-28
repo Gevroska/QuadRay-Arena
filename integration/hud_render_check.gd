@@ -268,7 +268,20 @@ func _panel_layers() -> String:
     var different := packet.duplicate()
     different.encode_float(64 + 20 * 32 + 4, 11)
     if Renderer._surface_detail(different, pass_offset, DRAWS): return "unrelated triangles"
-    for i in 12:
+    for i in 16:
+        if i == 12:
+            # Repeat the near-depth sweep with a separate diffuse draw.
+            # The first two layers still simulate the traced foreground and wall.
+            packet.encode_u32(4, 5)
+            var last := pass_offset + 144
+            for field in range(0, 144, 4):
+                packet.encode_u32(last + field, packet.decode_u32(pass_offset + field))
+            packet.encode_float(last + 72, 24.0)
+            packet.encode_u32(pass_offset - 144 + 96, 1)
+            packet.encode_u32(pass_offset + 96, 3)
+            packet.encode_u32(pass_offset + 80, 0x53)
+            packet.encode_u32(pass_offset + 92, 0)
+            _quad(packet, 3, Rect2(0,0,640,480), 0xffff0000)
         # Project a diagonal panel. The simulated nearest input sample is
         # displaced by up to 1.4 output pixels per axis at threefold scaling.
         if i >= 2:
@@ -284,7 +297,7 @@ func _panel_layers() -> String:
         if i >= 4:
             var intensity: int = [0, 64, 160, 255][i % 4]
             tint = 0xff000000 | (intensity * 0x010101)
-        _quad(packet, 3, Rect2(0,0,640,480), tint)
+        _quad(packet, 4 if i >= 12 else 3, Rect2(0,0,640,480), tint)
         packet.encode_u32(52, 9 + i)
         RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "path"))
         var drawn: int = await completed
@@ -309,10 +322,63 @@ func _panel_layers() -> String:
     print("QR_PANEL_LAYER_OK")
     return ""
 
+func _split_panel() -> String:
+    # Classification only. Let the last vertex end exactly at the draw table.
+    # The lightmap, diffuse and pulse share positions but not UVs or colors.
+    var packet := _packet(9, 32, false)
+    packet.encode_u32(4, 3)
+    var glow := DRAWS + 2 * 144
+    for i in 3:
+        var p := DRAWS + i * 144
+        var start := (7 + i) * 6
+        _draw(packet, i, start, 6, 0)
+        _quad(packet, 7 + i, Rect2(40, 20, 320, 240), [0xffffffff, 0xffc0c0c0, 0xff404040][i])
+        packet.encode_float(64 + start * 32 + 12, 0.25 * i)
+        packet.encode_u32(p + 80, [0x100, 0x53, 0x22][i])
+        packet.encode_u32(p + 92, 3 if i == 2 else 0)
+        packet.encode_u32(p + 96, i + 1)
+    if not Renderer._surface_detail(packet, glow, DRAWS): return "split panel"
+    if Renderer._surface_detail(packet, glow, DRAWS + 144): return "missing lightmap draw"
+    for i in 3:
+        var p := DRAWS + i * 144
+        for field: int in [80, 84, 92, 100, 104, 108, 112, 116, 128, 132, 136]:
+            var changed := packet.duplicate()
+            changed.encode_u32(p + field, changed.decode_u32(p + field) ^ 1)
+            if Renderer._surface_detail(changed, glow, DRAWS):
+                return "split draw %d field %d" % [i, field]
+        for texture: int in [0, (i + 1) % 3 + 1]:
+            var changed := packet.duplicate()
+            changed.encode_u32(p + 96, texture)
+            if Renderer._surface_detail(changed, glow, DRAWS):
+                return "split draw %d texture %d" % [i, texture]
+        # Reusing a neighboring range preserves every position but breaks
+        # the contiguous ordering of the three draws.
+        var last := 64 + ((8 + i) * 6 - 1) * 32
+        for offset: int in [last, last + 4, last + 8, p + 48, p + 72]:
+            var changed := packet.duplicate()
+            changed.encode_float(offset, 6.0 * (7 + (i + 1) % 3) if offset == p + 72 else 0.5)
+            if Renderer._surface_detail(changed, glow, DRAWS):
+                return "split draw %d mismatch at %d" % [i, offset]
+    # Equal depth ranges alone do not rule out a sky or weapon pass.
+    for field: int in [64, 68]:
+        var changed := packet.duplicate()
+        for i in 3: changed.encode_float(DRAWS + i * 144 + field, 0.5)
+        if Renderer._surface_detail(changed, glow, DRAWS): return "split depth %d" % field
+    for start: float in [-1.0, 41.5, 43.0]:
+        var changed := packet.duplicate()
+        for i in 3: changed.encode_float(DRAWS + i * 144 + 72, start + i * 6)
+        if Renderer._surface_detail(changed, glow, DRAWS): return "split range %s" % start
+    var empty := packet.duplicate()
+    for i in 3:
+        empty.encode_float(DRAWS + i * 144 + 72, 0.0)
+        empty.encode_u32(DRAWS + i * 144 + 112, 0)
+    if Renderer._surface_detail(empty, glow, DRAWS): return "empty split panel"
+    return ""
+
 func _alpha_layers() -> String:
     # A rotating red ring over green is visible through a fixed ring mask.
     # Blue base and cover passes and the black lightmap must stay filtered.
-    var packet := _packet(21, 32, false)
+    var packet := _packet(25, 32, false)
     var surface := Rect2(0, 0, 640, 480)
     for i in 5:
         var p := DRAWS + 144 * i
@@ -354,7 +420,7 @@ func _alpha_layers() -> String:
         if Renderer._alpha_cover(packet, lightmap, DRAWS) != cover: return "alpha cover pairing"
         RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "path"))
         var drawn: int = await completed
-        if drawn != 21 + phase: return "alpha draw"
+        if drawn != 25 + phase: return "alpha draw"
         canvas.render_target_update_mode = SubViewport.UPDATE_ONCE
         await process_frame
         await RenderingServer.frame_post_draw
@@ -385,7 +451,7 @@ func _exercise() -> String:
             # Switch only between completed frames in this synthetic fixture.
             renderer.hud_scale = 0.75
         var zoom := seq > 1
-        var textures := {1: _image(true), 2: _image(false)} if seq == 1 else {}
+        var textures := {1: _image(true), 2: _image(false), 3: _image(false)} if seq == 1 else {}
         var packet := _packet(seq, side, zoom)
         RenderingServer.call_on_render_thread(renderer.draw.bind(packet, textures, "faithful"))
         var drawn: int = await completed
@@ -400,6 +466,8 @@ func _exercise() -> String:
     var issue := await _sky_layers()
     if not issue.is_empty(): return issue
     issue = await _panel_layers()
+    if not issue.is_empty(): return issue
+    issue = _split_panel()
     if not issue.is_empty(): return issue
     return await _alpha_layers()
 
