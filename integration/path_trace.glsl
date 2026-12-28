@@ -311,6 +311,14 @@ float alpha_squared(float roughness) {
     return a*a;
 }
 
+// Legacy textures have no separate cavity map. Approximate visibility of
+// the broad reflection lobe from dark detail below linear middle gray.
+// Keep smooth reflections, diffuse transport and authored emission intact.
+float specular_visibility(Surface s) {
+    float luminance = dot(s.color,vec3(0.2126,0.7152,0.0722));
+    return mix(1.0,smoothstep(0.0,0.18,luminance),s.roughness);
+}
+
 vec3 scatter(Surface s, vec3 wo, vec3 wi, out float pdf) {
     pdf = 0.0;
     float nv = max(dot(s.normal, wo), 0.00001);
@@ -327,7 +335,7 @@ vec3 scatter(Surface s, vec3 wo, vec3 wi, out float pdf) {
     float g = smith(nv,a2) * smith(nl,a2);
     vec3 f = F0 + (1.0-F0)*pow(1.0-vh,5.0);
     pdf = mix(nl/PI, d*nh/(4.0*vh), SPECULAR_CHANCE);
-    return (1.0-f)*s.color*(nl/PI) + f*d*g/(4.0*nv);
+    return (1.0-f)*s.color*(nl/PI) + specular_visibility(s)*f*d*g/(4.0*nv);
 }
 
 vec3 sample_direction(Surface s, vec3 wo) {
@@ -579,7 +587,7 @@ void write_guides(ivec2 p, Hit hit, vec3 ray, vec3 origin, Surface s) {
     // Diffuse alpha marks filter eligibility. Keep primary emitters sharp.
     float filterable = s.unlit || any(greaterThan(s.emission,vec3(0.0))) ? 0.0 : 1.0;
     imageStore(diffuse, p, vec4(s.color*(1.0-F0),filterable));
-    imageStore(specular, p, vec4(s.absorber ? vec3(0.0) : F0,1.0));
+    imageStore(specular, p, vec4(s.absorber ? vec3(0.0) : specular_visibility(s)*F0,1.0));
     imageStore(hit_distance, p, vec4(length_spec));
     imageStore(primary, p, uvec4(hit.id,floatBitsToUint(hit.weights.yz),s.unlit ? 1u : 0u));
 }

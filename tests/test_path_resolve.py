@@ -117,6 +117,45 @@ def history_age(current: Guide, expected_depth: float, history: list[tuple[Guide
     return min(int(LIMITS["MAX_HISTORY"]), 1 + min(count for _, count in history))
 
 
+def plane_support(now: dict[tuple[int, int], Guide], old: dict[tuple[int, int], Guide],
+                  shift: tuple[float, float], *, motion: tuple[float, float] = (0, 0),
+                  expected: float | None = None) -> bool:
+    """CPU expectation for a stationary lookup that failed ordinary depth rejection."""
+    center = now[0, 0]
+    target = center.depth if expected is None else expected
+    if (motion != (0, 0) or not 0 < max(map(abs, shift)) < 1 or not isfinite(target) or center.depth <= 0
+            or abs(target / center.depth - 1) > .0001):
+        return False
+
+    def supported(sample: Guide, reference: float) -> bool:
+        return (sample.roughness >= .40 and abs(sample.depth / reference - 1) <= .03
+                and compatible(center, replace(sample, depth=center.depth)))
+
+    gradient = [0., 0.]
+    for axis, step in enumerate(((1, 0), (0, 1))):
+        if shift[axis] == 0:
+            continue
+        pair = [now.get((step[0] * sign, step[1] * sign), SKY) for sign in (-1, 1)]
+        if not all(supported(sample, center.depth) for sample in pair):
+            return False
+        lo, hi = [1 / sample.depth for sample in pair]
+        if abs(center.depth * (hi + lo) / 2 - 1) > .0001:
+            return False
+        gradient[axis] = (hi - lo) / 2
+    for x, y in taps((0, 0), (0, 0), (0, 0), shift):
+        here, before = now.get((x, y), SKY), old.get((x, y), SKY)
+        if not supported(here, center.depth) or not supported(before, target):
+            return False
+        if x and y and abs(1 / here.depth - 1 / center.depth
+                           - x * gradient[0] - y * gradient[1]) * center.depth > .0001:
+            return False
+        predicted = 1 / target + center.depth / target * (
+            (x - shift[0]) * gradient[0] + (y - shift[1]) * gradient[1])
+        if abs(1 / before.depth - predicted) * target > .0001:
+            return False
+    return True
+
+
 def limit_peak(rgb: tuple[float, float, float], neighbors: list[tuple[Guide, float]],
                center: Guide = WALL) -> tuple[float, ...]:
     """Neutral diffuse guides with scalar neighbor radiance."""
@@ -470,6 +509,84 @@ class PathResolveTests(unittest.TestCase):
         # A single foreground tap invalidates even a mostly visible wall.
         history = [(WALL if p != (10, 10) else Guide(4), 6) for p in weights]
         self.assertEqual(history_age(WALL, 8, history), 1)
+
+    def test_vertical_jitter_on_receding_plane(self):
+        code = "".join(TEMPORAL.split())
+        self.assertEqual([LIMITS[k] for k in ("PLANE_LIMIT", "PLANE_ERROR", "PLANE_ROUGHNESS")],
+                         [.03, .0001, .40])
+        for check in ("delta!=vec2(0.0)", "abs(target-z)>PLANE_ERROR*z",
+                      "abs(front+back)>2.0*PLANE_ERROR", "abs(target/d-predicted)<=PLANE_ERROR",
+                      "!jitter_plane(p,size,old,z,target,n,a)", "abs(offset),2.0*radius"):
+            self.assertIn(check, code)
+        now = {(0, y): Guide(8 / (1 + .016 * (y + .25)), roughness=.45) for y in (-1, 0, 1)}
+        old = {(0, y): Guide(8 / (1 + .016 * y), roughness=.45) for y in (0, 1)}
+        center = now[0, 0]
+        self.assertTrue(compatible(center, old[0, 0]))
+        self.assertFalse(compatible(center, old[0, 1]))
+        self.assertTrue(plane_support(now, old, (0, .25)))
+        self.assertFalse(plane_support(now, old, (0, .25), motion=(0, .001)))
+        self.assertFalse(plane_support(now, old, (0, .25), expected=8))
+        self.assertFalse(plane_support(now, old, (0, 0)))
+        self.assertFalse(plane_support(now, old, (0, 1)))
+        steep = {(0, y): Guide(8 / (1 + .04 * (y + .25))) for y in (-1, 0, 1)}
+        steep_old = {(0, y): Guide(8 / (1 + .04 * y)) for y in (0, 1)}
+        self.assertFalse(plane_support(steep, steep_old, (0, .25)))
+        # A quarter of the old lower row, then equal weights at age two.
+        self.assertEqual((.125 + .75 * .125 + .25 * .140625) / 2, .126953125)
+        for key in old:
+            for bad in (SKY, Guide(8.12), Guide(7.98), Guide(nan), Guide(inf), Guide(-1),
+                        replace(old[key], roughness=.39), replace(old[key], emissive=True),
+                        replace(old[key], normal=(1, 0, 0)), replace(old[key], diffuse=(.6, .5, .5))):
+                with self.subTest(key=key, bad=bad):
+                    self.assertFalse(plane_support(now, old | {key: bad}, (0, .25)))
+        for gap in (SKY, Guide(8), replace(now[0, -1], emissive=True)):
+            self.assertFalse(plane_support(now | {(0, -1): gap}, old, (0, .25)))
+        self.assertFalse(plane_support({(0, y): now[0, y] for y in (0, 1)}, old, (0, .25)))
+
+    def test_traced_slope_motion_and_reveal(self):
+        # Intersect the native 64x64 view rays with X - Z/2 = intercept.
+        # Verify that motion alone vetoes frame three and the panel alone
+        # vetoes the left patch on frame four, even inside the 3% bound.
+        phases = [(0, -1/6), (-1/4, 1/6), (1/4, -7/18), (-3/8, -1/18), (1/8, 5/18)]
+        for frame, (prior, phase) in enumerate(zip(phases, phases[1:]), 2):
+            for row in range(30, 34):
+                def patch(jitter, intercept=8):
+                    return {(x, y): Guide(intercept / (1 + (row + y - 31.5 - jitter[1]) / 64))
+                            for x in (-1, 0, 1) for y in (-1, 0, 1)}
+
+                now, old = patch(phase), patch(prior)
+                center = now[0, 0]
+                dx = -32 * .0625 / center.depth if frame == 3 else 0
+                shift = (dx + prior[0] - phase[0], prior[1] - phase[1])
+                footprint = taps((0, 0), (dx, 0), phase, prior)
+                self.assertEqual(len(footprint), 4)
+                self.assertTrue(any(not compatible(center, old[q]) for q in footprint))
+                self.assertTrue(plane_support(now, old, shift))
+                self.assertEqual(plane_support(now, old, shift, motion=(dx, 0)), frame != 3)
+                if frame == 4:
+                    panel = patch(prior, 7.88)
+                    for x, y in footprint:
+                        z = panel[x, y].depth
+                        self.assertLess(abs(z / center.depth - 1), LIMITS["PLANE_LIMIT"])
+                        for column in (19, 20):
+                            left = .0625 - (column + x - 31.5 - prior[0]) * z / 32
+                            up = -(row + y - 31.5 - prior[1]) * z / 32
+                            self.assertLess(max(abs(left - 3), abs(up)), 1.25)
+                    self.assertFalse(plane_support(now, panel, shift))
+
+    def test_diagonal_plane_checks_every_corner(self):
+        positions = [(x, y) for x in (-1, 0, 1) for y in (-1, 0, 1)]
+        now = {(x, y): Guide(8 / (1 + .006 * x - .012 * y)) for x, y in positions}
+        for sx, sy in ((.25, -.5), (-.25, .5), (-.5, -.25), (.5, .25)):
+            old = {(x, y): Guide(8 / (1 + .006 * (x - sx) - .012 * (y - sy)))
+                   for x, y in positions}
+            self.assertTrue(plane_support(now, old, (sx, sy)))
+            for key in taps((0, 0), (0, 0), (0, 0), (sx, sy)):
+                self.assertFalse(plane_support(now, old | {key: SKY}, (sx, sy)))
+                if key != (0, 0):
+                    self.assertFalse(plane_support(now | {key: SKY}, old, (sx, sy)))
+            corner = (1 if sx > 0 else -1, 1 if sy > 0 else -1)
+            self.assertFalse(plane_support(now | {corner: Guide(8.01)}, old, (sx, sy)))
 
     def test_identity_reset_and_missing_actor_history(self):
         self.assertRegex(TEMPORAL, r"texelFetch\s*\(\s*validity\b")

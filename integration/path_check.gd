@@ -1685,7 +1685,9 @@ func _layered_sample() -> void:
         return
     var diffuse := rd.texture_get_data(scene.diffuse, 0)
     var hdr := rd.texture_get_data(scene.radiance, 0)
-    if diffuse.size() != SIZE.x * SIZE.y * 8 or hdr.size() != diffuse.size():
+    var specular := rd.texture_get_data(scene.specular, 0)
+    if (diffuse.size() != SIZE.x * SIZE.y * 8 or hdr.size() != diffuse.size()
+            or specular.size() != diffuse.size()):
         _finish("layered_readback")
         return
     # At row 32, u = (56 - x) / 48. The middle three samples land on texel
@@ -1698,14 +1700,17 @@ func _layered_sample() -> void:
     for i in columns.size():
         var pixel := (32 * SIZE.x + columns[i]) * 8
         var expected := base.lerp(overlay, coverage[i]) * tint
+        var visibility := 0.3 + 0.7 * smoothstep(0.0, 0.18, expected.get_luminance())
         for channel in 3:
             var guide := diffuse.decode_half(pixel + channel * 2)
             var lit := hdr.decode_half(pixel + channel * 2)
             # At this narrow FOV the GGX term differs from normal incidence
             # by at most 0.000121. Include half-float storage error as well.
             var albedo: float = expected[channel] * 0.96
-            var radiance := SUN_RED + (albedo - 0.96) / PI
+            var radiance := albedo / PI + visibility * (SUN_RED - 0.96 / PI)
+            var spec := specular.decode_half(pixel + channel * 2)
             if (not is_finite(guide) or not is_finite(lit)
+                    or not is_finite(spec) or absf(spec - 0.04 * visibility) > 0.00005
                     or absf(guide - albedo) > 0.0005 or absf(lit - radiance) > 0.0005):
                 _finish("layered_color_%d_%d" % [columns[i], channel])
                 return
@@ -1897,6 +1902,10 @@ func _scrolling_mask(camera: PackedByteArray) -> void:
     if not issue.is_empty():
         _finish("absorber_" + issue)
         return
+    issue = _slope_motion()
+    if not issue.is_empty():
+        _finish("slope_motion_" + issue)
+        return
     issue = _contrast_probe()
     _finish("ok" if issue.is_empty() else "contrast_" + issue)
 
@@ -1946,6 +1955,103 @@ func _absorber(camera: PackedByteArray) -> String:
     print("QR_PATH_ABSORBER primary=black shadow=dark direct=lit")
     return ""
 
+# X = intercept + Z/2. With unit view tangents, reciprocal forward depth
+# changes by 1/(64 * intercept) per row. Use the actual geometric normal.
+func _slope_quad(intercept: float, y: float, width: float) -> PackedByteArray:
+    var mesh := _quad(intercept, y, width)
+    for p in range(0, mesh.size(), Scene.VERTEX_BYTES):
+        mesh.encode_float(p, intercept + 0.5 * mesh.decode_float(p + 8))
+        mesh.encode_float(p + 28, 0.0)
+    return mesh
+
+func _slope_motion() -> String:
+    scene.close()
+    if scene.last_error == "release_hit_range": return scene.last_error
+    var material := PackedFloat32Array([1,1,1,0, 0,0,0,1, 0,0,0,0]).to_byte_array()
+    material.encode_u32(40, 1)
+    material.encode_u32(44, 1)
+    # Direct sun along -X requires a marked sky hit behind the camera.
+    # Cover both sample patches and their neighboring reprojection taps.
+    var aperture := material.duplicate()
+    aperture.encode_u32(44, 0x80000001)
+    material.append_array(aperture)
+    var world := _slope_quad(8, 0, 10)
+    var opening := _quad(-2, 0, 12)
+    for p in range(0, opening.size(), Scene.VERTEX_BYTES): opening.encode_u32(p + 20, 1)
+    world.append_array(opening)
+    # One direct vertex keeps the lighting deterministic across jitter phases.
+    if not scene.start(16, SIZE, world, 2, material, atlas, PackedByteArray(), 1):
+        return "start_" + scene.last_error
+    if not flow.start(scene) or not resolver.start(scene, flow): return "bindings"
+    var view := Camera.new()
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
+    var planes := Vector2(1, 32)
+    var sun := PackedFloat32Array([-1,0,0,0, 1,0,0,0]).to_byte_array()
+    sun.encode_u32(28, 1)
+    for frame in range(1, 6):
+        # A quarter-pixel camera step near the center, then hold still.
+        # Frame three covers only the left patch with a parallel panel
+        # 1.5% closer, inside the plane search bound, with the same material.
+        if frame == 3: camera.encode_float(4, 0.0625)
+        var moving := _slope_quad(7.88, 3, 1.25) if frame == 3 else PackedByteArray()
+        var phase: Vector2 = PHASES[frame - 1] / Vector2(16, 18)
+        sun.encode_float(16, 0.9 if frame in [1, 3] else 1.0)
+        if (not view.prepare(16, frame, frame * 16, camera, planes, scene.world_count,
+                moving.size() / Scene.TRIANGLE_BYTES, SIZE, SIZE, 1, moving)
+                or view.reset != (frame == 1) or not view.jitter.is_equal_approx(phase)):
+            return "camera_%d" % frame
+        if not scene.cast_frame(16, frame, camera, moving, sun, Vector3.ZERO, view.jitter, planes):
+            return "cast_" + scene.last_error
+        if (not flow.dispatch(16, frame, view.params, view.poses)
+                or not resolver.resolve(16, frame, view.jitter, view.reset) or not view.commit(frame)):
+            return "dispatch_%d_%s" % [frame, resolver.last_error]
+        var issue := _slope_readback(frame, phase)
+        if not issue.is_empty(): return issue
+    print("QR_PATH_TEMPORAL_MOTION frames=5 samples=80 control=1,2,1,2,3 revealed=1,2,1,1,2")
+    return ""
+
+func _slope_readback(frame: int, phase: Vector2) -> String:
+    var history := rd.texture_get_data(resolver.history_for_check(), 0)
+    var raw := rd.texture_get_data(scene.radiance, 0)
+    var depth := rd.texture_get_data(scene.depth, 0)
+    var previous := rd.texture_get_data(flow.previous_depth, 0)
+    var vectors := rd.texture_get_data(flow.motion, 0)
+    var mask := rd.texture_get_data(flow.validity, 0)
+    var count := SIZE.x * SIZE.y
+    if (history.size() != count * 8 or raw.size() != count * 8 or mask.size() != count
+            or vectors.size() != count * 4 or depth.size() != count * 4 or previous.size() != count * 4):
+        return "readback_%d" % frame
+    for y in range(30, 34):
+        for x: int in [19, 20, 43, 44]:
+            var pixel := y * SIZE.x + x
+            var left := x < 32
+            var panel := left and frame == 3
+            var valid := frame != 1 and not panel
+            var expected := (7.88 if panel else 8.0) / (1.0 + (y - 31.5 - phase.y) / 64.0)
+            var z := depth.decode_float(pixel * 4)
+            var old_z := previous.decode_float(pixel * 4)
+            if (mask[pixel] != (255 if valid else 0) or not is_finite(z) or absf(z - expected) > 0.0002
+                    or not is_finite(old_z) or absf(old_z - (expected if valid else 0.0)) > 0.0002):
+                return "depth_%d_%d_%f_%f_%d" % [frame, pixel, z, old_z, mask[pixel]]
+            var delta := Vector2(vectors.decode_half(pixel * 4), vectors.decode_half(pixel * 4 + 2))
+            var dx := -2.0 / expected if frame == 3 and valid else 0.0
+            # Motion excludes jitter. Allow one half-float step at 0.25 px.
+            if (not delta.is_finite() or delta.y != 0.0
+                    or absf(delta.x - dx) > (0.00025 if dx != 0.0 else 0.0)):
+                return "delta_%d_%d_%s" % [frame, pixel, delta]
+            var age := history.decode_half(pixel * 8 + 6)
+            var ages := [1, 2, 1, 1, 2] if left else [1, 2, 1, 2, 3]
+            if age != ages[frame - 1]: return "age_%d_%d_%f" % [frame, pixel, age]
+            # A 10% dimmer prior sample stays inside the clipping radius.
+            # Permit RGBA16F rounding and the small angular change in GGX.
+            var red := history.decode_half(pixel * 8)
+            var current := raw.decode_half(pixel * 8)
+            var ratio := 1.0 - 0.1 / age if age > 1 and (frame != 5 or not left) else 1.0
+            if (not is_finite(current) or current < 0.2 or not is_finite(red)
+                    or absf(red - current * ratio) > 0.001):
+                return "radiance_%d_%d_%f_%f" % [frame, pixel, red, current]
+    return ""
+
 # Only the producers are synthetic. Drive the actual resolve banks, jitter
 # correction and spatial passes with repeatable, noise-free primary guides.
 const CONTRAST_SIZE := Vector2i(160, 64)
@@ -1966,7 +2072,8 @@ func _contrast_input(image: Image, format_id: RenderingDevice.DataFormat) -> RID
     fmt.width = image.get_width()
     fmt.height = image.get_height()
     fmt.format = format_id
-    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    fmt.usage_bits = (RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+            | RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT)
     return rd.texture_create(fmt, RDTextureView.new(), [image.get_data()])
 
 func _contrast_probe() -> String:
@@ -2047,12 +2154,134 @@ func _contrast_probe() -> String:
     if not RID() in inputs:
         if target.start(source, vectors):
             issue = _contrast_frames(source, target)
+            if issue.is_empty(): issue = _contrast_jitter(source, target)
+            if issue.is_empty(): issue = _contrast_halton(source, target)
         else:
             issue = "start_" + target.last_error
     target.close()
     for handle in inputs:
         if handle.is_valid(): rd.free_rid(handle)
     return issue
+
+func _contrast_jitter(source: ContrastScene, target: Resolve) -> String:
+    # Keep the actual resolve banks and bindings. The synthetic expected
+    # depth aliases current depth because the camera and geometry are still.
+    var size := source.extent()
+    var depth := Image.create_empty(size.x, size.y, false, Image.FORMAT_RF)
+    var color := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGBAH)
+    var normals := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGBAH)
+    var diffuse := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGBAH)
+    for frame in range(4, 7):
+        var jitter := Vector2(0, -0.25 if frame == 5 else 0.0)
+        color.fill(Color(0.125, 0.125, 0.125))
+        normals.fill(Color(0, 0, 1, 0.49))
+        diffuse.fill(Color(0.11, 0.11, 0.11))
+        for y in size.y:
+            var z := 8.0 / (1.0 + 0.016 * (y - 32 - jitter.y))
+            depth.fill_rect(Rect2i(0, y, size.x, 1), Color(z, 0, 0))
+        if frame == 4:
+            # At row 32 the next lookup uses 75% of this row and 25% of
+            # the row below. Only the latter fails the ordinary depth test.
+            color.fill_rect(Rect2i(0, 33, size.x, 1), Color(0.140625, 0.125, 0.125))
+            # Same-material fence, then a smaller error on the in-band tap.
+            depth.set_pixel(24, 33, Color(8.12, 0, 0))
+            depth.set_pixel(40, 32, Color(7.98, 0, 0))
+            # A sky hole, a nonfilterable hit and stale illumination.
+            depth.set_pixel(56, 33, Color.BLACK)
+            normals.set_pixel(56, 33, Color(0, 0, 0, 0))
+            diffuse.set_pixel(56, 33, Color(0, 0, 0, 0))
+            diffuse.set_pixel(72, 33, Color(0.11, 0.11, 0.11, 0))
+            color.fill_rect(Rect2i(80, 0, 16, size.y), Color.WHITE)
+        normals.fill_rect(Rect2i(96, 0, 16, size.y), Color(0, 0, 1, 0.39))
+        if frame == 5:
+            # Break only the current opposite support, outside the lookup.
+            depth.set_pixel(120, 31, Color(8, 0, 0))
+        if (rd.texture_update(source.depth, 0, depth.get_data()) != OK
+                or rd.texture_update(source.radiance, 0, color.get_data()) != OK
+                or rd.texture_update(source.normals, 0, normals.get_data()) != OK
+                or rd.texture_update(source.diffuse, 0, diffuse.get_data()) != OK):
+            return "slope_upload_%d" % frame
+        source.sample_frame = frame
+        if not target.resolve(1, frame, jitter, frame == 4):
+            return "slope_dispatch_%d_%s" % [frame, target.last_error]
+        var history := rd.texture_get_data(target.history_for_check(), 0)
+        if history.size() != size.x * size.y * 8: return "slope_readback_%d" % frame
+        var p := 32 * size.x * 8
+        var age := history.decode_half(p + 8 * 8 + 6)
+        if age != frame - 3: return "slope_age_%d_%f" % [frame, age]
+        if frame != 5: continue
+        var red := history.decode_half(p + 8 * 8)
+        if not is_finite(red) or absf(red - 0.126953125) > 0.0002:
+            return "slope_red_%f" % red
+        for x: int in [24, 40, 56, 72, 88, 104, 120]:
+            var rejected := history.decode_half(p + x * 8 + 6)
+            if rejected != 1.0 or history.decode_half(p + x * 8) != 0.125:
+                return "slope_rejection_%d_%f" % [x, rejected]
+    print("QR_PATH_TEMPORAL_SLOPE frames=3 rejected=7")
+    return ""
+
+func _contrast_halton(source: ContrastScene, target: Resolve) -> String:
+    # Native phases one and two reproject by (+1/4, -1/3) pixels.
+    # Four identical patches isolate each corruption from its neighbors.
+    var view := Camera.new()
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,0.4]).to_byte_array()
+    var size := source.extent()
+    var depth := Image.create_empty(size.x, size.y, false, Image.FORMAT_RF)
+    var color := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGBAH)
+    var guide := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGBAH)
+    guide.fill(Color(0, 0, 1, 0.49))
+    if rd.texture_update(source.normals, 0, guide.get_data()) != OK: return "halton_normals"
+    guide.fill(Color(0.11, 0.11, 0.11))
+    if rd.texture_update(source.diffuse, 0, guide.get_data()) != OK: return "halton_diffuse"
+    var centers := [16, 48, 80, 112]
+    for i in 2:
+        var frame := 7 + i
+        var phase: Vector2 = PHASES[i] / Vector2(16, 18)
+        if (not view.prepare(1, frame, frame * 16, camera, Vector2(1, 32), 1, 0, size, size, 1)
+                or view.reset != (i == 0) or not view.jitter.is_equal_approx(phase)):
+            return "halton_camera_%d" % frame
+        depth.fill(Color(8, 0, 0))
+        color.fill(Color(0.125, 0.125, 0.125))
+        for cx: int in centers:
+            for y in range(-4, 5):
+                for x in range(-4, 5):
+                    var q := Vector2(x, y) - view.jitter
+                    var z := 8.0 / (1.0 + 0.012 * q.x + 0.018 * q.y)
+                    depth.set_pixel(cx + x, 32 + y, Color(z, 0, 0))
+            if i == 0:
+                # Encode right, upper and diagonal weights in separate channels.
+                color.set_pixel(cx + 1, 32, Color(0.15625, 0.125, 0.125))
+                color.set_pixel(cx, 31, Color(0.125, 0.15625, 0.125))
+                color.set_pixel(cx + 1, 31, Color(0.125, 0.125, 0.15625))
+        if i == 0:
+            depth.set_pixel(81, 31, Color(8.12, 0, 0))
+            # Predicted center is 8/1.003. The altered value still passes
+            # the ordinary 0.5% test against the current center at 8.
+            depth.set_pixel(112, 32, Color(8.0 / 1.002, 0, 0))
+        else:
+            # Keep all axial samples intact, corrupt only the current corner.
+            depth.set_pixel(49, 31, Color(8.0 / 0.992, 0, 0))
+        if (rd.texture_update(source.depth, 0, depth.get_data()) != OK
+                or rd.texture_update(source.radiance, 0, color.get_data()) != OK):
+            return "halton_upload_%d" % frame
+        source.sample_frame = frame
+        if not target.resolve(1, frame, view.jitter, view.reset) or not view.commit(frame):
+            return "halton_dispatch_%d_%s" % [frame, target.last_error]
+        var history := rd.texture_get_data(target.history_for_check(), 0)
+        if history.size() != size.x * size.y * 8: return "halton_readback_%d" % frame
+        for cx: int in centers:
+            var p := (32 * size.x + cx) * 8
+            var age := history.decode_half(p + 6)
+            var accepted := i == 1 and cx == 16
+            if age != (2.0 if accepted else 1.0): return "halton_age_%d_%d_%f" % [frame, cx, age]
+            var expected := Vector3.ONE * 0.125
+            if accepted: expected += Vector3(2, 3, 1) * (0.03125 / 24.0)
+            for channel in 3:
+                var value := history.decode_half(p + 2 * channel)
+                if not is_finite(value) or absf(value - expected[channel]) > 0.0002:
+                    return "halton_rgb_%d_%d_%d_%f" % [frame, cx, channel, value]
+    print("QR_PATH_TEMPORAL_HALTON phases=1,2 accepted=1 rejected=3")
+    return ""
 
 func _contrast_frames(source: ContrastScene, target: Resolve) -> String:
     var failures := PackedStringArray()

@@ -290,9 +290,14 @@ func _separate_emission(packet: PackedByteArray) -> String:
     moving.encode_u32(4, Atlas.ACTOR_VERSION)
     moving.encode_u32(36, POWER | 0xc001)
     if not result.build_pair(world, moving, 7, _fetch): return "emission_baseline"
-    # Only the background marker changes. Preserve its nonzero tile origin,
-    # the sky aperture and both visibility bits of the ordinary actor emitter.
+    # An ordinary emitter uses the original scale. A separate glow changes
+    # only the background marker and the radiance of that area source.
     var expected := result.materials.duplicate()
+    for channel in 3:
+        var pos := 16 + channel * 4
+        if (expected.decode_float(pos) != 7.5 or expected.decode_float(3 * 48 + pos) != 0.0
+                or expected.decode_float(4 * 48 + pos) != 7.5): return "emission_baseline_rgb"
+        expected.encode_float(pos, 7.5 / PI)
     expected.encode_u32(36, 0x80000002)
     world.encode_u32(36, POWER | 3)
     calls.clear()
@@ -301,13 +306,9 @@ func _separate_emission(packet: PackedByteArray) -> String:
             or result.materials.decode_u32(4 * 48 + 32) != 0xc0000001
             or result.materials.decode_u32(4 * 48 + 36) != 0):
         return "emission_pack"
-    for channel in 3:
-        if result.materials.decode_float(16 + channel * 4) != 7.5: return "emission_rgb"
-    # A light-only triangle keeps the same tile and power, replacing the
+    # A light-only triangle keeps the same tile and radiance, replacing the
     # background marker with bit 14 alone. The actor and sky stay unchanged.
     expected.encode_u32(36, 0x4002)
-    for channel in 3:
-        expected.encode_float(16 + channel * 4, 7.5 / PI)
     world.encode_u32(36, POWER | 0x8003)
     calls.clear()
     if (not result.build_pair(world, moving, 7, _fetch) or calls != [7, 5, 3]

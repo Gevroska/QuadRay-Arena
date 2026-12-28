@@ -657,6 +657,46 @@ class PathTraceTests(unittest.TestCase):
         self.assertAlmostEqual(float(value[1]), expected[0], delta=1e-8)
         self.assertEqual(expected[1:], (0, 0))
 
+    def test_rough_texel_reflections_and_guides(self):
+        self.assertIn("float luminance = dot(s.color,vec3(0.2126,0.7152,0.0722));", SHADER)
+        self.assertIn("mix(1.0,smoothstep(0.0,0.18,luminance),s.roughness)", SHADER)
+        self.assertIn("(1.0-f)*s.color*(nl/PI) + specular_visibility(s)*f*d*g/(4.0*nv)", SHADER)
+        self.assertIn("s.absorber ? vec3(0.0) : specular_visibility(s)*F0", SHADER)
+
+        luma = (.2126, .7152, .0722)
+
+        def visibility(color, roughness):
+            x = min(dot(color, luma) / .18, 1)
+            return 1 - roughness * (1 - x*x*(3 - 2*x))
+
+        # Preserve calibrated neutral panels, saturated red and the GI reflector.
+        for color in [(1, 1, 1), (.18,)*3, (1, 0, 0), (1, .25, .05)]:
+            for roughness in (0, .7, 1):
+                self.assertAlmostEqual(visibility(color, roughness), 1)
+        self.assertEqual(visibility((0, 0, 0), 0), 1)
+
+        # White irradiance 2 at normal incidence. Compare a rough dark red
+        # texel at fixed exposure using the presenter's display curve.
+        def display(color, weight):
+            linear = [2 * (.96*c + weight * .01/.7**4) / math.pi for c in color]
+            return [255 * (1.055 * (x/(1+x))**(1/2.4) - .055) for x in linear]
+
+        red = (.14, .024, .007)
+        before = display(red, 1)
+        after = display(red, visibility(red, .7))
+        self.assertLess(dot(after, luma), dot(before, luma))
+        self.assertGreater(after[0] - after[2], before[0] - before[2])
+        self.assertTrue(all(a > b for a, b in zip(after, display(red, 0))))
+        # Dark neutral detail must retain channel equality and increasing output.
+        previous = 0
+        for i in range(19):
+            gray = (i / 100,)*3
+            r, g, b = display(gray, visibility(gray, .7))
+            self.assertEqual(r, g)
+            self.assertEqual(r, b)
+            self.assertGreater(r, previous)
+            previous = r
+
     def test_reflection_and_multiple_bounces_reach_hidden_emitter(self):
         front = square(8, 0, 0, 10)
         emitter = square(-4, 0, 0, 3, material=1)

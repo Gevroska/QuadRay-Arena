@@ -29,6 +29,9 @@ const float MAX_HISTORY = 16.0;
 const float MAX_HDR = 65504.0;
 const float DEPTH_FLOOR = 0.001;
 const float DEPTH_SCALE = 0.005;
+const float PLANE_LIMIT = 0.03;
+const float PLANE_ERROR = 0.0001;
+const float PLANE_ROUGHNESS = 0.40;
 const float NORMAL_MIN = 0.95;
 const float ROUGHNESS_LIMIT = 0.08;
 const float ALBEDO_LIMIT = 0.08;
@@ -65,13 +68,61 @@ bool valid_guides(float z, vec4 n, vec4 a) {
         && all(greaterThanEqual(a.rgb,vec3(0.0)));
 }
 
+bool same_material(vec4 n, vec4 a, vec4 other_n, vec4 other_a) {
+    if (a.a != 1.0 || other_a.a != 1.0) return false;
+    return dot(n.xyz,other_n.xyz) >= NORMAL_MIN && abs(n.w-other_n.w) <= ROUGHNESS_LIMIT
+        && similar_diffuse(a.rgb,other_a.rgb);
+}
+
 bool matches(float target, vec4 n, vec4 a, float z, vec4 other_n, vec4 other_a) {
     if (!valid_guides(z,other_n,other_a)) return false;
     if (target == 0.0 || z == 0.0) return target == z;
-    if (a.a != 1.0 || other_a.a != 1.0) return false;
     return abs(z-target) <= max(DEPTH_FLOOR,DEPTH_SCALE*target)
-        && dot(n.xyz,other_n.xyz) >= NORMAL_MIN && abs(n.w-other_n.w) <= ROUGHNESS_LIMIT
-        && similar_diffuse(a.rgb,other_a.rgb);
+        && same_material(n,a,other_n,other_a);
+}
+
+// Fit normalized reciprocal depth to the current frame only. A matching
+// material on the other side of a step must not define the slope by itself.
+bool support(ivec2 q, float z, vec4 n, vec4 a, out float slope) {
+    float d = texelFetch(depth,q,0).r;
+    vec4 m = texelFetch(normals,q,0);
+    vec4 b = texelFetch(diffuse,q,0);
+    if (!(d > 0.0 && abs(d-z) <= PLANE_LIMIT*z && m.w >= PLANE_ROUGHNESS)
+        || !valid_guides(d,m,b) || !same_material(n,a,m,b)) return false;
+    slope = z/d-1.0;
+    return true;
+}
+
+bool jitter_plane(ivec2 p, ivec2 size, vec2 old, float z, float target, vec4 n, vec4 a) {
+    vec2 shift = old-vec2(p);
+    if (z <= 0.0 || abs(target-z) > PLANE_ERROR*z || shift == vec2(0.0)
+        || any(greaterThanEqual(abs(shift),vec2(1.0)))) return false;
+    ivec2 dir = ivec2(sign(shift));
+    vec2 gradient = vec2(0.0);
+    for (int axis=0; axis<2; ++axis) {
+        if (dir[axis] == 0) continue;
+        if (p[axis] == 0 || p[axis] == size[axis]-1) return false;
+        ivec2 unit = axis == 0 ? ivec2(1,0) : ivec2(0,1);
+        float front, back;
+        if (!support(p+unit,z,n,a,front) || !support(p-unit,z,n,a,back)
+            || abs(front+back) > 2.0*PLANE_ERROR) return false;
+        gradient[axis] = 0.5*(front-back);
+    }
+    if (dir.x != 0 && dir.y != 0) {
+        float corner;
+        if (!support(p+dir,z,n,a,corner)
+            || abs(corner-dot(gradient,vec2(dir))) > PLANE_ERROR) return false;
+    }
+    // Recheck even the taps inside the ordinary depth tolerance. A single
+    // off-plane tap invalidates the entire lookup, regardless of its weight.
+    for (int y=0; y<=abs(dir.y); ++y) for (int x=0; x<=abs(dir.x); ++x) {
+        ivec2 q = p+ivec2(x,y)*dir;
+        float d = texelFetch(previous_depth,q,0).r;
+        float predicted = 1.0+dot(gradient,vec2(q)-old);
+        if (!(d > 0.0 && abs(d-target) <= PLANE_LIMIT*target
+            && abs(target/d-predicted) <= PLANE_ERROR)) return false;
+    }
+    return true;
 }
 
 // Reject the whole bilinear footprint at a silhouette. Renormalizing isolated
@@ -89,19 +140,30 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, out vec4 history) {
     vec2 f = fract(old);
     vec3 rgb = vec3(0.0);
     float age = MAX_HISTORY;
+    bool check_plane = false;
+    float roughness = n.w;
     for (int y=0; y<2; ++y) for (int x=0; x<2; ++x) {
         float weight = (x == 0 ? 1.0-f.x : f.x) * (y == 0 ? 1.0-f.y : f.y);
         if (weight <= 0.0) continue;
         ivec2 q = base + ivec2(x,y);
         vec4 old_n = texelFetch(previous_normals,q,0);
         vec4 old_a = texelFetch(previous_diffuse,q,0);
-        if (!matches(target,n,a,texelFetch(previous_depth,q,0).r,old_n,old_a)) return false;
+        roughness = min(roughness,old_n.w);
+        if (!matches(target,n,a,texelFetch(previous_depth,q,0).r,old_n,old_a)) {
+            // Only a depth mismatch due to jitter can be reconsidered.
+            if (delta != vec2(0.0) || roughness < PLANE_ROUGHNESS
+                || !valid_guides(texelFetch(previous_depth,q,0).r,old_n,old_a)
+                || !same_material(n,a,old_n,old_a)) return false;
+            check_plane = true;
+        }
         vec4 tap = texelFetch(previous_color,q,0);
         if (!finite4(tap) || tap.a < 1.0 || tap.a > MAX_HISTORY
             || any(lessThan(tap.rgb,vec3(0.0)))) return false;
         rgb += weight*at_center(tap.rgb,a.rgb,old_a.rgb,min(n.w,old_n.w));
         age = min(age,tap.a);
     }
+    if (check_plane && (roughness < PLANE_ROUGHNESS
+        || !jitter_plane(p,size,old,z,target,n,a))) return false;
     // Primary motion cannot track reflected objects or moving illumination.
     float limit = (z > 0.0 && n.w < 0.1) || dot(delta,delta) > 64.0 ? 4.0 : MAX_HISTORY;
     history = vec4(rgb,min(age+1.0,limit));

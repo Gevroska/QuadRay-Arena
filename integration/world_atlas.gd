@@ -282,9 +282,9 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
         # Map compiler intensities are relative. This scale is provisional.
         var flags := table.decode_u32(src + 4)
         var emission := float(flags >> 16) / 128.0
-        # Treat additive surface light as diffuse exitance. Its visible
-        # animation is composited separately and does not use this scale.
-        if _light_only(flags): emission /= PI
+        # Treat both separate glow classes as diffuse exitance. Convert it
+        # to radiance for traced light only. The native draw owns the glow.
+        if _light_only(flags) or _separate_emission(flags): emission /= PI
         for channel in 3:
             materials.encode_float(dst + 16 + channel * 4, emission)
             materials.encode_float(dst + channel * 4, 1.0)
