@@ -1791,11 +1791,12 @@ func _scrolling_mask(camera: PackedByteArray) -> void:
     scene.close()
     rd.free_rid(atlas)
     var fmt := RDTextureFormat.new()
-    fmt.width = 2
+    fmt.width = 3
     fmt.height = 1
     fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
     fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
-    var texels := PackedByteArray([255,255,255,255, 255,255,255,0])
+    # The third texel is a separate opaque black tile for the absorber.
+    var texels := PackedByteArray([255,255,255,255, 255,255,255,0, 0,0,0,255])
     atlas = rd.texture_create(fmt, RDTextureView.new(), [texels])
     if not atlas.is_valid() or not _start_sun(true):
         _finish("scroll_start_" + scene.last_error)
@@ -1835,8 +1836,58 @@ func _scrolling_mask(camera: PackedByteArray) -> void:
             _finish("scroll_light_%d_%f_%f" % [i,red,distance_units])
             return
     print("QR_PATH_SCROLL_MASK frames=6")
-    var issue := _contrast_probe()
+    var issue := _absorber(camera)
+    if not issue.is_empty():
+        _finish("absorber_" + issue)
+        return
+    issue = _contrast_probe()
     _finish("ok" if issue.is_empty() else "contrast_" + issue)
+
+func _absorber(camera: PackedByteArray) -> String:
+    scene.close()
+    if scene.last_error == "release_hit_range": return scene.last_error
+    var materials := PackedFloat32Array([1,1,1,0, 0,0,0,0.7, 0,0,0,0]).to_byte_array()
+    materials.encode_u32(40, 1)
+    materials.encode_u32(44, 1)
+    var black := materials.duplicate()
+    black.encode_u32(32, 0x8000 | 2)
+    materials.append_array(black)
+    var world := _quad(8, 0, 0.75)
+    var panels := _quad(4, 0.25, 0.0625)
+    # Catch secondary rays behind the eye. Absorbing them must preserve
+    # the receiver's direct red light. The bright sky contributes only green.
+    panels.append_array(_quad(-1, 0, 512))
+    for p in range(0, panels.size(), Scene.VERTEX_BYTES): panels.encode_u32(p + 20, 1)
+    world.append_array(panels)
+    var lights := PackedFloat32Array([0,0.25,0,0, 64,0,0,0]).to_byte_array()
+    if (not scene.start(15, SIZE, world, 0, materials, atlas)
+            or not scene.cast_frame(15, 1, camera, PackedByteArray(), lights, Vector3(0,16,0),
+                    Vector2(0.5,0.5), Vector2(1,32))):
+        return scene.last_error
+    var hdr := rd.texture_get_data(scene.radiance, 0)
+    var z := rd.texture_get_data(scene.depth, 0)
+    var ids := rd.texture_get_data(scene.primary, 0)
+    var count := SIZE.x * SIZE.y
+    if hdr.size() != count * 8 or z.size() != count * 4 or ids.size() != count * 16:
+        return "readback"
+    if hdr.decode_half((32 * SIZE.x + 2) * 8 + 2) != 16.0: return "sky"
+    # Column 16 sees the panel at y=0.25. Column 24 sees the same y
+    # on the receiver, exactly behind the panel from the point light.
+    for row in range(31, 34):
+        var pixel := row * SIZE.x + 16
+        var depth := z.decode_float(pixel * 4)
+        if (not is_finite(depth) or absf(depth - 4.0) > 0.001
+                or ids.decode_u32(pixel * 16) not in [2, 3] or ids.decode_u32(pixel * 16 + 12) != 1):
+            return "primary"
+        for channel in 3:
+            if hdr.decode_half(pixel * 8 + channel * 2) != 0.0: return "radiance"
+        var blocked := row * SIZE.x + 24
+        if ids.decode_u32(blocked * 16) > 1 or hdr.decode_half(blocked * 8) != 0.0:
+            return "shadow"
+        var lit := hdr.decode_half((row * SIZE.x + 32) * 8)
+        if not is_finite(lit) or lit < 0.3: return "direct"
+    print("QR_PATH_ABSORBER primary=black shadow=dark direct=lit")
+    return ""
 
 # Only the producers are synthetic. Drive the actual resolve banks, jitter
 # correction and spatial passes with repeatable, noise-free primary guides.

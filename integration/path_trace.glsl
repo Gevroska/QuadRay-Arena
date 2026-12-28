@@ -56,6 +56,7 @@ const uint SKY = 0xffffffffu;
 const uint CAMERA_HIDDEN = 0x40000000u;
 const uint NO_SHADOW = 0x80000000u;
 const uint ACTOR_UNLIT = 0x4000u; // Atlas X bit 14. No scene emission.
+const uint ABSORBER = 0x8000u; // Atlas X bit 15. Static, opaque, no scattering.
 const uint LIGHT_ONLY = 0x4000u; // Atlas Y bit 14, never part of a coordinate.
 const vec3 F0 = vec3(0.04);
 const float SPECULAR_CHANCE = 0.32;
@@ -231,6 +232,7 @@ struct Surface {
     vec3 emission;
     float roughness;
     bool unlit;
+    bool absorber;
 };
 
 // Both the light sample and the BSDF hit must use the same current set.
@@ -260,6 +262,8 @@ Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf, bool camera_hit) {
     n = normalize(n);
     if (dot(n,g) < 0.0) n = -n;
     if (dot(n,outgoing) <= 0.0) n = g;
+    if ((m.rect.x & ABSORBER) != 0u)
+        return Surface(g, n, vec3(0.0), vec3(0.0), m.emission_roughness.a, true, true);
     vec3 color = surface_color(a,b,c,w,m).rgb;
     // The native additive stage draws the visible glow after tone mapping.
     // The background still reflects light. Keep the compiler's area source
@@ -275,7 +279,7 @@ Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf, bool camera_hit) {
         }
     }
     return Surface(g, n, color, emission, m.emission_roughness.a,
-                   camera_hit && (m.rect.x & ACTOR_UNLIT) != 0u);
+                   camera_hit && (m.rect.x & ACTOR_UNLIT) != 0u, false);
 }
 
 // Dielectric GGX and Lambert diffuse share a mixture PDF for path sampling.
@@ -552,7 +556,7 @@ void write_guides(ivec2 p, Hit hit, vec3 ray, vec3 origin, Surface s) {
     // random lobe selected for the continuation ray. Misses have zero length.
     vec3 reflection = reflect(ray,s.normal);
     float length_spec = 0.0;
-    if (dot(reflection,s.geometric) > 0.0) {
+    if (!s.absorber && dot(reflection,s.geometric) > 0.0) {
         Hit reflected = trace_scene(origin, reflection, 0.001, MAX_DISTANCE, 0u, SKY, false);
         if (!sky_aperture(reflected.id)) length_spec = reflected.distance;
     }
@@ -561,7 +565,7 @@ void write_guides(ivec2 p, Hit hit, vec3 ray, vec3 origin, Surface s) {
     // Diffuse alpha marks filter eligibility. Keep primary emitters sharp.
     float filterable = s.unlit || any(greaterThan(s.emission,vec3(0.0))) ? 0.0 : 1.0;
     imageStore(diffuse, p, vec4(s.color*(1.0-F0),filterable));
-    imageStore(specular, p, vec4(F0,1.0));
+    imageStore(specular, p, vec4(s.absorber ? vec3(0.0) : F0,1.0));
     imageStore(hit_distance, p, vec4(length_spec));
     imageStore(primary, p, uvec4(hit.id,floatBitsToUint(hit.weights.yz),s.unlit ? 1u : 0u));
 }
@@ -603,6 +607,8 @@ void main() {
         Surface s = evaluate(hit,wo,previous_pdf,bounce == 0);
         origin += ray*hit.distance + s.geometric*BIAS;
         if (bounce == 0) write_guides(p,hit,ray,origin,s);
+        // Stop at the opaque boundary without erasing earlier bounces.
+        if (s.absorber) break;
         // Preserve the primary hit, depth and motion. The presenter reads
         // these linear texels directly for identity-colored actor surfaces.
         if (s.unlit) {

@@ -47,7 +47,7 @@ Bind set 0 as follows. Keep all storage images at the same input extent and disp
 
 | Binding | Resource |
 | --- | --- |
-| 0 | RGBA32_UINT primary image. R holds the zero-based triangle index, static first then dynamic. UINT32_MAX means sky. G and B hold float bits of vertex 1 and 2 barycentrics. The motion pass ignores A. Its low bit marks identity-colored actor hits for display. |
+| 0 | RGBA32_UINT primary image. R holds the zero-based triangle index, static first then dynamic. UINT32_MAX means sky. G and B hold float bits of vertex 1 and 2 barycentrics. The motion pass ignores A. Its low bit marks identity-colored actor hits and static black absorbers for display. |
 | 1, 2 | Static and dynamic storage buffers of three 40-byte vertices per triangle, each starting with world XYZ floats. |
 | 3 | Previous dynamic poses, three vec4 per current dynamic triangle. First W equals 1 for a match. |
 | 4 | 160-byte `MotionParams` storage buffer, current and previous matrices, counts, jitter, reset, four padding bytes and the real frame ID at byte 152. |

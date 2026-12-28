@@ -32,6 +32,7 @@ class Tile:
     var id: int
     var image: Image
     var edge_clamp := false
+    var solid_black := false
     var size: Vector2i
     var origin: Vector2i
 
@@ -86,6 +87,18 @@ static func _decode(data: PackedByteArray) -> Image:
             or data.decode_u32(8) > 1 or data.decode_u32(12) > 1):
         return null
     return Image.create_from_data(w, h, false, Image.FORMAT_RGBA8, data.slice(16))
+
+# Some voids use solid black geometry. Inspect the entire decoded tile
+# once in bounded chunks. No threshold or filtered samples are involved.
+static func _opaque_black(data: PackedByteArray) -> bool:
+    const BLACK := -16777216 # Signed little-endian RGBA (0, 0, 0, 255).
+    const CHUNK := 65536
+    if data.decode_s32(16) != BLACK: return false
+    for start in range(16, data.size(), CHUNK):
+        var end := mini(start + CHUNK, data.size())
+        var pixels := data.slice(start, end).to_int32_array()
+        if pixels.count(BLACK) != ((end - start) >> 2): return false
+    return true
 
 static func _before(a: Tile, b: Tile) -> bool:
     if a.size.y != b.size.y:
@@ -227,7 +240,9 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
                     return _fail("texture_data")
                 remaining -= data.size()
                 tile.image = _decode(data)
-                if tile.image != null: tile.edge_clamp = data.decode_u32(8) == 1
+                if tile.image != null:
+                    tile.edge_clamp = data.decode_u32(8) == 1
+                    tile.solid_black = _opaque_black(data)
             if tile.image == null or tile.image.is_empty():
                 return _fail("texture_image")
             tile.size = tile.image.get_size()
@@ -281,6 +296,10 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
             # Pack visibility and primary lighting outside the 14-bit tile origin.
             x |= (flags & ACTOR_MASK) << 16
             if (flags & ~ACTOR_MASK) == ACTOR_UNLIT: x |= 0x4000
+        elif flags == 0 and table.decode_float(src + 8) == 0.0 and tile.solid_black:
+            # Only exact opaque static bases. Actors, cutouts, animation,
+            # emitters and layered materials keep their original response.
+            x |= 0x8000
         elif _light_only(flags):
             y |= 0x4000
         elif flags & BASE_UV:

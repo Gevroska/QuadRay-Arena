@@ -368,7 +368,15 @@ func _run() -> String:
         if View.Scene._valid_materials(bad, fmt): return "invalid_panel"
     var unlit := actor_rect.duplicate()
     unlit.encode_u32(32, 0x4000)
-    for pair in [[32, 0x8000], [36, 0x40000000], [36, 0x4000], [44, 0x80000004],
+    var absorber := actor_rect.duplicate()
+    absorber.encode_u32(32, 0x8000)
+    if not View.Scene._valid_materials(absorber, fmt): return "absorber"
+    for pair in [[32, 0xc000], [32, 0x40008000], [32, 0x80008000], [36, 0x40000000],
+            [44, 0x80000004], [12, 0x3f000000], [16, 0x3f800000]]:
+        var bad := absorber.duplicate()
+        bad.encode_u32(pair[0], pair[1])
+        if View.Scene._valid_materials(bad, fmt): return "invalid_absorber"
+    for pair in [[32, 0xc000], [36, 0x40000000], [36, 0x4000], [44, 0x80000004],
             [12, 0x3f000000], [16, 0x3f800000]]:
         var bad := unlit.duplicate()
         bad.encode_u32(pair[0], pair[1])

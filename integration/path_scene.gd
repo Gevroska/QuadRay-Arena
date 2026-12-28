@@ -11,6 +11,7 @@ const VERTEX_BYTES := 40
 const TRIANGLE_BYTES := 3 * VERTEX_BYTES
 const MATERIAL_BYTES := 48
 const ACTOR_UNLIT := 0x4000
+const ABSORBER := 0x8000
 const ACTOR_VISIBILITY := 0xc0000000
 const LIGHT_ONLY := 0x4000 # Y bit 14. Static additive area source.
 const UV_BYTES := 32
@@ -216,6 +217,7 @@ static func _valid_mesh(data: PackedByteArray, material_count: int,
 # Y bit 14 permits emission only during explicit area sampling.
 # Y bit 30 marks a transformed base without a cover. Bit 31 reserves
 # primary emission for a separately composited animation.
+# X bit 15 marks a static black absorber. It still occludes all rays.
 # X bits 30 and 31 hide actors from the camera and direct shadow rays respectively.
 # The atlas is RGBA8 UNORM with sRGB-encoded RGB and linear alpha, mip 0.
 static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> bool:
@@ -230,13 +232,14 @@ static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> boo
         var y := data.decode_u32(p+36)
         var width := data.decode_u32(p+40)
         var height := data.decode_u32(p+44)
-        if ((width | height) & 0xc000) or ((x | y) & 0x8000): return false
+        if ((width | height) & 0xc000) or (y & 0x8000): return false
         var light_only := (y & LIGHT_ONLY) != 0
         var composited := (y & 0x80000000) != 0
         var sky := (height & 0x80000000) != 0
         var cover := (width & 0x40000000) != 0
         var standalone := (y & 0x40000000) != 0
-        if (x & ACTOR_UNLIT) and (light_only or composited or cover or sky or standalone
+        if (x & ABSORBER) and (x & (ACTOR_UNLIT | ACTOR_VISIBILITY)): return false
+        if (x & (ACTOR_UNLIT | ABSORBER)) and (light_only or composited or cover or sky or standalone
                 or data.decode_float(p+12) != 0.0 or _vector(data,p+16) != Vector3.ZERO):
             return false
         if light_only and composited: return false
@@ -499,7 +502,8 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID,
         var offset := i * MATERIAL_BYTES
         if materials.decode_u32(offset + 44) & 0x80000000:
             _material_kind[i] = SKY_APERTURE
-        elif ((materials.decode_u32(offset + 40) & 0x40000000)
+        elif ((materials.decode_u32(offset + 32) & ABSORBER)
+                or (materials.decode_u32(offset + 40) & 0x40000000)
                 or (materials.decode_u32(offset + 36) & (0xc0000000 | LIGHT_ONLY))):
             _material_kind[i] = STATIC_ONLY
         elif _vector(materials, offset + 16) != Vector3.ZERO:

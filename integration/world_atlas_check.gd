@@ -140,6 +140,55 @@ static func _static_packet(packet: PackedByteArray) -> PackedByteArray:
     world.append_array(packet.slice(PREFIX))
     return world
 
+func _absorber(packet: PackedByteArray) -> String:
+    var black := PackedByteArray([0, 0, 0, 255, 0, 0, 0, 255])
+    # A nonblack texel in the last partial chunk must prevent classification.
+    var tile := PackedByteArray()
+    tile.resize(16 + 65536 + 4)
+    for pos in range(19, tile.size(), 4): tile[pos] = 255
+    if not Atlas._opaque_black(tile): return "absorber_chunks"
+    tile[-2] = 1
+    if Atlas._opaque_black(tile): return "absorber_tail"
+    sources[7] = _texture(2, 1, black)
+    black[6] = 1
+    sources[8] = _texture(2, 1, black)
+    black[6] = 0
+    black[7] = 254
+    sources[9] = _texture(2, 1, black)
+
+    # Share the exact black tile across different uses, including a moving
+    # surface with the same flags and cutoff as the eligible static surface.
+    var world := _static_packet(packet)
+    world.encode_u32(16, 8)
+    for i in 6:
+        world.encode_u32(32 + i * 16, 7)
+    world.encode_u32(52, 1 | (5 << 2))
+    # Slot 2 already has a 0.5 cutoff and slot 3 has approximation flag 1.
+    world.encode_u32(36 + 4 * 16, 1 | (960 << 16))
+    world.encode_u32(36 + 5 * 16, 0x8001)
+    world.encode_float(PREFIX + 5 * 32, 0.125)
+    world.encode_u32(32 + 6 * 16, 8)
+    world.encode_u32(32 + 7 * 16, 9)
+    var moving := packet.duplicate()
+    moving.encode_u32(4, Atlas.ACTOR_VERSION)
+    moving.encode_u32(32, 7)
+    moving.encode_u32(64, 7)
+    calls.clear()
+    if not result.build_pair(world, moving, 7, _fetch) or calls != [7, 5, 8, 9]:
+        return "absorber_build"
+    # The taller overlay occupies x=0. Preserve the shared tile's x=1.
+    var m := result.materials
+    if m.size() != 12 * 48 or m.decode_u32(32) != 0x8001 or m.decode_u32(8 * 48 + 32) != 1:
+        return "absorber_origin"
+    var excluded := ["overlay", "mask", "approximate", "emissive", "animated",
+            "near_black", "alpha", "moving", "colored", "moving_mask", "fallback"]
+    for i in excluded.size():
+        if m.decode_u32((i + 1) * 48 + 32) & 0x8000:
+            return "absorber_" + excluded[i]
+    for id in [7, 8, 9]:
+        sources.erase(id)
+    return ""
+
 func _base_uv(packet: PackedByteArray) -> String:
     var world := _static_packet(packet)
     # Force the first tile onto the second shelf. Include a stationary cover
@@ -403,6 +452,8 @@ func _run() -> String:
     if not unlit_error.is_empty(): return unlit_error
     var emission_error := _separate_emission(packet)
     if not emission_error.is_empty(): return emission_error
+    var absorber_error := _absorber(packet)
+    if not absorber_error.is_empty(): return absorber_error
     if not _success(packet):
         return "decode"
     var sky := packet.duplicate()
