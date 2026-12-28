@@ -124,6 +124,91 @@ func _continuity() -> void:
         _check(view.prepare(1, frame, frame * 16, camera, PLANES, 10, 0, INPUT_SIZE, PERFORMANCE, 1)
                 and view.reset and view.commit(frame), "recover after identity %d" % invalid)
 
+static func _wave(time_ms: int) -> float:
+    return sin(TAU * 0.4 * time_ms / 1000.0)
+
+static func _warped(offset_deg: float, base_deg := 90.0,
+        height_over_width := 540.0 / 960.0) -> PackedByteArray:
+    var camera := _camera()
+    var half_x := deg_to_rad(base_deg) * 0.5
+    var half_y := atan(tan(half_x) * height_over_width)
+    var offset := deg_to_rad(offset_deg) * 0.5
+    camera.encode_float(48, tan(half_x + offset))
+    camera.encode_float(52, tan(half_y - offset))
+    return camera
+
+func _wave_run(output: Vector2i, period: int, start_ms: int, base_deg: float) -> void:
+    var view := Camera.new()
+    var previous := PackedByteArray()
+    var phases := PackedVector2Array()
+    # First step is about 0.243 degrees. Stay on a monotone arc for the
+    # remaining samples so every frame exercises a changed projection.
+    for frame in range(1, 81):
+        var stamp := start_ms if frame == 1 else start_ms + 100 + (frame - 2) * 5
+        # Include the single-precision phase a long-running VM can submit.
+        var phase32 := PackedFloat32Array([TAU * 0.4 * stamp / 1000.0])[0]
+        var offset := sin(phase32) if start_ms >= 1000000 else _wave(stamp)
+        var camera := _warped(offset, base_deg)
+        var label := "liquid %d phases, frame %d" % [period, frame]
+        var ready := view.prepare(1, frame, stamp, camera, PLANES, 10, 0, INPUT_SIZE, output, 9)
+        _check(ready and view.params.size() == 160, label)
+        if not ready or view.params.size() != 160: return
+        var data := view.params
+        var current := data.slice(0, 64)
+        _check(view.reset == (frame == 1) and data.decode_u32(144) == int(view.reset)
+                and data.slice(64, 128) == (current if frame == 1 else previous)
+                and current != previous, "projection history " + label)
+        var corner := Vector4(1, camera.decode_float(48), camera.decode_float(52), 1)
+        _check(_clip(current, 0, corner).is_equal_approx(Vector4(-1, -1, 0, 1)),
+                "unjittered warped projection " + label)
+        previous = current
+        var phase := (frame - 1) % period
+        if frame <= period:
+            _check(not phases.has(view.jitter), "distinct jitter " + label)
+            phases.append(view.jitter)
+        _check(view.jitter == phases[phase] and data.decode_float(136) == view.jitter.x
+                and data.decode_float(140) == view.jitter.y, "transmitted jitter " + label)
+        if phase < 2:
+            _check(view.jitter.is_equal_approx(FIRST if phase == 0 else SECOND), "cycle " + label)
+        _check(view.commit(frame), "commit " + label)
+
+func _wave_cut(label: String, first: PackedByteArray, second: PackedByteArray,
+        times := Vector2i(50, 66), ids := Vector2i(9, 9), planes := PLANES, frame := 2) -> void:
+    var view := Camera.new()
+    _check(view.prepare(1, 1, times.x, first, PLANES, 10, 0, INPUT_SIZE, PERFORMANCE, ids.x)
+            and view.commit(1), "seed " + label)
+    _check(view.prepare(1, frame, times.y, second, planes, 10, 0, INPUT_SIZE, PERFORMANCE, ids.y)
+            and view.reset and view.jitter.is_equal_approx(FIRST) and view.params.size() == 160
+            and view.params.decode_u32(144) == 1 and view.params.slice(0, 64) == view.params.slice(64, 128)
+            and view.commit(frame), "liquid cut " + label)
+
+func _wave_cuts() -> void:
+    var times := Vector2i(50, 66)
+    var first := _warped(_wave(times.x))
+    var second := _warped(_wave(times.y))
+    _wave_cut("dry to wet", _warped(0.0), second)
+    _wave_cut("wet to dry", first, _warped(0.0))
+    _wave_cut("subtle zoom", first, _warped(_wave(times.y), 89.98))
+    _wave_cut("arbitrary opposing shift", first, _warped(_wave(times.x) + 0.02))
+    _wave_cut("wrong clock", first, second, Vector2i(66, 82))
+    _wave_cut("wrong aspect", _warped(_wave(times.x), 90.0, 0.75), _warped(_wave(times.y), 90.0, 0.75))
+    _wave_cut("outside base range", _warped(_wave(times.x), 161.0), _warped(_wave(times.y), 161.0))
+    var crossing := _warped(_wave(1250))
+    _wave_cut("enter crossing", _warped(_wave(1234)), crossing, Vector2i(1234, 1250))
+    _wave_cut("leave crossing", crossing, _warped(_wave(1266)), Vector2i(1250, 1266))
+    _wave_cut("over quarter degree", first, _warped(_wave(160)), Vector2i(50, 160))
+    _wave_cut("clock reversal", first, _warped(_wave(34)), Vector2i(50, 34))
+    _wave_cut("clock gap", _warped(_wave(455)), _warped(_wave(760)), Vector2i(455, 760))
+    for ids: Vector2i in [Vector2i(-1, -1), Vector2i.ZERO, Vector2i(9, 10)]:
+        _wave_cut("continuity " + str(ids), first, second, times, ids)
+    _wave_cut("near plane", first, second, times, Vector2i(9, 9), Vector2(2, 32))
+    _wave_cut("frame gap", first, second, times, Vector2i(9, 9), PLANES, 3)
+    var jumped := second.duplicate()
+    jumped.encode_float(0, 129)
+    _wave_cut("eye jump", first, jumped)
+    var turned := PackedFloat32Array([0,0,0, 0,1,0, -1,0,0, 0,0,1]).to_byte_array()
+    _wave_cut("quarter turn", first, turned + second.slice(48))
+
 static func _triangle(origin: Vector3, turned := false) -> PackedByteArray:
     # A quarter turn around +Z moves the second vertex and rotates the normal.
     var edge := Vector3.LEFT if turned else Vector3.UP
@@ -337,6 +422,11 @@ func _initialize() -> void:
     _motion()
     _cuts()
     _continuity()
+    _wave_run(INPUT_SIZE, 8, 50, 90.0)
+    _wave_run(PERFORMANCE, 32, 1300, 90.0)
+    _wave_run(ULTRA_PERFORMANCE, 72, 50, 105.0)
+    _wave_run(INPUT_SIZE, 8, 1350050, 130.0)
+    _wave_cuts()
     _brush_motion()
     _brush_gaps()
     _invalid_brushes()

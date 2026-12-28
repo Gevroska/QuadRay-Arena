@@ -130,10 +130,39 @@ static func _matrix(eye: Vector3, axes: Basis, tangents: Vector2, planes: Vector
     return PackedFloat32Array([x.x, y.x, z.x, w.x, x.y, y.y, z.y, w.y,
             x.z, y.z, z.z, w.z, x.w, y.w, z.w, w.w]).to_byte_array()
 
+# A continuous liquid view adds one degree of sine to horizontal FOV
+# and subtracts it from vertical FOV. The clock comes from this refdef.
+# Classify only the pinned 960 x 540 projection, independently of display
+# size. Never change the actual camera, matrices or submitted time.
+static func _liquid_sample(x_deg: float, y_deg: float, time_ms: int) -> bool:
+    var wave := sin(time_ms * (TAU * 0.4 / 1000.0))
+    # Stay conservative around crossings where the dry view is ambiguous.
+    if absf(wave) < 0.002: return false
+    var base := x_deg - wave
+    if base < 1.0 or base > 160.0: return false
+    var expected := rad_to_deg(2.0 * atan(tan(deg_to_rad(base) * 0.5) * (9.0 / 16.0)))
+    # Allow for single-precision phase arithmetic over long matches.
+    return absf(y_deg + wave - expected) <= 0.001
+
+func _continuous_warp(time_ms: int, projection: Vector3) -> bool:
+    if _continuity <= 0 or projection.z != _projection.z: return false
+    var old_x := rad_to_deg(2.0 * atan(_projection.x))
+    var old_y := rad_to_deg(2.0 * atan(_projection.y))
+    var x := rad_to_deg(2.0 * atan(projection.x))
+    var y := rad_to_deg(2.0 * atan(projection.y))
+    var dx := x - old_x
+    var dy := y - old_y
+    # The sum cancels the warp, so even a small zoom still causes a cut.
+    return (dx * dy < 0.0 and maxf(absf(dx), absf(dy)) <= 0.25
+            and absf(dx + dy) <= 0.00005
+            and _liquid_sample(old_x, old_y, _time_ms)
+            and _liquid_sample(x, y, time_ms))
+
 func _cut(time_ms: int, eye: Vector3, axes: Basis, projection: Vector3) -> bool:
     # refdef.time is a signed millisecond sample carried as a uint32.
     if (_time_ms < 0 or time_ms > 0x7fffffff or time_ms <= _time_ms
-            or time_ms - _time_ms > MAX_STEP_MS or projection != _projection
+            or time_ms - _time_ms > MAX_STEP_MS
+            or (projection != _projection and not _continuous_warp(time_ms, projection))
             or eye.distance_squared_to(_eye) > MAX_STEP_UNITS * MAX_STEP_UNITS):
         return true
     # Trace of the relative rotation is 1 + 2*cos(angle). Include roll cuts.

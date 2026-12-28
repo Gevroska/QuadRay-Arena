@@ -249,8 +249,9 @@ func _draw_sample(frame: int) -> void:
     if first <= 0.01 or shadow >= first * 0.5 or restored <= first * 0.9:
         _finish("occlusion")
         return
-    resolver.close()
     var failure := _brush_motion()
+    if failure.is_empty(): failure = _wave_motion()
+    resolver.close()
     if not failure.is_empty():
         _finish(failure)
         return
@@ -311,6 +312,65 @@ func _brush_motion() -> String:
                     or not is_finite(old_z) or absf(old_z - (distance_units if valid else 0.0)) > 0.001):
                 return "brush_correspondence_%d_%d" % [i, pixel]
     print("QR_PATH_BRUSH frames=", centers.size())
+    return ""
+
+# A stationary +X view of the wall at x=8. Opposed one-degree FOV waves
+# preserve history until both axes narrow abruptly on the final sample.
+func _wave_motion() -> String:
+    var view := Camera.new()
+    var planes := Vector2(1, 32)
+    var previous_tan := Vector2.ZERO
+    var max_error := 0.0
+    for i in 4:
+        var frame := scene.frame_id() + 1
+        var time_ms := 300 + 16 * i
+        var wave := deg_to_rad(sin(time_ms * 0.4 * TAU / 1000.0))
+        var tangents := Vector2(tan(PI / 4.0 + wave * 0.5), tan(atan(9.0 / 16.0) - wave * 0.5))
+        if i == 3: tangents = Vector2(0.5, 9.0 / 32.0)
+        var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1,
+                tangents.x, tangents.y]).to_byte_array()
+        var cut := i == 0 or i == 3
+        var jitter: Vector2 = PHASES[0 if cut else i] / Vector2(16, 18)
+        if (not view.prepare(1, frame, time_ms, camera, planes, scene.world_count, 0, SIZE, SIZE, 1)
+                or view.reset != cut or not view.jitter.is_equal_approx(jitter)):
+            return "wave_camera_%d" % time_ms
+        if not scene.cast_frame(1, frame, camera, PackedByteArray(), PackedByteArray(),
+                Vector3.ZERO, view.jitter, planes, time_ms):
+            return "wave_cast_" + scene.last_error
+        if (not flow.dispatch(1, frame, view.params, view.poses)
+                or not resolver.resolve(1, frame, view.jitter, view.reset) or not view.commit(frame)):
+            return "wave_motion_%d" % time_ms
+        var history := rd.texture_get_data(resolver.history_for_check(), 0)
+        if history.size() != SIZE.x * SIZE.y * 8: return "wave_history_readback"
+        var vectors := rd.texture_get_data(flow.motion, 0)
+        var mask := rd.texture_get_data(flow.validity, 0)
+        var depth := rd.texture_get_data(scene.depth, 0)
+        var previous := rd.texture_get_data(flow.previous_depth, 0)
+        if (mask.size() != SIZE.x * SIZE.y or vectors.size() != mask.size() * 4
+                or depth.size() != vectors.size() or previous.size() != vectors.size()):
+            return "wave_readback_%d" % time_ms
+        # Project the same ray with the previous half-angle tangents. Motion
+        # excludes jitter, but the current ray starts at the jittered sample.
+        for point: Vector2i in [Vector2i(8, 13), Vector2i(55, 50)]:
+            var pixel := point.y * SIZE.x + point.x
+            var offset := pixel * 4
+            var z := depth.decode_float(offset)
+            var old_z := previous.decode_float(offset)
+            if (mask[pixel] != (0 if cut else 255) or not is_finite(z) or absf(z - 8.0) > 0.001
+                    or not is_finite(old_z) or absf(old_z - (0.0 if cut else 8.0)) > 0.001):
+                return "wave_depth_%d_%d" % [time_ms, pixel]
+            var age := history.decode_half(pixel * 8 + 6)
+            if age != (1.0 if cut else float(i + 1)):
+                return "wave_history_%d_%d_%s" % [time_ms, pixel, age]
+            var ray := Vector2(point) + Vector2(0.5, 0.5) - jitter - Vector2(SIZE) * 0.5
+            var expected := Vector2.ZERO if cut else ray * (tangents / previous_tan - Vector2.ONE)
+            var delta := Vector2(vectors.decode_half(offset), vectors.decode_half(offset + 2))
+            # At ~0.011 px per axis, one half-float step is under 0.000008 px.
+            if not delta.is_finite() or delta.distance_to(expected) > 0.00005:
+                return "wave_delta_%d_%d_%s" % [time_ms, pixel, delta]
+            max_error = maxf(max_error, delta.distance_to(expected))
+        previous_tan = tangents
+    print("QR_PATH_WAVE frames=4 max_error_px=", max_error)
     return ""
 
 # Each pair repeats the small and large off-camera red emitter. Generations
