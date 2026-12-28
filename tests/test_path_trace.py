@@ -352,7 +352,10 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("vec2 whole = floor(spatial) + phase", SHADER)
         self.assertIn("sin(slot * (2.0 * PI / 1023.0))", SHADER)
         color = SHADER.split("vec4 surface_color(")[1].split("struct Hit")[0]
-        self.assertLess(color.index("if (layered)"), color.index("transforms[a.material]"))
+        transform = color.index("if (layered || (m.rect.y & 0x40000000u) != 0u)")
+        self.assertLess(transform, color.index("transforms[a.material]"))
+        self.assertLess(color.index("transforms[a.material]"), color.index("if (layered)"))
+        self.assertLess(color.index("if (layered)"), color.index("atlas_layer(st,m.rect >> 16u,"))
         self.assertIn("uv.wave.w != 0.0", color)
         self.assertIn("delta - floorf(delta)", SCENE)
         self.assertIn("vec2 scroll = uv.scroll_scale.xy", color)

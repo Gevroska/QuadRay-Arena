@@ -68,7 +68,7 @@ var _source_buffer: RID
 var _source_offset := 0
 const EMISSIVE := 1
 const SKY_APERTURE := 2
-const LAYERED := 3
+const STATIC_ONLY := 3 # Covered, transformed or separately composited map texture.
 var _material_kind := PackedByteArray()
 var _pipeline: RID
 var _bindings: RID
@@ -188,7 +188,7 @@ static func _valid_mesh(data: PackedByteArray, material_count: int,
         if not static_table.is_empty() and (static_table.decode_u32(material * MATERIAL_BYTES + 32) & ACTOR_VISIBILITY):
             return false
         var kind := 0 if mask.is_empty() else mask[material]
-        if kind == SKY_APERTURE or kind == LAYERED: return false
+        if kind == SKY_APERTURE or kind == STATIC_ONLY: return false
         if kind == EMISSIVE:
             var appended := sources.size() + 1
             sources.append(offset + start / TRIANGLE_BYTES)
@@ -210,6 +210,8 @@ static func _valid_mesh(data: PackedByteArray, material_count: int,
 # (linear emissive multiplier RGB, roughness), then uint4 atlas xywh in pixels.
 # Bits 0..13 and 16..29 are two atlas rectangles. Width bits 31 and 30
 # are base clamp and cover presence. Height bits 31 and 30 are sky and cover clamp.
+# Y bit 30 marks a transformed base without a cover. Bit 31 reserves
+# primary emission for a separately composited animation.
 # X bits 30 and 31 hide actors from the camera and direct shadow rays respectively.
 # The atlas is RGBA8 UNORM with sRGB-encoded RGB and linear alpha, mip 0.
 static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> bool:
@@ -224,10 +226,16 @@ static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> boo
         var y := data.decode_u32(p+36)
         var width := data.decode_u32(p+40)
         var height := data.decode_u32(p+44)
-        if (y & 0xc0000000) or ((x | y | width | height) & 0xc000): return false
+        if (x | y | width | height) & 0xc000: return false
+        var composited := (y & 0x80000000) != 0
         var sky := (height & 0x80000000) != 0
         var cover := (width & 0x40000000) != 0
-        if (x & ACTOR_VISIBILITY) and (cover or sky): return false
+        var standalone := (y & 0x40000000) != 0
+        if composited and (cover or sky or standalone or (x & ACTOR_VISIBILITY)
+                or data.decode_float(p+12) != 0.0 or _vector(data,p+16) == Vector3.ZERO):
+            return false
+        if standalone and (cover or sky): return false
+        if (x & ACTOR_VISIBILITY) and (cover or sky or standalone): return false
         if sky and (cover or data.decode_float(p+12) != 0.0 or _vector(data,p+16) != Vector3.ZERO):
             return false
         if cover:
@@ -283,6 +291,22 @@ static func _valid_lights(data: PackedByteArray, dynamic_count: int = 0, eye_lig
             return false
     return true
 
+# Validate the expanded GPU table independently of the native packet reader.
+# Only a covered background permits both a stationary and a moving base.
+static func _valid_uv(materials: PackedByteArray, uv: PackedByteArray) -> bool:
+    if materials.size() % MATERIAL_BYTES or uv.size() != materials.size() / MATERIAL_BYTES * UV_BYTES:
+        return false
+    for i in materials.size() / MATERIAL_BYTES:
+        var active := false
+        for offset in range(0, UV_BYTES, 4):
+            var value := uv.decode_float(i * UV_BYTES + offset)
+            if not is_finite(value) or absf(value) > 4096.0: return false
+            active = active or value != 0.0
+        var standalone := (materials.decode_u32(i * MATERIAL_BYTES + 36) & 0x40000000) != 0
+        var cover := (materials.decode_u32(i * MATERIAL_BYTES + 40) & 0x40000000) != 0
+        if standalone and cover or not cover and active != standalone: return false
+    return true
+
 # Keep transport depth fixed over the scene lifetime. Shorter paths isolate
 # light contributions in matched diagnostic scenes. Play uses all four.
 func start(generation: int, extent: Vector2i, world: PackedByteArray, dynamic_capacity: int,
@@ -306,10 +330,7 @@ func start(generation: int, extent: Vector2i, world: PackedByteArray, dynamic_ca
         uv.fill(0)
     elif uv.size() != expected:
         return _fail("uv_size")
-    else:
-        for i in range(0, expected, 4):
-            var value := uv.decode_float(i)
-            if not is_finite(value) or absf(value) > 4096.0: return _fail("uv_range")
+    if not _valid_uv(materials, uv): return _fail("uv_range")
     var device := RenderingServer.get_rendering_device()
     if not supported(device):
         return _fail("unsupported")
@@ -441,8 +462,9 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID,
         var offset := i * MATERIAL_BYTES
         if materials.decode_u32(offset + 44) & 0x80000000:
             _material_kind[i] = SKY_APERTURE
-        elif materials.decode_u32(offset + 40) & 0x40000000:
-            _material_kind[i] = LAYERED
+        elif ((materials.decode_u32(offset + 40) & 0x40000000)
+                or (materials.decode_u32(offset + 36) & 0xc0000000)):
+            _material_kind[i] = STATIC_ONLY
         elif _vector(materials, offset + 16) != Vector3.ZERO:
             _material_kind[i] = EMISSIVE
         else:

@@ -115,6 +115,37 @@ static func scene_lights(packet: Dictionary) -> PackedByteArray:
     if packet.map_lights > 0: return packet.lights
     return Probe.with_eye_light(packet.camera, packet.lights)
 
+# Lamp strengths are already radiometric. Decode just the authored tint,
+# preserving peak intensity and leaving transient effects and the eye lamp alone.
+static func _tint(rgb: Vector3) -> Vector3:
+    var peak := maxf(rgb.x, maxf(rgb.y, rgb.z))
+    if peak <= 0.0: return Vector3.ZERO
+    var linear := Color(rgb.x / peak, rgb.y / peak, rgb.z / peak).srgb_to_linear()
+    return Vector3(linear.r, linear.g, linear.b)
+
+static func map_lighting(lights: PackedByteArray, moving: int) -> PackedByteArray:
+    var result := lights.duplicate()
+    for pos in range(moving * Scene.LIGHT_BYTES, lights.size(), Scene.LIGHT_BYTES):
+        var rgb := Scene._vector(lights, pos + 16)
+        # Leave malformed or zero records intact for the scene validator.
+        if not rgb.is_finite() or rgb[rgb.min_axis_index()] < 0.0:
+            continue
+        var peak := rgb[rgb.max_axis_index()]
+        if peak == 0.0: continue
+        var value := _tint(rgb) * peak
+        for axis in 3: result.encode_float(pos + 16 + axis * 4, value[axis])
+    return result
+
+# Use the authored sun as a hue estimate for diffuse skylight. A second
+# tint factor deepens colored horizons. Neutral or absent suns stay gray.
+static func skylight(lights: PackedByteArray) -> Vector3:
+    var neutral := Vector3.ONE * 0.1
+    if not Scene._sun_count(lights): return neutral
+    var rgb := Scene._vector(lights, lights.size() - 16)
+    if not rgb.is_finite() or rgb == Vector3.ZERO or rgb[rgb.min_axis_index()] < 0.0: return neutral
+    var tint := _tint(rgb)
+    return neutral * tint * tint
+
 # Render thread only. All references below retire before the framebuffer.
 var _scene := Scene.new()
 var _motion := preload("res://motion_pass.gd").new()
@@ -351,11 +382,13 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary) -
             packet.actors, packet.get("brushes", PackedByteArray())):
         return _fallback("camera")
     var lights := scene_lights(packet)
+    var sky := skylight(lights)
+    if packet.map_lights > 0: lights = map_lighting(lights, packet.dynamic_count)
     if _timing and _submitted > 0:
         _timing_key = _time_key(epoch, seq)
         rd.capture_timestamp(_timing_key + "/start")
     if not _scene.cast_frame(epoch, seq, packet.camera, packet.actors, lights,
-            Vector3(0.1, 0.1, 0.1), _camera.jitter, packet.planes, packet.time_ms,
+            sky, _camera.jitter, packet.planes, packet.time_ms,
             lights.size() > packet.lights.size(), packet.dynamic_count):
         return _fallback("trace_" + _scene.last_error, epoch)
     if not _timing_key.is_empty(): rd.capture_timestamp(_timing_key + "/cast")

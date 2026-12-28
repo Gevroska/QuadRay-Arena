@@ -179,6 +179,43 @@ static func _surface_detail(data: PackedByteArray, p: int, first: int) -> bool:
             if data.decode_u32(a+offset+axis) != data.decode_u32(b+offset+axis): return false
     return true
 
+# A moving opaque background, two straight-alpha details and a stationary
+# mask followed by a destination-alpha lightmap filter. Only the two inner
+# draws are missing from the ray material. Require a single shared surface.
+static func _alpha_cover(data: PackedByteArray, p: int, first: int) -> int:
+    if p < first + 4 * 144 or p + 144 > data.size() or data.decode_u32(p + 80) != 0x83:
+        return -1
+    # World layer v1. A zero from a legacy packet or an omitted cover
+    # cannot authorize replay just because the draws use matching states.
+    if data.decode_float(p + 76) != data.decode_u32(p - 144 + 96): return -1
+    var base := p - 4 * 144
+    var count := data.decode_u32(base + 112)
+    var start := data.decode_float(base + 72)
+    if (count == 0 or count % 3 or not is_finite(start) or start != floorf(start)
+            or start < 0 or start + count * 5 > (first - 64) / 32):
+        return -1
+    for i in 5:
+        var q := base + i * 144
+        if (data.decode_u32(q + 80) != [0x100, 0x65, 0x65, 0x65, 0x83][i]
+                or data.decode_float(q + 72) != start + i * count
+                or data.decode_u32(q + 112) != count or data.decode_u32(q + 92) != 0
+                or data.decode_u32(q + 132) or data.decode_u32(q + 136)
+                or data.decode_u32(q + 84) or data.decode_u32(q + 100)
+                or not data.decode_u32(q + 96) or data.decode_u32(q + 108)
+                or data.decode_u32(q + 104) != data.decode_u32(base + 104)
+                or data.decode_float(q + 64) != 0.0 or data.decode_float(q + 68) != 1.0
+                or data.slice(q, q + 64) != data.slice(base, base + 64)
+                or data.slice(q + 116, q + 132) != data.slice(base + 116, base + 132)):
+            return -1
+    var a := 64 + int(start) * 32
+    for i in range(1, 5):
+        var b := a + i * count * 32
+        for offset in range(0, count * 32, 32):
+            for axis in [0, 4, 8]:
+                if data.decode_u32(a + offset + axis) != data.decode_u32(b + offset + axis):
+                    return -1
+    return p - 144
+
 func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot: Dictionary = {}) -> void:
     if failed: return
     var start := Time.get_ticks_usec()
@@ -201,12 +238,28 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
     var p := length+64
     var states: Array[RID] = []
     var detail_states: Dictionary[int,RID] = {}
+    var masks: Dictionary[int,int] = {}
     for i in count:
+        # Mode four is private to the validated pair below. A packet must
+        # never supply the cover offset used by the vertex shader.
+        if data.decode_u32(p + 84) > 3:
+            fail("texture combination")
+            return
         var rid: RID = pipelines.pipeline(data.decode_u32(p+80),data.decode_u32(p+104),data.decode_u32(p+108)!=0)
         if not rid.is_valid():
             fail("pipeline %d %d %d" % [data.decode_u32(p+80),data.decode_u32(p+104),data.size()])
             return
         states.append(rid)
+        if path_view != null and data.decode_u32(p+80) == 0x83:
+            var cover := _alpha_cover(data,p,length+64)
+            if cover >= 0:
+                var trace_size: Vector2i = path_view._trace_extent(extent)
+                var scale := clampi(ceili(maxf(float(extent.x)/trace_size.x, float(extent.y)/trace_size.y)), 1, 3)
+                var inner: RID = pipelines.pipeline(0x65, data.decode_u32(p+104), true, scale)
+                if inner.is_valid():
+                    for index in range(i - 3, i - 1):
+                        masks[index] = cover
+                        detail_states[index] = inner
         if path_view != null and _surface_detail(data,p,length+64):
             # Nearest jittered depth can lie half an input pixel away on
             # each axis. Bound that displacement in output pixels.
@@ -248,7 +301,7 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
             var kind := data.decode_u32(p+92)
             var far_depth := data.decode_float(p+68)
             var weapon := far_depth > 0.0 and far_depth < 0.99
-            var overlay := data.decode_u32(p+136) != 0
+            var overlay := data.decode_u32(p+136) != 0 or masks.has(i)
             # Cloud and sun layers occupy depth one. Require depth testing
             # even on additive layers, so traced foregrounds occlude them.
             # Ordinary geometry starts at zero. HUD subviews have their own range.
@@ -268,6 +321,7 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
                 _reported_sky = true
         var first := data.decode_u32(p+96)
         var second := data.decode_u32(p+100)
+        if traced and masks.has(i): second = data.decode_u32(masks[i] + 96)
         if not second: second = first
         if states[i] != last:
             rd.draw_list_bind_render_pipeline(dl,states[i])
@@ -276,6 +330,10 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
         rd.draw_list_bind_uniform_set(dl,images[second][2],1)
         rd.draw_list_bind_uniform_set(dl,mesh_set,2)
         var pc := data.slice(p,p+112)
+        if traced and masks.has(i):
+            # Mode four borrows only the cover UVs, for this draw list.
+            pc.encode_float(76, data.decode_float(masks[i] + 72))
+            pc.encode_u32(84, 4)
         var status := layout.has(p) and data.decode_u32(p+136) == 2
         if status:
             # Reserve the nearest depth range for small 3D status subviews.

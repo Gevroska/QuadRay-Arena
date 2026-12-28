@@ -18,8 +18,8 @@ void main() {
         vec2 uv = (cell+0.5)/vec2(64,32);
         vec3 rgb = textureLod(lighting, uv, 0.0).rgb;
         float luma = dot(rgb,vec3(0.2126,0.7152,0.0722));
-        if (isnan(luma) || isinf(luma)) luma = 0.1;
-        sum += log2(clamp(luma, 0.0009765625, 1.0));
+        if (isnan(luma) || isinf(luma)) luma = 0.035;
+        sum += log2(clamp(luma, 1.0 / 4096.0, 1.0));
     }
     values[id] = sum;
     barrier();
@@ -28,7 +28,9 @@ void main() {
         barrier();
     }
     if (id == 0u) {
-        float target = clamp(log2(0.1) - values[0]/2048.0, -1.0, 6.0);
+        // Keep midtones near the authored low-key palette while preserving
+        // headroom for emissive surfaces and the native additive passes.
+        float target = clamp(log2(0.035) - values[0]/2048.0, -2.5, 6.0);
         // Keep muzzle flashes from causing a sudden loss of visibility.
         // On startup use the measured scene without a fade from black.
         if (frame.first != 0u) stops = target;

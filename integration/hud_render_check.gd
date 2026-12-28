@@ -296,6 +296,71 @@ func _panel_layers() -> String:
     print("QR_PANEL_LAYER_OK")
     return ""
 
+func _alpha_layers() -> String:
+    # A rotating red ring over green is visible through a fixed ring mask.
+    # Blue base and cover passes and the black lightmap must stay filtered.
+    var packet := _packet(13, 32, false)
+    var surface := Rect2(0, 0, 640, 480)
+    for i in 5:
+        var p := DRAWS + 144 * i
+        for word in range(p, p + 144, 4): packet.encode_u32(word, 0)
+        _draw(packet, i, 6 * i, 6, 0)
+        _quad(packet, i, surface, [0xffff0000, 0xff00ff00, 0xff0000ff, 0xffff0000, 0xff000000][i])
+        packet.encode_u32(p + 80, [0x100, 0x65, 0x65, 0x65, 0x83][i])
+        packet.encode_u32(p + 92, 0)
+        packet.encode_u32(p + 96, 1 if i == 2 or i == 3 else 2)
+    var cover := DRAWS + 3 * 144
+    var lightmap := cover + 144
+    if Renderer._alpha_cover(packet, lightmap, DRAWS) != -1: return "absent cover marker"
+    packet.encode_float(lightmap + 76, 2.0)
+    if Renderer._alpha_cover(packet, lightmap, DRAWS) != -1: return "wrong cover marker"
+    packet.encode_float(lightmap + 76, 1.0)
+    # A single mismatch anywhere in the group must reject the pairing.
+    for offset: int in [64 + 23 * 32 + 8, DRAWS + 80, DRAWS + 144 + 92, cover + 48,
+            cover + 64, cover + 68, cover + 72, cover + 84, cover + 100, cover + 104,
+            cover + 112, cover + 124, cover + 136, lightmap + 80]:
+        var different := packet.duplicate()
+        if offset < DRAWS or (offset >= cover and offset <= cover + 72):
+            different.encode_float(offset, 12.0 if offset == cover + 72 else 0.5)
+        else:
+            different.encode_u32(offset, different.decode_u32(offset) ^ 1)
+        if Renderer._alpha_cover(different, lightmap, DRAWS) != -1:
+            return "alpha cover mismatch at %d" % offset
+    for phase in 2:
+        # Rotate off-center UVs by half a turn. Keep the solid layer UVs
+        # inside the opening so using either detail's UVs as the mask fails.
+        for vertex in 6:
+            var uv := 64 + (6 + vertex) * 32 + 12
+            packet.encode_float(uv, 0.5)
+            packet.encode_float(uv + 4, 0.5)
+            var source := uv + 12 * 32
+            var u := packet.decode_float(source)
+            var v := packet.decode_float(source + 4)
+            packet.encode_float(uv + 6 * 32, (1.0 - u if phase else u) + 0.25)
+            packet.encode_float(uv + 6 * 32 + 4, 1.0 - v if phase else v)
+        if Renderer._alpha_cover(packet, lightmap, DRAWS) != cover: return "alpha cover pairing"
+        RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "path"))
+        var drawn: int = await completed
+        if drawn != 13 + phase: return "alpha draw"
+        canvas.render_target_update_mode = SubViewport.UPDATE_ONCE
+        await process_frame
+        await RenderingServer.frame_post_draw
+        var image := canvas.get_texture().get_image()
+        if image == null or image.get_size() != renderer.extent: return "alpha readback"
+        var red := image.get_pixel(595 if phase else 765, 382)
+        var green := image.get_pixel(765 if phase else 595, 382)
+        if red.r < 0.9 or red.g > 0.1 or red.b > 0.1: return "alpha rotating detail"
+        if green.g < 0.9 or green.r > 0.1 or green.b > 0.1: return "alpha solid detail"
+        # Both rings overlap here. The stationary cover must leave the
+        # traced background untouched, including where red was opaque.
+        var blocked := image.get_pixel(850 if phase else 510, 167)
+        if blocked.r > 0.35 or blocked.g > 0.35 or blocked.b > 0.35: return "alpha mask"
+        # Linear sampling at the inner edge should yield partial coverage.
+        var edge := image.get_pixel(1020 if phase else 340, 382)
+        if edge.g < 0.3 or edge.g > 0.85: return "alpha mask edge"
+    print("QR_ALPHA_COVER_OK")
+    return ""
+
 func _exercise() -> String:
     RenderingServer.call_on_render_thread(renderer.init.bind(_done, Vector2i(1360, 765)))
     var initialized: int = await completed
@@ -321,7 +386,9 @@ func _exercise() -> String:
             if not issue.is_empty(): return issue
     var issue := await _sky_layers()
     if not issue.is_empty(): return issue
-    return await _panel_layers()
+    issue = await _panel_layers()
+    if not issue.is_empty(): return issue
+    return await _alpha_layers()
 
 func _initialize() -> void:
     canvas.disable_3d = true

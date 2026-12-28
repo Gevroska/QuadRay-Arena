@@ -23,6 +23,9 @@ void main() {
     p.z=pc.depth.x*p.w+0.5*(pc.depth.y-pc.depth.x)*clip_margin.x;
     gl_Position=p;
     tex0=vec2(f(i+3u),f(i+4u));
-    tex1=vec2(f(i+5u),f(i+6u));
+    if(pc.flags.y==4u) {
+        uint cover=(uint(gl_VertexIndex)+uint(pc.depth.w))*8u;
+        tex1=vec2(f(cover+3u),f(cover+4u));
+    } else tex1=vec2(f(i+5u),f(i+6u));
     tint=unpackUnorm4x8(mesh.words[i+7u]);
 }

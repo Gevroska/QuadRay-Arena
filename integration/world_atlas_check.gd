@@ -130,6 +130,117 @@ func _layers(packet: PackedByteArray) -> String:
     sources.erase(8191)
     return ""
 
+static func _static_packet(packet: PackedByteArray) -> PackedByteArray:
+    var world := packet.slice(0, PREFIX)
+    world.encode_u32(4, Atlas.STATIC_VERSION)
+    var records := PackedByteArray()
+    records.resize(8192 * 32)
+    records.fill(0)
+    world.append_array(records)
+    world.append_array(packet.slice(PREFIX))
+    return world
+
+func _base_uv(packet: PackedByteArray) -> String:
+    var world := _static_packet(packet)
+    # Force the first tile onto the second shelf. Include a stationary cover
+    # and an emissive cutout sharing its texture with an actor.
+    sources[7] = sources[3]
+    world.encode_u32(32, 7)
+    world.encode_u32(52, 1 | (3 << 2))
+    world.encode_u32(68, 1 | (960 << 16))
+    world.encode_u32(84, 3)
+    world.encode_float(92, 1.0)
+    var moving := packet.duplicate()
+    moving.encode_u32(4, Atlas.ACTOR_VERSION)
+    if not result.build_pair(world, moving, 7, _fetch): return "base_uv_baseline"
+    var expected := result.materials.duplicate()
+    expected.encode_u32(36, 0x40000002)
+    expected.encode_u32(2 * 48 + 36, 0x40000000)
+    expected.encode_u32(4 * 48 + 32, 0x80000001)
+    moving.encode_u32(36, 0x8001) # The same bit means visibility in actor v3.
+    world.encode_u32(36, 0x8001)
+    world.encode_float(PREFIX + 28, -4096.0)
+    world.encode_float(PREFIX + 32, 0.125) # A layered transform needs no new flag.
+    world.encode_u32(68, 0x8001 | (960 << 16))
+    world.encode_float(PREFIX + 64, 0.25)
+    world.encode_float(PREFIX + 72, 1.0)
+    world.encode_float(PREFIX + 76, 1.0)
+    calls.clear()
+    if (not result.build_pair(world, moving, 7, _fetch) or calls != [7, 5, 3]
+            or result.materials != expected or result.uv != world.slice(PREFIX, PREFIX + 8 * 32)
+            or result.world != packet.slice(PREFIX)):
+        return "base_uv_pack"
+    sources.erase(7)
+    var sky := world.duplicate()
+    sky.encode_u32(84, 0x8003)
+    sky.encode_float(PREFIX + 96, 1.0)
+    if not _reject(sky) or not calls.is_empty() or result.last_error != "world_material":
+        return "base_uv_sky"
+    for pair in [[32, 0], [36, 0x8000], [36, 0x8003], [36, 0x8001 | (3 << 2)]]:
+        var bad := world.duplicate()
+        bad.encode_u32(pair[0], pair[1])
+        if not _reject(bad) or not calls.is_empty() or result.last_error != "world_material":
+            return "base_uv_flags"
+    for pair in [[36, 1], [PREFIX + 28, 0], [PREFIX + 28, 0x80000000],
+            [PREFIX, 0x7fc00000], [PREFIX + 92, 0x7f800000], [PREFIX + 92, 0x45800800]]:
+        var bad := world.duplicate()
+        bad.encode_u32(pair[0], pair[1])
+        if not _reject(bad) or not calls.is_empty() or result.last_error != "world_uv":
+            return "base_uv_record"
+    var legacy := packet.duplicate()
+    legacy.encode_u32(36, 0x8001)
+    if (not _reject(legacy) or not calls.is_empty()
+            or result.build_pair(packet, legacy, 7, _fetch) or not _cleared() or not calls.is_empty()):
+        return "base_uv_legacy"
+    return ""
+
+func _separate_emission(packet: PackedByteArray) -> String:
+    const POWER := 960 << 16
+    var world := _static_packet(packet)
+    sources[7] = sources[3]
+    world.encode_u32(32, 7)
+    world.encode_u32(36, POWER | 1)
+    world.encode_u32(84, 3)
+    world.encode_float(92, 1.0)
+    var moving := packet.duplicate()
+    moving.encode_u32(4, Atlas.ACTOR_VERSION)
+    moving.encode_u32(36, POWER | 0xc001)
+    if not result.build_pair(world, moving, 7, _fetch): return "emission_baseline"
+    # Only the background marker changes. Preserve its nonzero tile origin,
+    # the sky aperture and both visibility bits of the ordinary actor emitter.
+    var expected := result.materials.duplicate()
+    expected.encode_u32(36, 0x80000002)
+    world.encode_u32(36, POWER | 3)
+    calls.clear()
+    if (not result.build_pair(world, moving, 7, _fetch) or calls != [7, 5, 3]
+            or result.materials != expected or result.materials.decode_u32(3 * 48 + 44) != 0x80000001
+            or result.materials.decode_u32(4 * 48 + 32) != 0xc0000001
+            or result.materials.decode_u32(4 * 48 + 36) != 0):
+        return "emission_pack"
+    for channel in 3:
+        if result.materials.decode_float(16 + channel * 4) != 7.5: return "emission_rgb"
+    sources.erase(7)
+    for pair in [[32, 0], [32, 8192], [36, 3], [36, POWER | 2], [36, POWER | 3 | (5 << 2)],
+            [40, 0x3f000000], [44, 0x7fc00000], [84, POWER | 3]]:
+        var bad := world.duplicate()
+        bad.encode_u32(pair[0], pair[1])
+        if not _reject(bad) or not calls.is_empty() or result.last_error != "world_material":
+            return "emission_flags"
+    world.encode_float(PREFIX + 28, 1.0)
+    if not _reject(world) or not calls.is_empty() or result.last_error != "world_uv":
+        return "emission_uv"
+    world.encode_u32(36, POWER | 0x8003)
+    if not _reject(world) or not calls.is_empty() or result.last_error != "world_material":
+        return "emission_base_uv"
+    var legacy := packet.duplicate()
+    legacy.encode_u32(36, POWER | 3)
+    if not _reject(legacy) or not calls.is_empty(): return "emission_legacy"
+    moving.encode_u32(36, POWER | 0xc003)
+    for actor in [legacy, moving]:
+        if result.build_pair(packet, actor, 7, _fetch) or not _cleared() or not calls.is_empty():
+            return "emission_actor"
+    return ""
+
 func _pair(packet: PackedByteArray) -> String:
     var moving := packet.slice(0, PREFIX + 240)
     moving.encode_u32(12, 2)
@@ -243,6 +354,10 @@ func _run() -> String:
     sources[5].encode_u32(8, 0)
     var layer_error := _layers(packet)
     if not layer_error.is_empty(): return layer_error
+    var uv_error := _base_uv(packet)
+    if not uv_error.is_empty(): return uv_error
+    var emission_error := _separate_emission(packet)
+    if not emission_error.is_empty(): return emission_error
     if not _success(packet):
         return "decode"
     var sky := packet.duplicate()

@@ -379,9 +379,37 @@ func _wave_motion() -> String:
     print("QR_PATH_WAVE frames=4 max_error_px=", max_error)
     return ""
 
+# Look directly at the panel, then light its base with a green point.
+# Both ordinary and composited panels must keep their diffuse response.
+func _panel_face(direct: Scene, camera: PackedByteArray, composited: bool) -> String:
+    var reverse := camera.duplicate()
+    reverse.encode_float(12, -1.0)
+    reverse.encode_float(28, -1.0)
+    var center := (32 * SIZE.x + 32) * 8
+    for frame in [9, 10]:
+        var lights := PackedByteArray()
+        if frame == 10:
+            lights = PackedFloat32Array([0,0,0,0, 0,4,0,0]).to_byte_array()
+        if not direct.cast_frame(1, frame, reverse, PackedByteArray(), lights,
+                Vector3.ZERO, Vector2(0.5, 0.5), Vector2(1, 32)):
+            return "panel_cast_" + direct.last_error
+        var image := rd.texture_get_data(direct.radiance, 0)
+        var guide := rd.texture_get_data(direct.diffuse, 0)
+        if image.size() != SIZE.x * SIZE.y * 8 or guide.size() != image.size():
+            return "panel_readback"
+        var red := image.decode_half(center)
+        var green := image.decode_half(center + 2)
+        var filterable := guide.decode_half(center + 6)
+        if (red != (0.0 if composited else 16.0) or filterable != float(composited)
+                or not is_finite(green) or (green != 0.0 if frame == 9 else green <= 0.0)
+                or image.decode_half(center + 4) != 0.0):
+            return "panel_face_%d_%f_%f_%f" % [frame,red,green,filterable]
+    return ""
+
 # At a one-vertex limit the sampled light has no competing BSDF path.
 # Reuse the large static panel and compare with its direct area integral.
-func _terminal_emitter(world: PackedByteArray, materials: PackedByteArray) -> String:
+func _terminal_emitter(world: PackedByteArray, materials: PackedByteArray,
+        composited := false) -> String:
     var direct := Scene.new()
     var problem := ""
     var red := 0.0
@@ -400,11 +428,12 @@ func _terminal_emitter(world: PackedByteArray, materials: PackedByteArray) -> St
         for y in range(24, 40):
             for x in range(24, 40):
                 red += pixels.decode_half((y * SIZE.x + x) * 8)
+    if problem.is_empty(): problem = _panel_face(direct, camera, composited)
     direct.close()
     if direct.last_error == "release_hit_range": return direct.last_error
     if not problem.is_empty(): return problem
     var mean := red / (8 * 256)
-    print("QR_PATH_TERMINAL mean=", mean)
+    print("QR_PATH_PANEL mean=" if composited else "QR_PATH_TERMINAL mean=", mean)
     if not is_finite(mean) or absf(mean - EMITTER_LARGE_MEAN) > 0.08 * EMITTER_LARGE_MEAN:
         return "terminal_weight"
     return ""
@@ -436,6 +465,10 @@ func _emitter_sample(generation: int, frame: int) -> void:
         if split > 0: world.append_array(emitter.slice(0, split))
         if generation == 3:
             var problem := _terminal_emitter(world, base)
+            if problem.is_empty():
+                var panel := base.duplicate()
+                panel.encode_u32(Scene.MATERIAL_BYTES + 36, 0x80000000)
+                problem = _terminal_emitter(world, panel, true)
             if not problem.is_empty():
                 _finish(problem)
                 return
@@ -552,19 +585,36 @@ func _start_present() -> void:
     if not framebuffer.is_valid():
         _finish("present_framebuffer")
         return
+    # The first uniform midtone meters to 0.035 before the display curve.
+    var inputs := _present_inputs(Vector2.ZERO, false, 8.0, true)
+    var reason := _present_draw(inputs, Vector2.ZERO)
+    var color := PackedByteArray()
+    if reason.is_empty(): color = rd.texture_get_data(attachments[0], 0)
+    presenter.close()
+    for image in inputs:
+        if image.is_valid(): rd.free_rid(image)
+    if color.size() != SIZE.x * SIZE.y * 4 or absi(color[0] - 52) > 1:
+        _finish("present_midtone")
+        return
+    print("QR_PATH_MIDTONE code=", color[0])
     _present_sample(0)
 
-func _present_inputs(jitter: Vector2, bright: bool, distance_units: float) -> Array[RID]:
+func _present_inputs(jitter: Vector2, bright: bool, distance_units: float, uniform_gray := false) -> Array[RID]:
     # A dark field pins the initial meter at +6 stops. Only the surrounding
     # field changes during the flash. Rays sample at pixel center minus jitter.
-    var gray := 0.5 if bright else 1.0 / 1024.0
+    var gray := 0.5 if bright else 1.0 / 4096.0
     var hdr := Image.create_empty(SIZE.x, SIZE.y, false, Image.FORMAT_RGBAH)
     hdr.fill(Color(gray, gray, gray))
+    # A one-pixel vertical surface between bright sky samples. Its ramp must
+    # still interpolate vertically when the horizontal sky taps are dropped.
+    hdr.fill_rect(Rect2i(31, 28, 3, 8), Color(2, 2, 2))
     for i in 8:
         var a := (i + 1 - jitter.x) / 512.0
         var b := (i + 1 - jitter.y) / 512.0
         hdr.fill_rect(Rect2i(16 + i, 16, 1, 8), Color(a, a, a))
         hdr.fill_rect(Rect2i(40, 40 + i, 8, 1), Color(b, b, b))
+        hdr.set_pixel(32, 28 + i, Color(b, b, b))
+    if uniform_gray: hdr.fill(Color(0.125, 0.125, 0.125))
     var fmt := RDTextureFormat.new()
     fmt.width = SIZE.x
     fmt.height = SIZE.y
@@ -573,8 +623,13 @@ func _present_inputs(jitter: Vector2, bright: bool, distance_units: float) -> Ar
     var inputs: Array[RID] = [rd.texture_create(fmt, RDTextureView.new(), [hdr.get_data()])]
     fmt.format = RenderingDevice.DATA_FORMAT_R32_SFLOAT
     var guide := Image.create_empty(SIZE.x, SIZE.y, false, Image.FORMAT_RF)
-    for value: float in [distance_units, 1.0 - 1.0 / distance_units]:
-        guide.fill(Color(0, 0, 0))
+    for device: bool in [false, true]:
+        var value := 1.0 - 1.0 / distance_units if device else distance_units
+        var surface := Color(0.5 if device else 2.0, 0, 0)
+        guide.fill(Color(1.0 if device else 0.0, 0, 0))
+        guide.fill_rect(Rect2i(16, 16, 8, 8), surface)
+        guide.fill_rect(Rect2i(40, 40, 8, 8), surface)
+        guide.fill_rect(Rect2i(32, 28, 1, 8), surface)
         guide.set_pixel(19, 20, Color(value, 0, 0))
         inputs.append(rd.texture_create(fmt, RDTextureView.new(), [guide.get_data()]))
     return inputs
@@ -620,6 +675,12 @@ func _present_sample(frame: int) -> void:
         return
     if step < 0:
         for i in RAMP_CODES.size():
+            var edge := ((29 + i) * SIZE.x + 32) * 4
+            if (absi(color[edge] - RAMP_CODES[i]) > 1
+                    or distance_map.decode_float(edge) != 2.0 or z.decode_float(edge) != 0.5
+                    or distance_map.decode_float(edge + 4) != 0.0 or z.decode_float(edge + 4) != 1.0):
+                _finish("present_sky_edge_%d_%d" % [frame, i])
+                return
             for pixel: int in [20 * SIZE.x + 17 + i, (41 + i) * SIZE.x + 44]:
                 var p := pixel * 4
                 if (absi(color[p] - RAMP_CODES[i]) > 1 or color[p] != color[p + 1]
@@ -650,7 +711,7 @@ func _next_sun(frame: int) -> void:
     await process_frame
     RenderingServer.call_on_render_thread(_sun_sample.bind(frame))
 
-func _start_sun() -> bool:
+func _start_sun(scrolling := false) -> bool:
     var white := PackedFloat32Array([1, 1, 1, 0, 0, 0, 0, 0.7, 0, 0, 0, 0]).to_byte_array()
     white.encode_u32(40, 1)
     white.encode_u32(44, 1)
@@ -670,6 +731,19 @@ func _start_sun() -> bool:
     var opening := _quad(-2, 0, 2)
     for p in range(0, opening.size(), Scene.VERTEX_BYTES): opening.encode_u32(p + 20, 1)
     world.append_array(opening)
+    if scrolling:
+        var blocker := _quad(-1, 0, 16)
+        for p in range(0, blocker.size(), Scene.VERTEX_BYTES): blocker.encode_u32(p + 20, 2)
+        world.append_array(blocker)
+        white.encode_u32(2 * Scene.MATERIAL_BYTES + 36, 0x40000000)
+        white.encode_u32(2 * Scene.MATERIAL_BYTES + 40, 2)
+        var uv := PackedByteArray()
+        uv.resize((3 + ACTOR_MASKS.size()) * Scene.UV_BYTES)
+        uv.fill(0)
+        uv.encode_float(2 * Scene.UV_BYTES, 0.25)
+        uv.encode_float(2 * Scene.UV_BYTES + 8, 1.0)
+        uv.encode_float(2 * Scene.UV_BYTES + 12, 1.0)
+        return scene.start(8, SIZE, world, 0, white, atlas, uv)
     return scene.start(8, SIZE, world, 2, white, atlas)
 
 func _sun_sample(frame: int) -> void:
@@ -1233,11 +1307,11 @@ func _layered_sample() -> void:
             _finish("layered_alpha")
             return
     print("QR_PATH_LAYERED samples=", columns.size())
-    _animated_sample(camera)
+    _animated_sample(camera, true)
 
 # A 2x2 red/green ramp repeats under a fixed three-texel blue alpha strip.
 # Widen the quad so the two endpoints have different turbulence phases.
-func _animated_sample(camera: PackedByteArray) -> void:
+func _animated_sample(camera: PackedByteArray, covered: bool) -> void:
     scene.close()
     rd.free_rid(atlas)
     var texels := PackedByteArray([
@@ -1253,9 +1327,14 @@ func _animated_sample(camera: PackedByteArray) -> void:
         _finish("animated_atlas")
         return
     var layer := PackedFloat32Array([1,1,1,0, 0,0,0,0.7, 0,0,0,0]).to_byte_array()
-    layer.encode_u32(32, 2 << 16)
-    layer.encode_u32(40, 2 | (3 << 16) | 0x40000000)
-    layer.encode_u32(44, 2 | (1 << 16) | 0x40000000)
+    if covered:
+        layer.encode_u32(32, 2 << 16)
+        layer.encode_u32(40, 2 | (3 << 16) | 0x40000000)
+        layer.encode_u32(44, 2 | (1 << 16) | 0x40000000)
+    else:
+        layer.encode_u32(36, 0x40000000)
+        layer.encode_u32(40, 2)
+        layer.encode_u32(44, 2)
     var world := _quad(2048, 0, 192)
     var uv := PackedFloat32Array([-0.1,-0.25,0.5,1.5, 0.25,1279.0/2048,0.5,2]).to_byte_array()
     if not scene.start(14, SIZE, world, 0, layer, atlas, uv):
@@ -1285,12 +1364,69 @@ func _animated_sample(camera: PackedByteArray) -> void:
             var s := (u + fposmod(uv.decode_float(0)*seconds,1.0) + 0.125*(low+high))*0.5
             var t := (0.5 + fposmod(-0.25*seconds,1.0) + 0.25*lerpf(left,right,u))*1.5
             var ramp := Vector3(1-absf(fposmod(s*2-0.5,2)-1),1-absf(fposmod(t*2-0.5,2)-1),0)
-            var color := 0.96 * ramp.lerp(Vector3(0,0,1), [0.0,128.0/255,1.0][k])
+            var color := 0.96 * ramp
+            if covered: color = 0.96 * ramp.lerp(Vector3(0,0,1), [0.0,128.0/255,1.0][k])
             var pixel: int = (32 * SIZE.x + columns[k]) * 8
             for channel in 3:
                 var actual := diffuse.decode_half(pixel + channel*2)
                 if not is_finite(actual) or absf(actual - color[channel]) > 0.0007:
                     _finish("animated_%d_%d_%d_%f_%f" % [i,k,channel,actual,color[channel]])
                     return
-    print("QR_PATH_ANIMATED samples=15")
+    if covered:
+        print("QR_PATH_ANIMATED samples=15")
+        _animated_sample(camera, false)
+        return
+    print("QR_PATH_BASE_UV samples=15")
+    _scrolling_mask(camera)
+
+# A two-texel mask crosses the view axis. The forward camera sees a
+# receiver, the reverse camera sees the mask or the sky behind it.
+func _scrolling_mask(camera: PackedByteArray) -> void:
+    scene.close()
+    rd.free_rid(atlas)
+    var fmt := RDTextureFormat.new()
+    fmt.width = 2
+    fmt.height = 1
+    fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    var texels := PackedByteArray([255,255,255,255, 255,255,255,0])
+    atlas = rd.texture_create(fmt, RDTextureView.new(), [texels])
+    if not atlas.is_valid() or not _start_sun(true):
+        _finish("scroll_start_" + scene.last_error)
+        return
+    var reverse := camera.duplicate()
+    reverse.encode_float(12, -1.0)
+    reverse.encode_float(28, -1.0)
+    var lights := PackedFloat32Array([-1,0,0,0, 1,0,0,0]).to_byte_array()
+    lights.encode_u32(28, 1)
+    var center := 32 * SIZE.x + 32
+    var times := [1000,1000,3000,3000,5000,5000]
+    for i in times.size():
+        var backward := (i & 1) != 0
+        var blocked := i == 2 or i == 3
+        if not scene.cast_frame(8, i + 1, reverse if backward else camera, PackedByteArray(),
+                lights, Vector3.ZERO, Vector2(0.5,0.5), Vector2(0.5,32), times[i]):
+            _finish("scroll_cast_" + scene.last_error)
+            return
+        var depth := rd.texture_get_data(scene.depth, 0)
+        var radiance := rd.texture_get_data(scene.radiance, 0)
+        var reflection := rd.texture_get_data(scene.hit_distance, 0)
+        if (depth.size() != SIZE.x * SIZE.y * 4 or radiance.size() != depth.size() * 2
+                or reflection.size() != depth.size()):
+            _finish("scroll_readback")
+            return
+        var z := depth.decode_float(center * 4)
+        var red := radiance.decode_half(center * 8)
+        var distance_units := reflection.decode_float(center * 4)
+        var expected := (1.0 if blocked else 0.0) if backward else 8.0
+        if not is_finite(z) or absf(z - expected) > 0.001:
+            _finish("scroll_depth_%d_%f" % [i,z])
+            return
+        if backward: continue
+        if (not is_finite(red) or absf(red - (0.0 if blocked else SUN_RED)) > 0.001
+                or not is_finite(distance_units)
+                or absf(distance_units - (9.0 - 1.0 / 64.0 if blocked else 0.0)) > 0.001):
+            _finish("scroll_light_%d_%f_%f" % [i,red,distance_units])
+            return
+    print("QR_PATH_SCROLL_MASK frames=6")
     _finish("ok")

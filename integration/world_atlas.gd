@@ -15,6 +15,7 @@ const PREFIX := 32 + MAX_MATERIALS * 16
 const STATIC_PREFIX := PREFIX + MAX_MATERIALS * UV_BYTES
 const TEXTURE_SLOTS := 8192
 const OVERLAY_MASK := 0x7ffc # Static material bits 2..14 hold a second texture ID.
+const BASE_UV := 0x8000 # Static v2 only. The base has a transform and no cover.
 const POOL_BYTES := 256 * 1024 * 1024
 const MAX_SIDE := 8192
 
@@ -41,21 +42,33 @@ func _fail(reason: String) -> bool:
     last_error = reason
     return false
 
+# Static v2 reuses the sky low word only with positive emission. The
+# background still lights the scene when its visible glow is drawn separately.
+static func _separate_emission(flags: int) -> bool:
+    return (flags & 0xffff) == 3 and (flags >> 16) > 0
+
 static func _valid_material(packet: PackedByteArray, pos: int, moving := false) -> bool:
     var id := packet.decode_u32(pos)
     var flags := packet.decode_u32(pos + 4)
     var cutoff := packet.decode_float(pos + 8)
     var roughness := packet.decode_float(pos + 12)
+    if id >= TEXTURE_SLOTS or not (roughness >= 0.0 and roughness <= 1.0):
+        return false
     if moving and packet.decode_u32(4) == ACTOR_VERSION:
         flags &= ~ACTOR_MASK
     if flags == 3:
         return not moving and id == 0 and cutoff == 0.0 and roughness == 1.0
+    if flags & 2:
+        return (not moving and packet.decode_u32(4) == STATIC_VERSION and _separate_emission(flags)
+            and id > 0 and cutoff == 0.0)
+    if (flags & BASE_UV) and (moving or packet.decode_u32(4) != STATIC_VERSION
+            or id == 0 or (flags & OVERLAY_MASK)):
+        return false
     if (flags & OVERLAY_MASK) and (moving or id == 0 or cutoff != 0.0):
         return false
-    return (id < TEXTURE_SLOTS and (flags & 0x8002) == 0
-        and (flags == 0 or (flags & 1) == 1)
+    return ((flags == 0 or (flags & 1) == 1)
         and (id != 0 or ((flags & 1) == 1 and cutoff == 0.0))
-        and cutoff >= 0.0 and cutoff <= 1.0 and roughness >= 0.0 and roughness <= 1.0)
+        and cutoff >= 0.0 and cutoff <= 1.0)
 
 static func _decode(data: PackedByteArray) -> Image:
     if data.size() < 20:
@@ -99,12 +112,15 @@ static func prefix(packet: PackedByteArray) -> int:
 
 static func _valid_uv(packet: PackedByteArray, index: int) -> bool:
     var start := PREFIX + index * UV_BYTES
-    var layered := packet.decode_u32(36 + index * 16) & OVERLAY_MASK
+    var flags := packet.decode_u32(36 + index * 16)
+    var active := false
     for p in range(start, start + UV_BYTES, 4):
         var value := packet.decode_float(p)
-        if not is_finite(value) or absf(value) > 4096.0 or (not layered and value != 0.0):
+        if not is_finite(value) or absf(value) > 4096.0:
             return false
-    return true
+        active = active or value != 0.0
+    # A cover may have a stationary or animated base. Otherwise require an exact match.
+    return (flags & OVERLAY_MASK) != 0 or active == ((flags & BASE_UV) != 0)
 
 func _validate(packet: PackedByteArray, generation: int, moving := false) -> bool:
     if packet.size() < PREFIX: return _fail("world_header")
@@ -250,6 +266,10 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
         if i >= base:
             # Actor flags affect visibility only. Preserve the actual tile origin.
             x |= (flags & ACTOR_MASK) << 16
+        elif flags & BASE_UV:
+            y |= 0x40000000
+        elif _separate_emission(flags):
+            y |= 0x80000000
         var overlay := (flags & OVERLAY_MASK) >> 2 if i < base else 0
         if overlay:
             var top := lookup[overlay]

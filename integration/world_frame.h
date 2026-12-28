@@ -23,7 +23,6 @@ static int qr_lamp_count;
 static int qr_has_spots; // Valid only for qr_lamp_epoch on the renderer thread.
 static unsigned qr_frame_lamps;
 static QRWorld *qr_actors;
-static int qr_continuous;
 
 // Optional v5/v6 tail, renderer thread only. Offsets count actor triangles
 // in this frame, including untracked models. No engine handles cross the bus.

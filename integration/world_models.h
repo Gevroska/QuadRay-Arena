@@ -12,6 +12,7 @@ enum QRSceneIssue {
     QR_SCENE_BLEND, QR_SCENE_AXIS, QR_SCENE_TRANSFORM, QR_SCENE_BRUSH, QR_SCENE_CAPACITY
 };
 static enum QRSceneIssue qr_scene_issue;
+static int qr_continuous; // Set by QR_CaptureActors before collecting the main view.
 
 // The three entity axes are the columns of the local-to-world transform.
 // The cofactor matrix gives the inverse transpose up to determinant scale.
@@ -149,6 +150,36 @@ static int qr_md3_pose(QRWorld *out, const md3Surface_t *s, const refEntity_t *e
     return 1;
 }
 
+// The primary camera needs GL1's view-dependent coordinates. The native
+// draw packet already carries them, including the second UV set when GL1
+// folds an additive texture into the opaque draw. Both callers supply the
+// active shader after one remap. Keep the offscreen diagnostic self-contained.
+static int qr_md3_native_base(const shader_t *active, const unsigned *texture_ids) {
+    if (!qr_continuous || !active || active->isSky || active->defaultShader ||
+        active->numDeforms || active->sort != SS_OPAQUE ||
+        active->numUnfoggedPasses < 1 || active->numUnfoggedPasses > 2) return 0;
+    const shaderStage_t *first = active->stages[0];
+    if (!first || first->stateBits != GLS_DEPTHMASK_TRUE) return 0;
+    const textureBundle_t *base = &first->bundle[0];
+    if (base->tcGen != TCGEN_ENVIRONMENT_MAPPED || base->isLightmap ||
+        base->isVideoMap || base->numImageAnimations) return 0;
+    unsigned id = qr_world_texture_id(base->image[0], texture_ids);
+    if (!id || id >= QR_TEXTURES) return 0;
+    const textureBundle_t *add = &first->bundle[1];
+    if (active->numUnfoggedPasses == 2) {
+        const shaderStage_t *second = active->stages[1];
+        if (add->image[0] || add->isVideoMap || !second ||
+            second->stateBits != (GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE) ||
+            second->bundle[1].image[0] || second->bundle[1].isVideoMap) return 0;
+        add = &second->bundle[0];
+    } else if (!add->image[0]) {
+        return !add->isVideoMap;
+    } else if (active->multitextureEnv != GL_ADD) return 0;
+    id = qr_world_texture_id(add->image[0], texture_ids);
+    return id && id < QR_TEXTURES && add->tcGen == TCGEN_TEXTURE &&
+           !add->isLightmap && !add->isVideoMap && !add->numImageAnimations;
+}
+
 // Append LOD zero for both visible and off-camera submissions. The caller
 // owns this frame's lookup and packet and must discard both on failure.
 static int qr_world_md3(QRWorld *out, QRWorldLookup *lookup, const model_t *model,
@@ -192,7 +223,7 @@ static int qr_world_md3(QRWorld *out, QRWorldLookup *lookup, const model_t *mode
         qr_scene_issue = QR_SCENE_MATERIAL;
         const shader_t *shader = qr_md3_shader(s, entity);
         if (!shader) return 0;
-        const shader_t *active = shader->remappedShader ? shader->remappedShader : shader;
+        const shader_t *active = qr_world_shader(shader);
         if (active->numDeforms < 0 || active->numUnfoggedPasses < 0 ||
             active->numUnfoggedPasses > MAX_SHADER_STAGES) return 0;
         if (active->numDeforms || (active->numUnfoggedPasses > 0 && active->stages[0] &&
@@ -207,6 +238,12 @@ static int qr_world_md3(QRWorld *out, QRWorldLookup *lookup, const model_t *mode
             ++out->omitted;
             continue;
         }
+        // Hide only this surface from primary rays. Keep the entity's shadow
+        // policy and leave the lookup flags unchanged for adjacent surfaces.
+        // The rasterizer chooses a projected LOD independently. A different
+        // shader at that LOD could otherwise leave a hole in both paths.
+        if (model->numLods == 1 && qr_md3_native_base(active, texture_ids))
+            material.flags |= QR_ACTOR_INDIRECT;
         int index = qr_world_intern(out, lookup, material);
         qr_scene_issue = QR_SCENE_POSE;
         if (index < 0 || !qr_md3_pose(out, s, entity, frame, old, back, (unsigned)index))

@@ -170,6 +170,21 @@ func _run() -> String:
         var invalid := spot.duplicate()
         invalid.encode_float(12, slope)
         if View.Scene._valid_lights(invalid): return "spot_cone"
+    var amber := PackedFloat32Array([0,1,0,0,4,2,1,0]).to_byte_array()
+    var warm_sun := amber.duplicate()
+    warm_sun.encode_u32(28, 1)
+    var lit := View.map_lighting(amber + amber + warm_sun, 1)
+    var ambient := View.skylight(warm_sun)
+    if (lit.slice(0,32) != amber or lit.decode_float(48) != 4.0
+            or absf(lit.decode_float(52) - 0.85616) > 0.001
+            or lit.decode_float(56) >= 0.21 or lit.decode_u32(92) != 1
+            or not View.Scene._valid_lights(lit,1)
+            or not View.skylight(amber).is_equal_approx(Vector3.ONE * 0.1)
+            or not is_equal_approx(ambient.x,0.1) or ambient.y >= 0.01 or ambient.z >= ambient.y):
+        return "map_tint"
+    var negative := amber.duplicate()
+    negative.encode_float(20, -1.0)
+    if View.Scene._valid_lights(View.map_lighting(negative,0)): return "negative_tint"
     var original := local + sun
     var probe := View.Probe.with_eye_light(camera, original)
     if (probe != local + eye + sun or original != local + sun or not View.Scene._valid_lights(probe)
@@ -224,7 +239,7 @@ func _run() -> String:
     mask[1] = View.Scene.SKY_APERTURE
     if View.Scene._valid_mesh(geometry, 4, mask, 7, ids): return "moving_sky_aperture"
     if not View.Scene._valid_mesh(geometry, 4): return "static_sky_aperture"
-    mask[1] = View.Scene.LAYERED
+    mask[1] = View.Scene.STATIC_ONLY
     if View.Scene._valid_mesh(geometry, 4, mask, 7, ids): return "moving_cover"
     var fmt := RDTextureFormat.new()
     fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
@@ -239,7 +254,7 @@ func _run() -> String:
     layered.encode_u32(40, 0xc0040004)
     layered.encode_u32(44, 0x40020004)
     if not View.Scene._valid_materials(layered, fmt): return "cover_rect"
-    for pair in [[32, 5 << 16], [36, 3 << 16], [32, 0x40040000], [36, 0x8000],
+    for pair in [[32, 5 << 16], [36, 3 << 16], [32, 0x40040000], [36, 0x8000], [36, 0x40020000],
             [40, 0x80040004], [40, 0xc0000004], [44, 0x40000004], [44, 0xc0020004],
             [40, 0xc0040009], [44, 0x40020005], [12, 0x3f000000]]:
         var bad := layered.duplicate()
@@ -250,6 +265,34 @@ func _run() -> String:
     actor_rect.fill(0)
     actor_rect.encode_u32(40, 8)
     actor_rect.encode_u32(44, 4)
+    var scroll := actor_rect.duplicate()
+    scroll.encode_u32(36, 0x40000000)
+    scroll.encode_float(12, 0.5)
+    if not View.Scene._valid_materials(scroll, fmt): return "scroll_cutout"
+    var record := PackedByteArray()
+    record.resize(View.Scene.UV_BYTES)
+    record.fill(0)
+    if (View.Scene._valid_uv(scroll, record) or not View.Scene._valid_uv(actor_rect, record)
+            or not View.Scene._valid_uv(layered, record)): return "stationary_uv"
+    record.encode_float(0, -0.5)
+    if (not View.Scene._valid_uv(scroll, record) or View.Scene._valid_uv(actor_rect, record)
+            or not View.Scene._valid_uv(layered, record)): return "active_uv"
+    record.encode_float(4, NAN)
+    if View.Scene._valid_uv(scroll, record): return "nonfinite_uv"
+    scroll.encode_float(12, 0.0)
+    for pair in [[32, 0x40000000], [32, 0x80000000], [36, 0x80000000], [44, 0x80000004]]:
+        var bad := scroll.duplicate()
+        bad.encode_u32(pair[0], pair[1])
+        if View.Scene._valid_materials(bad, fmt): return "invalid_scroll"
+    var panel := actor_rect.duplicate()
+    panel.encode_u32(36, 0x80000000)
+    panel.encode_float(16, 1.0)
+    if not View.Scene._valid_materials(panel, fmt): return "composited_panel"
+    for pair in [[32, 0x40000000], [32, 0x80000000], [36, 0xc0000000], [44, 0x80000004],
+            [12, 0x3f000000], [16, 0]]:
+        var bad := panel.duplicate()
+        bad.encode_u32(pair[0], pair[1])
+        if View.Scene._valid_materials(bad, fmt): return "invalid_panel"
     for bits in [0x40000000, 0x80000000, 0xc0000000]:
         actor_rect.encode_u32(32, bits)
         if not View.Scene._valid_materials(actor_rect, fmt): return "valid_visibility"

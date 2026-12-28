@@ -7,8 +7,13 @@
 // material and static UV tables + triangles*120 bytes are copied into a Godot value.
 // All fields are little-endian. No names, paths, pointers or file handles.
 #define QR_WORLD_VERSION 0x51525702u
-// Actor v3 retains the compact vertex layout. Only actor material
-// flags use these two bits. Static v2 keeps its original cover field.
+// Static v2 only. Low word 3 with positive surface light identifies
+// a separately composited animation. Exact flags 3 still denotes sky.
+#define QR_WORLD_COMPOSITED 2u
+// Static v2 extension. A transformed base without a cover sets bit 15.
+// Older readers reject the previously reserved bit. Actor v3 assigns
+// bits 14 and 15 independently to visibility in its compact table.
+#define QR_WORLD_BASE_UV 0x8000u
 #define QR_ACTOR_VERSION 0x51525703u
 #define QR_ACTOR_INDIRECT 0x4000u
 #define QR_ACTOR_NO_SHADOW 0x8000u
@@ -23,12 +28,12 @@ typedef struct {
     float normal[3];
 } QRWorldVertex;
 typedef struct {
-    // Flags: bit 0 approximate, bit 1 sky aperture, bits 2..14 static
+    // Flags: bit 0 approximate, bit 1 special static class, bits 2..14 static
     // source-alpha cover texture (zero for none), bits 16..31 surface light.
     uint32_t texture, flags;
     float cutoff, roughness;
 } QRWorldMaterial;
-// Static layered backgrounds only. All zero disables the transform.
+// Static base UVs with or without a cover. All zero disables the transform.
 // Apply scroll, turbulence and scale in order at each vertex. The offset
 // is subtracted from the engine's frame time in seconds.
 typedef struct {

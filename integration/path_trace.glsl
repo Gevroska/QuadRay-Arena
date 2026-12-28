@@ -146,7 +146,7 @@ vec4 surface_color(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
     vec2 st = w.x*a.uv + w.y*b.uv + w.z*c.uv;
     vec2 base = st;
     bool layered = (m.rect.z & 0x40000000u) != 0u;
-    if (layered) {
+    if (layered || (m.rect.y & 0x40000000u) != 0u) {
         LayerUV uv = transforms[a.material];
         if (uv.wave.w != 0.0) {
             vec2 scroll = uv.scroll_scale.xy;
@@ -239,7 +239,7 @@ float projected_area(vec3 edge_cross, vec3 direction) {
     return 0.5 * float(emitter_count()) * abs(dot(edge_cross,direction));
 }
 
-Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf) {
+Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf, bool camera_hit) {
     Vertex a = vertex(hit.id, 0u);
     Vertex b = vertex(hit.id, 1u);
     Vertex c = vertex(hit.id, 2u);
@@ -255,7 +255,11 @@ Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf) {
     if (dot(n,g) < 0.0) n = -n;
     if (dot(n,outgoing) <= 0.0) n = g;
     vec3 color = surface_color(a,b,c,w,m).rgb;
-    vec3 emission = color*m.emission_roughness.rgb;
+    // The native additive stage draws the visible glow after tone mapping.
+    // The background still reflects light. Keep the compiler's area source
+    // for other surfaces, including indirect paths and reflections.
+    bool composited = (m.rect.y & 0x80000000u) != 0u;
+    vec3 emission = camera_hit && composited ? vec3(0.0) : color*m.emission_roughness.rgb;
     // Only camera hits have no competing light sample.
     if (previous_pdf > 0.0 && any(greaterThan(emission,vec3(0.0)))) {
         float projected = projected_area(edge_cross,outgoing);
@@ -562,7 +566,7 @@ void main() {
             break;
         }
         vec3 wo = -ray;
-        Surface s = evaluate(hit,wo,previous_pdf);
+        Surface s = evaluate(hit,wo,previous_pdf,bounce == 0);
         origin += ray*hit.distance + s.geometric*BIAS;
         if (bounce == 0) write_guides(p,hit,ray,origin,s);
         result += throughput * (s.emission + direct_light(s,origin,wo));

@@ -35,17 +35,22 @@ SOURCE = r"""// SPDX-License-Identifier: GPL-2.0-or-later
 
 // Minimal renderer inputs for the real material lookup and vertex writer.
 enum { MAX_MAP_DRAW_SURFS = 64, MAX_MAP_DRAW_VERTS = 256, MAX_MAP_DRAW_INDEXES = 512,
-       MAX_FACE_POINTS = 16, MAX_GRID_SIZE = 8, MAX_SHADER_STAGES = 4,
-       NUM_TEXTURE_BUNDLES = 2, TCGEN_TEXTURE = 1, SS_OPAQUE = 3, SS_SEE_THROUGH = 5 };
+       MAX_FACE_POINTS = 16, MAX_GRID_SIZE = 8, MAX_SHADER_STAGES = 4, TR_MAX_TEXMODS = 4,
+       NUM_TEXTURE_BUNDLES = 2, TCGEN_TEXTURE = 1, TCGEN_ENVIRONMENT_MAPPED = 2,
+       GL_ADD = 0x104, SS_OPAQUE = 3, SS_SEE_THROUGH = 5 };
 enum { GLS_ATEST_GT_0 = 0x10000000, GLS_ATEST_LT_80 = 0x20000000, GLS_ATEST_GE_80 = 0x40000000,
        GLS_ATEST_BITS = 0x70000000, GLS_SRCBLEND_BITS = 0x0f, GLS_DSTBLEND_BITS = 0xf0,
+       GLS_SRCBLEND_ONE = 0x02, GLS_DSTBLEND_ONE = 0x20,
+       GLS_SRCBLEND_DST_COLOR = 3, GLS_DSTBLEND_ZERO = 0x10, GLS_DSTBLEND_ONE_MINUS_DST_ALPHA = 0x80,
+       GLS_SRCBLEND_ZERO = 1, GLS_DSTBLEND_SRC_COLOR = 0x30, GL_MODULATE = 0x2100,
+       GLS_DEPTHMASK_TRUE = 0x100,
        GLS_SRCBLEND_SRC_ALPHA = 0x05, GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA = 0x60 };
 typedef struct { unsigned texnum; } image_t;
-enum { TMOD_SCROLL = 1, TMOD_TURBULENT, TMOD_SCALE, TMOD_ROTATE };
+enum { TMOD_SCROLL = 1, TMOD_TURBULENT, TMOD_SCALE, TMOD_ROTATE, TMOD_STRETCH };
 typedef struct {
     int type;
-    float scroll[2], scale[2];
-    struct { float amplitude, phase, frequency; } wave;
+    float scroll[2], scale[2], rotateSpeed;
+    struct { float base, amplitude, phase, frequency; } wave;
 } texModInfo_t;
 typedef struct {
     image_t *image[1];
@@ -66,6 +71,7 @@ typedef struct shader {
     float qr_sun_direction[3], qr_sun_irradiance[3];
     int qr_sun_state;
     int isSky, numUnfoggedPasses, numDeforms, defaultShader;
+    int multitextureEnv;
     double timeOffset, clampTime;
 } shader_t;
 typedef enum { SF_FACE, SF_TRIANGLES, SF_GRID, SF_MD3 } surfaceType_t;
@@ -284,6 +290,44 @@ static void materials(void) {
     shaders[1].numDeforms = 1;
     assert(append() && world.surfaces == 2 && world.omitted == 2 && !world.triangles);
     shaders[1].numDeforms = 0;
+}
+
+static void native_environment(void) {
+    reset();
+    shaderStage_t base = stages[1], add = stages[2];
+    base.bundle[0].tcGen = TCGEN_ENVIRONMENT_MAPPED;
+    base.stateBits = GLS_DEPTHMASK_TRUE;
+    add.stateBits = GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE;
+    add.bundle[0].numTexMods = 1;
+    shader_t active = {.sort = SS_OPAQUE, .numUnfoggedPasses = 2, .stages = {&base, &add}};
+    shaders[1].remappedShader = &active;
+    qr_continuous = 0;
+    assert(append() && world.table[0].flags == 1u);
+    qr_continuous = 1;
+    assert(append() && world.triangles == 2 && !world.omitted && world.materials == 2);
+    assert(world.table[1].flags == (1u | QR_ACTOR_INDIRECT) && !lookup.actor_flags);
+    assert(world.vertices[3].material == 1 && world.table[1].texture == 12);
+    reset();
+    model.numLods = 2;
+    model.md3[1] = model.md3[0];
+    assert(append() && world.table[0].flags == 1u);
+    reset();
+    lookup.actor_flags = QR_ACTOR_NO_SHADOW;
+    assert(append() && world.table[0].flags == (1u | QR_ACTOR_INDIRECT | QR_ACTOR_NO_SHADOW));
+    assert(lookup.actor_flags == QR_ACTOR_NO_SHADOW);
+    add.stateBits |= 0x20000u;
+    assert(!qr_md3_native_base(&active, texture_ids));
+    add.stateBits &= ~0x20000u;
+    active.numUnfoggedPasses = 1;
+    assert(qr_md3_native_base(&active, texture_ids));
+    base.bundle[1] = add.bundle[0];
+    assert(!qr_md3_native_base(&active, texture_ids));
+    active.multitextureEnv = GL_ADD;
+    assert(qr_md3_native_base(&active, texture_ids));
+    base.bundle[0].tcGen = TCGEN_TEXTURE;
+    assert(!qr_md3_native_base(&active, texture_ids));
+    shaders[1].remappedShader = NULL;
+    qr_continuous = 0;
 }
 
 static void malformed(void) {
@@ -843,6 +887,7 @@ int main(void) {
     tr.defaultShader->defaultShader = 1;
     motion();
     materials();
+    native_environment();
     malformed();
 #ifdef _WIN32
     frame_packet();

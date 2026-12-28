@@ -30,6 +30,7 @@ void main() {
         vec4 b=texture(secondary,tex1);
         if(pc.flags.y==1u) s*=b;
         else if(pc.flags.y==2u) s=vec4(min(s.rgb+b.rgb,vec3(1)),s.a*b.a);
+        else if(pc.flags.y==4u) s.a*=1.0-b.a;
         else s=b;
     }
     if(pc.flags.z==1u && pc.flags.w!=2u){

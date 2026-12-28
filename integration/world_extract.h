@@ -15,16 +15,114 @@ static const shader_t *qr_world_shader(const shader_t *shader) {
     return shader && shader->remappedShader ? shader->remappedShader : shader;
 }
 
+static int qr_world_base_uv(const shader_t *shader, const textureBundle_t *base, QRWorldUV *out);
+static int qr_world_uv_value(double value);
+
+static unsigned qr_world_texture_id(const image_t *image, const unsigned *texture_ids) {
+    unsigned texnum = image ? image->texnum : 0;
+    return texnum && texnum < 65536u ? texture_ids[texnum] : 0;
+}
+
+// The compiler light describes the composite. Only recognize an immediate
+// additive animation over a depth-writing diffuse and lightmap draw.
+static int qr_world_composited(const shader_t *shader, const textureBundle_t *base,
+                               const unsigned *texture_ids) {
+    if (shader->defaultShader || shader->numDeforms || shader->numUnfoggedPasses != 2 ||
+        shader->multitextureEnv != GL_MODULATE || shader->stages[0]->stateBits != GLS_DEPTHMASK_TRUE ||
+        shader->stages[1]->stateBits != (GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE)) return 0;
+    const textureBundle_t *first = shader->stages[0]->bundle;
+    if ((base != first && base != first + 1) || base->tcGen != TCGEN_TEXTURE ||
+        base->numTexMods || base->numImageAnimations) return 0;
+    const textureBundle_t *baked = base == first ? first + 1 : first;
+    if (!baked->isLightmap || baked->isVideoMap || baked->numTexMods ||
+        baked->numImageAnimations) return 0;
+    unsigned light = qr_world_texture_id(baked->image[0], texture_ids);
+    if (!light || light >= QR_TEXTURES) return 0;
+    const textureBundle_t *glow = shader->stages[1]->bundle, *extra = glow + 1;
+    int count = glow->numImageAnimations;
+    if (extra->image[0] || extra->isVideoMap || extra->isLightmap || extra->numImageAnimations ||
+        extra->numTexMods || glow->isLightmap || glow->isVideoMap || glow->numTexMods ||
+        glow->tcGen != TCGEN_TEXTURE || count < 2 ||
+        (size_t)count > sizeof(glow->image) / sizeof(glow->image[0])) return 0;
+    for (int frame = 0; frame < count; ++frame) {
+        unsigned id = qr_world_texture_id(glow->image[frame], texture_ids);
+        if (!id || id >= QR_TEXTURES) return 0;
+    }
+    return 1;
+}
+
+// Intermediate alpha layers are omitted from this two-image approximation.
+// Cross only known, well-formed texture modifiers, in any order.
+static int qr_world_middle_uv(const textureBundle_t *bundle) {
+    if (!bundle->texMods || bundle->numTexMods < 1 || bundle->numTexMods > TR_MAX_TEXMODS)
+        return 0;
+    for (int i = 0; i < bundle->numTexMods; ++i) {
+        const texModInfo_t *mod = &bundle->texMods[i];
+        if (mod->type == TMOD_ROTATE) {
+            if (!qr_world_uv_value(mod->rotateSpeed)) return 0;
+        } else if (mod->type == TMOD_SCALE || mod->type == TMOD_SCROLL) {
+            const float *pair = mod->type == TMOD_SCALE ? mod->scale : mod->scroll;
+            if (!qr_world_uv_value(pair[0]) || !qr_world_uv_value(pair[1])) return 0;
+        } else if (mod->type == TMOD_TURBULENT || mod->type == TMOD_STRETCH) {
+            if (mod->type == TMOD_STRETCH && !qr_world_uv_value(mod->wave.base)) return 0;
+            if (!qr_world_uv_value(mod->wave.amplitude) || !qr_world_uv_value(mod->wave.phase) ||
+                !qr_world_uv_value(mod->wave.frequency)) return 0;
+        } else return 0;
+    }
+    return 1;
+}
+
+// Keep the outermost stationary cover of a contiguous straight-alpha chain.
+// On an unrelated or malformed pass preserve the original first-pair fallback.
+static unsigned qr_world_cover(const shader_t *shader, const unsigned *texture_ids, int base_uv) {
+    unsigned immediate = 0, outer = 0;
+    unsigned coverage = GLS_ATEST_BITS | GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS;
+    for (int i = 0; i < shader->numUnfoggedPasses; ++i) {
+        if (i > 1 && (!base_uv || shader->defaultShader || shader->numDeforms)) return immediate;
+        const shaderStage_t *stage = shader->stages[i];
+        const textureBundle_t *bundle = stage->bundle, *extra = bundle + 1;
+        unsigned id = qr_world_texture_id(bundle->image[0], texture_ids);
+        if (!id || id >= QR_TEXTURES || bundle->isVideoMap || bundle->numImageAnimations ||
+            extra->image[0] || extra->isVideoMap || extra->isLightmap ||
+            extra->numImageAnimations || extra->numTexMods) return immediate;
+        if (bundle->isLightmap) {
+            unsigned blend = stage->stateBits & coverage;
+            if (i == shader->numUnfoggedPasses - 1 && !bundle->numTexMods &&
+                (blend == (GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ZERO) ||
+                 blend == (GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE_MINUS_DST_ALPHA) ||
+                 blend == (GLS_SRCBLEND_ZERO | GLS_DSTBLEND_SRC_COLOR))) return outer;
+            return immediate;
+        }
+        // Generated color or alpha requires the original stage data. Vertex
+        // alpha replaced by texture alpha could hide the entire base.
+        if (stage->rgbGen != CGEN_IDENTITY ||
+            (stage->alphaGen != AGEN_IDENTITY && stage->alphaGen != AGEN_SKIP) ||
+            bundle->tcGen != TCGEN_TEXTURE) return immediate;
+        if (!i) continue;
+        if ((stage->stateBits & coverage) !=
+            (GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA)) return immediate;
+        if (bundle->numTexMods) {
+            if (!qr_world_middle_uv(bundle)) return immediate;
+        } else {
+            outer = id;
+            if (i == 1) immediate = id;
+        }
+    }
+    return outer;
+}
+
 // Return 1 for a usable approximation, 0 to omit, -1 to reject the packet.
 // The first pass controls coverage. The v1 cutoff cannot express inverse
-// masks, portals or blended transmission. Only static geometry admits sky.
+// masks, portals or blended transmission. Only static geometry supplies a
+// UV record and admits sky and covers. Actors pass NULL.
 static int qr_world_material(const shader_t *shader, const unsigned *texture_ids,
-                             QRWorldMaterial *material, int include_sky) {
+                             QRWorldMaterial *material, QRWorldUV *static_uv) {
+    if (static_uv) *static_uv = (QRWorldUV){0};
     shader = qr_world_shader(shader);
     if (!shader) return -1;
     if (!qr_world_finite(shader->sort)) return -1;
     if (shader->isSky) {
-        if (!include_sky) return 0;
+        if (!static_uv) return 0;
         *material = (QRWorldMaterial){0, 3u, 0.0f, 1.0f};
         return 1;
     }
@@ -47,7 +145,7 @@ static int qr_world_material(const shader_t *shader, const unsigned *texture_ids
     // Prefer a base-UV image to a generated environment or detail layer.
     // An opacity mask must come from the coverage pass itself.
     int best = 0;
-    unsigned layers[2] = {0};
+    const textureBundle_t *selected = NULL;
     for (int i = 0; i < passes; ++i) {
         const shaderStage_t *stage = shader->stages[i];
         if (!stage) return -1;
@@ -62,27 +160,17 @@ static int qr_world_material(const shader_t *shader, const unsigned *texture_ids
             if (best || bundle->numTexMods || bundle->numImageAnimations ||
                 bundle->tcGen != TCGEN_TEXTURE) material->flags = 1;
             if (mask && i) continue;
-            unsigned texnum = bundle->image[0]->texnum;
-            unsigned id = texnum && texnum < 65536u ? texture_ids[texnum] : 0;
+            unsigned id = qr_world_texture_id(bundle->image[0], texture_ids);
             if (id >= QR_TEXTURES) return -1;
             if (!id) {
                 material->flags = 1;
                 continue;
             }
-            // Track the actual first two images separately from the fallback.
-            // Only the background can approximate modified UVs.
-            // A generated color or alpha requires the original stage data.
-            // Treating vertex alpha as texture alpha can hide the entire base.
-            if (include_sky == 1 && !mask && i < 2 && j == 0 &&
-                stage->rgbGen == CGEN_IDENTITY &&
-                (stage->alphaGen == AGEN_IDENTITY || stage->alphaGen == AGEN_SKIP) &&
-                bundle->tcGen == TCGEN_TEXTURE && !bundle->numImageAnimations &&
-                (!i || !bundle->numTexMods) && !stage->bundle[1].image[0] &&
-                !stage->bundle[1].isVideoMap) layers[i] = id;
             int rank = bundle->tcGen == TCGEN_TEXTURE ? 2 : 1;
             if (rank > best) {
                 best = rank;
                 material->texture = id;
+                selected = bundle;
             }
         }
     }
@@ -90,19 +178,28 @@ static int qr_world_material(const shader_t *shader, const unsigned *texture_ids
         if (mask) return -1;
         material->flags = 1; // Texture zero selects the neutral white atlas texel.
     }
-    if (layers[0] && layers[1]) {
-        unsigned coverage = GLS_ATEST_BITS | GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS;
-        if ((shader->stages[1]->stateBits & coverage) ==
-            (GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA))
-            material->flags |= 1u | (layers[1] << 2);
+    // The same image can occur with different coordinates in several passes.
+    // A cover already identifies a static material with an optional base UV.
+    int has_uv = static_uv && selected && selected->tcGen == TCGEN_TEXTURE &&
+                 !selected->numImageAnimations && selected->numTexMods &&
+                 qr_world_base_uv(shader, selected, static_uv);
+    unsigned cover = 0;
+    if (static_uv && !mask && passes > 1 && selected == shader->stages[0]->bundle)
+        cover = qr_world_cover(shader, texture_ids, !selected->numTexMods || has_uv);
+    if (cover) material->flags |= 1u | (cover << 2);
+    else if (has_uv) material->flags |= 1u | QR_WORLD_BASE_UV;
+    if (shader->qr_surface_light) {
+        material->flags |= 1u | (shader->qr_surface_light << 16);
+        if (static_uv && selected && !mask && !cover &&
+            shader->qr_surface_light <= 65535u && qr_world_composited(shader, selected, texture_ids))
+            material->flags |= QR_WORLD_COMPOSITED;
     }
-    if (shader->qr_surface_light) material->flags |= 1u | (shader->qr_surface_light << 16);
     return 1;
 }
 
 static int qr_world_source(const shader_t *shader, const unsigned *texture_ids,
                            QRWorldMaterial *material) {
-    return qr_world_material(shader, texture_ids, material, 0);
+    return qr_world_material(shader, texture_ids, material, NULL);
 }
 
 // GL1 stores shader clocks in double precision. Check before narrowing even
@@ -113,16 +210,12 @@ static int qr_world_uv_value(double value) {
     return (bits & 0x7ff0000000000000ull) != 0x7ff0000000000000ull && fabs(value) <= 4096.0;
 }
 
-// Only called for an accepted static layer pair. Capture complete ordered
-// subsets of scroll -> turbulence -> scale. Anything else leaves the original
-// static approximation intact, including a clamped shader clock.
-static QRWorldUV qr_world_base_uv(const shader_t *source) {
-    const shader_t *shader = qr_world_shader(source);
-    const textureBundle_t *base = &shader->stages[0]->bundle[0];
-    const QRWorldUV inactive = {0};
+// Capture complete ordered subsets of scroll -> turbulence -> scale.
+// Leave the caller's zero sentinel untouched on any unsupported input.
+static int qr_world_base_uv(const shader_t *shader, const textureBundle_t *base, QRWorldUV *out) {
     if (!base->texMods || base->numTexMods < 1 || base->numTexMods > 3 ||
         !qr_world_uv_value(shader->clampTime) || shader->clampTime != 0 ||
-        !qr_world_uv_value(shader->timeOffset)) return inactive;
+        !qr_world_uv_value(shader->timeOffset)) return 0;
     QRWorldUV uv = {.scale = {1, 1}, .offset = (float)shader->timeOffset};
     int order = 0;
     for (int i = 0; i < base->numTexMods; ++i) {
@@ -139,18 +232,19 @@ static QRWorldUV qr_world_base_uv(const shader_t *source) {
         } else if (mod->type == TMOD_SCALE && order < 3) {
             memcpy(uv.scale, mod->scale, sizeof(uv.scale));
             order = 3;
-        } else return inactive;
+        } else return 0;
     }
     if (!qr_world_uv_value(uv.scroll[0]) || !qr_world_uv_value(uv.scroll[1]) ||
         !qr_world_uv_value(uv.scale[0]) || !qr_world_uv_value(uv.scale[1]) ||
         !qr_world_uv_value(uv.amplitude) || !qr_world_uv_value(uv.phase) ||
-        !qr_world_uv_value(uv.frequency)) return inactive;
+        !qr_world_uv_value(uv.frequency)) return 0;
     // A genuine zero scale samples a fixed corner. Distinguish it from
     // the inactive record using a phase with zero turbulence amplitude.
     if (uv.scale[0] == 0 && uv.scale[1] == 0 && uv.amplitude == 0 &&
         uv.phase == 0 && uv.frequency == 0 && uv.offset == 0 &&
         uv.scroll[0] == 0 && uv.scroll[1] == 0) uv.phase = 1.0f;
-    return uv;
+    *out = uv;
+    return 1;
 }
 
 // One-based links distinguish cutoffs, overlays, UVs, approximations and emission levels.
@@ -323,7 +417,7 @@ static int qr_world_sun(const bmodel_t *model, float direction[3], float irradia
 
 // Append one contiguous brush model, including its nonvisible surfaces.
 static int qr_world_append(QRWorld *out, QRWorldLookup *lookup, const bmodel_t *model,
-                           const unsigned *texture_ids, int include_sky) {
+                           const unsigned *texture_ids, int static_world) {
     if (!qr_world_valid_model(model)) return 0;
     out->surfaces += (unsigned)model->numSurfaces;
     for (int i = 0; i < model->numSurfaces; ++i) {
@@ -335,14 +429,16 @@ static int qr_world_append(QRWorld *out, QRWorldLookup *lookup, const bmodel_t *
             continue;
         }
         QRWorldMaterial material;
-        int result = qr_world_material(surface->shader, texture_ids, &material, include_sky);
+        QRWorldUV uv;
+        int result = qr_world_material(surface->shader, texture_ids, &material,
+                                       static_world ? &uv : NULL);
         if (result < 0) return 0;
         if (!result) {
             ++out->omitted;
             continue;
         }
-        int index = (material.flags & 0x7ffcu)
-            ? qr_world_intern_uv(out, lookup, material, qr_world_base_uv(surface->shader))
+        int index = static_world
+            ? qr_world_intern_uv(out, lookup, material, uv)
             : qr_world_intern(out, lookup, material);
         if (index < 0) return 0;
         if (*data == SF_GRID) {

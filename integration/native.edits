@@ -493,6 +493,11 @@
 +        model_t *model=handle>0 && handle<tr.numModels && handle<MAX_MOD_KNOWN?tr.models[handle]:NULL;
 +        if(qr_in_scene && tess.shader && !tess.shader->isSky &&
 +            qr_world_source(tess.shader,ids,&test)==0) d->spare[1]=1;
++        // Retain the depth-writing model base. Kind 3 already keeps the
++        // separate additive pass, and a folded pass uses both native UV sets.
++        else if(qr_in_scene && model && model->type==MOD_MESH && entity->e.reType==RT_MODEL &&
++            !(entity->e.renderfx & RF_THIRD_PERSON) && d->kind==1 && d->state==GLS_DEPTHMASK_TRUE &&
++            model->numLods==1 && qr_md3_native_base(tess.shader,ids)) d->spare[1]=1;
 +        else if(qr_in_scene && entity && entity!=&tr.worldEntity &&
 +            (entity->e.reType!=RT_MODEL || !model ||
 +             (model->type!=MOD_MESH && model->type!=MOD_BRUSH) ||
@@ -501,6 +506,16 @@
 +               (tess.shader->stages[0]->stateBits & (GLS_SRCBLEND_BITS|GLS_DSTBLEND_BITS))))) ||
 +             (entity->e.renderfx &
 +             (RF_FIRST_PERSON | RF_DEPTHHACK)))) d->spare[1]=1;
++        // World layer v1. Confirm the extractor selected the actual fourth
++        // pass before allowing either moving layer on the camera view.
++        if(qr_in_scene && !d->kind && !d->spare[1] && tess.shader &&
++           tess.shader->numUnfoggedPasses==5 &&
++           d->state==(GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE_MINUS_DST_ALPHA)) {
++            QRWorldUV uv;
++            QRWorldMaterial surface={0};
++            if(qr_world_material(tess.shader,ids,&surface,&uv)==1)
++                d->depth[3]=(float)((surface.flags & 0x7ffcu)>>2);
++        }
 +    }
 +    d->depth[2]=(float)(h.geometry/32);
 +    d->count=n;
