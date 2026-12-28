@@ -140,6 +140,141 @@ static func _static_packet(packet: PackedByteArray) -> PackedByteArray:
     world.append_array(packet.slice(PREFIX))
     return world
 
+# Synthetic vertical strip with optional extra collinear top vertex.
+static func _panel(data: PackedByteArray, y: float, width: float, u: float,
+        v := 0.0, split := false) -> void:
+    var corners := [0, 1, 2, 0, 2, 3, 0, 3, 4] if split else [0, 1, 3, 0, 3, 4]
+    for i: int in corners:
+        var p := data.size()
+        data.resize(p + 40)
+        var across := width * float([0.0, 0.0, 0.5, 1.0, 1.0][i])
+        var up := float(i != 0 and i != 4)
+        data.encode_float(p, 0.0)
+        data.encode_float(p + 4, (y + across) * 64.0)
+        data.encode_float(p + 8, up * 64.0)
+        data.encode_float(p + 12, u + across)
+        data.encode_float(p + 16, v - up)
+        data.encode_u32(p + 20, 0)
+        data.encode_u32(p + 24, 0xffffffff)
+        data.encode_float(p + 28, -1.0)
+        data.encode_float(p + 32, 0.0)
+        data.encode_float(p + 36, 0.0)
+
+static func _strip(wide: float, u: float, v := 0.0) -> PackedByteArray:
+    var data := _static_packet(_packet()).slice(0, Atlas.STATIC_PREFIX)
+    data.encode_u32(12, 4)
+    data.encode_u32(16, 1)
+    data.encode_u32(32, 11)
+    _panel(data, 0.0, wide, 0.0)
+    _panel(data, wide, 0.5, u, v)
+    return data
+
+func _walls() -> String:
+    var image := PackedByteArray()
+    image.resize(64 * 64 * 4)
+    image.fill(255)
+    sources[11] = _texture(64, 64, image)
+    sources[11].encode_u32(8, 0)
+    var packet := _strip(1.0, 1.25).slice(0, Atlas.STATIC_PREFIX)
+    packet.encode_u32(12, 12)
+    # Out of order. Both outer strips already meet a neighbor at an integer wrap.
+    _panel(packet, 0.75, 1.0, 0.0)
+    _panel(packet, 1.75, 0.5, 1.375, 1.0 / 64.0, true)
+    _panel(packet, 0.0, 0.25, -1.5)
+    _panel(packet, 2.25, 0.25, 2.875, 1.0 / 64.0)
+    _panel(packet, 0.25, 0.5, -0.25, 0.0, true)
+    var expected := PackedByteArray()
+    _panel(expected, 0.75, 1.0, 0.0)
+    _panel(expected, 1.75, 0.5, 1.0, 0.0, true)
+    _panel(expected, 0.0, 0.25, -1.75)
+    _panel(expected, 2.25, 0.25, 2.5)
+    _panel(expected, 0.25, 0.5, -0.5, 0.0, true)
+    var original := packet.duplicate()
+    if not result.build(packet, 7, _fetch) or packet != original or result.world != expected:
+        return "wall_run"
+    # The actor material cache reuses the already aligned static world.
+    var rebuild := packet.slice(0, Atlas.STATIC_PREFIX)
+    rebuild.append_array(result.world)
+    if not result.build_pair(rebuild, _packet(), 7, _fetch) or result.world != expected:
+        return "wall_rebuild"
+    # Reverse the winding and perturb V slightly across the diagonal and
+    # beyond one texel. The wide panel stays untouched on either side.
+    var flipped := _strip(1.0, 1.25, 1.0 / 64.0 + 0.00000012)
+    var reverse := flipped.slice(0, Atlas.STATIC_PREFIX)
+    var boundary := Atlas.STATIC_PREFIX + 240
+    flipped.encode_float(boundary + 120 + 16, 1.0 / 64.0 + 0.00000024)
+    for p in range(Atlas.STATIC_PREFIX, flipped.size(), 120):
+        reverse.append_array(flipped.slice(p + 80, p + 120))
+        reverse.append_array(flipped.slice(p + 40, p + 80))
+        reverse.append_array(flipped.slice(p, p + 40))
+    if not result.build(reverse, 7, _fetch): return "wall_float_build"
+    for p in range(0, result.world.size(), 40):
+        var target := result.world.decode_float(p + 4) / 64.0
+        var height := result.world.decode_float(p + 8) / 64.0
+        if (result.world.decode_float(p + 12) != target
+                or absf(result.world.decode_float(p + 16) + height) > 0.000002):
+            return "wall_float_run"
+    for test in ["wrap", "small", "short", "narrow", "v_phase", "tilt", "scale", "skew",
+            "point", "height", "normal", "material", "diagonal", "cutout", "clamp",
+            "approximate", "transform", "legacy", "ambiguous", "equal", "zero_normal",
+            "stacked", "split_stacked"]:
+        var sample := _strip(1.0, 1.25)
+        var right := Atlas.STATIC_PREFIX + 240
+        match test:
+            "wrap": sample = _strip(1.0, 2.0, 1.0 / 64.0)
+            "equal":
+                sample.resize(right)
+                _panel(sample, 1.0, 1.0, 1.25)
+            "small": sample = _strip(1.0, 1.03125)
+            "narrow": sample = _strip(0.75, 1.0)
+            "v_phase": sample = _strip(1.0, 1.25, 0.03125)
+            "cutout": sample.encode_float(40, 0.5)
+            "clamp": sources[11].encode_u32(8, 1)
+            "approximate": sample.encode_u32(36, 1)
+            "transform":
+                sample.encode_u32(36, Atlas.BASE_UV | 1)
+                sample.encode_float(PREFIX, 0.25)
+            "material":
+                sample.encode_u32(16, 2)
+                sample.encode_u32(48, 11)
+            "legacy":
+                sample = sample.slice(0, PREFIX)
+                sample.encode_u32(4, Atlas.VERSION)
+                sample.append_array(_strip(1.0, 1.25).slice(Atlas.STATIC_PREFIX))
+            "ambiguous":
+                sample.append_array(sample.slice(right))
+                sample.encode_u32(12, 6)
+            "stacked", "split_stacked":
+                if test == "split_stacked":
+                    sample.resize(right)
+                    _panel(sample, 1.0, 0.5, 1.25, 0.0, true)
+                var above := sample.size()
+                _panel(sample, 1.0, 0.5, 1.25, -1.0)
+                sample.encode_u32(12, 7 if test == "split_stacked" else 6)
+                for p in range(above, sample.size(), 40):
+                    var up := sample.decode_float(p + 8) / 64.0
+                    sample.encode_float(p + 8, 64.0 + up * 32.0)
+                    sample.encode_float(p + 16, -1.0 - 0.5 * up)
+            "diagonal": sample.encode_float(right + 120 + 12, 1.0)
+        for p in range(Atlas.STATIC_PREFIX, sample.size(), 40):
+            var z := sample.decode_float(p + 8)
+            if test == "short": sample.encode_float(p + 16, -z / 128.0)
+            if test == "zero_normal": sample.encode_float(p + 28, 0.0)
+            if p < right: continue
+            var y := sample.decode_float(p + 4) - 64.0
+            match test:
+                "material": sample.encode_u32(p + 20, 1)
+                "tilt": sample.encode_float(p, y)
+                "normal": sample.encode_float(p + 28, 1.0)
+                "scale": sample.encode_float(p + 12, 1.25 + y / 128.0)
+                "skew": sample.encode_float(p + 12, sample.decode_float(p + 12) + z / 256.0)
+                "point": sample.encode_float(p + 8, z + 64.0)
+                "height": sample.encode_float(p + 8, 2.0 * z)
+        if not result.build(sample, 7, _fetch) or result.world != sample.slice(Atlas.prefix(sample)):
+            return "wall_exclude_" + test
+        sources[11].encode_u32(8, 0)
+    return ""
+
 func _absorber(packet: PackedByteArray) -> String:
     var black := PackedByteArray([0, 0, 0, 255, 0, 0, 0, 255])
     # A nonblack texel in the last partial chunk must prevent classification.
@@ -467,6 +602,8 @@ func _run() -> String:
     if not emission_error.is_empty(): return emission_error
     var absorber_error := _absorber(packet)
     if not absorber_error.is_empty(): return absorber_error
+    var wall_error := _walls()
+    if not wall_error.is_empty(): return wall_error
     if not _success(packet):
         return "decode"
     var sky := packet.duplicate()

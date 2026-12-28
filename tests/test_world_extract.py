@@ -27,7 +27,8 @@ SOURCE = r"""// SPDX-License-Identifier: GPL-2.0-or-later
 #define QR_TEXTURES 8192
 enum { MAX_MAP_DRAW_SURFS = 64, MAX_MAP_DRAW_VERTS = 256, MAX_MAP_DRAW_INDEXES = 512,
        MAX_FACE_POINTS = 16, MAX_GRID_SIZE = 8, MAX_SHADER_STAGES = 8, TR_MAX_TEXMODS = 4,
-       NUM_TEXTURE_BUNDLES = 2, TCGEN_TEXTURE = 1, TCGEN_LIGHTMAP = 3, GL_ADD = 0x104,
+       NUM_TEXTURE_BUNDLES = 2, TCGEN_TEXTURE = 1, TCGEN_ENVIRONMENT_MAPPED = 2,
+       TCGEN_LIGHTMAP = 3, GL_ADD = 0x104,
        SS_OPAQUE = 3, SS_SEE_THROUGH = 5, SS_BLEND0 = 9, SS_BLEND1 = 10 };
 enum { GLS_ATEST_GT_0 = 0x10000000, GLS_ATEST_LT_80 = 0x20000000, GLS_ATEST_GE_80 = 0x40000000,
        GLS_ATEST_BITS = 0x70000000, GLS_SRCBLEND_BITS = 0x0f, GLS_DSTBLEND_BITS = 0xf0,
@@ -36,12 +37,14 @@ enum { GLS_ATEST_GT_0 = 0x10000000, GLS_ATEST_LT_80 = 0x20000000, GLS_ATEST_GE_8
        GLS_SRCBLEND_ZERO = 1, GLS_DSTBLEND_SRC_COLOR = 0x30, GL_MODULATE = 0x2100,
        GLS_DEPTHMASK_TRUE = 0x100, GLS_DEPTHFUNC_EQUAL = 0x20000,
        GLS_SRCBLEND_SRC_ALPHA = 0x05, GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA = 0x60 };
-typedef struct { unsigned texnum; } image_t;
-enum { TMOD_SCROLL = 1, TMOD_TURBULENT, TMOD_SCALE, TMOD_ROTATE, TMOD_STRETCH };
+enum { IMGFLAG_CLAMPTOEDGE = 0x40 };
+typedef struct { unsigned texnum, flags; } image_t;
+enum { TMOD_SCROLL = 1, TMOD_TURBULENT, TMOD_SCALE, TMOD_ROTATE, TMOD_STRETCH,
+       TMOD_TRANSFORM, TMOD_ENTITY_TRANSLATE };
 enum { GF_SIN = 1 };
 typedef struct {
     int type;
-    float scroll[2], scale[2], rotateSpeed;
+    float scroll[2], scale[2], rotateSpeed, matrix[2][2], translate[2];
     struct { float base, amplitude, phase, frequency; int func; } wave;
 } texModInfo_t;
 typedef struct {
@@ -55,7 +58,7 @@ enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, CGEN_WAVEFORM = 2, CGEN_IDENTITY_LIGH
 typedef struct {
     unsigned stateBits;
     textureBundle_t bundle[NUM_TEXTURE_BUNDLES];
-    int rgbGen, alphaGen;
+    int rgbGen, alphaGen, active, isDetail;
     waveForm_t rgbWave;
 } shaderStage_t;
 typedef struct shader {
@@ -66,7 +69,7 @@ typedef struct shader {
     unsigned qr_surface_light;
     float qr_sun_direction[3], qr_sun_irradiance[3];
     int qr_sun_state;
-    int isSky, numUnfoggedPasses, numDeforms, defaultShader, multitextureEnv;
+    int isSky, numUnfoggedPasses, numDeforms, defaultShader, multitextureEnv, polygonOffset;
 } shader_t;
 typedef enum { SF_FACE, SF_TRIANGLES, SF_GRID, SF_SKIP } surfaceType_t;
 typedef struct { surfaceType_t *data; shader_t *shader; } msurface_t;
@@ -219,7 +222,7 @@ static void check_base_uv(const bmodel_t *model, QRWorldUV expected) {
 }
 
 static void check_uv_modifiers(surfaceType_t *face) {
-    image_t background = {7}, cover = {65535};
+    image_t background = {7, 0}, cover = {65535, 0};
     texModInfo_t mods[] = {
         {.type = TMOD_SCROLL, .scroll = {0.25f, -0.5f}},
         {.type = TMOD_TURBULENT, .wave = {0, 0.125f, -0.75f, 4, GF_SIN}},
@@ -331,7 +334,7 @@ static void check_uv_modifiers(surfaceType_t *face) {
 }
 
 static void check_selected_uv(surfaceType_t *face) {
-    image_t image = {7}, light = {8};
+    image_t image = {7, 0}, light = {8, 0};
     texModInfo_t scroll = {.type = TMOD_SCROLL, .scroll = {2, -3}};
     texModInfo_t scale = {.type = TMOD_SCALE, .scale = {0.5f, 4}};
     textureBundle_t diffuse = {.image = {&image}, .tcGen = TCGEN_TEXTURE,
@@ -413,7 +416,7 @@ static void check_lamp(const shader_t *shader, unsigned expected) {
 }
 
 static void check_composited(surfaceType_t *face) {
-    image_t diffuse = {7}, light = {8}, frame = {65535}, other = {9};
+    image_t diffuse = {7, 0}, light = {8, 0}, frame = {65535, 0}, other = {9, 0};
     textureBundle_t base = {.image = {&diffuse}, .tcGen = TCGEN_TEXTURE};
     textureBundle_t baked = {.image = {&light}, .isLightmap = 1};
     textureBundle_t sequence = {.image = {&frame, &other}, .tcGen = TCGEN_TEXTURE,
@@ -655,7 +658,7 @@ static void check_composited(surfaceType_t *face) {
 }
 
 static void check_split_pulse(surfaceType_t *face) {
-    image_t light = {8}, diffuse = {7}, glow = {65535};
+    image_t light = {8, 0}, diffuse = {7, 0}, glow = {65535, 0};
     const unsigned filter = GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_SRC_ALPHA;
     const unsigned add = GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE;
     shaderStage_t passes[] = {
@@ -800,7 +803,7 @@ static void check_proxy(const shader_t *shader, unsigned expected) {
 }
 
 static void check_light_only(surfaceType_t *face) {
-    image_t first = {65535}, next = {7}, halo = {8};
+    image_t first = {65535, 0}, next = {7, 0}, halo = {8, 0};
     textureBundle_t animation = {.image = {&first, &next}, .tcGen = TCGEN_TEXTURE,
                                  .numImageAnimations = 2};
     textureBundle_t still = {.image = {&halo}, .tcGen = TCGEN_TEXTURE};
@@ -891,7 +894,7 @@ static void check_light_only(surfaceType_t *face) {
 }
 
 static void check_spin_cover(surfaceType_t *face) {
-    image_t background = {7}, overlay = {65535}, light = {8}, other = {9};
+    image_t background = {7, 0}, overlay = {65535, 0}, light = {8, 0}, other = {9, 0};
     texture_ids[9] = 47;
     texModInfo_t mods[2][2] = {
         {{.type = TMOD_ROTATE, .rotateSpeed = 17.5f},
@@ -981,8 +984,174 @@ static void check_spin_cover(surfaceType_t *face) {
     texture_ids[9] = 0;
 }
 
+static void check_wrapped_uv(const QRWorldUV *uv, const texModInfo_t *mods) {
+    const double times[] = {-64.875, -9.25, -1.25, -0.5, 0, 0.125, 7.25, 31.7, 119.5, 2048.0, 36000.0};
+    for (size_t i = 0; i < sizeof times / sizeof *times; ++i) {
+        double t = times[i] - uv->offset;
+        for (int j = 0; j < 2; ++j) {
+            double st = world.vertices[0].uv[j];
+            const float *xyz = world.vertices[0].xyz;
+            double spatial = j ? xyz[1] : xyz[0] + xyz[2];
+            int slot = (int)(spatial + (uv->phase + uv->frequency * t) * 1024) & 1023;
+            float wave = (float)sin(slot * (2 * acos(-1.0) / 1023));
+            double original = mods[1].scroll[j] * t;
+            double packed = uv->scroll[j] * t;
+            float gl = st * mods[0].scale[j] + (float)(original - floor(original)) + mods[2].wave.amplitude * wave;
+            float traced = (st + (float)(packed - floor(packed)) + uv->amplitude * wave) * uv->scale[j];
+            // Repeat sampling identifies coordinates differing by whole tiles.
+            assert(fabs(remainder(gl - traced, 1.0)) < 0.00001);
+        }
+    }
+}
+
+static void check_environment_cover(surfaceType_t *face) {
+    image_t background = {7, 0}, reflection = {9, 0}, cover = {65535, 0}, light = {8, 0};
+    texture_ids[9] = 23;
+    texModInfo_t mods[] = {
+        {.type = TMOD_SCALE, .scale = {2, 2}},
+        {.type = TMOD_SCROLL, .scroll = {0.25f, -0.5f}},
+        {.type = TMOD_TURBULENT, .wave = {0, 0.125f, -0.75f, 4}}
+    };
+    shaderStage_t base = {.active = 1, .stateBits = GLS_DEPTHMASK_TRUE, .alphaGen = AGEN_SKIP,
+                          .bundle = {{.image = {&background}, .tcGen = TCGEN_TEXTURE,
+                                      .numTexMods = 3, .texMods = mods}}};
+    shaderStage_t env = {.active = 1, .stateBits = GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE,
+                         .alphaGen = AGEN_SKIP,
+                         .bundle = {{.image = {&reflection}, .tcGen = TCGEN_ENVIRONMENT_MAPPED}}};
+    shaderStage_t top = {.active = 1, .stateBits = GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA,
+                         .bundle = {{.image = {&cover}, .tcGen = TCGEN_TEXTURE}}};
+    shaderStage_t filter = {.active = 1, .stateBits = GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ZERO,
+                            .bundle = {{.image = {&light}, .tcGen = TCGEN_LIGHTMAP, .isLightmap = 1}}};
+    shader_t shader = {.sort = SS_OPAQUE, .numUnfoggedPasses = 4, .timeOffset = -1.25,
+                       .stages = {&base, &env, &top, &filter}};
+    msurface_t surface = {face, &shader};
+    bmodel_t model = {&surface, 1};
+    const unsigned layered = 1u | (31u << 2);
+    QRWorldUV expected = {{0.125f, -0.25f}, {2, 2}, 0.0625f, -0.75f, 4, -1.25f};
+    for (int merged = 0; merged <= 1; ++merged) {
+        if (merged) {
+            shader.multitextureEnv = GL_ADD;
+            shader.numUnfoggedPasses = 3;
+            base.bundle[1] = env.bundle[0];
+            shader.stages[1] = &top;
+            shader.stages[2] = &filter;
+            shader.stages[3] = NULL;
+        }
+        assert(extract(&model) && world.materials == 1 && world.approximate == 1);
+        assert(world.table[0].texture == 12 && world.table[0].flags == layered);
+        assert(!world.table[0].cutoff && !memcmp(&world.uv[0], &expected, sizeof(expected)));
+        assert(world.vertices[0].uv[0] == -2.5f && world.vertices[0].uv[1] == 3.25f);
+        check_wrapped_uv(&world.uv[0], mods);
+        QRWorldMaterial actor;
+        assert(qr_world_source(&shader, texture_ids, &actor) == 1);
+        assert(actor.texture == 12 && actor.flags == 1u);
+
+        // The cover has its own stationary coordinates, independent of base animation.
+        assert(qr_world_traced_environment(&shader, texture_ids, 23, env.stateBits) == !merged);
+        assert(!qr_world_traced_environment(&shader, texture_ids, 12, env.stateBits));
+        assert(!qr_world_traced_environment(&shader, texture_ids, 23, top.stateBits));
+        mods[0].scale[0] = mods[0].scale[1] = 4;
+        assert(extract(&model) && world.table[0].flags == layered);
+        check_wrapped_uv(&world.uv[0], mods);
+        mods[0].scale[0] = mods[0].scale[1] = 3;
+        mods[1].scroll[0] = 4096;
+        assert(extract(&model) && world.table[0].flags == layered);
+        assert(!memcmp(&world.uv[0], &(QRWorldUV){0}, sizeof(QRWorldUV)));
+        mods[1].scroll[0] = 0.25f;
+        const float unsupported[][2] = {{0, 0}, {-2, -2}, {0.5f, 0.5f}, {2, 3}};
+        for (size_t i = 0; i < sizeof unsupported / sizeof *unsupported; ++i) {
+            memcpy(mods[0].scale, unsupported[i], sizeof(mods[0].scale));
+            assert(extract(&model) && world.table[0].flags == layered);
+            assert(!memcmp(&world.uv[0], &(QRWorldUV){0}, sizeof(QRWorldUV)));
+        }
+        mods[0].scale[0] = mods[0].scale[1] = 2;
+        background.flags = IMGFLAG_CLAMPTOEDGE;
+        assert(extract(&model) && world.table[0].flags == layered);
+        assert(!memcmp(&world.uv[0], &(QRWorldUV){0}, sizeof(QRWorldUV)));
+        background.flags = 0;
+        const int omitted[] = {TMOD_ROTATE, TMOD_TRANSFORM, TMOD_ENTITY_TRANSLATE};
+        for (size_t i = 0; i < sizeof omitted / sizeof *omitted; ++i) {
+            mods[0].type = omitted[i];
+            assert(extract(&model) && world.table[0].flags == layered);
+            assert(!memcmp(&world.uv[0], &(QRWorldUV){0}, sizeof(QRWorldUV)));
+        }
+        mods[0].type = TMOD_SCALE;
+        texModInfo_t previous[] = {mods[1], mods[2], mods[0]};
+        base.bundle[0].texMods = previous;
+        assert(extract(&model) && world.table[0].flags == layered);
+        QRWorldUV original = {{0.25f, -0.5f}, {2, 2}, 0.125f, -0.75f, 4, -1.25f};
+        assert(!memcmp(&world.uv[0], &original, sizeof(original)));
+        base.bundle[0].texMods = mods;
+
+        #define REJECT_ENV(field, value) do { \
+            unsigned char saved[sizeof(field)]; \
+            memcpy(saved, &(field), sizeof(saved)); \
+            (field) = (value); \
+            assert(extract(&model) && world.materials == 1); \
+            assert(!(world.table[0].flags & 0x7ffeu)); \
+            assert(!memcmp(&world.uv[0], &(QRWorldUV){0}, sizeof(QRWorldUV))); \
+            memcpy(&(field), saved, sizeof(saved)); \
+        } while (0)
+        REJECT_ENV(shader.multitextureEnv, GL_MODULATE);
+        if (merged) REJECT_ENV(base.rgbGen, CGEN_IDENTITY_LIGHTING);
+        else {
+            env.rgbGen = base.rgbGen = top.rgbGen = CGEN_IDENTITY_LIGHTING;
+            assert(extract(&model) && world.table[0].flags == layered);
+            env.rgbGen = base.rgbGen = top.rgbGen = CGEN_IDENTITY;
+        }
+        REJECT_ENV(shader.numDeforms, 1);
+        REJECT_ENV(shader.defaultShader, 1);
+        REJECT_ENV(shader.polygonOffset, 1);
+        REJECT_ENV(shader.qr_surface_light, 73);
+        REJECT_ENV(base.stateBits, 0);
+        REJECT_ENV(base.bundle[0].texMods, NULL);
+        REJECT_ENV(base.bundle[0].numTexMods, TR_MAX_TEXMODS + 1);
+        REJECT_ENV(mods[0].type, -1);
+        mods[0].type = TMOD_TRANSFORM;
+        REJECT_ENV(mods[0].matrix[0][1], NAN);
+        REJECT_ENV(mods[0].translate[1], INFINITY);
+        mods[0].type = TMOD_SCALE;
+        REJECT_ENV(mods[0].scale[1], NAN);
+        REJECT_ENV(mods[1].scroll[0], INFINITY);
+        REJECT_ENV(mods[2].wave.phase, 4097);
+        REJECT_ENV(shader.timeOffset, NAN);
+        REJECT_ENV(top.stateBits, top.stateBits | GLS_ATEST_GT_0);
+        REJECT_ENV(top.bundle[0].numTexMods, 1);
+        top.bundle[0].isVideoMap = 1;
+        assert(!qr_world_traced_environment(&shader, texture_ids, 23, env.stateBits));
+        top.bundle[0].isVideoMap = 0;
+        REJECT_ENV(filter.stateBits, GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE);
+        REJECT_ENV(filter.bundle[0].isLightmap, 0);
+        REJECT_ENV(filter.bundle[0].tcGen, TCGEN_TEXTURE);
+        REJECT_ENV(filter.bundle[0].numTexMods, 1);
+        if (!merged) REJECT_ENV(env.stateBits, top.stateBits);
+        textureBundle_t *reflection_map = merged ? &base.bundle[1] : &env.bundle[0];
+        REJECT_ENV(reflection_map->tcGen, TCGEN_TEXTURE);
+        REJECT_ENV(reflection_map->numTexMods, 1);
+        REJECT_ENV(reflection_map->isLightmap, 1);
+        REJECT_ENV(reflection_map->isVideoMap, 1);
+        REJECT_ENV(reflection_map->image[0], NULL);
+        REJECT_ENV(texture_ids[9], 0);
+        REJECT_ENV(texture_ids[9], 12);
+        REJECT_ENV(texture_ids[8], 0);
+        REJECT_ENV(texture_ids[65535], 0);
+        for (int i = 0; i < shader.numUnfoggedPasses; ++i) {
+            shaderStage_t *s = shader.stages[i];
+            REJECT_ENV(s->active, 0);
+            REJECT_ENV(s->isDetail, 1);
+            REJECT_ENV(s->rgbGen, CGEN_VERTEX);
+            REJECT_ENV(s->alphaGen, AGEN_VERTEX);
+            REJECT_ENV(s->bundle[0].numImageAnimations, 1);
+            REJECT_ENV(s->bundle[0].image[1], &reflection);
+            REJECT_ENV(s->bundle[1].image[1], &reflection);
+        }
+        #undef REJECT_ENV
+    }
+    texture_ids[9] = 0;
+}
+
 static void check_outer_cover(surfaceType_t *face) {
-    image_t background = {7}, moving = {9}, cover = {65535}, light = {8};
+    image_t background = {7, 0}, moving = {9, 0}, cover = {65535, 0}, light = {8, 0};
     texture_ids[9] = 23;
     texModInfo_t mods[] = {
         {.type = TMOD_SCROLL, .scroll = {0.25f, -0.5f}},
@@ -1091,7 +1260,7 @@ static void check_outer_cover(surfaceType_t *face) {
 }
 
 static void check_layers(surfaceType_t *face) {
-    image_t background = {7}, cover = {65535}, other = {9}, light = {8};
+    image_t background = {7, 0}, cover = {65535, 0}, other = {9, 0}, light = {8, 0};
     shaderStage_t base = {.bundle = {{.image = {&background}, .tcGen = TCGEN_TEXTURE,
                                       .numTexMods = 2}}};
     shaderStage_t alpha = {.stateBits = 0x65,
@@ -1181,7 +1350,7 @@ static void check_layers(surfaceType_t *face) {
 int main(void) {
     check_sun_parser();
     check_sun();
-    image_t diffuse = {7}, light = {8}, grate = {65535};
+    image_t diffuse = {7, 0}, light = {8, 0}, grate = {65535, 0};
     shaderStage_t solid = {.bundle = {
         {.image = {&light}, .isLightmap = 1},
         {.image = {&diffuse}, .tcGen = TCGEN_TEXTURE}
@@ -1205,6 +1374,7 @@ int main(void) {
     check_light_only(&face.surfaceType);
     check_outer_cover(&face.surfaceType);
     check_spin_cover(&face.surfaceType);
+    check_environment_cover(&face.surfaceType);
     drawVert_t verts[] = {
         {{-500, 0, 0}, {0, 0}, {1, 0, 0}},
         {{-500, 3, 0}, {4, -1}, {1, 0, 0}},

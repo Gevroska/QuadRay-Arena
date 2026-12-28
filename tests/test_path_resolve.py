@@ -5,8 +5,9 @@ These tests inspect shader source. They do not execute GLSL or measure image qua
 """
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
-from math import floor, hypot, inf, isfinite, log2, nan
+from math import floor, hypot, inf, isfinite, log2, nan, sqrt
 from pathlib import Path
+from random import Random
 import re
 from statistics import geometric_mean
 from struct import Struct
@@ -117,6 +118,84 @@ def history_age(current: Guide, expected_depth: float, history: list[tuple[Guide
     if not all(current.moving == guide.moving and compatible(predicted, guide) for guide, _ in history):
         return 1
     return min(int(LIMITS["MAX_HISTORY"]), 1 + min(count for _, count in history))
+
+
+def texture_history(center: Guide, samples: list[tuple[float, Guide, float, int]],
+                    *, partial: bool = True, motion: float = 0.) -> tuple[float, int] | None:
+    """Flat-wall fixture. Each tap carries weight, guides, red radiance and age."""
+    if any(g.moving != center.moving or not isfinite(v) or v < 0 or not 1 <= age <= 16
+           for _, g, v, age in samples):
+        return None
+    kept = [tap for tap in samples if compatible(center, tap[1])]
+    coverage = sum(w for w, *_ in kept)
+    limit = 16
+    if len(kept) != len(samples):
+        if (not partial or motion or center.moving or center.emissive or center.roughness < .4
+                or coverage < .5 or center.depth <= 0):
+            return None
+        for _, g, _, _ in samples:
+            if (not abs(g.depth / center.depth - 1) <= .0001 or g.normal != center.normal
+                    or g.roughness != center.roughness or g.emissive
+                    or not all(isfinite(b) and b >= 0 for b in g.diffuse)):
+                return None
+        for channel, a in enumerate(center.diffuse):
+            predicted = sum(w * transport(g.diffuse[channel], a, g.diffuse[channel], center.roughness)
+                            for w, g, _, _ in kept) / coverage
+            if abs(predicted - a) > .02 * a:
+                return None
+        limit = 4
+    value = sum(w * transport(v, center.diffuse[0], g.diffuse[0], center.roughness)
+                for w, g, v, _ in kept) / coverage
+    return value, min(limit, 1 + min(age for _, _, _, age in kept))
+
+
+def tiled_wall(partial: bool, noise: float) -> tuple[float, float, float]:
+    """Return reset rate, relative lighting RMS and frame-to-frame lighting RMS."""
+    phases = [(x / 16, y / 18) for x, y in ((0, -3), (-4, 3), (4, -7), (-6, -1),
+                                            (2, 5), (-2, -5), (6, 1), (-7, 7))]
+    pixels = [(x, y) for x in range(8) for y in range(8)]
+    rng = Random(23)
+    last = {}
+    resets = error = change = 0.
+    for frame in range(40):
+        jitter = phases[frame % 8]
+        previous = phases[(frame - 1) % 8]
+        # Bilinear sampling in linear light. The seam between repeating
+        # tiles crosses the dark grout. Wrap the screen patch as well.
+        guides = {}
+        raw = {}
+        for p in pixels:
+            a = sum(w * (.055 if x % 4 == 0 or y % 4 == 0 else .30)
+                    for (x, y), w in taps(p, (0, 0), jitter, (0, 0)).items())
+            guides[p] = replace(WALL, diffuse=(a,) * 3)
+            raw[p] = a * rng.uniform(1 - noise, 1 + noise)
+        current = {}
+        for p, guide in guides.items():
+            a = guide.diffuse[0]
+            value, age = raw[p], 1
+            if last:
+                samples = [(w, *last[x % 8, y % 8])
+                           for (x, y), w in taps(p, (0, 0), jitter, previous).items()]
+                projected = texture_history(guide, samples, partial=partial)
+                if projected:
+                    old, count = projected
+                    patch = [((p[0] + x) % 8, (p[1] + y) % 8) for x in (-1, 0, 1) for y in (-1, 0, 1)]
+                    local = [raw[q] * ratio(a, guides[q].diffuse[0]) for q in patch
+                             if compatible(guide, guides[q])]
+                    mean = sum(local) / len(local)
+                    radius = 2 * sqrt(sum((v - mean)**2 for v in local) / len(local)) + .125 * mean + .01
+                    if abs(old - mean) <= 2 * radius:
+                        clipped = max(0., mean - radius, min(mean + radius, old))
+                        value = (value + (count - 1) * clipped) / count
+                        age = count
+            current[p] = guide, value, age
+            if frame >= 8:
+                resets += age == 1
+                error += (value / a - 1)**2
+                change += (value / a - last[p][1] / last[p][0].diffuse[0])**2
+        last = current
+    total = 32 * len(pixels)
+    return resets / total, sqrt(error / total), sqrt(change / total)
 
 
 def plane_support(now: dict[tuple[int, int], Guide], old: dict[tuple[int, int], Guide],
@@ -531,6 +610,60 @@ class PathResolveTests(unittest.TestCase):
         history = [(WALL if p != (10, 10) else Guide(4), 6) for p in weights]
         self.assertEqual(history_age(WALL, 8, history), 1)
 
+    def test_jittered_texture_keeps_matching_light_only(self):
+        code = "".join(TEMPORAL.split())
+        self.assertEqual([LIMITS[k] for k in ("MIN_TEXTURE_WEIGHT", "MAX_TEXTURE_BIAS")], [.5, .02])
+        for check in ("tag==1.0&&delta==vec2(0.0)&&n.w>=PLANE_ROUGHNESS",
+                      "stationary=stationary&&old_n==n&&abs(d-target)<=PLANE_ERROR*target",
+                      "if(!valid_guides(d,old_n,old_a))returnfalse;",
+                      "if(stationary&&!similar_diffuse(a.rgb,old_a.rgb)){texture_edge=true;continue;}",
+                      "coverage+=weight;projected_diffuse+=weight*at_center(old_a.rgb,a.rgb,old_a.rgb,min(n.w,old_n.w))",
+                      "if(!stationary||check_plane||coverage<MIN_TEXTURE_WEIGHT)returnfalse;",
+                      "abs(projected_diffuse-expected),MAX_TEXTURE_BIAS*expected",
+                      "rgb/=coverage;age=min(age,3.0);"):
+            self.assertIn(check, code)
+        edge = replace(WALL, diffuse=(.05,) * 3)
+        samples = [(.375, WALL, .4, 8), (.125, WALL, .8, 6), (.5, edge, 100., 1)]
+        value, age = texture_history(WALL, samples)
+        self.assertAlmostEqual(value, .5)
+        self.assertEqual(age, 4)
+        self.assertIsNone(texture_history(WALL, samples, motion=.001))
+        self.assertIsNone(texture_history(WALL, [(.499, WALL, .4, 8), (.501, edge, .5, 6)]))
+        # A near-black green channel fails the unit-light bound even when
+        # the ordinary albedo test accepts both red and green.
+        center = replace(WALL, diffuse=(.5, .01, .5))
+        dark = replace(WALL, diffuse=(.5, .001, .5))
+        self.assertTrue(compatible(center, dark))
+        self.assertIsNone(texture_history(center, [(.75, dark, .4, 6), (.25, edge, .5, 1)]))
+
+    def test_partial_texture_never_salvages_geometry_or_invalid_taps(self):
+        edge = replace(WALL, diffuse=(.05,) * 3)
+        for candidate in (edge, WALL):
+            for bad in (replace(candidate, moving=True), replace(candidate, emissive=True),
+                        replace(candidate, depth=7.98), replace(candidate, normal=(.1, 0, .995)),
+                        replace(candidate, roughness=.49), replace(candidate, diffuse=(nan,) * 3), SKY):
+                samples = [(.75, WALL, .4, 8), (.24, edge, .5, 6), (.01, bad, .4, 3)]
+                with self.subTest(bad=bad):
+                    self.assertIsNone(texture_history(WALL, samples))
+                    self.assertIsNone(texture_history(WALL, samples[::-1]))
+        for kwargs in (dict(moving=True), dict(roughness=.39), dict(emissive=True)):
+            center = replace(WALL, **kwargs)
+            self.assertIsNone(texture_history(center, [(.75, center, .4, 6), (.25, replace(edge, **kwargs), .5, 1)]))
+        for value, age in ((nan, 2), (inf, 1), (.5, 0), (.5, 17)):
+            self.assertIsNone(texture_history(WALL, [(.75, WALL, .4, 8), (.25, edge, value, age)]))
+
+    def test_repeating_texture_under_native_jitter_and_noise(self):
+        baseline = tiled_wall(False, .25)
+        filtered = tiled_wall(True, .25)
+        self.assertGreater(baseline[0], .75)
+        self.assertLess(filtered[0], .55)
+        self.assertLess(filtered[1], .9 * baseline[1])
+        self.assertLess(filtered[2], .9 * baseline[2])
+        # Re-evaluate without noise to catch loss of actual texture contrast.
+        _, error, change = tiled_wall(True, 0.)
+        self.assertLess(error, .003)
+        self.assertLess(change, .004)
+
     def test_vertical_jitter_on_receding_plane(self):
         code = "".join(TEMPORAL.split())
         self.assertEqual([LIMITS[k] for k in ("PLANE_LIMIT", "PLANE_ERROR", "PLANE_ROUGHNESS")],
@@ -727,7 +860,8 @@ class PathResolveTests(unittest.TestCase):
 
     def test_predicted_depth_and_disocclusion(self):
         self.assertRegex(TEMPORAL, r"(\w+)\s*=\s*texelFetch\s*\(\s*expected_depth\b[^;]*;"
-                         r"[\s\S]*?matches\s*\(\s*\1\s*,[^;]*texelFetch\s*\(\s*previous_depth\b")
+                         r"[\s\S]*?(\w+)\s*=\s*texelFetch\s*\(\s*previous_depth\b[^;]*;"
+                         r"[\s\S]*?matches\s*\(\s*\1\s*,\s*n\s*,\s*a\s*,\s*\2\s*,")
         # Forward camera motion makes the wall appear at 4 units now, 8 previously.
         near = Guide(4)
         self.assertEqual(history_age(near, 8, [(WALL, 5)]), 6)

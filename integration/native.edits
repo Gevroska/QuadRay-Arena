@@ -508,6 +508,11 @@
 +               (tess.shader->stages[0]->stateBits & (GLS_SRCBLEND_BITS|GLS_DSTBLEND_BITS))))) ||
 +             (entity->e.renderfx &
 +             (RF_FIRST_PERSON | RF_DEPTHHACK)))) d->spare[1]=1;
++        // The traced material already supplies reflections below its cover.
++        // Like projected lights, omit this pass only during traced playback.
++        if(qr_in_scene && entity==&tr.worldEntity && d->kind==3 && !d->spare[1] &&
++           !d->secondary && qr_world_traced_environment(tess.shader,ids,d->primary,d->state))
++            d->spare[0]=1;
 +        // World layer v1. Confirm the extractor selected the actual fourth
 +        // pass before allowing either moving layer on the camera view.
 +        if(qr_in_scene && !d->kind && !d->spare[1] && tess.shader &&

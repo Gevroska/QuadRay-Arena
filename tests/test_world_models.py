@@ -45,12 +45,14 @@ enum { GLS_ATEST_GT_0 = 0x10000000, GLS_ATEST_LT_80 = 0x20000000, GLS_ATEST_GE_8
        GLS_SRCBLEND_ZERO = 1, GLS_DSTBLEND_SRC_COLOR = 0x30, GL_MODULATE = 0x2100,
        GLS_DEPTHMASK_TRUE = 0x100,
        GLS_SRCBLEND_SRC_ALPHA = 0x05, GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA = 0x60 };
-typedef struct { unsigned texnum; } image_t;
+enum { IMGFLAG_CLAMPTOEDGE = 0x40 };
+typedef struct { unsigned texnum, flags; } image_t;
 enum { GF_SIN = 1 };
-enum { TMOD_SCROLL = 1, TMOD_TURBULENT, TMOD_SCALE, TMOD_ROTATE, TMOD_STRETCH };
+enum { TMOD_SCROLL = 1, TMOD_TURBULENT, TMOD_SCALE, TMOD_ROTATE, TMOD_STRETCH,
+       TMOD_TRANSFORM, TMOD_ENTITY_TRANSLATE };
 typedef struct {
     int type;
-    float scroll[2], scale[2], rotateSpeed;
+    float scroll[2], scale[2], rotateSpeed, matrix[2][2], translate[2];
     struct { float base, amplitude, phase, frequency; int func; } wave;
 } texModInfo_t;
 typedef struct {

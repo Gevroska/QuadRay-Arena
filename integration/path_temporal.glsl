@@ -39,6 +39,8 @@ const float PLANE_TANGENT_ERROR = 0.001;
 const float NORMAL_MIN = 0.95;
 const float ROUGHNESS_LIMIT = 0.08;
 const float ALBEDO_LIMIT = 0.08;
+const float MIN_TEXTURE_WEIGHT = 0.5;
+const float MAX_TEXTURE_BIAS = 0.02;
 const float FIREFLY_GAIN = 8.0;
 const float FIREFLY_FLOOR = 0.25;
 const float FIREFLY_SUPPORT = 4.0;
@@ -140,8 +142,8 @@ bool jitter_plane(ivec2 p, ivec2 size, vec2 old, float z, float target, vec4 n, 
     return true;
 }
 
-// Reject the whole bilinear footprint at a silhouette. Renormalizing isolated
-// surviving taps could keep pulling old foreground into newly visible pixels.
+// Reject the whole bilinear footprint at a silhouette. Only a diffuse
+// discontinuity on a stationary, constant-depth wall may drop individual taps.
 bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag, out vec4 history) {
     if (pc.reset != 0u) return false;
     if (!(texelFetch(validity,p,0).r > 0.5)) return false;
@@ -156,6 +158,11 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag, out vec4
     vec3 rgb = vec3(0.0);
     float age = MAX_HISTORY;
     bool check_plane = false;
+    bool texture_edge = false;
+    bool stationary = tag == 1.0 && delta == vec2(0.0) && n.w >= PLANE_ROUGHNESS
+        && abs(target-z) <= PLANE_ERROR*z && all(lessThan(abs(old-vec2(p)),vec2(1.0)));
+    float coverage = 0.0;
+    vec3 projected_diffuse = vec3(0.0);
     float roughness = n.w;
     for (int y=0; y<2; ++y) for (int x=0; x<2; ++x) {
         float weight = (x == 0 ? 1.0-f.x : f.x) * (y == 0 ? 1.0-f.y : f.y);
@@ -167,19 +174,38 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag, out vec4
         // same depth as the brush that covered it. Reject even one such tap.
         if (old_a.a != tag) return false;
         old_a.a = a.a;
-        roughness = min(roughness,old_n.w);
-        if (!matches(target,n,a,texelFetch(previous_depth,q,0).r,old_n,old_a)) {
-            // Reconsider depth only for jitter or a small lateral step.
-            if (length(delta) > PLANE_MAX_MOTION || roughness < PLANE_ROUGHNESS
-                || !valid_guides(texelFetch(previous_depth,q,0).r,old_n,old_a)
-                || !same_material(n,a,old_n,old_a)) return false;
-            check_plane = true;
-        }
+        float d = texelFetch(previous_depth,q,0).r;
+        // Check every tap, including those discarded for albedo. Require
+        // identical stored normals and roughness for partial coverage.
+        stationary = stationary && old_n == n && abs(d-target) <= PLANE_ERROR*target;
         vec4 tap = texelFetch(previous_color,q,0);
         if (!finite4(tap) || tap.a < 1.0 || tap.a > MAX_HISTORY
             || any(lessThan(tap.rgb,vec3(0.0)))) return false;
+        roughness = min(roughness,old_n.w);
+        if (!matches(target,n,a,d,old_n,old_a)) {
+            if (!valid_guides(d,old_n,old_a)) return false;
+            if (stationary && !similar_diffuse(a.rgb,old_a.rgb)) {
+                texture_edge = true;
+                continue;
+            }
+            // Reconsider depth only for jitter or a small lateral step.
+            if (length(delta) > PLANE_MAX_MOTION || roughness < PLANE_ROUGHNESS
+                || !same_material(n,a,old_n,old_a)) return false;
+            check_plane = true;
+        }
+        coverage += weight;
+        projected_diffuse += weight*at_center(old_a.rgb,a.rgb,old_a.rgb,min(n.w,old_n.w));
         rgb += weight*at_center(tap.rgb,a.rgb,old_a.rgb,min(n.w,old_n.w));
         age = min(age,tap.a);
+    }
+    if (texture_edge) {
+        if (!stationary || check_plane || coverage < MIN_TEXTURE_WEIGHT) return false;
+        // With unit lighting, the diffuse floor can bias dark channels.
+        // Bound that error before reusing a short, renormalized history.
+        vec3 expected = coverage*a.rgb;
+        if (any(greaterThan(abs(projected_diffuse-expected),MAX_TEXTURE_BIAS*expected))) return false;
+        rgb /= coverage;
+        age = min(age,3.0);
     }
     if (check_plane && (roughness < PLANE_ROUGHNESS
         || !jitter_plane(p,size,old,z,target,n,a,delta))) return false;

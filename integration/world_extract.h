@@ -156,9 +156,9 @@ static int qr_world_composited(const shader_t *shader, const textureBundle_t *ba
     return 1;
 }
 
-// Intermediate alpha layers are omitted from this two-image approximation.
-// Cross only known, well-formed texture modifiers, in any order.
-static int qr_world_middle_uv(const textureBundle_t *bundle) {
+// Validate modifiers omitted by a two-image approximation. Matrix and
+// entity offsets are only eligible for a stationary base fallback.
+static int qr_world_valid_mods(const textureBundle_t *bundle, int stationary_base) {
     if (!bundle->texMods || bundle->numTexMods < 1 || bundle->numTexMods > TR_MAX_TEXMODS)
         return 0;
     for (int i = 0; i < bundle->numTexMods; ++i) {
@@ -172,7 +172,11 @@ static int qr_world_middle_uv(const textureBundle_t *bundle) {
             if (mod->type == TMOD_STRETCH && !qr_world_uv_value(mod->wave.base)) return 0;
             if (!qr_world_uv_value(mod->wave.amplitude) || !qr_world_uv_value(mod->wave.phase) ||
                 !qr_world_uv_value(mod->wave.frequency)) return 0;
-        } else return 0;
+        } else if (stationary_base && mod->type == TMOD_TRANSFORM) {
+            for (int j = 0; j < 2; ++j)
+                if (!qr_world_uv_value(mod->matrix[j][0]) || !qr_world_uv_value(mod->matrix[j][1]) ||
+                    !qr_world_uv_value(mod->translate[j])) return 0;
+        } else if (!stationary_base || mod->type != TMOD_ENTITY_TRANSLATE) return 0;
     }
     return 1;
 }
@@ -202,7 +206,7 @@ static unsigned qr_world_spinning_pair(const shader_t *shader, const unsigned *i
             if ((j && bundle->image[j]) || extra->image[j]) return 0;
         if (i < 3 && (stage->rgbGen != CGEN_IDENTITY ||
             (stage->alphaGen != AGEN_IDENTITY && stage->alphaGen != AGEN_SKIP))) return 0;
-        if (i < 2 && (!qr_world_middle_uv(bundle) ||
+        if (i < 2 && (!qr_world_valid_mods(bundle, 0) ||
             bundle->texMods[0].type != TMOD_ROTATE || bundle->texMods[1].type != TMOD_STRETCH ||
             bundle->texMods[1].wave.func != GF_SIN)) return 0;
     }
@@ -216,6 +220,72 @@ static unsigned qr_world_spinning_pair(const shader_t *shader, const unsigned *i
     *out = (QRWorldUV){{a->rotateSpeed, b->rotateSpeed}, {a[1].wave.base, a[1].wave.amplitude},
                        a[1].wave.frequency, b[1].wave.frequency, a[1].wave.phase, (float)shader->timeOffset};
     return image[1];
+}
+
+// GL1 can fold a view-dependent additive pass into the opaque base. Keep
+// the stationary alpha cover in either layout. Traced lighting supplies
+// the reflections and irradiance, so neither the environment nor the
+// final filter lightmap belongs in the albedo.
+static unsigned qr_world_environment_cover(const shader_t *shader, const unsigned *ids,
+                                            QRWorldUV *uv) {
+    int merged = shader->multitextureEnv == GL_ADD;
+    if (shader->numUnfoggedPasses != 4 - merged || (!merged && shader->multitextureEnv) ||
+        shader->defaultShader || shader->polygonOffset || shader->numDeforms || shader->qr_surface_light ||
+        !qr_world_uv_value(shader->clampTime) || !qr_world_uv_value(shader->timeOffset)) return 0;
+    const unsigned states[] = {GLS_DEPTHMASK_TRUE, GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE,
+                               GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA,
+                               GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ZERO};
+    for (int pass = 0; pass < shader->numUnfoggedPasses; ++pass) {
+        const shaderStage_t *stage = shader->stages[pass];
+        const textureBundle_t *extra = stage->bundle + 1;
+        if (!stage->active || stage->isDetail || stage->stateBits != states[pass ? pass + merged : 0] ||
+            (stage->rgbGen != CGEN_IDENTITY && stage->rgbGen != CGEN_IDENTITY_LIGHTING) ||
+            (stage->alphaGen != AGEN_IDENTITY && stage->alphaGen != AGEN_SKIP)) return 0;
+        if (merged && !pass) {
+            if (stage->rgbGen != CGEN_IDENTITY) return 0;
+            continue;
+        }
+        if (extra->isVideoMap || extra->isLightmap || extra->numImageAnimations || extra->numTexMods) return 0;
+        for (size_t j = 0; j < sizeof(extra->image) / sizeof(extra->image[0]); ++j)
+            if (extra->image[j]) return 0;
+    }
+    const textureBundle_t *base = shader->stages[0]->bundle;
+    const textureBundle_t *layers[] = {base, merged ? base + 1 : shader->stages[1]->bundle,
+                                       shader->stages[2 - merged]->bundle, shader->stages[3 - merged]->bundle};
+    const int coords[] = {TCGEN_TEXTURE, TCGEN_ENVIRONMENT_MAPPED, TCGEN_TEXTURE, TCGEN_LIGHTMAP};
+    unsigned image[4];
+    for (int i = 0; i < 4; ++i) {
+        const textureBundle_t *bundle = layers[i];
+        if ((int)bundle->tcGen != coords[i] || !!bundle->isLightmap != (i == 3) ||
+            bundle->isVideoMap || bundle->numImageAnimations || (i && bundle->numTexMods)) return 0;
+        for (size_t j = 1; j < sizeof(bundle->image) / sizeof(bundle->image[0]); ++j)
+            if (bundle->image[j]) return 0;
+        image[i] = qr_world_texture_id(bundle->image[0], ids);
+        if (!image[i] || image[i] >= QR_TEXTURES) return 0;
+        for (int j = 0; j < i; ++j)
+            if (image[i] == image[j]) return 0;
+    }
+
+    if (base->numTexMods && !qr_world_valid_mods(base, 1)) return 0;
+    const texModInfo_t *mods = base->texMods;
+    // Preserve the existing UV record for supported scale-last chains.
+    // Other valid transforms can still use the cover over a stationary base.
+    if (base->numTexMods == 3 && mods[0].type == TMOD_SCALE && mods[1].type == TMOD_SCROLL &&
+        mods[2].type == TMOD_TURBULENT && shader->clampTime == 0 &&
+        !(base->image[0]->flags & IMGFLAG_CLAMPTOEDGE)) {
+        // For positive integer k, k * fract(scroll / k) differs from
+        // fract(scroll) only by whole tiles. Turbulence needs one shared k.
+        float k = mods[0].scale[0];
+        // A rounded scroll quotient accumulates phase error with time.
+        // Power-of-two scaling preserves normal binary32 speeds exactly.
+        if (k >= 1 && k == mods[0].scale[1] && k == floorf(k) &&
+            !((unsigned)k & ((unsigned)k - 1u))) {
+            *uv = (QRWorldUV){{mods[1].scroll[0] / k, mods[1].scroll[1] / k}, {k, k},
+                              mods[2].wave.amplitude / k, mods[2].wave.phase,
+                              mods[2].wave.frequency, (float)shader->timeOffset};
+        }
+    }
+    return image[2];
 }
 
 // Keep the outermost stationary cover of a contiguous straight-alpha chain.
@@ -248,7 +318,7 @@ static unsigned qr_world_cover(const shader_t *shader, const unsigned *texture_i
         if ((stage->stateBits & coverage) !=
             (GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA)) return immediate;
         if (bundle->numTexMods) {
-            if (!qr_world_middle_uv(bundle)) return immediate;
+            if (!qr_world_valid_mods(bundle, 0)) return immediate;
         } else {
             outer = id;
             if (i == 1) immediate = id;
@@ -332,8 +402,11 @@ static int qr_world_material(const shader_t *shader, const unsigned *texture_ids
                  !selected->numImageAnimations && selected->numTexMods &&
                  qr_world_base_uv(shader, selected, static_uv);
     unsigned cover = 0;
-    if (static_uv && !mask && passes > 1 && selected == shader->stages[0]->bundle)
-        cover = qr_world_cover(shader, texture_ids, !selected->numTexMods || has_uv);
+    if (static_uv && !mask && passes > 1 && selected == shader->stages[0]->bundle) {
+        if (!shader->multitextureEnv)
+            cover = qr_world_cover(shader, texture_ids, !selected->numTexMods || has_uv);
+        if (!cover) cover = qr_world_environment_cover(shader, texture_ids, static_uv);
+    }
     if (!cover && !has_uv && static_uv && !mask && selected == shader->stages[0]->bundle) {
         cover = qr_world_spinning_pair(shader, texture_ids, static_uv);
         if (cover) material->flags |= QR_WORLD_BASE_UV;
@@ -347,6 +420,21 @@ static int qr_world_material(const shader_t *shader, const unsigned *texture_ids
             material->flags |= QR_WORLD_COMPOSITED;
     }
     return 1;
+}
+
+// Suppress the split environment draw only if extraction kept its cover.
+// The merged GL_ADD form has no independent draw to suppress.
+static inline int qr_world_traced_environment(const shader_t *shader, const unsigned *ids,
+                                               unsigned primary, unsigned state) {
+    const shader_t *actual = qr_world_shader(shader);
+    QRWorldMaterial material = {0};
+    QRWorldUV uv;
+    if (!actual || actual->numUnfoggedPasses != 4 || actual->multitextureEnv ||
+        state != (GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE) || !primary ||
+        qr_world_material(shader, ids, &material, &uv) != 1 || !(material.flags & 0x7ffcu)) return 0;
+    const textureBundle_t *layer = actual->stages[1]->bundle;
+    return layer->tcGen == TCGEN_ENVIRONMENT_MAPPED &&
+           qr_world_texture_id(layer->image[0], ids) == primary;
 }
 
 static int qr_world_source(const shader_t *shader, const unsigned *texture_ids,

@@ -20,6 +20,10 @@ const BASE_UV := 0x8000 # With a cover, select paired rotation v1.
 const LIGHT_ONLY := 0x8003 # Static v2 additive area source with no visible surface.
 const POOL_BYTES := 256 * 1024 * 1024
 const MAX_SIDE := 8192
+const MAX_WALL_TRIANGLES := 32768
+const FULL_REPEAT := 1.0 - 0.00001
+const MIN_PHASE_JUMP := 1.0 / 16.0
+const UV_EPSILON := 0.000002
 
 var world := PackedByteArray()
 var actors := PackedByteArray()
@@ -181,8 +185,9 @@ func build(packet: PackedByteArray, generation: int, fetch: Callable) -> bool:
 
 # Both packets address the same texture slots but have independent material
 # tables. Only actor material indices change. Empty moving bytes mean no actors.
+# Set reuse_world only when packet contains our previously published vertices.
 func build_pair(packet: PackedByteArray, moving: PackedByteArray, generation: int,
-        fetch: Callable) -> bool:
+        fetch: Callable, reuse_world := false) -> bool:
     if not _validate(packet, generation):
         return false
     var base := packet.decode_u32(16)
@@ -208,6 +213,8 @@ func build_pair(packet: PackedByteArray, moving: PackedByteArray, generation: in
     world = packet.slice(start)
     if world.size() != packet.size() - start:
         return _fail("world_size")
+    if not reuse_world and start == STATIC_PREFIX and world.size() >= 4 * 120:
+        _align_walls(table, base)
     actors = PackedByteArray()
     if not moving.is_empty():
         actors = moving.slice(PREFIX)
@@ -217,6 +224,239 @@ func build_pair(packet: PackedByteArray, moving: PackedByteArray, generation: in
             actors.encode_u32(p, base + actors.decode_u32(p))
     last_error = ""
     return true
+
+# A rectangular wall can have extra vertices on either horizontal boundary.
+# Each triangle links two bottom-to-top edges. Diagonals stay inside a panel.
+class Wall:
+    var pos: int
+    var material: int
+    var normal: Vector2
+    var direction: Vector2
+    var slope: float
+    var v: Vector2
+    var first: PackedVector3Array
+    var last: PackedVector3Array
+    var first_u: Vector2
+    var last_u: Vector2
+    var previous := -1
+    var following := -1
+    var stacked := false
+    var shift := Vector2.ZERO
+
+func _point(p: int) -> Vector3:
+    return Vector3(world.decode_float(p), world.decode_float(p + 4), world.decode_float(p + 8))
+
+# Each triplet starts at the odd-height corner, followed by the opposite
+# edge in winding order. Only expand strips near a possible phase jump.
+func _wall(odd: int, a: int, b: int) -> Wall:
+    var p := mini(odd, mini(a, b))
+    var v := world.decode_float(a + 16)
+    var other := world.decode_float(odd + 16)
+    if (not (absf(v - world.decode_float(b + 16)) <= UV_EPSILON) or not is_finite(other)
+            or absf(v) > 4096.0 or absf(other) > 4096.0): return null
+    var corner := _point(odd)
+    var low := corner.z < world.decode_float(a + 8)
+    if not low:
+        var swap := a
+        a = b
+        b = swap
+    var left := _point(a)
+    var right := _point(b)
+    var n := _point(p + 28)
+    if (not n.is_normalized() or n != _point(p + 68) or n != _point(p + 108)
+            or not left.is_finite() or not right.is_finite() or not corner.is_finite()):
+        return null
+    var width := left.distance_to(right)
+    if width == 0.0: return null
+    var axis := (right - left) / width
+    var across := corner - left
+    var u := world.decode_float(a + 12)
+    var end := world.decode_float(b + 12)
+    var tip := world.decode_float(odd + 12)
+    var slope := (end - u) / width
+    if (absf(axis.dot(n)) > 0.00001 or absf(across.dot(n)) > 0.001
+            or slope == 0.0 or not is_finite(slope) or not is_finite(tip)
+            or absf(u) > 4096.0 or absf(end) > 4096.0 or absf(tip) > 4096.0
+            or absf(tip - u - across.dot(axis) * slope) > 0.00001): return null
+    var wall := Wall.new()
+    wall.pos = p
+    wall.material = world.decode_u32(p + 20)
+    wall.normal = Vector2(n.x, n.y)
+    wall.direction = Vector2(axis.x, axis.y)
+    wall.slope = slope
+    wall.v = Vector2(other, v) if low else Vector2(v, other)
+    wall.first = PackedVector3Array([corner, left] if low else [left, corner])
+    wall.last = PackedVector3Array([corner, right] if low else [right, corner])
+    wall.first_u = Vector2(tip, u) if low else Vector2(u, tip)
+    wall.last_u = Vector2(tip, end) if low else Vector2(end, tip)
+    return wall
+
+static func _vertical(edge: PackedVector3Array) -> bool:
+    return edge[0].x == edge[1].x and edge[0].y == edge[1].y
+
+static func _phase(delta: float) -> float:
+    return delta - roundf(delta)
+
+# An intact run needs a single full-width anchor. Equally tiled panels may
+# be intentionally offset. Carry both offsets through already aligned strips.
+func _align_run(walls: Array[Wall], start: int, size: Vector2i) -> void:
+    var index := start
+    var first_u := 0.0
+    var anchored := false
+    var anchor := Vector2.ZERO
+    var shift := Vector2.ZERO
+    var changed := false
+    while index >= 0:
+        var wall := walls[index]
+        if _vertical(wall.first):
+            first_u = wall.first_u.x
+        elif index == start: return
+        wall.shift = shift
+        index = wall.following
+        if not _vertical(wall.last):
+            if index < 0: return
+            continue
+        var width := absf(wall.last_u.x - first_u)
+        if width >= FULL_REPEAT:
+            if anchored: return
+            anchored = true
+            anchor = shift
+        if index < 0: break
+        var delta := _phase(wall.last_u.x - walls[index].first_u.x)
+        if absf(delta) * size.x <= 1.0: continue
+        if absf(delta) < MIN_PHASE_JUMP: return
+        shift.x = _phase(shift.x + delta)
+        shift.y = _phase(shift.y + wall.v.x - walls[index].v.x)
+        changed = true
+    if not changed or not anchored: return
+    # A shift would open an unexamined seam with the next row. Leave
+    # this whole run alone rather than attempting to realign other rows.
+    index = start
+    while index >= 0:
+        if walls[index].stacked and walls[index].shift != anchor: return
+        index = walls[index].following
+    index = start
+    while index >= 0:
+        var wall := walls[index]
+        var offset := wall.shift - anchor
+        if offset != Vector2.ZERO:
+            for p in range(wall.pos + 12, wall.pos + 120, 40):
+                world.encode_float(p, world.decode_float(p) + _phase(offset.x))
+                if offset.y != 0.0:
+                    world.encode_float(p + 4, world.decode_float(p + 4) + _phase(offset.y))
+        index = wall.following
+
+func _align_walls(table: PackedByteArray, base: int) -> void:
+    var sizes: Dictionary[int, Vector2i] = {}
+    for i in base:
+        var w := materials.decode_u32(i * 48 + 40)
+        if (table.decode_u32(i * 16 + 4) == 0 and table.decode_float(i * 16 + 8) == 0.0
+                and w > 2 and w <= MAX_SIDE and not (materials.decode_u32(i * 48 + 32) & 0x8000)):
+            sizes[i] = Vector2i(w, materials.decode_u32(i * 48 + 44))
+    if sizes.is_empty(): return
+    # Construct strips only for materials and height bands with a phase jump.
+    var edges: Dictionary[Vector4, int] = {}
+    var dirty: Dictionary[Vector3, bool] = {}
+    var borders: Dictionary[int, Dictionary] = {}
+    var candidates := PackedInt32Array()
+    for p in range(0, world.size(), 120):
+        if world.decode_float(p + 36) != 0.0: continue
+        var material := world.decode_u32(p + 20)
+        if not sizes.has(material): continue
+        var z0 := world.decode_float(p + 8)
+        var z1 := world.decode_float(p + 48)
+        var z2 := world.decode_float(p + 88)
+        var odd := p
+        var a := p + 40
+        var b := p + 80
+        if z0 == z1:
+            if z0 == z2: continue
+            odd = p + 80
+            a = p
+            b = p + 40
+        elif z0 == z2:
+            odd = p + 40
+            a = p + 80
+            b = p
+        elif z1 != z2: continue
+        if candidates.size() >= MAX_WALL_TRIANGLES * 3: return
+        candidates.append(odd)
+        candidates.append(a)
+        candidates.append(b)
+        if absf(world.decode_float(odd + 16) - world.decode_float(a + 16)) < FULL_REPEAT:
+            continue
+        var x := world.decode_float(odd)
+        var y := world.decode_float(odd + 4)
+        var paired := a if world.decode_float(a) == x and world.decode_float(a + 4) == y else b
+        if paired == b and (world.decode_float(b) != x or world.decode_float(b + 4) != y): continue
+        var edge := Vector4(x, y, minf(z0, minf(z1, z2)), maxf(z0, maxf(z1, z2)))
+        var bottom := odd if world.decode_float(odd + 8) == edge.z else paired
+        var match_pos: int = edges.get(edge, -1)
+        if match_pos < 0:
+            edges[edge] = bottom
+        elif (world.decode_u32(match_pos + 20) == material
+                and absf(_phase(world.decode_float(bottom + 12)
+                    - world.decode_float(match_pos + 12))) >= MIN_PHASE_JUMP
+                and absf(_phase(world.decode_float(bottom + 16)
+                    - world.decode_float(match_pos + 16))) <= 1.0 / sizes[material].y + UV_EPSILON
+                and _point(bottom + 28) == _point(match_pos + 28)):
+            dirty[Vector3(material, edge.z, edge.w)] = true
+            if not borders.has(material): borders[material] = {}
+    if dirty.is_empty(): return
+    var walls: Array[Wall] = []
+    var starts: Dictionary[PackedVector3Array, int] = {}
+    var ends: Dictionary[PackedVector3Array, int] = {}
+    for i in range(0, candidates.size(), 3):
+        var odd := candidates[i]
+        var a := candidates[i + 1]
+        var b := candidates[i + 2]
+        var material := world.decode_u32(odd + 20)
+        if not borders.has(material): continue
+        # A neighboring row can subdivide the same horizontal edge differently.
+        # Match either endpoint with the same plane normal and extension direction.
+        # Opposite extensions merely touch at a point.
+        var left := _point(a)
+        var right := _point(b)
+        var z0 := world.decode_float(odd + 8)
+        var wall: Wall
+        if (dirty.has(Vector3(material, minf(z0, left.z), maxf(z0, left.z)))
+                and absf(world.decode_float(odd + 16) - world.decode_float(a + 16)) >= FULL_REPEAT):
+            wall = _wall(odd, a, b)
+        var row := borders[material]
+        var normal := _point(odd + 28)
+        for side in 2:
+            normal.z = 1.0 if side == 0 else -1.0
+            var endpoint := left if (left < right) == (side == 0) else right
+            var key := PackedVector3Array([endpoint, normal])
+            if row.has(key):
+                if row[key] >= 0: walls[row[key]].stacked = true
+                if wall != null: wall.stacked = true
+            row[key] = walls.size() if wall != null else -1
+        if wall == null: continue
+        # Leave ambiguous edges disconnected.
+        starts[wall.first] = -1 if starts.has(wall.first) else walls.size()
+        ends[wall.last] = -1 if ends.has(wall.last) else walls.size()
+        walls.append(wall)
+    for i in walls.size():
+        var a := walls[i]
+        var j: int = starts.get(a.last, -1)
+        if j < 0 or ends[a.last] != i: continue
+        var b := walls[j]
+        if (a.material != b.material or a.normal != b.normal
+                or not a.direction.is_equal_approx(b.direction)
+                or absf(a.slope - b.slope) > 0.00001 * absf(a.slope)
+                or not is_equal_approx(a.v.y - a.v.x, b.v.y - b.v.x)): continue
+        if _vertical(a.last):
+            var tolerance := 1.0 / sizes[a.material].y + UV_EPSILON
+            if (absf(_phase(a.v.x - b.v.x)) > tolerance
+                    or absf(_phase(a.v.y - b.v.y)) > tolerance): continue
+        elif (a.last_u != b.first_u or absf(a.v.x - b.v.x) > UV_EPSILON
+                or absf(a.v.y - b.v.y) > UV_EPSILON): continue
+        a.following = j
+        b.previous = i
+    for i in walls.size():
+        if walls[i].previous < 0 and walls[i].following >= 0:
+            _align_run(walls, i, sizes[walls[i].material])
 
 func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable) -> bool:
     var tiles: Array[Tile] = []
