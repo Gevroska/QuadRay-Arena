@@ -6,6 +6,20 @@ Use `python -B integration/play.py classic --quick --path-view --check-targets` 
 
 The [Vulkan validator](../integration/reconstruction_device.hpp) checks the selected device, queue family, frame, generation, lifetime token, image role, depth convention, usage, format, descriptor layout and nonoverlapping memory ranges. A future host adapter must supply accurate native metadata and keep the backing resources alive through GPU completion. The synchronous callback borrows those bindings. Opaque engine IDs are never converted directly to Vulkan handles. The [mock tests](../tests/test_reconstruction_device.py) use external Vulkan headers and synthetic metadata.
 
+## Godot presentation and resource lifetime
+
+The [path view](../integration/path_view.gd) accepts an optional reconstruction provider on its render thread. Install it between frames outside active draw lists. The regular desktop has no vendor adapter installed. Without a provider, the ordinary desktop uses its local resolve and does not allocate reconstruction targets. Unsupported framebuffer sizes use the same path.
+
+A provider chooses a supported pass during configuration. It receives a copy of the current view and temporal parameters, the resource manifest and a borrowed image list. It must track GPU access on the same device, order its output write before sampling, and finish using each input before reuse or destruction. On a same-map scene rebuild, `release_inputs()` may return true only after arranging safe retirement of every old input. Otherwise the view retires the entire provider configuration before freeing the scene. The replacement inputs start a fresh camera history. A configuration that failed stays disabled on that map across scene growth.
+
+A successful submission identifies the output image, frame number, map generation and history epoch. The image remains owned by the view. A stale receipt, lost texture or failed output binding selects the local resolve for this frame and retires the failed configuration. No second evaluation runs on that frame. Returning to the native jitter cycle resets history on the next frame. The local resolve remains available as a standby image during RR. Only the original noisy radiance feeds RR.
+
+### Synthetic Vulkan presentation check
+
+In an empty external Godot project, copy the files listed by `PATH_FILES` in [desktop.py](../integration/desktop.py) and [provider_gpu_check.gd](../integration/provider_gpu_check.gd) from the integration directory. Run the pinned Godot executable with `--rendering-method forward_plus --rendering-driver vulkan --audio-driver Dummy --path . --script provider_gpu_check.gd`. Use a device that supports the scene tracer. The check is excluded from the desktop package.
+
+Each of the four combinations of pass and output size uses four frames. The first dispatch writes a split color pattern. Changing the atlas revision replaces the input images and resets history. The second dispatch reverses the pattern in the same output allocation. The third evaluation fails without writing, leaving the previous pattern in memory. The third and fourth frames must show the local resolve. Six sampled output pixels per frame check the two corners and the center boundary. Require four `QR_PROVIDER_CASE` records with successful growth, readback, rebind and reset, then `QR_PROVIDER_GPU ok frame=16`. This verifies the presentation path with a compute shader. It does not evaluate DLSS or measure image quality.
+
 ## Scope and evidence
 
 [dlss.hpp](../integration/dlss.hpp) implements the render-thread routing and validation contract. [The synthetic test](../tests/test_dlss.py) drives a CPU mock provider with no vendor files or GPU. Run `python -B -m unittest discover -s tests -p test_dlss.py -v` with g++ and an external lab as described in [setup](setup.md). A skipped test provides no evidence.

@@ -3,11 +3,207 @@ extends SceneTree
 
 const View := preload("res://path_view.gd")
 const Atlas := preload("res://world_atlas.gd")
+const TargetCheck := preload("res://path_targets_check.gd")
+const HD := Vector2i(1280, 720)
+const QHD := Vector2i(2560, 1440)
+const UHD := Vector2i(3840, 2160)
 var requested: Array[int] = []
 
 class MockPresent extends "res://path_present.gd":
+    var events: Array[int] = []
+    var rejected: RID
+
+    func start(_device: RenderingDevice, _fb: RID, color: RID, depth: RID, device_depth: RID,
+            primary: RID, radiance: RID) -> bool:
+        last_error = ""
+        events.append(color.get_id())
+        if color == rejected:
+            last_error = "inputs"
+            return false
+        return (depth.get_id() == 12 and device_depth.get_id() == 2
+                and primary.get_id() == 13 and radiance.get_id() == 11)
+
+    func release_inputs() -> void:
+        events.append(-1)
+
+    func close() -> void:
+        events.append(-2)
+
     func draw(_list: int, _jitter: Vector2) -> void:
-        pass
+        if _list == RenderingDevice.INVALID_ID: last_error = "draw_inputs"
+
+# Reuse the synthetic manifest encoder, but give each new target a distinct RID.
+class MockTargets extends TargetCheck.Synthetic:
+    func _create(_fmt: RDTextureFormat, _data: Array[PackedByteArray]) -> RID:
+        created += 1
+        return rid_from_int64(20 + created)
+
+class MockMotion extends "res://motion_pass.gd":
+    func is_current(_scene: Scene, generation: int, frame: int) -> bool:
+        return generation == 7 and frame == _last
+
+class MockProvider extends View.ReconstructionProvider:
+    var mode := 0
+    var configured := 0
+    var retired := 0
+    var evaluated := 0
+    var target := Vector2i.ZERO
+    var history := 0
+    var fault := ""
+    var targets: MockTargets
+    var packet: Dictionary
+    var expected_params: PackedByteArray
+    var retiring_motion: MockMotion
+    var retain := false
+    var drains: Array[int] = []
+
+    func release_inputs() -> bool:
+        drains.append(retiring_motion._last)
+        return retain
+
+    func configure(_rd: RenderingDevice, input: Vector2i, output: Vector2i) -> int:
+        configured += 1
+        target = output
+        return mode if input == HD else 0
+
+    func evaluate(manifest: PackedByteArray, textures: Array[RID], params: PackedByteArray,
+            camera: PackedByteArray, planes: Vector2, history_epoch: int) -> View.Submission:
+        evaluated += 1
+        var rr := mode == View.Images.RR
+        if (textures.size() != (10 if rr else 6) or textures[0].get_id() != (11 if rr else 1)
+                or manifest.decode_u32(4) != mode or manifest.decode_u64(8) != packet.seq
+                or manifest.decode_u64(16) != packet.epoch or manifest.decode_u32(32) != target.x
+                or manifest.decode_u32(36) != target.y or camera != packet.camera
+                or planes != packet.planes or params != expected_params):
+            return null
+        history = history_epoch
+        var receipt := View.Submission.new(textures[5], manifest.decode_u64(8),
+                manifest.decode_u64(16), history)
+        match fault:
+            "failed": return null
+            "old": receipt.color = targets.freed[0]
+            "lost": targets.lost = textures[5]
+            "frame": receipt.seq -= 1
+            "map": receipt.epoch -= 1
+            "history": receipt.history -= 1
+        return receipt
+
+    func retire() -> void:
+        retired += 1
+
+func _check_reconstruction() -> String:
+    var view := View.new()
+    var provider := MockProvider.new()
+    var present := MockPresent.new()
+    var fb := rid_from_int64(14)
+    var clean := rid_from_int64(1)
+    provider.targets = MockTargets.new()
+    view._targets = provider.targets
+    view._present = present
+    view._scene._extent = HD
+    view._scene.depth = rid_from_int64(12)
+    view._scene.primary = rid_from_int64(13)
+    view._scene.radiance = rid_from_int64(11)
+    view._scene.diffuse = rid_from_int64(7)
+    view._scene.specular = rid_from_int64(8)
+    view._scene.normals = rid_from_int64(9)
+    view._scene.hit_distance = rid_from_int64(10)
+    view._motion = MockMotion.new()
+    view._motion.device_depth = rid_from_int64(2)
+    view._motion.motion = rid_from_int64(3)
+    view._motion.validity = rid_from_int64(4)
+    view._check_targets = true
+    if view._camera_output(null, HD, HD) != QHD: return "provider_probe"
+    view.desktop = true
+    if (view._camera_output(null, HD, UHD) != HD or view._frame_color({}, clean) != clean
+            or provider.targets.created): return "provider_absent"
+    view.set_provider(provider)
+    if (view._camera_output(null, HD, Vector2i(1920, 1080)) != HD
+            or view._camera_output(null, QHD, UHD) != QHD or provider.configured):
+        return "provider_extent"
+    for i in 2:
+        if view._camera_output(null, HD, QHD) != HD: return "provider_denied"
+    if provider.configured != 1 or provider.retired != 1: return "provider_busy_retry"
+    view.set_provider(provider)
+    var packet := {"epoch": 7, "seq": 0, "planes": Vector2(4, 256),
+            "camera": PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 2,1]).to_byte_array()}
+    provider.packet = packet
+    var history := 0
+    for target: Vector2i in [QHD, UHD]:
+        provider.mode = View.Images.SR if target == QHD else View.Images.RR
+        var period := 32 if target == QHD else 72
+        var phases := PackedVector2Array()
+        for i in period + 1:
+            packet.seq += 1
+            view._motion._last = packet.seq
+            var output := view._camera_output(null, HD, target)
+            if (output != target or not view._camera.prepare(7, packet.seq, packet.seq * 10,
+                    packet.camera, packet.planes, 1, 0, HD, output, 1)): return "provider_camera"
+            var jitter := view._camera.jitter
+            if view._camera.reset != (i == 0) or (phases.has(jitter) if i < period else jitter != phases[0]):
+                return "provider_jitter_%d_%d" % [period, i]
+            phases.append(jitter)
+            provider.expected_params = view._camera.params
+            var color := view._frame_color(packet, clean)
+            if (color != provider.targets._output or not color.is_valid() or provider.target != target
+                    or provider.evaluated != packet.seq or not provider.targets.manifest.is_empty()
+                    or not view._bind_color(null, fb, color) or not view._camera.commit(packet.seq)):
+                return "provider_submit"
+            if (provider.history <= history if i == 0 else provider.history != history):
+                return "provider_history"
+            history = provider.history
+    if (provider.configured != 3 or provider.retired != 2 or present.events != [22, -1, 24]
+            or not view._bind_color(null, fb, clean) or not view._bind_color(null, fb, clean)
+            or not view._bind_color(null, rid_from_int64(15), clean)
+            or present.events != [22, -1, 24, -1, 1, -2, 1]): return "provider_bindings"
+    var bound := rid_from_int64(15)
+    var event_count := present.events.size()
+    if (view.draw(RenderingDevice.INVALID_ID, packet) or present.events.size() != event_count
+            or not view._bind_color(null, bound, clean) or not present.last_error.is_empty()
+            or present.events.slice(event_count) != [-1, 1]): return "provider_rebind"
+    for fault in ["old", "failed", "lost", "frame", "map", "history"]:
+        provider.fault = fault
+        var attempts := provider.configured
+        var calls := provider.evaluated
+        for fallback in [false, true]:
+            packet.seq += 1
+            view._motion._last = packet.seq
+            var output := view._camera_output(null, HD, UHD)
+            if (output != (HD if fallback else UHD)
+                    or not view._camera.prepare(7, packet.seq, packet.seq * 10, packet.camera,
+                        packet.planes, 1, 0, HD, output, 1)
+                    or (fallback and not view._camera.reset)): return "provider_reset_" + fault
+            provider.expected_params = view._camera.params
+            if (view._frame_color(packet, clean) != clean or provider.retired != attempts
+                    or provider.configured != attempts or provider.evaluated != calls + 1
+                    or not view._camera.commit(packet.seq)): return "provider_fallback_" + fault
+        view.set_provider(provider)
+        if view._camera_output(null, HD, UHD) != UHD: return "provider_retry"
+    present.rejected = provider.targets._output
+    var before_bind := provider.evaluated
+    if (not view._bind_frame(null, bound, present.rejected, clean)
+            or view._bound_color != clean or view._route_mode or not present.last_error.is_empty()
+            or provider.evaluated != before_bind or provider.retired != provider.configured
+            or present.events.slice(-2) != [present.rejected.get_id(), 1]):
+        return "provider_clean_bind"
+    view._release(true)
+    if view._camera_output(null, HD, UHD) != HD: return "provider_failed_retry"
+    view.set_provider(provider)
+    provider.retiring_motion = view._motion
+    var attempts_before_growth := provider.configured
+    for keep in [true, false]:
+        provider.retain = keep
+        if view._camera_output(null, HD, UHD) != UHD: return "provider_growth_setup"
+        view._motion._last = 123
+        view._release(true)
+        if (provider.drains.back() != 123 or view._motion._last != 0
+                or bool(view._route_mode) != keep or provider.configured != attempts_before_growth + 1):
+            return "provider_growth_order"
+    if (provider.drains.size() != 2 or view._camera_output(null, HD, UHD) != UHD
+            or provider.configured != attempts_before_growth + 2): return "provider_growth_retry"
+    view.set_provider(null)
+    if provider.retired != provider.configured: return "provider_close"
+    return ""
 
 func _check_desktop() -> String:
     var view := View.new()
@@ -160,6 +356,8 @@ func _check_daylight(rgb: Vector3, tint: Vector3, weight: float) -> String:
 func _run() -> String:
     var desktop_error := _check_desktop()
     if not desktop_error.is_empty(): return desktop_error
+    var provider_error := _check_reconstruction()
+    if not provider_error.is_empty(): return provider_error
     var timing_error := _check_times()
     if not timing_error.is_empty(): return timing_error
     var sun := PackedFloat32Array([-1, 0, 0, 0, 1, 0, 0, 0]).to_byte_array()

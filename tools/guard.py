@@ -43,7 +43,7 @@ integration/path_trace.glsl integration/reconstruction.hpp integration/view_pack
 tests/test_dlss.py tests/test_latency.py tests/test_path_trace.py tests/test_path_resolve.py
 integration/path_resolve.gd integration/path_spatial.glsl integration/path_temporal.glsl
 integration/latency_input.h integration/reconstruction_device.hpp
-integration/path_targets.gd integration/path_targets_check.gd
+integration/path_targets.gd integration/path_targets_check.gd integration/provider_gpu_check.gd
 tests/test_latency_input.py tests/test_reconstruction_device.py
 integration/latency_device.hpp tests/test_latency_device.py
 integration/reconstruction_images.gd integration/reconstruction_images_check.gd

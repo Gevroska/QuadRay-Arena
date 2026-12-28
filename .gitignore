@@ -85,6 +85,7 @@
 !/integration/reconstruction_device.hpp
 !/integration/path_targets.gd
 !/integration/path_targets_check.gd
+!/integration/provider_gpu_check.gd
 !/integration/latency_device.hpp
 !/integration/reconstruction_images.gd
 !/integration/reconstruction_images_check.gd

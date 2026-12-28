@@ -180,7 +180,8 @@ var _image := RID()
 var _device: RenderingDevice
 var _capacity := 0
 var _revision := 0
-var _bound := false
+var _bound_color := RID()
+var _bound_fb := RID()
 var _disabled := 0
 var _generation := 0
 var _frames := 0
@@ -190,6 +191,133 @@ var _reused := 0
 var _fallbacks := 0
 var _reasons: Dictionary[String, int] = {}
 var _resets := 0
+
+# The output allocation is reused. A matching RID alone does not identify
+# a frame, especially when restarting the sequence on another map.
+class Submission extends RefCounted:
+    var color: RID
+    var seq: int
+    var epoch: int
+    var history: int
+
+    func _init(image: RID, frame: int, generation: int, reset_id: int) -> void:
+        color = image
+        seq = frame
+        epoch = generation
+        history = reset_id
+
+# Optional render-thread adapter. Calls are synchronous and non-reentrant.
+# Borrow inputs only during evaluate. Report textures[5] only after submitting
+# this frame's write and ordering it before Godot sampling on the same device.
+# Retire even partial setup and ensure GPU work is safe before RID disposal.
+class ReconstructionProvider extends RefCounted:
+    func configure(_rd: RenderingDevice, _input: Vector2i, _output: Vector2i) -> int:
+        return 0
+
+    func evaluate(_manifest: PackedByteArray, _textures: Array[RID], _params: PackedByteArray,
+            _camera: PackedByteArray, _planes: Vector2, _history_epoch: int) -> Submission:
+        return null
+
+    # Same-map scene growth can replace every input at once. Return true
+    # only if all reads are ordered through resource retirement and the
+    # provider can accept replacement inputs on the next reset.
+    func release_inputs() -> bool:
+        return false
+
+    func retire() -> void:
+        pass
+
+var _provider: ReconstructionProvider
+var _targets := Targets.new()
+var _route_device: RenderingDevice
+var _route_output := Vector2i.ZERO
+var _route_mode := 0
+var _history_epoch := 0
+
+# Between frames, outside active lists. Reinstalling the same adapter is
+# an explicit retry. The ordinary desktop has no provider by default.
+func set_provider(next: ReconstructionProvider) -> void:
+    _end_route()
+    _provider = next
+    _camera.discard()
+
+# Preserve the attempted size on failure. Never retry every frame.
+func _retire_provider() -> void:
+    if _bound_color.is_valid():
+        _present.release_inputs()
+        _bound_color = RID()
+    _provider.retire()
+    _targets.close()
+    _route_mode = 0
+
+func _end_route() -> void:
+    if _route_mode: _retire_provider()
+    _route_device = null
+    _route_output = Vector2i.ZERO
+
+func _camera_output(rd: RenderingDevice, input: Vector2i, framebuffer: Vector2i) -> Vector2i:
+    if _check_targets:
+        return Images.TARGETS[mini(_submitted, Images.TARGETS.size() - 1)]
+    if not desktop or not _provider: return input
+    if input != Images.INPUT or framebuffer not in Images.TARGETS:
+        _end_route()
+        return input
+    if _route_device != rd or _route_output != framebuffer:
+        _end_route()
+        _route_device = rd
+        _route_output = framebuffer
+        _route_mode = _provider.configure(rd, input, framebuffer)
+        if _route_mode not in [Images.SR, Images.RR] or not _targets.start(rd, framebuffer):
+            _retire_provider()
+    return framebuffer if _route_mode else input
+
+# The resolve remains available even on RR. A failed evaluation keeps the
+# current jitter through draw and commit. Returning to input size on the next
+# prepare resets the camera and resolve together.
+func _frame_color(packet: Dictionary, clean: RID) -> RID:
+    if not _route_mode: return clean
+    var source := clean if _route_mode == Images.SR else RID()
+    if (_camera.params.size() == 160 and _camera.params.decode_u64(152) == packet.seq
+            and _targets.prepare(_scene, _motion, packet.epoch, packet.seq, _route_mode, source)):
+        var textures := _targets.textures
+        var manifest := _targets.manifest
+        var count := 6 if _route_mode == Images.SR else 10
+        if textures.size() == count and manifest.size() == Images.HEADER + Images.ENTRY * count:
+            var expected := textures[5]
+            if _camera.reset: _history_epoch += 1
+            var result := _provider.evaluate(manifest, textures, _camera.params.duplicate(),
+                    packet.camera.duplicate(), packet.planes, _history_epoch)
+            if (result and result.color.is_valid() and result.color == expected
+                    and result.epoch == packet.epoch and result.seq == packet.seq
+                    and result.history == _history_epoch and textures.size() == count
+                    and _targets.textures == textures):
+                _targets.clear()
+                return result.color
+    _retire_provider()
+    return clean
+
+func _bind_color(rd: RenderingDevice, fb: RID, color: RID) -> bool:
+    if _bound_fb != fb:
+        if _bound_fb.is_valid(): _present.close()
+        _bound_fb = fb
+        _bound_color = RID()
+    # A previous draw may have lost its uniform set. Rebind here, after
+    # the caller has ended that draw list, even if the image is unchanged.
+    if _bound_color == color and _present.last_error.is_empty(): return color.is_valid()
+    if _bound_color.is_valid(): _present.release_inputs()
+    _bound_color = RID()
+    if not _present.start(rd, fb, color, _scene.depth, _motion.device_depth,
+            _scene.primary, _scene.radiance): return false
+    _bound_color = color
+    return true
+
+# If an output cannot be sampled, retry only the presentation binding.
+# Never evaluate twice or show the previous frame's reconstructed image.
+func _bind_frame(rd: RenderingDevice, fb: RID, color: RID, clean: RID) -> bool:
+    if _bind_color(rd, fb, color): return true
+    if not _route_mode: return false
+    _retire_provider()
+    return _bind_color(rd, fb, clean)
 
 # One RenderingDevice report covers one device frame. Never splice incomplete
 # reports together or wait for a late frame. Only successful draws enter the queue.
@@ -265,8 +393,13 @@ func _release(keep_meter := false) -> void:
         _present.release_inputs()
     else:
         _present.close()
+        _bound_fb = RID()
         _capacity = 0
-    _bound = false
+    _bound_color = RID()
+    # Drain borrowed inputs before the scene, motion and resolve free them.
+    # Preserve a failed preflight across atlas changes on this map.
+    if not keep_meter or (_route_mode and not _provider.release_inputs()):
+        _end_route()
     _resolve.close()
     _motion.close()
     _scene.close()
@@ -392,15 +525,13 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary) -
     if packet.has("issue"): return _fallback("packet_" + packet.issue)
     if packet.has("error"): return _fallback(packet.error)
     var seq: int = packet.seq
-    # Temporal filtering runs at trace resolution. Only the presentation
-    # pass scales color and depth to the framebuffer, before native overlays.
+    # Keep the actual allocation, including any framebuffer fallback.
+    var framebuffer := extent
     extent = _trace_extent(extent)
-    var output := extent
-    if _check_targets:
-        output = Images.TARGETS[mini(_submitted, Images.TARGETS.size() - 1)]
     var moving: int = packet.actors.size() / 120
-    if _revision != packet.revision or moving > _capacity or _scene.extent() != extent:
+    if rd != _device or _revision != packet.revision or moving > _capacity or _scene.extent() != extent:
         if not _start(rd, extent, packet, moving): return false
+    var output := _camera_output(rd, extent, framebuffer)
     if not _camera.prepare(epoch, seq, packet.time_ms, packet.camera, packet.planes,
             _scene.world_count, moving, extent, output, packet.continuity,
             packet.actors, packet.get("brushes", PackedByteArray())):
@@ -422,11 +553,9 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary) -
     if not _resolve.resolve(epoch, seq, _camera.jitter, _camera.reset):
         return _fallback("resolve_" + _resolve.last_error, epoch)
     if not _timing_key.is_empty(): rd.capture_timestamp(_timing_key + "/resolve")
-    if not _bound:
-        if not _present.start(rd, fb, _resolve.color, _scene.depth, _motion.device_depth,
-                _scene.primary, _scene.radiance):
-            return _fallback("present_" + _present.last_error, epoch)
-        _bound = true
+    var color := _frame_color(packet, _resolve.color)
+    if not _bind_frame(rd, fb, color, _resolve.color):
+        return _fallback("present_" + _present.last_error, epoch)
     if not _present.meter(_camera.jitter): return _fallback("meter", epoch)
     if _check_targets and _submitted < Images.TARGETS.size() and not _check_images(epoch, seq, output):
         return _fallback("target_images", epoch)
