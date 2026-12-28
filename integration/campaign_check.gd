@@ -5,15 +5,18 @@ extends SceneTree
 const Profile := preload("res://profile.gd")
 const TIER_ENDS := [0, 4, 8, 12, 16, 20, 24, 25]
 const DIFFICULTIES := ["I Can Win", "Bring It On", "Hurt Me Plenty", "Hardcore", "NIGHTMARE!"]
+const PREVIEW_TITLE := "Windward Observatory Deck"
 
 # Observe the menu's own font, available width and placement even in headless runs.
 class Campaign extends "res://campaign.gd":
     var fitted: Dictionary[String, Vector2] = {}
     var cells: Dictionary[Vector2, String] = {}
+    var title_pixels := 0
 
     func _draw() -> void:
         fitted.clear()
         cells.clear()
+        title_pixels = 0
         super._draw()
 
     func _text(at: Vector2, value: String, pixels: int, color: Color, width: float,
@@ -23,6 +26,8 @@ class Campaign extends "res://campaign.gd":
         if font.get_string_size(value, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels).x <= width:
             fitted[" ".join(value.split(" ", false))] = at + Vector2(width * 0.5, 0)
             cells[at] = value
+            if at == Vector2(458, 164) and bold and width <= 260:
+                title_pixels = pixels
 
 var viewport := SubViewport.new()
 var menu := Campaign.new()
@@ -354,8 +359,18 @@ func _check_previews() -> void:
     _click(385, 383)
     _click(180, 160)
     _click(205, 95)
+    _click(180, 160)
+    await process_frame
     _check(menu._preview == first and "play" not in menu._actions and calls == [0, 1],
             "locked tier thumbnail and no repeat lookup")
+    _check(menu._stage == 1 and menu._focus == "stage1" and menu.cells.get(Vector2(66, 170)) == PREVIEW_TITLE,
+            "select the full arena name in the first row")
+    _check(menu._bold.get_string_size(PREVIEW_TITLE, HORIZONTAL_ALIGNMENT_LEFT, -1, 21).x > 260
+            and menu._bold.get_string_size(PREVIEW_TITLE, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= 260,
+            "preview fixture needs a smaller font but no ellipsis")
+    _check(menu.cells.get(Vector2(458, 164)) == PREVIEW_TITLE and menu.title_pixels >= 16,
+            "full bold arena title fits beside the preview")
+    _check(menu._bounds.get("preview") == Rect2(730, 144, 178, 137), "preview keeps its hit area")
     _click(805, 208)
     _check(menu._expanded, "pointer opens preview")
     menu.hide()
@@ -388,7 +403,8 @@ func _run() -> void:
         if i == 2:
             for j in 17:
                 opponents.append("Opponent %d" % j)
-        var record := {"index": i, "title": "Arena %d" % i, "map": "fixture%d" % i,
+        var title := PREVIEW_TITLE if i == 1 else "Arena %d" % i
+        var record := {"index": i, "title": title, "map": "fixture%d" % i,
                 "opponents": opponents, "fraglimit": 1 + i, "timelimit": i}
         opponents.make_read_only()
         record.make_read_only()

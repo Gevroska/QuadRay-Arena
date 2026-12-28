@@ -310,7 +310,7 @@ func _draw_catalog() -> void:
         var action := "stage%d" % i
         _button(action, "", i == _stage)
         var at := _bounds[action].position + Vector2(14, 26)
-        _text(at, _records[i].title, 16, BONE, 268, false, true)
+        _arena_title(at, _records[i].title, 268, BONE, 16)
         var tag := "Won" if _won(_progress, i) else "Available"
         if not _progress.is_unlocked(i):
             tag = "Locked"
@@ -324,12 +324,25 @@ func _draw_catalog() -> void:
     _button("back", "Back")
     _draw_details()
 
+# Fit against the same bold font used for drawing. Keep the preview,
+# catalog hit areas and the baselines of the map and rules fixed.
+func _arena_title(at: Vector2, title: String, width: float, color: Color, pixels := 21) -> void:
+    for size_px in range(pixels, 15, -1):
+        if _bold.get_string_size(title, HORIZONTAL_ALIGNMENT_LEFT, -1, size_px).x <= width:
+            _text(at, title, size_px, color, width, false, true)
+            return
+    for length in range(title.length() - 1, -1, -1):
+        var shortened := title.left(length) + "…"
+        if _bold.get_string_size(shortened, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= width:
+            _text(at, shortened, 16, color, width, false, true)
+            return
+
 func _draw_details() -> void:
     var record: Dictionary = _records[_stage]
     var width := 260 if _preview != null else 450
     if _preview != null:
         _draw_preview()
-    _text(Vector2(458, 164), record.title, 21, BONE, width, false, true)
+    _arena_title(Vector2(458, 164), record.title, width, BONE)
     _text(Vector2(458, 188), record.map, 15, STEEL, width)
     var frags := "%d frags" % record.fraglimit if record.fraglimit > 0 else "No frag limit"
     var time := "%d min" % record.timelimit if record.timelimit > 0 else "No time limit"
@@ -375,7 +388,7 @@ func _draw_result() -> void:
     var heading := "VICTORY" if _result.rank == 1 else "DEFEAT"
     _text(Vector2(52, 50), heading, 30, BONE, 372, false, true)
     if _stage < _records.size():
-        _text(Vector2(458, 47), _records[_stage].title, 21, FIRE, 450, false, true)
+        _arena_title(Vector2(458, 47), _records[_stage].title, 450, FIRE)
     var difficulty := skill_name(_skill, true)
     var summary := "Rank #%d      /      Score %d" % [_result.rank, _result.score]
     _text(Vector2(52, 80), summary, 18, BONE, 382, false, true)
