@@ -386,9 +386,12 @@ func _draw_result() -> void:
         var y := 164 + i * 31
         if row.player:
             draw_rect(Rect2(48, y - 21, 376, 28), Color("62201b"))
-        var who := "You" if row.player else "Slot %d" % row.slot
+        # Standings arrive in score order. Only the host can identify a bot.
+        var who: String = "You" if row.player else row.get("opponent", "")
+        if who.is_empty():
+            who = "Slot %d" % row.slot
         _text(Vector2(52, y), "#%d" % row.place, 16, BONE, 80)
-        _text(Vector2(144, y), who, 16, BONE, 160)
+        _text(Vector2(144, y), _fit_field(who, 160), 16, BONE, 160)
         _text(Vector2(314, y), str(row.score), 16, BONE, 110)
     var totals := _progress.medal_totals()
     _text(Vector2(458, 135), "AWARDS", 14, FIRE, 150, false, true)

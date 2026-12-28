@@ -417,7 +417,20 @@ int main(int argc, char **argv) {
     assert(argc == 5);
     int timed = atoi(argv[2]), view = atoi(argv[3]);
     QRBus *bus = qr_connect();
+    if (!strcmp(argv[1], "old")) {
+        assert(!bus && !qr_timing && !qr_view_stamp);
+        return 0;
+    }
     assert(bus && requested == strtoull(argv[4], NULL, 10));
+    if (!strcmp(argv[1], "names")) {
+        QRDesktopBus *controls = (QRDesktopBus *)bus;
+        assert(sizeof(controls->opponent_by_slot) == 8);
+        assert((unsigned char *)qr_view_stamp == (unsigned char *)(controls + 1));
+        for (int i = 0; i < 8; ++i) assert(!controls->opponent_by_slot[i]);
+        controls->opponent_by_slot[7] = 3;
+        assert(*qr_view_stamp == 123);
+        return 0;
+    }
     assert(qr_timing == (timed ? (QRLatencyInput *)(bus+1) : NULL));
     if (view) {
         size_t offset = sizeof(QRBus) + (timed ? sizeof(QRLatencyInput) : 0);
@@ -495,6 +508,19 @@ int main(int argc, char **argv) {
 
             layouts = subprocess.check_output([exe, "layouts"], cwd=work, env=env, timeout=30)
             campaign, desktop, controls, tag = map(int, layouts.split())
+            self.assertEqual(tag, 0x51524409)
+            name = "Local\\QRArena" + os.urandom(16).hex()
+            length = desktop + play.VIEW_STAMP_BYTES
+            child = dict(env, QR_SESSION=name, QR_DESKTOP="1", QR_CAMPAIGN="2",
+                         QR_DESKTOP_WORLD="1", QR_PATH_VIEW="1")
+            with mmap.mmap(-1, length, tagname=name) as buf:
+                struct.pack_into("<I", buf, 0, version)
+                struct.pack_into("<Q", buf, desktop, 123)
+                for mode, value in (("old", 0x51524408), ("names", tag)):
+                    struct.pack_into("<I", buf, controls, value)
+                    subprocess.run([exe, mode, "0", "1", str(length)], cwd=work, env=child,
+                                   check=True, timeout=30)
+                self.assertEqual(struct.unpack_from("<Q", buf, desktop), (123,))
             for flag, length in (("QR_CAMPAIGN", campaign), ("QR_SKIRMISH", campaign), ("QR_DESKTOP", desktop)):
                 name = "Local\\QRArena" + os.urandom(16).hex()
                 child = dict(env, QR_SESSION=name, QR_PATH_VIEW="1", QR_INPUT_TIMING="1")

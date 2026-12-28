@@ -43,7 +43,10 @@
 +    if (!session) session=(QRCampaignBus *)qr_connect();
 +    if (!session || session->result_ready || !session->base.connected) return;
 +    extern int QR_FinalRoster(const QRCampaignBus *);
-+    if (session->rejected || !QR_FinalRoster(session)) {
++    extern int QR_FinalRosterSlots(const QRCampaignBus *,unsigned char *);
++    QRDesktopBus *desktop=getenv("QR_DESKTOP") ? (QRDesktopBus *)session : NULL;
++    unsigned char opponents[sizeof(desktop->opponent_by_slot)]={0};
++    if (session->rejected || !(desktop ? QR_FinalRosterSlots(session,opponents) : QR_FinalRoster(session))) {
 +        InterlockedCompareExchange(&session->result_ready,-1,0);
 +        return;
 +    }
@@ -56,6 +59,7 @@
 +    if (text[i]) { InterlockedCompareExchange(&session->result_ready,-1,0); return; }
 +    session->postgame[i]=0;
 +    session->result_epoch=session->base.epoch;
++    if (desktop) memcpy(desktop->opponent_by_slot,opponents,sizeof(opponents));
 +    InterlockedCompareExchange(&session->result_ready,1,0);
 +}
 @@ server/sv_game.c 322 0
@@ -241,9 +245,16 @@
 +        }
 +    }
 +}
++static int QR_VerifyRoster(const QRCampaignBus *session);
++// A complete sample at the deadline succeeds. A missing or mismatched
++// lineup may wait only while the simulation has time left.
++static int QR_CampaignSample(const QRCampaignBus *session,int bots,unsigned elapsed) {
++    if (bots==session->count && QR_VerifyRoster(session)) return 1;
++    return elapsed>=30000u ? -1 : 0;
++}
 +// Match each bot once, regardless of slot order. Tournament spectators
 +// may wait in line. The first duel must have a human and one bot.
-+static int QR_VerifyRoster(const QRCampaignBus *session) {
++static int QR_MatchRoster(const QRCampaignBus *session,unsigned char *opponents) {
 +    unsigned matched=0;
 +    int playing=0;
 +    if (session->count<1 || session->count>11) return 0;
@@ -254,16 +265,27 @@
 +        if (team!=3) ++playing;
 +        const double skill=atof(Info_ValueForKey(client->userinfo,"skill"));
 +        const char *ai=Info_ValueForKey(client->userinfo,"characterfile");
-+        int i;
-+        for (i=0;i<session->count;++i) {
++        int index=-1, known=opponents && slot<8;
++        const char *identity=NULL;
++        for (int i=0;i<session->count;++i) {
 +            const struct QRBotSpec *bot=&session->bots[i];
-+            if (matched&(1u<<i) || bot->character[64] || !bot->character[0]) continue;
++            if (bot->character[64] || !bot->character[0]) continue;
 +            if (bot->team!=team && !(session->rules==1 && team==3)) continue;
 +            if (skill!=bot->skill || Q_stricmp(ai,bot->character)) continue;
-+            matched|=1u<<i;
-+            break;
++            if (index<0 && !(matched&(1u<<i))) index=i;
++            // Already matched entries still count when checking for aliases.
++            if (known) {
++                const char *name=bot->name;
++                if (!name[0] || name[48] ||
++                    strspn(name,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")!=strlen(name) ||
++                    (identity && Q_stricmp(identity,name))) known=0;
++                else identity=name;
++            }
++            if (index>=0 && !known) break;
 +        }
-+        if (i==session->count) return 0;
++        if (index<0) return 0;
++        matched|=1u<<index;
++        if (known) opponents[slot]=(unsigned char)(index+1);
 +    }
 +    if (session->rules==1) {
 +        // The loser can rotate out to spectate on later duel rounds.
@@ -273,20 +295,20 @@
 +    }
 +    return matched==((1u<<session->count)-1);
 +}
-+// A complete sample at the deadline succeeds. A missing or mismatched
-+// lineup may wait only while the simulation has time left.
-+static int QR_CampaignSample(const QRCampaignBus *session,int bots,unsigned elapsed) {
-+    if (bots==session->count && QR_VerifyRoster(session)) return 1;
-+    return elapsed>=30000u ? -1 : 0;
++static int QR_VerifyRoster(const QRCampaignBus *session) {
++    return QR_MatchRoster(session,NULL);
 +}
 +// The server thread checks the active slots in the same call that publishes
 +// the postgame command. A previous frame cannot qualify a replacement bot.
 +static int qr_rosterServer;
-+int QR_FinalRoster(const QRCampaignBus *session) {
++int QR_FinalRosterSlots(const QRCampaignBus *session,unsigned char *opponents) {
 +    const int slot=session->player;
 +    return sv.serverId==qr_rosterServer && slot>=0 && slot<sv_maxclients->integer &&
 +        svs.clients[slot].state==CS_ACTIVE && svs.clients[slot].netchan.remoteAddress.type==NA_LOOPBACK &&
-+        SV_GameClientNum(slot)->persistant[3]==0 && QR_VerifyRoster(session);
++        SV_GameClientNum(slot)->persistant[3]==0 && QR_MatchRoster(session,opponents);
++}
++int QR_FinalRoster(const QRCampaignBus *session) {
++    return QR_FinalRosterSlots(session,NULL);
 +}
 +// Count the whole roster, including queued duelists. Only sample activity
 +// from a playing bot. A change of slot cannot establish motion or respawn.

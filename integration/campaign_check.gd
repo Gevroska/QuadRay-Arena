@@ -9,9 +9,11 @@ const DIFFICULTIES := ["I Can Win", "Bring It On", "Hurt Me Plenty", "Hardcore",
 # Observe the menu's own font, available width and placement even in headless runs.
 class Campaign extends "res://campaign.gd":
     var fitted: Dictionary[String, Vector2] = {}
+    var cells: Dictionary[Vector2, String] = {}
 
     func _draw() -> void:
         fitted.clear()
+        cells.clear()
         super._draw()
 
     func _text(at: Vector2, value: String, pixels: int, color: Color, width: float,
@@ -20,6 +22,7 @@ class Campaign extends "res://campaign.gd":
         var font: Font = _bold if bold else ThemeDB.fallback_font
         if font.get_string_size(value, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels).x <= width:
             fitted[" ".join(value.split(" ", false))] = at + Vector2(width * 0.5, 0)
+            cells[at] = value
 
 var viewport := SubViewport.new()
 var menu := Campaign.new()
@@ -187,6 +190,33 @@ func _check_difficulties() -> void:
         await process_frame
         _check(progress.best_rank(0, level) == 2 and "DIFFICULTY / %s / Best rank #2" % title in menu.fitted,
                 "restore name and rank for " + title)
+
+func _check_standings() -> void:
+    # Score order differs from both the slot order and the catalog. Keep the tie.
+    var board := [
+        {"place": 1, "slot": 6, "score": 12, "player": false, "opponent": "SkyFox"},
+        {"place": 2, "slot": 4, "score": 9, "player": false, "opponent": "rED_2"},
+        {"place": 2, "slot": 0, "score": 9, "player": true, "opponent": "Ignored"},
+        {"place": 4, "slot": 7, "score": 5, "player": false, "opponent": ""},
+        {"place": 5, "slot": 1, "score": 4, "player": false},
+        {"place": 6, "slot": 3, "score": 1, "player": false, "opponent": "Swift"},
+        {"place": 7, "slot": 5, "score": 0, "player": false, "opponent": "Dusk"},
+        {"place": 8, "slot": 2, "score": -11, "player": false, "opponent": "W".repeat(48)},
+    ]
+    menu.show_result({"index": 0, "skill": 5, "rank": 2, "score": 9,
+            "awards": [0, 0, 0, 0, 9, 0], "board": board}, progress, true)
+    await process_frame
+    var last: String = menu.cells.get(Vector2(144, 381), "")
+    _check(last.begins_with("W") and last.ends_with("…")
+            and ThemeDB.fallback_font.get_string_size(last, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= 160,
+            "longest bot identifier fits before the score")
+    var labels := ["SkyFox", "rED_2", "You", "Slot 7", "Slot 1", "Swift", "Dusk", last]
+    for i in board.size():
+        var y := 164 + i * 31
+        _check(menu.cells.get(Vector2(52, y)) == "#%d" % board[i].place
+                and menu.cells.get(Vector2(144, y)) == labels[i]
+                and menu.cells.get(Vector2(314, y)) == str(board[i].score),
+                "standing, name and score at row %d" % i)
 
 func _check_recovery() -> void:
     # A separate synthetic content version keeps this damaged bank out of other careers.
@@ -386,6 +416,7 @@ func _run() -> void:
     _key(KEY_ESCAPE)
     _expect("back")
 
+    await _check_standings()
     var result := {"index": 0, "skill": 5, "rank": 2, "score": -1,
             "awards": [1, 0, 2, 0, -1, 0], "board": []}
     for i in 10:

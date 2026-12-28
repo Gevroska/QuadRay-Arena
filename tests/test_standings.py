@@ -70,6 +70,22 @@ int main(void) {
     CHECK(!qr_standings_match(&value, 0, 1));  // Wrong player.
     CHECK(qr_standings_parse("postgame 2 4 0 0 0 0 1 1 1 0 3 4 1 1", &value) == 1);
     CHECK(!qr_standings_match(&value, 4, 1));  // Perfect on defeat.
+    CHECK(qr_standings_parse("postgame 3 4 0 0 0 0 9 0 7 0 10 4 1 9 1 2 5", &value));
+    unsigned char names[8] = {0, 1, 0, 0, 0, 0, 0, 2};
+    CHECK(qr_standings_opponent(&value, names, 0) == 1);
+    CHECK(qr_standings_opponent(&value, names, 1) == -1);
+    CHECK(qr_standings_opponent(&value, names, 2) == 0);
+    CHECK(qr_standings_opponent(&value, names, -1) == -1);
+    CHECK(qr_standings_opponent(&value, names, 3) == -1);
+    CHECK(qr_standings_opponent(&value, NULL, 0) == -1);
+    names[7] = 1;
+    CHECK(qr_standings_opponent(&value, names, 0) == -1);
+    CHECK(qr_standings_opponent(&value, names, 2) == -1);
+    names[7] = 3;
+    CHECK(qr_standings_opponent(&value, names, 0) == -1);
+    names[7] = 0;
+    CHECK(qr_standings_opponent(&value, names, 0) == -1);
+    CHECK(qr_standings_match(&value, 4, 2) && value.rank == 2 && value.score == 9);
     CHECK(qr_standings_parse(NORMAL, NULL) == 0);
     CHECK(rejected(NULL));
     const char *invalid[] = {

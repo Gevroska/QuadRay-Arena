@@ -552,11 +552,19 @@ inline std::string standings(bool finish) {
         if (i) s << ',';
         s << board.awards[i];
     }
+    // Resolve only against the verified stage catalog. No userinfo crosses
+    // this boundary, and score ordering is independent of slot assignment.
+    const auto &opponents = campaign.stages[game->stage].opponents;
+    const auto &controls = *reinterpret_cast<const QRDesktopBus *>(game->data);
     s << "],\"board\":[";
     for (int i = 0; i < board.count; ++i) {
         if (i) s << ',';
         s << "{\"place\":" << board.places[i] << ",\"score\":" << board.scores[i]
-          << ",\"slot\":" << board.slots[i] << ",\"player\":" << (board.slots[i] == board.player ? "true" : "false") << '}';
+          << ",\"slot\":" << board.slots[i] << ",\"player\":" << (board.slots[i] == board.player ? "true" : "false");
+        const int index = qr_standings_opponent(&board, controls.opponent_by_slot, i);
+        if (index >= 0 && static_cast<size_t>(index) < opponents.size())
+            s << ",\"opponent\":" << std::quoted(opponents[index]);
+        s << '}';
     }
     return s.str() + "]}";
 }

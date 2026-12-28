@@ -461,6 +461,32 @@ static void campaign_grid() {
             CHECK("RESULT", result);
             CHECK("FINALIZE", result);
             verify(s.result_ready == 1, __LINE__);
+            if (loss) {
+                // Simulate fresh publications with slots in reverse catalog order.
+                auto &ids = hold.opponent_by_slot;
+                s.result_ready = 0;
+                ids[2] = 2;
+                ids[0] = 1;
+                s.result_ready = 1;
+                const auto named = result.substr(0, result.find('[', result.find("\"board\"")) + 1) +
+                    R"({"place":1,"score":6,"slot":2,"player":false,"opponent":"Two"},)"
+                    R"({"place":2,"score":2,"slot":0,"player":false,"opponent":"One"},)"
+                    R"({"place":3,"score":-1,"slot":1,"player":true}]})";
+                CHECK("RESULT", named);
+                CHECK("FINALIZE", named);
+                s.result_ready = 0;
+                ids[2] = 1;
+                s.result_ready = 1;
+                CHECK("RESULT", result);
+                s.result_ready = 0;
+                ids[0] = 3;
+                ids[2] = 255;
+                s.result_ready = 1;
+                CHECK("FINALIZE", result);
+                s.result_ready = 0;
+                ids[2] = ids[0] = 0;
+                s.result_ready = 1;
+            }
         }
     }
 

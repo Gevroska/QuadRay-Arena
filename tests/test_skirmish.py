@@ -40,13 +40,18 @@ ROSTER = r"""// SPDX-License-Identifier: GPL-2.0-or-later
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
-struct QRBotSpec { char character[65]; int skill, team; };
+struct QRBotSpec { char character[65]; int skill, team; char name[49]="Same"; };
 struct QRCampaignBus {
     struct { int epoch; int connected=1; } base;
     int count, rules, player_team;
     QRBotSpec bots[11];
     int player=0, result_ready=0, result_epoch=0, bot_count=0, rejected=0;
     char postgame[1024]{};
+};
+struct QRDesktopBus {
+    QRCampaignBus campaign;
+    unsigned char opponent_by_slot[8];
+    unsigned char guard[4];
 };
 struct client_t {
     int state;
@@ -60,21 +65,80 @@ auto sv_maxclients=&size_limit;
 struct { client_t clients[12]; } svs{};
 auto SV_GameClientNum(int n) { return &svs.clients[n]; }
 const char *Info_ValueForKey(const char *const *values,const char *key) {
+    assert(!std::strcmp(key,"skill") || !std::strcmp(key,"characterfile"));
     return values[std::strcmp(key,"skill")!=0];
 }
-#define Q_stricmp std::strcmp
+#ifdef _WIN32
+#define Q_stricmp _stricmp
+#else
+#include <strings.h>
+#define Q_stricmp strcasecmp
+#endif
 struct { int serverId; } sv{1};
 // VERIFY
 // Single-thread fixture for the actual publication hook. No real mapping.
-static QRCampaignBus transport{};
+static QRDesktopBus shared{};
+static auto &transport=shared.campaign;
+static bool desktop_mode=true;
 static QRCampaignBus *qr_connect() { return &transport; }
 static void InterlockedExchange(int *dest,int value) { *dest=value; }
 static void InterlockedCompareExchange(int *dest,int value,int expected) {
     if (*dest==expected) *dest=value;
 }
-#define getenv(key) "2"
+#define getenv(key) (desktop_mode || std::strcmp(key,"QR_DESKTOP") ? "1" : nullptr)
 // PUBLISH
 #undef getenv
+static void check_opponent_slots() {
+    QRCampaignBus request{{1},3,2,0,{{"alpha",3,0,"Scout"},{"alpha",3,0,"Pilot"},{"bravo",3,0,"Drone"}}};
+    request.player=2;
+    svs={};
+    sv_maxclients->integer=8;
+    svs.clients[2]={CS_ACTIVE,{NA_LOOPBACK},{},{}};
+    svs.clients[0]={CS_ACTIVE,{NA_BOT},{"3","bravo"},{}};
+    svs.clients[4]={CS_ACTIVE,{NA_BOT},{"3","alpha"},{}};
+    svs.clients[7]={CS_ACTIVE,{NA_BOT},{"3","alpha"},{}};
+    qr_rosterServer=sv.serverId;
+    transport=request;
+    assert(QR_CampaignSample(&transport,3,2000)==1);
+    // Two bots change slots in the tick that delivers postgame.
+    svs.clients[0].userinfo[1]="alpha";
+    svs.clients[7].userinfo[1]="bravo";
+    auto &slots=shared.opponent_by_slot;
+    const unsigned char expected[8]={0,0,0,0,0,0,0,3}; // Both aliases stay unknown.
+    QR_Postgame("postgame fresh");
+    assert(transport.result_ready==1 && !std::memcmp(slots,expected,sizeof(slots)));
+    svs.clients[7].userinfo[1]="alpha";
+    QR_Postgame("postgame late");
+    assert(!std::memcmp(slots,expected,sizeof(slots))); // First result is immutable.
+    transport=request;
+    QR_Postgame("postgame replaced");
+    assert(transport.result_ready==-1 && !std::memcmp(slots,expected,sizeof(slots)));
+    svs.clients[7].userinfo[1]="bravo";
+    transport=request;
+    transport.bots[1]={"alpha",3,0,"SCOUT"};
+    transport.bots[2]={"bravo",3,0,"bad name"};
+    QR_Postgame("postgame repeated");
+    assert(transport.result_ready==1 && slots[0]==1 && slots[4]==2 && !slots[7]);
+    desktop_mode=false;
+    std::memset(slots,0x55,sizeof(slots));
+    transport=request;
+    QR_Postgame("postgame developer");
+    assert(transport.result_ready==1);
+    for (auto slot:slots) assert(slot==0x55); // Developer mapping ends at the campaign.
+    desktop_mode=true;
+    // Skill or side can distinguish otherwise ambiguous entries.
+    transport=request;
+    transport.bots[0].skill=4;
+    svs.clients[0].userinfo[0]="4";
+    QR_Postgame("postgame distinct skill");
+    assert(transport.result_ready==1 && slots[0]==1 && slots[4]==2);
+    transport=request;
+    transport.bots[0].team=1;
+    svs.clients[0].userinfo[0]="3";
+    svs.clients[0].persistant[3]=1;
+    QR_Postgame("postgame distinct side");
+    assert(transport.result_ready==1 && slots[0]==1 && slots[4]==2);
+}
 static void check_classic_campaign(int count,int skill) {
     const char *levels[]={"1.00","2.00","3.00","4.00","5.00"};
     QRCampaignBus request{{1},count,2,0,{}};
@@ -125,6 +189,10 @@ static void check_classic_campaign(int count,int skill) {
     transport=request;
     QR_Postgame("postgame fresh");
     assert(transport.result_ready==1 && transport.result_epoch==1 && transport.bot_count==count);
+    auto &slots=shared.opponent_by_slot;
+    assert(!slots[0] && slots[1]==count);
+    for (int i=2;i<8;++i) assert(slots[i]==(i<=count ? i-1 : 0));
+    for (auto byte:shared.guard) assert(byte==0x77); // Slots 8 through 11 never write past the array.
     first.userinfo[1]="alpha";
     QR_Postgame("postgame replacement");
     assert(transport.result_ready==1 && !std::strcmp(transport.postgame,"postgame fresh"));
@@ -195,6 +263,8 @@ int main() {
     second.state=CS_ACTIVE;
     first.state=0;
     assert(!QR_VerifyRoster(&request));
+    std::memset(shared.guard,0x77,sizeof(shared.guard));
+    check_opponent_slots();
     for (int skill=1;skill<=5;++skill)
         for (int count=1;count<=11;++count)
             check_classic_campaign(count,skill);

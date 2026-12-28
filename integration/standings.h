@@ -92,4 +92,18 @@ static inline int qr_standings_match(const QRStandings *board, int player, int o
            (!board->awards[5] || board->rank == 1);
 }
 
+/* After matching the result, resolve one optional label from the immutable
+ * desktop snapshot. An ambiguous label must never invalidate a score. */
+static inline int qr_standings_opponent(const QRStandings *board, const unsigned char *by_slot, int row) {
+    if (!board || !by_slot || board->count < 2 || board->count > 8 ||
+        row < 0 || row >= board->count) return -1;
+    const int slot = board->slots[row];
+    if (slot < 0 || slot >= 8 || slot == board->player) return -1;
+    const int number = by_slot[slot];
+    if (!number || number >= board->count) return -1;
+    for (int i = 0; i < 8; ++i)
+        if (i != slot && by_slot[i] == number) return -1;
+    return number - 1;
+}
+
 #endif

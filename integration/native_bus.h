@@ -60,9 +60,9 @@ typedef struct {
     volatile LONG rejected;
     LONG captures, warmup, friendly, slots, player_team, bot_count;
 } QRCampaignBus;
-// Desktop v8 controls follow the existing campaign region in every desktop
+// Desktop v9 controls follow the existing campaign region in every desktop
 // mapping. Developer sessions retain the unextended scene mapping.
-#define QR_DESKTOP_CONTROLS 0x51524408
+#define QR_DESKTOP_CONTROLS 0x51524409
 typedef struct {
     QRCampaignBus campaign;
     uint32_t version;
@@ -90,6 +90,9 @@ typedef struct {
     volatile LONG demo_rate, demo_ms;
     // First completed skirmish intermission in this child. Zero until exit.
     volatile LONG round_exit_epoch;
+    // Campaign v9. One-based catalog opponent indices by server slot.
+    // Zero for unknown identities. Publish together with result_ready.
+    unsigned char opponent_by_slot[8];
 } QRDesktopBus;
 static inline LONG64 qr_record_code(LONG epoch, int start) {
     if (epoch <= 0 || (start != 0 && start != 1)) return 0;
@@ -119,7 +122,7 @@ static inline LONG64 qr_bot_code(LONG epoch, int rule, int side, int index) {
 typedef char QRTimingLayout[sizeof(QRLatencyInput) == 88336 &&
     sizeof(QRBus) == 32 + 2 * (QR_BLOCK + 12) + 96 + 8192 + 65536 + QR_POOL ? 1 : -1];
 static QRLatencyInput *qr_timing;
-// Optional view suffix after developer timing or desktop controls v8.
+// Optional view suffix after developer timing or desktop controls v9.
 // The desktop host appends it only with an attached world. A client publishes
 // one atomic pair before submitting the view. Low 32 bits are refdef time
 // in milliseconds. High 32 bits are a continuity ID, zero when unknown.
