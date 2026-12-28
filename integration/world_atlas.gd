@@ -15,7 +15,8 @@ const PREFIX := 32 + MAX_MATERIALS * 16
 const STATIC_PREFIX := PREFIX + MAX_MATERIALS * UV_BYTES
 const TEXTURE_SLOTS := 8192
 const OVERLAY_MASK := 0x7ffc # Static material bits 2..14 hold a second texture ID.
-const BASE_UV := 0x8000 # Static v2 only. The base has a transform and no cover.
+const BASE_UV := 0x8000 # Static v2 transform bit unless the low word is LIGHT_ONLY.
+const LIGHT_ONLY := 0x8003 # Static v2 additive area source with no visible surface.
 const POOL_BYTES := 256 * 1024 * 1024
 const MAX_SIDE := 8192
 
@@ -47,6 +48,9 @@ func _fail(reason: String) -> bool:
 static func _separate_emission(flags: int) -> bool:
     return (flags & 0xffff) == 3 and (flags >> 16) > 0
 
+static func _light_only(flags: int) -> bool:
+    return (flags & 0xffff) == LIGHT_ONLY and (flags >> 16) > 0
+
 static func _valid_material(packet: PackedByteArray, pos: int, moving := false) -> bool:
     var id := packet.decode_u32(pos)
     var flags := packet.decode_u32(pos + 4)
@@ -59,8 +63,8 @@ static func _valid_material(packet: PackedByteArray, pos: int, moving := false) 
     if flags == 3:
         return not moving and id == 0 and cutoff == 0.0 and roughness == 1.0
     if flags & 2:
-        return (not moving and packet.decode_u32(4) == STATIC_VERSION and _separate_emission(flags)
-            and id > 0 and cutoff == 0.0)
+        return (not moving and packet.decode_u32(4) == STATIC_VERSION and id > 0 and cutoff == 0.0
+            and (_separate_emission(flags) or _light_only(flags)))
     if (flags & BASE_UV) and (moving or packet.decode_u32(4) != STATIC_VERSION
             or id == 0 or (flags & OVERLAY_MASK)):
         return false
@@ -113,6 +117,11 @@ static func prefix(packet: PackedByteArray) -> int:
 static func _valid_uv(packet: PackedByteArray, index: int) -> bool:
     var start := PREFIX + index * UV_BYTES
     var flags := packet.decode_u32(36 + index * 16)
+    if _light_only(flags):
+        # Bit 15 belongs to the material class. Require an all-zero record.
+        for p in range(start, start + UV_BYTES, 4):
+            if packet.decode_u32(p) != 0: return false
+        return true
     var active := false
     for p in range(start, start + UV_BYTES, 4):
         var value := packet.decode_float(p)
@@ -252,6 +261,9 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
         # Map compiler intensities are relative. This scale is provisional.
         var flags := table.decode_u32(src + 4)
         var emission := float(flags >> 16) / 128.0
+        # Treat additive surface light as diffuse exitance. Its visible
+        # animation is composited separately and does not use this scale.
+        if _light_only(flags): emission /= PI
         for channel in 3:
             materials.encode_float(dst + 16 + channel * 4, emission)
             materials.encode_float(dst + channel * 4, 1.0)
@@ -266,6 +278,8 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
         if i >= base:
             # Actor flags affect visibility only. Preserve the actual tile origin.
             x |= (flags & ACTOR_MASK) << 16
+        elif _light_only(flags):
+            y |= 0x4000
         elif flags & BASE_UV:
             y |= 0x40000000
         elif _separate_emission(flags):

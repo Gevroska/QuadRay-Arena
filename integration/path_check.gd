@@ -438,6 +438,143 @@ func _terminal_emitter(world: PackedByteArray, materials: PackedByteArray,
         return "terminal_weight"
     return ""
 
+# Split the near square into red and blue light-only halves at 3:1 power.
+# The far green square has a static half and a moving half three times as
+# bright. One vertex isolates the two direct samples from indirect returns.
+func _mixed_emitters(world: PackedByteArray, materials: PackedByteArray,
+        far_panel: PackedByteArray, camera: PackedByteArray) -> String:
+    var table := materials.duplicate()
+    table.encode_float(Scene.MATERIAL_BYTES + 16, 48.0)
+    var green := table.slice(0, Scene.MATERIAL_BYTES)
+    green.encode_float(20, 16.0)
+    table.append_array(green)
+    green.encode_float(20, 48.0)
+    table.append_array(green)
+    var geometry := world.duplicate()
+    geometry.append_array(far_panel.slice(0, Scene.TRIANGLE_BYTES))
+    var moving := _quad(-1, 48, 8)
+    moving.append_array(far_panel.slice(Scene.TRIANGLE_BYTES))
+    for corner in 3:
+        var p := corner * Scene.VERTEX_BYTES + 20
+        geometry.encode_u32(3 * Scene.TRIANGLE_BYTES + p, 2)
+        geometry.encode_u32(4 * Scene.TRIANGLE_BYTES + p, 3)
+        moving.encode_u32(2 * Scene.TRIANGLE_BYTES + p, 4)
+    # 7/8 power and 1/8 uniform give red 23/32 of the tickets.
+    const RED_MASS := 23.0 / 32.0
+    var expected := PackedInt32Array([1, 2, 2, 23 << 19, 3, 1 << 24, 4])
+    if Scene._emitters(geometry, table) != expected.to_byte_array(): return "mixed_table"
+    if not scene.start(3, SIZE, geometry, 3, table, atlas, PackedByteArray(), 1):
+        return "mixed_start_" + scene.last_error
+    var red_hits := 0
+    var sums := Vector2.ZERO
+    for frame in range(1, 5):
+        var full := frame % 2 == 1
+        if not scene.cast_frame(3, frame, camera, moving if full else PackedByteArray(),
+                PackedByteArray(), Vector3.ZERO, Vector2.ZERO, Vector2(1, 32)):
+            return "mixed_cast_" + scene.last_error
+        var pixels := rd.texture_get_data(scene.radiance, 0)
+        if pixels.size() != SIZE.x * SIZE.y * 8: return "mixed_readback"
+        var ordinary := 0.0
+        for y in range(24, 40):
+            for x in range(24, 40):
+                var p := (y * SIZE.x + x) * 8
+                var pair := Vector2(pixels.decode_half(p), pixels.decode_half(p + 4))
+                if not pair.is_finite() or (pair.x > 0) == (pair.y > 0): return "mixed_additive"
+                if pair.x > 0: red_hits += 1
+                sums += pair
+                ordinary += pixels.decode_half(p + 2)
+        var reference := FAR_LARGE_MEAN * (2.0 if full else 0.5)
+        if not is_finite(ordinary) or absf(ordinary / 256 - reference) > 0.08 * reference:
+            return "mixed_tail_%d_%f" % [frame, ordinary / 256]
+    scene.close()
+    if scene.last_error == "release_hit_range": return scene.last_error
+    # Condition on the observed sample counts to test inverse probability
+    # independently of selection noise. Symmetry gives each half equal area integral.
+    if absf(red_hits / 1024.0 - RED_MASS) > 0.05: return "mixed_frequency_%d" % red_hits
+    var red := sums.x * RED_MASS / red_hits
+    var blue := sums.y * (1.0 - RED_MASS) / (1024 - red_hits)
+    if (absf(red / (1.5 * EMITTER_LARGE_MEAN) - 1.0) > 0.08
+            or absf(blue / (0.5 * EMITTER_LARGE_MEAN) - 1.0) > 0.08):
+        return "mixed_weight_%f_%f" % [red, blue]
+    print("QR_PATH_MIXED red_hits=", red_hits, " red=", red, " blue=", blue)
+    return ""
+
+# Two light-only squares share the ordinary panel's area integrals. Rays to
+# the far blue panel and green point must pass through the near red panel.
+func _light_only(world: PackedByteArray, materials: PackedByteArray) -> String:
+    var table := materials.slice(0, 2 * Scene.MATERIAL_BYTES)
+    var offset := Scene.MATERIAL_BYTES
+    table.encode_u32(offset + 36, 0x4000)
+    var fmt := rd.texture_get_format(atlas)
+    # Reject alpha cutoff, zero emission, actor flags, UV and panel flags.
+    for edit in [[12, 0x3f000000], [16, 0], [32, 0x80000000],
+            [36, 0x40004000], [36, 0x80004000]]:
+        var invalid := table.duplicate()
+        invalid.encode_u32(offset + edit[0], edit[1])
+        if Scene._valid_materials(invalid, fmt): return "light_only_material_%s" % [edit]
+    var transforms := PackedByteArray()
+    transforms.resize(2 * Scene.UV_BYTES)
+    transforms.fill(0)
+    transforms.encode_float(Scene.UV_BYTES, 1.0)
+    if Scene._valid_uv(table, transforms): return "light_only_transform"
+    var blue := table.slice(offset)
+    blue.encode_float(16, 0.0)
+    blue.encode_float(24, 16.0)
+    table.append_array(blue)
+    var far_panel := _quad(-22, 0, 8)
+    for corner in 6: far_panel.encode_u32(corner * Scene.VERTEX_BYTES + 20, 2)
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
+    var problem := _mixed_emitters(world, table, far_panel, camera)
+    if not problem.is_empty(): return problem
+    var geometry := world.duplicate()
+    geometry.append_array(far_panel)
+    if not scene.start(3, SIZE, geometry, 2, table, atlas):
+        return "light_only_start_" + scene.last_error
+    var point := PackedFloat32Array([-24,0,0,0, 0,1024,0,0]).to_byte_array()
+    var planes := Vector2(1, 32)
+    var mean := Vector2.ZERO
+    for frame in range(1, 6):
+        var blocked := frame == 5
+        var moving := _quad(-1, 0, 16) if blocked else PackedByteArray()
+        if not scene.cast_frame(3, frame, camera, moving, point, Vector3.ZERO, Vector2.ZERO, planes):
+            return "light_only_cast_" + scene.last_error
+        var pixels := rd.texture_get_data(scene.radiance, 0)
+        if pixels.size() != SIZE.x * SIZE.y * 8: return "light_only_readback"
+        for y in range(24, 40):
+            for x in range(24, 40):
+                var p := (y * SIZE.x + x) * 8
+                var rgb := Vector3(pixels.decode_half(p), pixels.decode_half(p + 2),
+                        pixels.decode_half(p + 4))
+                if not rgb.is_finite() or (rgb != Vector3.ZERO if blocked else rgb.y <= 0.0):
+                    return "light_only_shadow_%d" % frame
+                # Only one panel can be sampled. A continuation must see neither.
+                if rgb.x > 0.0 and rgb.z > 0.0: return "light_only_continuation"
+                mean += Vector2(rgb.x, rgb.z)
+        if frame == 1:
+            var reflected := rd.texture_get_data(scene.hit_distance, 0)
+            if (reflected.size() != SIZE.x * SIZE.y * 4
+                    or reflected.decode_float((32 * SIZE.x + 32) * 4) != 0.0):
+                return "light_only_reflection"
+    mean /= 4 * 256
+    if (absf(mean.x - EMITTER_LARGE_MEAN) > 0.08 * EMITTER_LARGE_MEAN
+            or absf(mean.y - FAR_LARGE_MEAN) > 0.08 * FAR_LARGE_MEAN):
+        return "light_only_energy_%f_%f" % [mean.x, mean.y]
+    # Looking back through both panels must leave the primary ray on the sky.
+    camera.encode_float(12, -1.0)
+    camera.encode_float(28, -1.0)
+    if not scene.cast_frame(3, 6, camera, PackedByteArray(), point, Vector3.ZERO, Vector2.ZERO, planes):
+        return "light_only_reverse_" + scene.last_error
+    var depth := rd.texture_get_data(scene.depth, 0)
+    if depth.size() != SIZE.x * SIZE.y * 4 or depth.decode_float((32 * SIZE.x + 32) * 4) != 0.0:
+        return "light_only_primary"
+    if (scene.cast_frame(3, 7, camera, far_panel, point, Vector3.ZERO, Vector2.ZERO, planes)
+            or scene.last_error != "moving"):
+        return "light_only_actor"
+    scene.close()
+    if scene.last_error == "release_hit_range": return scene.last_error
+    print("QR_PATH_LIGHT_ONLY red=", mean.x, " blue=", mean.y)
+    return ""
+
 # Each pair repeats the small and large off-camera red emitter. Generations
 # 2/3 are static, 4/5 move both triangles, 6/7 split them across the BLASes.
 # The receiver barely covers the central 16x16, limiting indirect returns.
@@ -469,6 +606,7 @@ func _emitter_sample(generation: int, frame: int) -> void:
                 var panel := base.duplicate()
                 panel.encode_u32(Scene.MATERIAL_BYTES + 36, 0x80000000)
                 problem = _terminal_emitter(world, panel, true)
+            if problem.is_empty(): problem = _light_only(world, base)
             if not problem.is_empty():
                 _finish(problem)
                 return

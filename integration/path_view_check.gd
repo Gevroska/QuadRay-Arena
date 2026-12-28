@@ -180,8 +180,21 @@ func _run() -> String:
             or lit.decode_float(56) >= 0.21 or lit.decode_u32(92) != 1
             or not View.Scene._valid_lights(lit,1)
             or not View.skylight(amber).is_equal_approx(Vector3.ONE * 0.1)
-            or not is_equal_approx(ambient.x,0.1) or ambient.y >= 0.01 or ambient.z >= ambient.y):
+            or not is_equal_approx(lit.decode_float(80),3.8)
+            or not is_equal_approx(ambient.x,0.1 + 0.2 / PI)
+            or ambient.y >= 0.01 or ambient.z >= ambient.y):
         return "map_tint"
+    var sky_source := warm_sun.duplicate()
+    for channel in 3: sky_source.encode_float(16 + channel * 4, 0.2)
+    if (View.map_lighting(sky_source,0) != sky_source
+            or not View.skylight(sky_source).is_equal_approx(Vector3.ONE * 0.1)):
+        return "neutral_sky"
+    sky_source.encode_float(24,0.0)
+    var direct := View.map_lighting(sky_source,0).decode_float(16)
+    var diffuse := View.skylight(sky_source)
+    if (not is_equal_approx(direct,0.025) or diffuse.z != 0.0
+            or not is_equal_approx(direct + PI * (diffuse.x - 0.1),0.2)):
+        return "sky_budget"
     var negative := amber.duplicate()
     negative.encode_float(20, -1.0)
     if View.Scene._valid_lights(View.map_lighting(negative,0)): return "negative_tint"
@@ -208,12 +221,30 @@ func _run() -> String:
     materials.fill(0)
     for i in 5:
         for j in 3: geometry.encode_u32(i * 120 + j * 40 + 20, [1, 0, 3, 1, 2][i])
-    if View.Scene._emitters(geometry, materials).to_int32_array() != PackedInt32Array([0]):
+    if View.Scene._emitters(geometry, materials).to_int32_array() != PackedInt32Array([0, 0]):
         return "dark_scene"
     for channel in 3:
         materials.encode_float((channel + 1) * 48 + 16 + channel * 4, 1.0)
-    if View.Scene._emitters(geometry, materials).to_int32_array() != PackedInt32Array([4, 0, 2, 3, 4]):
+    if View.Scene._emitters(geometry, materials).to_int32_array() != PackedInt32Array([4, 0, 0, 2, 3, 4]):
         return "emitter_indices"
+    var panels := materials.duplicate()
+    panels.encode_u32(48 + 36, View.Scene.LIGHT_ONLY)
+    var scene_mesh := geometry.duplicate()
+    # Both panels initially have zero area, so their probabilities must be equal.
+    var expected_ids := PackedInt32Array([2, 2, 0, 8388608, 3, 16777216, 2, 4])
+    if View.Scene._emitters(scene_mesh, panels).to_int32_array() != expected_ids:
+        return "degenerate_panels"
+    for face: int in [0, 3]:
+        scene_mesh.encode_float(face * 120 + 40, 1.0)
+        scene_mesh.encode_float(face * 120 + 84, 1.0 if face == 0 else -3.0)
+    # Opposite winding, areas 1:3. First mass = 7/8 * 1/4 + 1/8 * 1/2.
+    expected_ids[3] = 4718592
+    if View.Scene._emitters(scene_mesh, panels).to_int32_array() != expected_ids:
+        return "weighted_panels"
+    scene_mesh.encode_float(40, 0.0)
+    expected_ids[3] = 1048576
+    if View.Scene._emitters(scene_mesh, panels).to_int32_array() != expected_ids:
+        return "panel_minimum_mass"
     var mask := PackedByteArray([0, 1, 1, 1])
     var ids := PackedInt32Array()
     var mesh_error := _check_mesh_words(geometry, PackedByteArray(), materials)

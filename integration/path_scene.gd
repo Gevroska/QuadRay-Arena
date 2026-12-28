@@ -11,6 +11,7 @@ const VERTEX_BYTES := 40
 const TRIANGLE_BYTES := 3 * VERTEX_BYTES
 const MATERIAL_BYTES := 48
 const ACTOR_VISIBILITY := 0xc0000000
+const LIGHT_ONLY := 0x4000 # Y bit 14. Static additive area source.
 const UV_BYTES := 32
 const LIGHT_BYTES := 32
 const MAX_LIGHTS := 4096
@@ -210,6 +211,7 @@ static func _valid_mesh(data: PackedByteArray, material_count: int,
 # (linear emissive multiplier RGB, roughness), then uint4 atlas xywh in pixels.
 # Bits 0..13 and 16..29 are two atlas rectangles. Width bits 31 and 30
 # are base clamp and cover presence. Height bits 31 and 30 are sky and cover clamp.
+# Y bit 14 permits emission only during explicit area sampling.
 # Y bit 30 marks a transformed base without a cover. Bit 31 reserves
 # primary emission for a separately composited animation.
 # X bits 30 and 31 hide actors from the camera and direct shadow rays respectively.
@@ -226,12 +228,14 @@ static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> boo
         var y := data.decode_u32(p+36)
         var width := data.decode_u32(p+40)
         var height := data.decode_u32(p+44)
-        if (x | y | width | height) & 0xc000: return false
+        if ((x | width | height) & 0xc000) or (y & 0x8000): return false
+        var light_only := (y & LIGHT_ONLY) != 0
         var composited := (y & 0x80000000) != 0
         var sky := (height & 0x80000000) != 0
         var cover := (width & 0x40000000) != 0
         var standalone := (y & 0x40000000) != 0
-        if composited and (cover or sky or standalone or (x & ACTOR_VISIBILITY)
+        if light_only and composited: return false
+        if (composited or light_only) and (cover or sky or standalone or (x & ACTOR_VISIBILITY)
                 or data.decode_float(p+12) != 0.0 or _vector(data,p+16) == Vector3.ZERO):
             return false
         if standalone and (cover or sky): return false
@@ -408,21 +412,49 @@ static func _uniform(slot: int, kind: RenderingDevice.UniformType, handle: RID) 
     u.add_id(handle)
     return u
 
-# After mesh and material validation. One count and one world index for
-# each emitting triangle, independent of tint, winding and texture cutout.
-# Rebuild with the static BLAS, never per bounce or per frame.
+# Build once with the static BLAS. Additive triangles have no competing
+# continuation path. Give them a separate proposal weighted by area and
+# peak emission, reserving 1/8 for uniform sampling of every triangle.
+const LIGHT_TICKETS := 1 << 24
+
 static func _emitters(world: PackedByteArray, materials: PackedByteArray) -> PackedByteArray:
     var indices := PackedInt32Array()
-    if indices.resize(1 + world.size() / TRIANGLE_BYTES) != OK: return PackedByteArray()
+    var pairs := PackedInt32Array()
+    var prefix := PackedFloat64Array()
+    var total := 0.0
+    var ordinary := 0
     var count := 0
+    var capacity := world.size() / TRIANGLE_BYTES
+    if (indices.resize(capacity) != OK or pairs.resize(capacity * 2) != OK
+            or prefix.resize(capacity) != OK):
+        return PackedByteArray()
     for i in range(0, world.size(), TRIANGLE_BYTES):
-        var offset := world.decode_u32(i + 20) * MATERIAL_BYTES + 16
-        if _vector(materials, offset) == Vector3.ZERO: continue
+        var offset := world.decode_u32(i + 20) * MATERIAL_BYTES
+        var energy := _vector(materials, offset + 16)
+        if energy == Vector3.ZERO: continue
+        var id := i / TRIANGLE_BYTES
+        if not (materials.decode_u32(offset + 36) & LIGHT_ONLY):
+            indices[ordinary] = id
+            ordinary += 1
+            continue
+        var a := _vector(world, i)
+        var ab := _vector(world, i + VERTEX_BYTES) - a
+        var ac := _vector(world, i + 2 * VERTEX_BYTES) - a
+        total += float(ab.cross(ac).length()) * energy[energy.max_axis_index()]
+        prefix[count] = total
+        pairs[count * 2] = id
         count += 1
-        indices[count] = i / TRIANGLE_BYTES
-    indices[0] = count
-    if indices.resize(1 + count) != OK: return PackedByteArray()
-    return indices.to_byte_array()
+    if indices.resize(ordinary) != OK or pairs.resize(count * 2) != OK:
+        return PackedByteArray()
+    for i in count:
+        var uniform := float(i + 1) / count
+        var fraction := lerpf(uniform, prefix[i] / total, 0.875) if total > 0 else uniform
+        pairs[2 * i + 1] = roundi(fraction * LIGHT_TICKETS)
+    var table := PackedInt32Array([indices.size(), count])
+    table.append_array(pairs)
+    table.append_array(indices)
+    if table.size() != 2 + pairs.size() + indices.size(): return PackedByteArray()
+    return table.to_byte_array()
 
 func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID,
         uv: PackedByteArray, path_vertices: int) -> bool:
@@ -452,7 +484,7 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID,
     _lights = _own(_rd.storage_buffer_create((MAX_LIGHTS + 1) * LIGHT_BYTES))
     var sampler := _own(_rd.sampler_create(RDSamplerState.new()))
     var table := _emitters(world, materials)
-    if table.size() < 4: return _fail("emitter_table")
+    if table.size() < 8: return _fail("emitter_table")
     # The static prefix is immutable. Append the current moving IDs in a
     # reserved tail. The per-dispatch count excludes every stale tail entry.
     _source_offset = table.size()
@@ -463,7 +495,7 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID,
         if materials.decode_u32(offset + 44) & 0x80000000:
             _material_kind[i] = SKY_APERTURE
         elif ((materials.decode_u32(offset + 40) & 0x40000000)
-                or (materials.decode_u32(offset + 36) & 0xc0000000)):
+                or (materials.decode_u32(offset + 36) & (0xc0000000 | LIGHT_ONLY))):
             _material_kind[i] = STATIC_ONLY
         elif _vector(materials, offset + 16) != Vector3.ZERO:
             _material_kind[i] = EMISSIVE

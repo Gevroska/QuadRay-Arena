@@ -27,7 +27,8 @@ SOURCE = r"""// SPDX-License-Identifier: GPL-2.0-or-later
 #define QR_TEXTURES 8192
 enum { MAX_MAP_DRAW_SURFS = 64, MAX_MAP_DRAW_VERTS = 256, MAX_MAP_DRAW_INDEXES = 512,
        MAX_FACE_POINTS = 16, MAX_GRID_SIZE = 8, MAX_SHADER_STAGES = 8, TR_MAX_TEXMODS = 4,
-       NUM_TEXTURE_BUNDLES = 2, TCGEN_TEXTURE = 1, SS_OPAQUE = 3, SS_SEE_THROUGH = 5 };
+       NUM_TEXTURE_BUNDLES = 2, TCGEN_TEXTURE = 1, GL_ADD = 0x104,
+       SS_OPAQUE = 3, SS_SEE_THROUGH = 5, SS_BLEND0 = 9, SS_BLEND1 = 10 };
 enum { GLS_ATEST_GT_0 = 0x10000000, GLS_ATEST_LT_80 = 0x20000000, GLS_ATEST_GE_80 = 0x40000000,
        GLS_ATEST_BITS = 0x70000000, GLS_SRCBLEND_BITS = 0x0f, GLS_DSTBLEND_BITS = 0xf0,
        GLS_SRCBLEND_ONE = 0x02, GLS_DSTBLEND_ONE = 0x20,
@@ -527,6 +528,109 @@ static void check_composited(surfaceType_t *face) {
     check_lamp(&shader, plain);
 }
 
+static void check_proxy(const shader_t *shader, unsigned expected) {
+    QRWorldMaterial material;
+    QRWorldUV uv = {.offset = 1};
+    assert(!qr_world_source(shader, texture_ids, &material));
+    assert(qr_world_material(shader, texture_ids, &material, &uv) == (expected != 0));
+    assert(!memcmp(&uv, &(QRWorldUV){0}, sizeof(uv)));
+    if (expected) {
+        assert(material.flags == (0x8003u | (expected << 16)));
+        assert(material.texture == 31 && !material.cutoff && material.roughness == 0.7f);
+    }
+}
+
+static void check_light_only(surfaceType_t *face) {
+    image_t first = {65535}, next = {7}, halo = {8};
+    textureBundle_t animation = {.image = {&first, &next}, .tcGen = TCGEN_TEXTURE,
+                                 .numImageAnimations = 2};
+    textureBundle_t still = {.image = {&halo}, .tcGen = TCGEN_TEXTURE};
+    const unsigned add = GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE;
+    shaderStage_t a = {.stateBits = add, .bundle = {animation}};
+    shaderStage_t b = a, c = {.stateBits = add, .bundle = {still}};
+    shader_t shader = {.sort = SS_BLEND0, .numUnfoggedPasses = 3, .stages = {&a, &b, &c},
+                       .qr_surface_light = 65535};
+    shader_t remap = {.remappedShader = &shader};
+    check_proxy(&remap, 65535);
+    msurface_t surfaces[] = {{face, &shader}, {face, &remap}};
+    bmodel_t model = {surfaces, 2};
+    assert(extract(&model) && world.materials == 1 && world.triangles == 2);
+    assert(world.approximate == 2 && !world.omitted && world.table[0].flags == 0xffff8003u);
+    assert(world.table[0].texture == 31 && !memcmp(&world.uv[0], &(QRWorldUV){0}, sizeof(QRWorldUV)));
+    assert(world.vertices[0].uv[0] == -2.5f && world.vertices[0].uv[1] == 3.25f);
+    QRWorldLookup lookup = {0};
+    memset(&world, 0, offsetof(QRWorld, vertices));
+    assert(qr_world_brush(&world, &lookup, &model, texture_ids));
+    assert(world.omitted == 2 && !world.materials && !world.triangles);
+
+    shader.qr_surface_light = 65536;
+    check_proxy(&shader, 0);
+    shader.qr_surface_light = 0;
+    check_proxy(&shader, 0);
+    shader.qr_surface_light = 1;
+    shader.sort = SS_SEE_THROUGH;
+    check_proxy(&shader, 0);
+    shader.sort = SS_OPAQUE;
+    check_proxy(&shader, 0);
+    shader.sort = SS_BLEND1;
+    check_proxy(&shader, 1);
+    shader.numDeforms = 1;
+    check_proxy(&shader, 0);
+    shader.numDeforms = 0;
+    shader.defaultShader = 1;
+    check_proxy(&shader, 0);
+    shader.defaultShader = 0;
+    const unsigned invalid[] = {0, add | GLS_DEPTHMASK_TRUE, add | GLS_ATEST_GT_0,
+                                add | GLS_DEPTHFUNC_EQUAL, GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE};
+    for (int i = 0; i < 3; ++i) {
+        shaderStage_t *stage = shader.stages[i];
+        for (size_t j = 0; j < sizeof invalid / sizeof *invalid; ++j) {
+            stage->stateBits = invalid[j];
+            check_proxy(&shader, 0);
+        }
+        stage->stateBits = add;
+        shader.stages[i] = NULL;
+        check_proxy(&shader, 0);
+        shader.stages[i] = stage;
+    }
+    const int counts[] = {-1, 0, 1, 3};
+    for (size_t i = 0; i < sizeof counts / sizeof *counts; ++i) {
+        a.bundle[0].numImageAnimations = counts[i];
+        check_proxy(&shader, 0);
+    }
+    a.bundle[0] = animation;
+    a.bundle[0].tcGen = 0;
+    check_proxy(&shader, 0);
+    a.bundle[0] = animation;
+    a.bundle[0].numTexMods = 1;
+    check_proxy(&shader, 0);
+    a.bundle[0] = animation;
+    b.bundle[0].isVideoMap = 1;
+    check_proxy(&shader, 0);
+    b.bundle[0] = animation;
+    c.bundle[0].isLightmap = 1;
+    check_proxy(&shader, 0);
+    c.bundle[0] = still;
+    first.texnum = 0;
+    check_proxy(&shader, 0);
+    first.texnum = 65535;
+    texture_ids[7] = QR_TEXTURES;
+    check_proxy(&shader, 0);
+    texture_ids[7] = 12;
+    shader.numUnfoggedPasses = MAX_SHADER_STAGES + 1;
+    check_proxy(&shader, 0);
+    shader.numUnfoggedPasses = 1;
+    check_proxy(&shader, 1);
+    a.bundle[1] = still;
+    check_proxy(&shader, 0);
+    shader.multitextureEnv = GL_MODULATE;
+    check_proxy(&shader, 0);
+    shader.multitextureEnv = GL_ADD;
+    check_proxy(&shader, 1);
+    a.bundle[1] = (textureBundle_t){0};
+    check_proxy(&shader, 0);
+}
+
 static void check_outer_cover(surfaceType_t *face) {
     image_t background = {7}, moving = {9}, cover = {65535}, light = {8};
     texture_ids[9] = 23;
@@ -747,6 +851,7 @@ int main(void) {
     check_uv_modifiers(&face.surfaceType);
     check_selected_uv(&face.surfaceType);
     check_composited(&face.surfaceType);
+    check_light_only(&face.surfaceType);
     check_outer_cover(&face.surfaceType);
     drawVert_t verts[] = {
         {{-500, 0, 0}, {0, 0}, {1, 0, 0}},

@@ -220,6 +220,8 @@ def nearest(mesh, origin, direction, limit=math.inf, transparent=(), minimum=.00
     best = None
     for i in range(len(mesh) // (3 * VERTEX.size)):
         a, b, c = [VERTEX.unpack_from(mesh, (3 * i + j) * VERTEX.size) for j in range(3)]
+        if materials and i < world_count and i != target and MATERIAL.unpack(materials[a[5]])[-3] & 0x4000:
+            continue
         if skip_mask and i >= world_count and i != target:
             if MATERIAL.unpack(materials[a[5]])[-4] & skip_mask:
                 continue
@@ -522,6 +524,48 @@ class PathTraceTests(unittest.TestCase):
                                  materials=materials, skip_mask=1 << 31, target=2)[0], 0)
         self.assertIsNone(nearest(emitters, origin, FORWARD, materials=materials, skip_mask=1 << 31))
 
+    def test_additive_sampling_uses_quantized_mass(self):
+        self.assertIn("uint ticket = random_word() >> 8;", SHADER)
+        self.assertIn("16777216.0 / float(last-first)", SHADER)
+        self.assertIn("id = emitter_words[2u + 2u*extra + word % count];", SHADER)
+        self.assertIn("0.5 * inverse_probability * abs(dot(cross(ab,ac),wi))", SHADER)
+        # Exact ticket counts keep even extremely weak sources reachable.
+        tickets = 1 << 24
+        for powers in ((0, 0, 0), (1, 3), (0, 1e15, 1e-8, 0, 1)):
+            total, count = sum(powers), len(powers)
+            bounds = [0]
+            for i in range(1, count + 1):
+                share = sum(powers[:i]) / total if total else i / count
+                bounds.append(round(tickets * (7 * share + i / count) / 8))
+            self.assertEqual(bounds[-1], tickets)
+            estimate = 0.0
+            for i, power in enumerate(powers):
+                width = bounds[i + 1] - bounds[i]
+                self.assertGreater(width, 0)
+                estimate += (width / tickets) * (power * tickets / width)
+            self.assertAlmostEqual(estimate / max(total, 1), total / max(total, 1))
+
+    def test_additive_light_is_visible_only_to_its_own_area_sample(self):
+        self.assertIn("const uint LIGHT_ONLY = 0x4000u;", SHADER)
+        self.assertIn("if (id != target && (m.rect.y & LIGHT_ONLY) != 0u) continue;", SHADER)
+        # Reuse the same tile at two distances. The nearer additive face
+        # neither hides a farther emitter nor replaces the wall behind both.
+        materials = [MATERIAL.pack(1, 1, 1, 0, 1, .5, 0, .7, 0, 0x4002, 1, 1),
+                     MATERIAL.pack(1, 1, 1, 0, 0, 0, 0, .7, 0, 0, 1, 1)]
+        layers = square(6, 0, 0, 2) + square(4, 0, 0, 2)
+        wall = square(8, 0, 0, 2, material=1)
+        blocker = square(5, 0, 0, 2, material=1)
+        options = dict(world_count=6, materials=materials)
+        origin = (0, .25, 0)
+        self.assertIsNone(nearest(layers, origin, FORWARD, **options))
+        self.assertEqual(nearest(layers + wall, origin, FORWARD, **options)[0], 4)
+        for mask in (0, 1 << 30, 1 << 31):
+            self.assertIsNone(nearest(layers, origin, FORWARD, skip_mask=mask, **options))
+            for target in (0, 2):
+                ray = dict(options, target=target, skip_mask=mask)
+                self.assertEqual(nearest(layers + wall, origin, FORWARD, **ray)[0], target)
+                self.assertEqual(nearest(layers + blocker, origin, FORWARD, **ray)[0], 4 if target == 0 else 2)
+
     def test_emitter_balance_requires_a_competing_bsdf_path(self):
         query = SHADER.split("Hit trace_scene(")[1].split("struct Surface")[0]
         direct = SHADER.split("vec3 direct_emitter(")[1].split("vec3 direct_sun(")[0]
@@ -531,7 +575,8 @@ class PathTraceTests(unittest.TestCase):
         distance = query.index("first_skipped = min(first_skipped, rayQueryGetIntersectionTEXT(query, false))")
         self.assertLess(query.index("color.a < m.tint_cutoff.a"), distance)
         self.assertLess(distance, query.index("rayQueryConfirmIntersectionEXT"))
-        self.assertIn("competing = continuation && visible.first_skipped >= visible.distance", direct)
+        self.assertIn("competing = continuation && (m.rect.y & LIGHT_ONLY) == 0u && "
+                      "visible.first_skipped >= visible.distance", " ".join(direct.split()))
         # Independently trace both sampling strategies. The direct sample
         # must account for all radiance if a BSDF ray cannot reach the emitter.
         origin = (0, .25, 0)
@@ -667,7 +712,7 @@ class PathTraceTests(unittest.TestCase):
     def test_local_light_sampling_budget_and_sphere_support(self):
         selection = SHADER.split("float choose_light(")[1].split("vec3 light_group(")[0]
         group = SHADER.split("vec3 light_group(")[1].split("vec3 direct_light(")[0]
-        direct = SHADER.split("vec3 direct_light(")[1].split("vec3 direct_emitter(")[0]
+        direct = SHADER.split("vec3 direct_light(")[1].split("uint additive_emitter(")[0]
         self.assertIn("uint count = view.counts.y;", direct)
         self.assertLess(direct.index("if (count == 0u) return vec3(0.0)"),
                         direct.index("uint key = random_word()"))

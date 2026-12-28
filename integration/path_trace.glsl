@@ -55,6 +55,7 @@ const uint SKY = 0xffffffffu;
 // Dynamic material rect.x reserves these bits above both atlas coordinates.
 const uint CAMERA_HIDDEN = 0x40000000u;
 const uint NO_SHADOW = 0x80000000u;
+const uint LIGHT_ONLY = 0x4000u; // Atlas Y bit 14, never part of a coordinate.
 const vec3 F0 = vec3(0.04);
 const float SPECULAR_CHANCE = 0.32;
 uint seed;
@@ -193,6 +194,9 @@ Hit trace_scene(vec3 origin, vec3 direction, float minimum, float limit,
                 + uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false));
         Vertex a = vertex(id, 0u);
         Material m = materials[a.material];
+        // Additive layers transmit camera, indirect and shadow rays. Only
+        // their own area sample can commit this intersection.
+        if (id != target && (m.rect.y & LIGHT_ONLY) != 0u) continue;
         // The sampled emitter must still pass its own cutout and nearest-hit
         // tests even when it casts no shadow. SKY names no target triangle.
         bool skipped = id >= view.counts.x && id != target && (m.rect.x & skip_mask) != 0u;
@@ -458,14 +462,39 @@ vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
     return result;
 }
 
-vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool continuation) {
+// The additive CDF uses all 24 upper random bits. Use the actual bucket
+// width for the inverse probability, including rounding at the boundaries.
+uint additive_emitter(uint count, out float inverse_probability) {
+    uint ticket = random_word() >> 8;
+    uint lo = 0u, hi = count;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (ticket < emitter_words[3u + 2u*mid]) hi = mid;
+        else lo = mid + 1u;
+    }
+    uint first = lo == 0u ? 0u : emitter_words[1u + 2u*lo];
+    uint last = emitter_words[3u + 2u*lo];
+    inverse_probability = 16777216.0 / float(last-first);
+    return emitter_words[2u + 2u*lo];
+}
+
+vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool continuation, bool additive) {
     uint count = emitter_count();
-    if (count == 0u) return vec3(0.0);
-    // Discard the incomplete residue cycle so every ID has probability 1/N.
-    uint threshold = (0u-count) % count;
-    uint word = random_word();
-    while (word < threshold) word = random_word();
-    uint id = emitter_words[1u + word % count];
+    uint extra = emitter_words[1];
+    float inverse_probability;
+    uint id;
+    if (additive) {
+        if (extra == 0u) return vec3(0.0);
+        id = additive_emitter(extra,inverse_probability);
+    } else {
+        if (count == 0u) return vec3(0.0);
+        // Discard the incomplete residue cycle so every ID has probability 1/N.
+        uint threshold = (0u-count) % count;
+        uint word = random_word();
+        while (word < threshold) word = random_word();
+        id = emitter_words[2u + 2u*extra + word % count];
+        inverse_probability = float(count);
+    }
     Vertex a = vertex(id,0u);
     Vertex b = vertex(id,1u);
     Vertex c = vertex(id,2u);
@@ -476,7 +505,7 @@ vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool conti
     float d2 = dot(offset,offset);
     if (d2 < 0.001*0.001 || d2 > MAX_DISTANCE*MAX_DISTANCE) return vec3(0.0);
     vec3 wi = offset * inversesqrt(d2);
-    float projected = projected_area(cross(ab,ac),wi);
+    float projected = 0.5 * inverse_probability * abs(dot(cross(ab,ac),wi));
     if (projected <= 0.0) return vec3(0.0);
     float pdf;
     vec3 bsdf = scatter(s,wo,wi,pdf);
@@ -489,7 +518,9 @@ vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool conti
     vec3 emission = surface_color(a,b,c,visible.weights,m).rgb * m.emission_roughness.rgb;
     // The light sample has no competitor at the final vertex or when the
     // continuation would hit a nearer no-shadow face instead of this light.
-    bool competing = continuation && visible.first_skipped >= visible.distance;
+    // An additive emitter is invisible to BSDF continuation at every bounce.
+    bool competing = continuation && (m.rect.y & LIGHT_ONLY) == 0u &&
+                     visible.first_skipped >= visible.distance;
     float bsdf_term = competing ? pdf * projected : 0.0;
     float scale = projected / (d2 + bsdf_term);
     vec3 weighted = throughput * (bsdf * emission);
@@ -572,7 +603,9 @@ void main() {
         result += throughput * (s.emission + direct_light(s,origin,wo));
         if (view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);
         bool continuation = bounce + 1 < MAX_BOUNCES;
-        result += direct_emitter(s,origin,wo,throughput,continuation);
+        result += direct_emitter(s,origin,wo,throughput,continuation,false);
+        if (emitter_words[1] != 0u)
+            result += direct_emitter(s,origin,wo,throughput,continuation,true);
         if (!continuation) break;
         ray = sample_direction(s,wo);
         float pdf;

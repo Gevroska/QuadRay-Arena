@@ -23,6 +23,51 @@ static unsigned qr_world_texture_id(const image_t *image, const unsigned *textur
     return texnum && texnum < 65536u ? texture_ids[texnum] : 0;
 }
 
+// A static proxy uses the first frame. Require the complete source sequence
+// to be registered and addressable before accepting it.
+static unsigned qr_world_emission_image(const textureBundle_t *bundle, const unsigned *texture_ids) {
+    int count = bundle->numImageAnimations;
+    if (bundle->isLightmap || bundle->isVideoMap || bundle->numTexMods ||
+        bundle->tcGen != TCGEN_TEXTURE || count < 0 ||
+        (size_t)count > sizeof(bundle->image) / sizeof(bundle->image[0])) return 0;
+    unsigned first = qr_world_texture_id(bundle->image[0], texture_ids);
+    if (!first || first >= QR_TEXTURES) return 0;
+    for (int frame = 1; frame < count; ++frame) {
+        unsigned id = qr_world_texture_id(bundle->image[frame], texture_ids);
+        if (!id || id >= QR_TEXTURES) return 0;
+    }
+    return first;
+}
+
+// Only the compiler light enters the static scene. The native animated
+// draws still supply the visible effect. GL1 may merge the first two adds.
+static int qr_world_light_only(const shader_t *shader, const unsigned *texture_ids,
+                               QRWorldMaterial *material) {
+    unsigned intensity = shader->qr_surface_light;
+    int passes = shader->numUnfoggedPasses;
+    if (!intensity || intensity > 65535u || shader->defaultShader || shader->numDeforms ||
+        passes < 1 || passes > MAX_SHADER_STAGES ||
+        (shader->multitextureEnv && shader->multitextureEnv != GL_ADD)) return 0;
+    unsigned texture = 0;
+    for (int i = 0; i < passes; ++i) {
+        const shaderStage_t *stage = shader->stages[i];
+        if (!stage || stage->stateBits != (GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE)) return 0;
+        const textureBundle_t *base = stage->bundle, *extra = base + 1;
+        unsigned image = qr_world_emission_image(base, texture_ids);
+        if (!image) return 0;
+        if (!i) {
+            if (base->numImageAnimations < 2) return 0;
+            texture = image;
+        }
+        if (!i && shader->multitextureEnv == GL_ADD) {
+            if (!qr_world_emission_image(extra, texture_ids)) return 0;
+        } else if (extra->image[0] || extra->isVideoMap || extra->isLightmap ||
+                   extra->numImageAnimations || extra->numTexMods) return 0;
+    }
+    *material = (QRWorldMaterial){texture, QR_WORLD_LIGHT_ONLY | (intensity << 16), 0.0f, 0.7f};
+    return 1;
+}
+
 // The compiler light describes the composite. Only recognize an immediate
 // additive animation over a depth-writing diffuse and lightmap draw.
 static int qr_world_composited(const shader_t *shader, const textureBundle_t *base,
@@ -39,16 +84,9 @@ static int qr_world_composited(const shader_t *shader, const textureBundle_t *ba
     unsigned light = qr_world_texture_id(baked->image[0], texture_ids);
     if (!light || light >= QR_TEXTURES) return 0;
     const textureBundle_t *glow = shader->stages[1]->bundle, *extra = glow + 1;
-    int count = glow->numImageAnimations;
     if (extra->image[0] || extra->isVideoMap || extra->isLightmap || extra->numImageAnimations ||
-        extra->numTexMods || glow->isLightmap || glow->isVideoMap || glow->numTexMods ||
-        glow->tcGen != TCGEN_TEXTURE || count < 2 ||
-        (size_t)count > sizeof(glow->image) / sizeof(glow->image[0])) return 0;
-    for (int frame = 0; frame < count; ++frame) {
-        unsigned id = qr_world_texture_id(glow->image[frame], texture_ids);
-        if (!id || id >= QR_TEXTURES) return 0;
-    }
-    return 1;
+        extra->numTexMods || glow->numImageAnimations < 2) return 0;
+    return qr_world_emission_image(glow, texture_ids) != 0;
 }
 
 // Intermediate alpha layers are omitted from this two-image approximation.
@@ -114,7 +152,7 @@ static unsigned qr_world_cover(const shader_t *shader, const unsigned *texture_i
 // Return 1 for a usable approximation, 0 to omit, -1 to reject the packet.
 // The first pass controls coverage. The v1 cutoff cannot express inverse
 // masks, portals or blended transmission. Only static geometry supplies a
-// UV record and admits sky and covers. Actors pass NULL.
+// UV record and admits sky, light-only effects and covers. Actors pass NULL.
 static int qr_world_material(const shader_t *shader, const unsigned *texture_ids,
                              QRWorldMaterial *material, QRWorldUV *static_uv) {
     if (static_uv) *static_uv = (QRWorldUV){0};
@@ -126,6 +164,8 @@ static int qr_world_material(const shader_t *shader, const unsigned *texture_ids
         *material = (QRWorldMaterial){0, 3u, 0.0f, 1.0f};
         return 1;
     }
+    if (static_uv && (shader->sort == SS_BLEND0 || shader->sort == SS_BLEND1))
+        return qr_world_light_only(shader, texture_ids, material);
     if (shader->sort != SS_OPAQUE && shader->sort != SS_SEE_THROUGH) return 0;
     int passes = shader->numUnfoggedPasses;
     if (passes < 0 || passes > MAX_SHADER_STAGES) return -1;

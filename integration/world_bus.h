@@ -14,6 +14,9 @@
 // Older readers reject the previously reserved bit. Actor v3 assigns
 // bits 14 and 15 independently to visibility in its compact table.
 #define QR_WORLD_BASE_UV 0x8000u
+// Static v2 only. The exact low word below and a positive high word
+// denote a nonblocking additive area source with no UV transform.
+#define QR_WORLD_LIGHT_ONLY 0x8003u
 #define QR_ACTOR_VERSION 0x51525703u
 #define QR_ACTOR_INDIRECT 0x4000u
 #define QR_ACTOR_NO_SHADOW 0x8000u

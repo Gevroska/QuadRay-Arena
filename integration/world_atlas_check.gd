@@ -219,7 +219,23 @@ func _separate_emission(packet: PackedByteArray) -> String:
         return "emission_pack"
     for channel in 3:
         if result.materials.decode_float(16 + channel * 4) != 7.5: return "emission_rgb"
+    # A light-only triangle keeps the same tile and power, replacing the
+    # background marker with bit 14 alone. The actor and sky stay unchanged.
+    expected.encode_u32(36, 0x4002)
+    for channel in 3:
+        expected.encode_float(16 + channel * 4, 7.5 / PI)
+    world.encode_u32(36, POWER | 0x8003)
+    calls.clear()
+    if (not result.build_pair(world, moving, 7, _fetch) or calls != [7, 5, 3]
+            or result.materials != expected or result.uv != world.slice(PREFIX, PREFIX + 8 * 32)):
+        return "light_only_pack"
     sources.erase(7)
+    for pair in [[32, 0], [36, 0x8003], [36, POWER | 0x8002], [36, POWER | 0x8003 | (5 << 2)],
+            [40, 0x3f000000], [84, POWER | 0x8003]]:
+        var bad := world.duplicate()
+        bad.encode_u32(pair[0], pair[1])
+        if not _reject(bad) or not calls.is_empty(): return "light_only_flags"
+    world.encode_u32(36, POWER | 3)
     for pair in [[32, 0], [32, 8192], [36, 3], [36, POWER | 2], [36, POWER | 3 | (5 << 2)],
             [40, 0x3f000000], [44, 0x7fc00000], [84, POWER | 3]]:
         var bad := world.duplicate()
@@ -230,15 +246,19 @@ func _separate_emission(packet: PackedByteArray) -> String:
     if not _reject(world) or not calls.is_empty() or result.last_error != "world_uv":
         return "emission_uv"
     world.encode_u32(36, POWER | 0x8003)
-    if not _reject(world) or not calls.is_empty() or result.last_error != "world_material":
+    if not _reject(world) or not calls.is_empty() or result.last_error != "world_uv":
         return "emission_base_uv"
+    world.encode_u32(PREFIX + 28, 0x80000000)
+    if not _reject(world) or not calls.is_empty() or result.last_error != "world_uv":
+        return "light_only_signed_zero"
     var legacy := packet.duplicate()
-    legacy.encode_u32(36, POWER | 3)
-    if not _reject(legacy) or not calls.is_empty(): return "emission_legacy"
-    moving.encode_u32(36, POWER | 0xc003)
-    for actor in [legacy, moving]:
-        if result.build_pair(packet, actor, 7, _fetch) or not _cleared() or not calls.is_empty():
-            return "emission_actor"
+    for low in [3, 0x8003, 0xc003]:
+        legacy.encode_u32(36, POWER | low)
+        if not _reject(legacy) or not calls.is_empty(): return "emission_legacy"
+        moving.encode_u32(36, POWER | low)
+        for actor in [legacy, moving]:
+            if result.build_pair(packet, actor, 7, _fetch) or not _cleared() or not calls.is_empty():
+                return "emission_actor"
     return ""
 
 func _pair(packet: PackedByteArray) -> String:

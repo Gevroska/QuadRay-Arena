@@ -123,6 +123,14 @@ static func _tint(rgb: Vector3) -> Vector3:
     var linear := Color(rgb.x / peak, rgb.y / peak, rgb.z / peak).srgb_to_linear()
     return Vector3(linear.r, linear.g, linear.b)
 
+# Approximate a glowing horizon when a strongly colored sun is the only
+# sky color hint. Move a bounded share of its peak irradiance into the
+# diffuse hemisphere. Leave neutral daylight and very dim suns alone.
+static func _diffuse_share(tint: Vector3, peak: float) -> float:
+    if peak < 0.0001 or peak > 65504.0: return 0.0
+    var saturation := 1.0 - tint[tint.min_axis_index()]
+    return minf(0.875 * peak, 0.2) * smoothstep(0.0, 0.5, saturation)
+
 static func map_lighting(lights: PackedByteArray, moving: int) -> PackedByteArray:
     var result := lights.duplicate()
     for pos in range(moving * Scene.LIGHT_BYTES, lights.size(), Scene.LIGHT_BYTES):
@@ -132,7 +140,10 @@ static func map_lighting(lights: PackedByteArray, moving: int) -> PackedByteArra
             continue
         var peak := rgb[rgb.max_axis_index()]
         if peak == 0.0: continue
-        var value := _tint(rgb) * peak
+        var tint := _tint(rgb)
+        if pos + Scene.LIGHT_BYTES == lights.size() and Scene._sun_count(lights):
+            peak -= _diffuse_share(tint, peak)
+        var value := tint * peak
         for axis in 3: result.encode_float(pos + 16 + axis * 4, value[axis])
     return result
 
@@ -144,7 +155,8 @@ static func skylight(lights: PackedByteArray) -> Vector3:
     var rgb := Scene._vector(lights, lights.size() - 16)
     if not rgb.is_finite() or rgb == Vector3.ZERO or rgb[rgb.min_axis_index()] < 0.0: return neutral
     var tint := _tint(rgb)
-    return neutral * tint * tint
+    var diffuse := _diffuse_share(tint, rgb[rgb.max_axis_index()])
+    return (neutral + Vector3.ONE * (diffuse / PI)) * tint * tint
 
 # Render thread only. All references below retire before the framebuffer.
 var _scene := Scene.new()
