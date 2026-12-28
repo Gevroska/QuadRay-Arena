@@ -47,7 +47,9 @@ layout(push_constant, std430) uniform View {
 const float PI = 3.14159265359;
 const float BIAS = 0.015625;
 const float MAX_DISTANCE = 524288.0;
-const int MAX_BOUNCES = 4;
+// Specialization 0 counts surface interactions including the visible receiver.
+// Diagnostics use the same limit for continuation and emitter MIS.
+layout(constant_id = 0) const int MAX_BOUNCES = 4;
 const uint SKY = 0xffffffffu;
 // Dynamic material rect.x reserves these bits above both atlas coordinates.
 const uint CAMERA_HIDDEN = 0x40000000u;

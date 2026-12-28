@@ -155,6 +155,45 @@ def emitter_mean(half_width, source_x=-2):
     return total / (8 * 8)
 
 
+def indirect_mean(cells: int) -> tuple[float, float, float]:
+    """Integrate camera -> white receiver -> tinted square -> spotlight at the central ray."""
+    # The ray starts at the biased receiver and hits the actual second plane.
+    # Only the segment to the light starts at the biased second plane.
+    gap = 16 - 1 / 64
+    light_x = 8 - 1 / 64
+    # At tangent 6 the inner cone radius (0.9 * 6 * light_x) exceeds
+    # the corner radius (24 * sqrt(2)). The receiver is behind the light.
+    step = 24 / cells
+    centers = [(i + .5) * step for i in range(cells)]
+
+    def brdf(nv: float, nl: float, vl: float) -> tuple[float, float]:
+        # At roughness one, GGX D = 1/pi and Smith G1(c) = 2c/(1+c).
+        # Return the coefficient of albedo and the untinted specular term.
+        vh = math.sqrt((1 + vl) / 2)
+        fresnel = .04 + .96 * (1 - vh) ** 5
+        return (1 - fresnel) / math.pi, fresnel / (math.pi * (1 + nv) * (1 + nl))
+
+    diffuse = specular = 0.0
+    for y in centers:
+        for z in centers:
+            radial_sq = y * y + z * z
+            distance_sq = gap * gap + radial_sq
+            light_sq = light_x * light_x + radial_sq
+            cosine = gap / math.sqrt(distance_sq)
+            light_cosine = light_x / math.sqrt(light_sq)
+            view_light = (gap * light_x + radial_sq) / math.sqrt(distance_sq * light_sq)
+            receiver = sum(brdf(1, cosine, cosine))
+            matte, gloss = brdf(cosine, light_cosine, view_light)
+            # Convert area to projected solid angle between parallel planes.
+            geometry = cosine ** 2 / distance_sq
+            weight = receiver * geometry * light_cosine * 256 / light_sq
+            diffuse += weight * matte
+            specular += weight * gloss
+    area = 4 * step ** 2  # Four identical quadrants.
+    return (area * (diffuse + specular), area * (.25 * diffuse + specular),
+            area * (.05 * diffuse + specular))
+
+
 def square(x, y, z, radius, material=0):
     vertices = [VERTEX.pack(x, y + (u * 2 - 1) * radius, z + (v * 2 - 1) * radius,
                             u, v, material, WHITE, 0, 0, 0)
@@ -253,6 +292,19 @@ class PathTraceTests(unittest.TestCase):
                     expected = float(match[1])
                     # Only midpoint discretization and rounding affect the CPU reference.
                     self.assertAlmostEqual(emitter_mean(half_width, source_x), expected, delta=.001 * expected)
+
+    def test_indirect_radiance_reference(self):
+        probe = (SOURCE / "path_check.gd").read_text(encoding="utf-8")
+        match = re.search(r"const GI_REFERENCE := Vector3\(([^)]+)\)", probe)
+        self.assertIsNotNone(match)
+        expected = tuple(map(float, match[1].split(",")))
+        grids = [indirect_mean(cells) for cells in (32, 64, 128)]
+        for channel, reference, (coarse, medium, fine) in zip("RGB", expected, zip(*grids), strict=True):
+            with self.subTest(channel=channel):
+                # Halving the midpoint spacing quarters the leading error.
+                self.assertAlmostEqual((coarse - medium) / (medium - fine), 4, delta=.01)
+                extrapolated = fine + (fine - medium) / 3
+                self.assertAlmostEqual(extrapolated, reference, delta=1e-9)
 
     def test_packed_records_and_full_width_sequence(self):
         for name, fmt in (("VERTEX", VERTEX), ("MATERIAL", MATERIAL), ("LIGHT", LIGHT)):

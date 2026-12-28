@@ -30,6 +30,12 @@ const ACTOR_MASKS := [0, 0x40000000, 0x80000000, 0xc0000000]
 const SPOT_CASES := ["point", "cone", "shadow", "away", "bounce", "folded", "selection"]
 # White diffuse plus dielectric GGX at normal incidence, (0.96 + 0.01 / 0.7^4) / pi.
 const SUN_RED := 0.31883488
+# Hidden wall, two surface vertices. Independent quadrature in test_path_trace.py.
+const GI_REFERENCE := Vector3(0.230690471, 0.059854880, 0.014298722)
+const GI_FRAMES := 8
+const GI_LONG_FRAMES := 48
+var gi_means: Array[Vector3] = []
+var forward_means: Array[Vector3] = []
 var scene := Scene.new()
 var flow := Motion.new()
 var resolver := Resolve.new()
@@ -373,6 +379,36 @@ func _wave_motion() -> String:
     print("QR_PATH_WAVE frames=4 max_error_px=", max_error)
     return ""
 
+# At a one-vertex limit the sampled light has no competing BSDF path.
+# Reuse the large static panel and compare with its direct area integral.
+func _terminal_emitter(world: PackedByteArray, materials: PackedByteArray) -> String:
+    var direct := Scene.new()
+    var problem := ""
+    var red := 0.0
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
+    if not direct.start(1, SIZE, world, 0, materials, atlas, PackedByteArray(), 1):
+        return "terminal_start_" + direct.last_error
+    for frame in range(1, 9):
+        if not direct.cast_frame(1, frame, camera, PackedByteArray(), PackedByteArray(),
+                Vector3.ZERO, Vector2.ZERO, Vector2(1, 32)):
+            problem = "terminal_cast_" + direct.last_error
+            break
+        var pixels := rd.texture_get_data(direct.radiance, 0)
+        if pixels.size() != SIZE.x * SIZE.y * 8:
+            problem = "terminal_readback"
+            break
+        for y in range(24, 40):
+            for x in range(24, 40):
+                red += pixels.decode_half((y * SIZE.x + x) * 8)
+    direct.close()
+    if direct.last_error == "release_hit_range": return direct.last_error
+    if not problem.is_empty(): return problem
+    var mean := red / (8 * 256)
+    print("QR_PATH_TERMINAL mean=", mean)
+    if not is_finite(mean) or absf(mean - EMITTER_LARGE_MEAN) > 0.08 * EMITTER_LARGE_MEAN:
+        return "terminal_weight"
+    return ""
+
 # Each pair repeats the small and large off-camera red emitter. Generations
 # 2/3 are static, 4/5 move both triangles, 6/7 split them across the BLASes.
 # The receiver barely covers the central 16x16, limiting indirect returns.
@@ -398,6 +434,11 @@ func _emitter_sample(generation: int, frame: int) -> void:
         if generation == 3: base.append_array(blocker)
         var world := _quad(8, 0, 2.1)
         if split > 0: world.append_array(emitter.slice(0, split))
+        if generation == 3:
+            var problem := _terminal_emitter(world, base)
+            if not problem.is_empty():
+                _finish(problem)
+                return
         if not scene.start(generation, SIZE, world, 4 if dynamic else 2, base, atlas):
             _finish("emitter_" + scene.last_error)
             return
@@ -894,7 +935,118 @@ func _spot_sample(index: int) -> void:
     if index + 1 < SPOT_CASES.size():
         _next_spot.call_deferred(index + 1)
     else:
-        _next_layered.call_deferred()
+        _next_gi.call_deferred(1)
+
+func _next_gi(vertices: int) -> void:
+    await process_frame
+    RenderingServer.call_on_render_thread(_gi_sample.bind(vertices))
+
+func _gi_sample(vertices: int) -> void:
+    scene.close()
+    if scene.last_error == "release_hit_range":
+        _finish(scene.last_error)
+        return
+    # The spotlight faces away from the white receiver. Its entire cone
+    # contribution must arrive via the tinted wall behind the camera.
+    var world := _quad(8, 0, 24)
+    var rear := _quad(-8, 0, 24)
+    for p in range(0, rear.size(), Scene.VERTEX_BYTES): rear.encode_u32(p + 20, 1)
+    world.append_array(rear)
+    var materials := PackedFloat32Array([1,1,1,0, 0,0,0,1, 0,0,0,0]).to_byte_array()
+    materials.encode_u32(40, 1)
+    materials.encode_u32(44, 1)
+    var tint := materials.duplicate()
+    tint.encode_float(4, 0.25)
+    tint.encode_float(8, 0.05)
+    materials.append_array(tint)
+    var generation := 8 + vertices
+    if vertices == 1:
+        for invalid: int in [0, 5]:
+            if (scene.start(generation, SIZE, world, 0, materials, atlas, PackedByteArray(), invalid)
+                    or scene.last_error != "path_vertices"):
+                _finish("gi_limit_%d" % invalid)
+                return
+    # The final case uses the ordinary player's default path length.
+    var started := (scene.start(generation, SIZE, world, 0, materials, atlas) if vertices == 4
+            else scene.start(generation, SIZE, world, 0, materials, atlas, PackedByteArray(), vertices))
+    if not started:
+        _finish("gi_start_%d_" % vertices + scene.last_error)
+        return
+    # Frame IDs seed the sampler. Restart at 1 for every path length,
+    # then continue without overlap for the long run and light toggle.
+    var failure := _gi_batch(GI_FRAMES)
+    if failure.is_empty(): failure = _gi_batch(1, true, true)
+    if failure.is_empty() and vertices < 4:
+        _next_gi.call_deferred(vertices + 1)
+        return
+    if failure.is_empty(): failure = _gi_batch(GI_LONG_FRAMES)
+    if failure.is_empty(): failure = _gi_batch(1, false)
+    if failure.is_empty(): failure = _gi_batch(1)
+    if failure.is_empty(): failure = _gi_response()
+    if not failure.is_empty():
+        _finish("gi_%d_" % vertices + failure)
+        return
+    _next_layered.call_deferred()
+
+func _gi_batch(frames: int, lit := true, forward := false) -> String:
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 0.001,0.001]).to_byte_array()
+    var lights := PackedByteArray()
+    if lit:
+        lights = PackedFloat32Array([0,0,0,6, 256,256,256,0]).to_byte_array()
+        lights.encode_u32(28, 0x40000000 | (8191 << 14) | (16382 if forward else 0))
+    var count := SIZE.x * SIZE.y
+    var sum := Vector3.ZERO
+    for i in frames:
+        var frame := scene.frame_id() + 1
+        if not scene.cast_frame(scene.generation(), frame, camera, PackedByteArray(), lights,
+                Vector3.ZERO, Vector2.ZERO, Vector2(1, 32)):
+            return "cast_%d_" % frame + scene.last_error
+        var hdr := rd.texture_get_data(scene.radiance, 0)
+        var z := rd.texture_get_data(scene.depth, 0)
+        if hdr.size() != count * 8 or z.size() != count * 4: return "readback_%d" % frame
+        var total := Vector3.ZERO
+        for pixel in count:
+            var p := pixel * 8
+            var rgb := Vector3(hdr.decode_half(p), hdr.decode_half(p + 2), hdr.decode_half(p + 4))
+            var depth := z.decode_float(pixel * 4)
+            if (not rgb.is_finite() or rgb[rgb.min_axis_index()] < 0.0 or hdr.decode_half(p + 6) != 1.0
+                    or not is_finite(depth) or absf(depth - 8.0) > 0.001):
+                return "receiver_%d_%d" % [frame, pixel]
+            total += rgb
+        sum += total / count
+    var mean := sum / frames
+    if forward: forward_means.append(mean)
+    else: gi_means.append(mean)
+    print("QR_PATH_GI vertices=", scene.generation() - 8, " forward=", forward, " last_frame=", scene.frame_id(),
+            " samples=", frames * count, " lit=", lit, " mean=", mean)
+    return ""
+
+func _gi_response() -> String:
+    var two := gi_means[1]
+    var four := gi_means[3]
+    var reference := gi_means[4]
+    if gi_means[0] != Vector3.ZERO: return "direct_leak"
+    if gi_means[5] != Vector3.ZERO: return "source_removed"
+    for c in 3:
+        if absf(two[c] - GI_REFERENCE[c]) > 0.04 * GI_REFERENCE[c]: return "quadrature_%d" % c
+        # The third vertex returns to the unlit receiver with identical seeds.
+        if absf(gi_means[2][c] - two[c]) > 0.001 * two[c]: return "third_%d" % c
+        if absf(four[c] - reference[c]) > 0.05 * reference[c]: return "convergence_%d" % c
+        if absf(gi_means[6][c] - reference[c]) > 0.10 * reference[c]: return "recovery_%d" % c
+    # Reversing the spot lights only odd interactions. This distinguishes
+    # a real third interaction from a second pipeline capped at two.
+    for odd: int in [0, 2]:
+        for c in 3:
+            var expected := forward_means[odd][c]
+            if absf(forward_means[odd + 1][c] - expected) > 0.001 * expected:
+                return "forward_pair_%d_%d" % [odd, c]
+    if forward_means[0].x < 1.0 or forward_means[2].x < 1.05 * forward_means[0].x:
+        return "forward_response"
+    # The next illuminated vertex adds a second pass through the tint.
+    var gain := (four - two) / two
+    if gain.x < 0.15 or gain.x > 0.35 or gain.y < 0.04 or gain.y > 0.10 or gain.z <= 0.0 or gain.z > 0.03:
+        return "fourth_%s" % gain
+    return ""
 
 func _next_layered() -> void:
     await process_frame
@@ -937,8 +1089,8 @@ func _layered_sample() -> void:
     var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 0.125,0.125]).to_byte_array()
     var lights := PackedFloat32Array([-1,0,0,0, 1,1,1,0]).to_byte_array()
     lights.encode_u32(28, 1)
-    if (not scene.start(9, SIZE, world, 0, layers, atlas)
-            or not scene.cast_frame(9, 1, camera, PackedByteArray(), lights, Vector3.ZERO,
+    if (not scene.start(13, SIZE, world, 0, layers, atlas)
+            or not scene.cast_frame(13, 1, camera, PackedByteArray(), lights, Vector3.ZERO,
                     Vector2(0.5, 0.5), Vector2(1, 32))):
         _finish("layered_" + scene.last_error)
         return
@@ -997,7 +1149,7 @@ func _animated_sample(camera: PackedByteArray) -> void:
     layer.encode_u32(44, 2 | (1 << 16) | 0x40000000)
     var world := _quad(2048, 0, 192)
     var uv := PackedFloat32Array([-0.1,-0.25,0.5,1.5, 0.25,1279.0/2048,0.5,2]).to_byte_array()
-    if not scene.start(10, SIZE, world, 0, layer, atlas, uv):
+    if not scene.start(14, SIZE, world, 0, layer, atlas, uv):
         _finish("animated_" + scene.last_error)
         return
     # After the two-second offset the last frame lands just below
@@ -1005,7 +1157,7 @@ func _animated_sample(camera: PackedByteArray) -> void:
     var times := [750, 750, 1250, 2750, 12000]
     var columns := [48, 32, 16]
     for i in times.size():
-        if not scene.cast_frame(10, i+1, camera, PackedByteArray(), PackedByteArray(),
+        if not scene.cast_frame(14, i+1, camera, PackedByteArray(), PackedByteArray(),
                 Vector3.ZERO, Vector2(0.5,0.5), Vector2(1,4096), times[i]):
             _finish("animated_" + scene.last_error)
             return
