@@ -59,7 +59,7 @@ typedef struct {
     texModInfo_t *texMods;
 } textureBundle_t;
 typedef struct { float base, amplitude, phase, frequency; int func; } waveForm_t;
-enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, CGEN_WAVEFORM = 2,
+enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, CGEN_WAVEFORM = 2, CGEN_IDENTITY_LIGHTING = 3,
        AGEN_IDENTITY = 0, AGEN_SKIP = 1, AGEN_VERTEX = 2 };
 typedef struct {
     unsigned stateBits;

@@ -50,7 +50,7 @@ typedef struct {
     texModInfo_t *texMods;
 } textureBundle_t;
 typedef struct { float base, amplitude, phase, frequency; int func; } waveForm_t;
-enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, CGEN_WAVEFORM = 2,
+enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, CGEN_WAVEFORM = 2, CGEN_IDENTITY_LIGHTING = 3,
        AGEN_IDENTITY = 0, AGEN_SKIP = 1, AGEN_VERTEX = 2 };
 typedef struct {
     unsigned stateBits;
@@ -447,6 +447,62 @@ static void check_composited(surfaceType_t *face) {
     first.bundle[0] = baked;
     first.bundle[1] = base;
     check_lamp(&shader, composite);
+
+    // A steady additive map must have its own registered texture. Identity
+    // alpha may be elided, and the diffuse can occupy either base slot.
+    shaderStage_t steady = {.stateBits = add, .rgbGen = CGEN_IDENTITY, .alphaGen = AGEN_SKIP,
+                            .bundle = {{.image = {&frame}, .tcGen = TCGEN_TEXTURE}}};
+    shader.stages[1] = &steady;
+    check_lamp(&shader, composite);
+    first.bundle[0] = base;
+    first.bundle[1] = baked;
+    steady.alphaGen = AGEN_IDENTITY;
+    check_lamp(&shader, composite);
+    assert(extract(&model) && world.materials == 2 && world.table[0].texture == 12);
+    assert(world.table[0].flags == composite && world.table[1].flags == plain);
+    lookup = (QRWorldLookup){0};
+    world.materials = world.surfaces = world.triangles = world.approximate = 0;
+    assert(qr_world_brush(&world, &lookup, &model, texture_ids));
+    assert(world.materials == 1 && world.table[0].flags == plain);
+
+    // Additive passes with no explicit color generator use this constant.
+    steady.rgbGen = CGEN_IDENTITY_LIGHTING;
+    check_lamp(&shader, composite);
+    steady.alphaGen = AGEN_VERTEX;
+    check_lamp(&shader, plain);
+    steady.alphaGen = AGEN_IDENTITY;
+    const shaderStage_t identity = steady;
+    #define REJECT_STEADY(field, value) do { steady.field = (value); check_lamp(&shader, plain); steady = identity; } while (0)
+    REJECT_STEADY(rgbGen, CGEN_VERTEX);
+    REJECT_STEADY(rgbGen, CGEN_WAVEFORM);
+    REJECT_STEADY(alphaGen, AGEN_VERTEX);
+    REJECT_STEADY(bundle[0].numImageAnimations, -1);
+    REJECT_STEADY(bundle[0].numImageAnimations, 1);
+    REJECT_STEADY(bundle[0].image[0], NULL);
+    REJECT_STEADY(bundle[0].image[0], &diffuse);
+    REJECT_STEADY(bundle[0].image[0], &light);
+    REJECT_STEADY(bundle[0].image[1], &other);
+    REJECT_STEADY(bundle[1].image[1], &other);
+    REJECT_STEADY(bundle[0].numTexMods, 1);
+    REJECT_STEADY(bundle[0].tcGen, 0);
+    REJECT_STEADY(bundle[0].isVideoMap, 1);
+    REJECT_STEADY(bundle[0].isLightmap, 1);
+    REJECT_STEADY(bundle[1], baked);
+    REJECT_STEADY(stateBits, 0);
+    REJECT_STEADY(stateBits, add | GLS_DEPTHFUNC_EQUAL);
+    #undef REJECT_STEADY
+    unsigned saved_id = texture_ids[frame.texnum];
+    texture_ids[frame.texnum] = texture_ids[light.texnum];
+    check_lamp(&shader, plain);
+    texture_ids[frame.texnum] = texture_ids[diffuse.texnum];
+    check_lamp(&shader, plain);
+    texture_ids[frame.texnum] = 0;
+    check_lamp(&shader, plain);
+    texture_ids[frame.texnum] = QR_TEXTURES;
+    assert(!extract(&model));
+    texture_ids[frame.texnum] = saved_id;
+    first.bundle[0] = baked;
+    first.bundle[1] = base;
 
     // A stationary map can pulse through vertex color instead of image changes.
     shaderStage_t pulse = {.stateBits = add, .rgbGen = CGEN_WAVEFORM, .alphaGen = AGEN_SKIP,

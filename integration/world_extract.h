@@ -84,7 +84,7 @@ static int qr_world_pulse(const shader_t *shader, const shaderStage_t *stage) {
 }
 
 // The compiler light describes the composite. Only recognize an immediate
-// additive animation over a depth-writing diffuse and lightmap draw.
+// additive glow over a depth-writing diffuse and lightmap draw.
 static int qr_world_composited(const shader_t *shader, const textureBundle_t *base,
                                const unsigned *texture_ids) {
     if (shader->defaultShader || shader->numDeforms || shader->numUnfoggedPasses != 2 ||
@@ -101,9 +101,23 @@ static int qr_world_composited(const shader_t *shader, const textureBundle_t *ba
     const textureBundle_t *glow = shader->stages[1]->bundle, *extra = glow + 1;
     if (extra->image[0] || extra->isVideoMap || extra->isLightmap || extra->numImageAnimations ||
         extra->numTexMods) return 0;
-    if (glow->numImageAnimations < 2 &&
-        (glow->numImageAnimations != 0 || !qr_world_pulse(shader, shader->stages[1]))) return 0;
-    return qr_world_emission_image(glow, texture_ids) != 0;
+    unsigned image = qr_world_emission_image(glow, texture_ids);
+    if (!image) return 0;
+    if (glow->numImageAnimations >= 2) return 1;
+    if (glow->numImageAnimations != 0) return 0;
+    const shaderStage_t *stage = shader->stages[1];
+    if (qr_world_pulse(shader, stage)) return 1;
+
+    // A constant glow already supplies the visible lamp detail. Keep the
+    // area source for other rays without lighting the entire camera tile.
+    // With no explicit color generator, GL1 defaults an additive pass
+    // to identity lighting. Its constant gain is already in the draw.
+    if ((stage->rgbGen != CGEN_IDENTITY && stage->rgbGen != CGEN_IDENTITY_LIGHTING) ||
+        (stage->alphaGen != AGEN_IDENTITY && stage->alphaGen != AGEN_SKIP) ||
+        image == light || image == qr_world_texture_id(base->image[0], texture_ids)) return 0;
+    for (size_t i = 1; i < sizeof(glow->image) / sizeof(glow->image[0]); ++i)
+        if (glow->image[i] || extra->image[i]) return 0;
+    return 1;
 }
 
 // Intermediate alpha layers are omitted from this two-image approximation.

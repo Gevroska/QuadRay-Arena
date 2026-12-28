@@ -8,7 +8,7 @@
 // All fields are little-endian. No names, paths, pointers or file handles.
 #define QR_WORLD_VERSION 0x51525702u
 // Static v2 only. Low word 3 with positive surface light identifies
-// a separately composited animation. Exact flags 3 still denotes sky.
+// a separately composited glow. Exact flags 3 still denote sky.
 #define QR_WORLD_COMPOSITED 2u
 // Static v2 extension. A transformed base without a cover sets bit 15.
 // Older readers reject the previously reserved bit. Actor v3 assigns
