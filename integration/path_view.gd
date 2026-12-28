@@ -131,6 +131,17 @@ static func _diffuse_share(tint: Vector3, peak: float) -> float:
     var saturation := 1.0 - tint[tint.min_axis_index()]
     return minf(0.875 * peak, 0.2) * smoothstep(0.0, 0.5, saturation)
 
+# Adapt cool daylight without whitening saturated colored skies. Classify
+# the original linear tint once per contribution, before the horizon square
+# can exaggerate its blue excess. Preserve each contribution's luminance.
+static func _daylight(value: Vector3, tint: Vector3) -> Vector3:
+    var blue := tint.z - maxf(tint.x, tint.y)
+    if blue <= 0.0: return value
+    var white := minf(tint.x, tint.y)
+    var weight := smoothstep(0.0, 0.5, blue) * smoothstep(0.0, 1.0 / 3.0, white)
+    var luminance := value.dot(Vector3(0.2126, 0.7152, 0.0722))
+    return value.lerp(Vector3.ONE * luminance, weight)
+
 static func map_lighting(lights: PackedByteArray, moving: int) -> PackedByteArray:
     var result := lights.duplicate()
     for pos in range(moving * Scene.LIGHT_BYTES, lights.size(), Scene.LIGHT_BYTES):
@@ -141,9 +152,10 @@ static func map_lighting(lights: PackedByteArray, moving: int) -> PackedByteArra
         var peak := rgb[rgb.max_axis_index()]
         if peak == 0.0: continue
         var tint := _tint(rgb)
-        if pos + Scene.LIGHT_BYTES == lights.size() and Scene._sun_count(lights):
-            peak -= _diffuse_share(tint, peak)
         var value := tint * peak
+        if pos + Scene.LIGHT_BYTES == lights.size() and Scene._sun_count(lights):
+            if peak > 65504.0: continue
+            value = _daylight(tint * (peak - _diffuse_share(tint, peak)), tint)
         for axis in 3: result.encode_float(pos + 16 + axis * 4, value[axis])
     return result
 
@@ -156,7 +168,7 @@ static func skylight(lights: PackedByteArray) -> Vector3:
     if not rgb.is_finite() or rgb == Vector3.ZERO or rgb[rgb.min_axis_index()] < 0.0: return neutral
     var tint := _tint(rgb)
     var diffuse := _diffuse_share(tint, rgb[rgb.max_axis_index()])
-    return (neutral + Vector3.ONE * (diffuse / PI)) * tint * tint
+    return _daylight((neutral + Vector3.ONE * (diffuse / PI)) * tint * tint, tint)
 
 # Render thread only. All references below retire before the framebuffer.
 var _scene := Scene.new()

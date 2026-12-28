@@ -131,6 +131,32 @@ func _check_mesh_words(sample: PackedByteArray, mask: PackedByteArray, table: Pa
             return "mesh_%s_index_%08x" % [mode, index]
     return ""
 
+func _check_daylight(rgb: Vector3, tint: Vector3, weight: float) -> String:
+    # All samples have peak 2 and saturation above 0.5, so the sky receives 0.2.
+    var point := PackedFloat32Array([0,1,0,0,rgb.x,rgb.y,rgb.z,0]).to_byte_array()
+    var packet := point + point + point
+    packet.encode_u32(92, 1)
+    var original := packet.duplicate()
+    var mapped := View.map_lighting(packet, 1)
+    var sky := View.skylight(packet)
+    if (packet != original or mapped.size() != packet.size() or not View.Scene._valid_lights(mapped, 1)
+            or mapped.slice(0, 32) != point or mapped.slice(64, 80) != point.slice(0, 16)
+            or mapped.decode_u32(92) != 1):
+        return "packet"
+    if (not View.Scene._vector(mapped, 48).is_equal_approx(tint * 2.0)
+            or not View.skylight(point).is_equal_approx(Vector3.ONE * 0.1)):
+        return "point"
+    var sun := View.Scene._vector(mapped, 80)
+    var luma := Vector3(0.2126, 0.7152, 0.0722)
+    var direct := tint * 1.8
+    var diffuse := tint * tint * (0.1 + 0.2 / PI)
+    if (not is_equal_approx(sun.dot(luma), direct.dot(luma))
+            or not is_equal_approx(sky.dot(luma), diffuse.dot(luma))):
+        return "luminance"
+    if not sun.is_equal_approx(direct.lerp(Vector3.ONE * direct.dot(luma), weight)): return "sun"
+    if not sky.is_equal_approx(diffuse.lerp(Vector3.ONE * diffuse.dot(luma), weight)): return "sky"
+    return ""
+
 func _run() -> String:
     var desktop_error := _check_desktop()
     if not desktop_error.is_empty(): return desktop_error
@@ -195,6 +221,22 @@ func _run() -> String:
     if (not is_equal_approx(direct,0.025) or diffuse.z != 0.0
             or not is_equal_approx(direct + PI * (diffuse.x - 0.1),0.2)):
         return "sky_budget"
+    # Reference linear tints from normalized sRGB. Both ramps are fractional in the second case.
+    var full := _check_daylight(Vector3(1.25, 1.375, 2), Vector3(0.3485102, 0.4303934, 1), 1.0)
+    if not full.is_empty(): return "daylight_full_" + full
+    var partial := _check_daylight(Vector3(1, 1.75, 2), Vector3(0.2140411, 0.7388447, 1), 0.3773813)
+    if not partial.is_empty(): return "daylight_partial_" + partial
+    var blue := _check_daylight(Vector3(0, 0, 2), Vector3(0, 0, 1), 0.0)
+    if not blue.is_empty(): return "daylight_blue_" + blue
+    var swapped := _check_daylight(Vector3(1.75, 1, 2), Vector3(0.7388447, 0.2140411, 1), 0.3773813)
+    if not swapped.is_empty(): return "daylight_swapped_" + swapped
+    # Whitening could hide a peak beyond the sun limit. This same strength
+    # remains valid for local lamps, which have a separate range.
+    var oversized := PackedFloat32Array([0,1,0,0,40960,45056,65536,0]).to_byte_array()
+    if not View.Scene._valid_lights(View.map_lighting(oversized,0)): return "bright_local"
+    oversized.encode_u32(28,1)
+    var mapped_sun := View.map_lighting(oversized,0)
+    if mapped_sun != oversized or View.Scene._valid_lights(mapped_sun): return "oversized_sun"
     var negative := amber.duplicate()
     negative.encode_float(20, -1.0)
     if View.Scene._valid_lights(View.map_lighting(negative,0)): return "negative_tint"
