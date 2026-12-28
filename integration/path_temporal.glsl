@@ -142,9 +142,30 @@ bool jitter_plane(ivec2 p, ivec2 size, vec2 old, float z, float target, vec4 n, 
     return true;
 }
 
+// Validate the current footprint only when recovering partial history
+// during a small pan. The center already passed the motion and guide tests.
+// A moving brush, hole, slope or inconsistent projection vetoes recovery.
+bool flat_flow(ivec2 p, ivec2 base, vec2 f, vec2 delta, float z, vec4 n) {
+    for (int y=0; y<2; ++y) for (int x=0; x<2; ++x) {
+        ivec2 q = base+ivec2(x,y);
+        if (q == p || (x == 1 && f.x == 0.0) || (y == 1 && f.y == 0.0)) continue;
+        if (texelFetch(primary,q,0).x >= pc.world_count || !(texelFetch(validity,q,0).r > 0.5))
+            return false;
+        float d = texelFetch(depth,q,0).r;
+        vec4 a = texelFetch(diffuse,q,0);
+        if (a.a != 1.0 || texelFetch(normals,q,0) != n || !valid_guides(d,n,a)
+            || !(abs(d-z) <= PLANE_ERROR*z
+                 && abs(texelFetch(expected_depth,q,0).r-d) <= PLANE_ERROR*d
+                 && length(texelFetch(motion,q,0).rg-delta) <= PLANE_FLOW_ERROR*length(delta)))
+            return false;
+    }
+    return true;
+}
+
 // Reject the whole bilinear footprint at a silhouette. Only a diffuse
-// discontinuity on a stationary, constant-depth wall may drop individual taps.
-bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag, out vec4 history) {
+// discontinuity on a constant-depth world surface may drop individual taps.
+bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag,
+               vec3 current, out vec4 history) {
     if (pc.reset != 0u) return false;
     if (!(texelFetch(validity,p,0).r > 0.5)) return false;
     vec2 delta = texelFetch(motion,p,0).rg;
@@ -159,7 +180,7 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag, out vec4
     float age = MAX_HISTORY;
     bool check_plane = false;
     bool texture_edge = false;
-    bool stationary = tag == 1.0 && delta == vec2(0.0) && n.w >= PLANE_ROUGHNESS
+    bool flat_world = tag == 1.0 && z > 0.0 && length(delta) <= PLANE_MAX_MOTION && n.w >= PLANE_ROUGHNESS
         && abs(target-z) <= PLANE_ERROR*z && all(lessThan(abs(old-vec2(p)),vec2(1.0)));
     float coverage = 0.0;
     vec3 projected_diffuse = vec3(0.0);
@@ -177,14 +198,14 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag, out vec4
         float d = texelFetch(previous_depth,q,0).r;
         // Check every tap, including those discarded for albedo. Require
         // identical stored normals and roughness for partial coverage.
-        stationary = stationary && old_n == n && abs(d-target) <= PLANE_ERROR*target;
+        flat_world = flat_world && old_n == n && abs(d-target) <= PLANE_ERROR*target;
         vec4 tap = texelFetch(previous_color,q,0);
         if (!finite4(tap) || tap.a < 1.0 || tap.a > MAX_HISTORY
             || any(lessThan(tap.rgb,vec3(0.0)))) return false;
         roughness = min(roughness,old_n.w);
         if (!matches(target,n,a,d,old_n,old_a)) {
             if (!valid_guides(d,old_n,old_a)) return false;
-            if (stationary && !similar_diffuse(a.rgb,old_a.rgb)) {
+            if (flat_world && !similar_diffuse(a.rgb,old_a.rgb)) {
                 texture_edge = true;
                 continue;
             }
@@ -199,13 +220,24 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag, out vec4
         age = min(age,tap.a);
     }
     if (texture_edge) {
-        if (!stationary || check_plane || coverage < MIN_TEXTURE_WEIGHT) return false;
+        if (!flat_world || check_plane || coverage < MIN_TEXTURE_WEIGHT) return false;
         // With unit lighting, the diffuse floor can bias dark channels.
         // Bound that error before reusing a short, renormalized history.
         vec3 expected = coverage*a.rgb;
         if (any(greaterThan(abs(projected_diffuse-expected),MAX_TEXTURE_BIAS*expected))) return false;
         rgb /= coverage;
-        age = min(age,3.0);
+        if (delta == vec2(0.0)) {
+            age = min(age,3.0);
+        } else {
+            if (!flat_flow(p,base,f,delta,z,n)) return false;
+            // Undo the bounded diffuse-floor bias on nonzero channels.
+            // Limit the previous estimate to half the blend and reject
+            // lighting changes even when local variance is high.
+            rgb *= mix(vec3(1.0),expected/max(projected_diffuse,vec3(1e-12)),
+                       greaterThan(expected,vec3(0.0)));
+            if (any(greaterThan(abs(rgb-current),0.125*(rgb+current)+vec3(0.01)))) return false;
+            age = 1.0;
+        }
     }
     if (check_plane && (roughness < PLANE_ROUGHNESS
         || !jitter_plane(p,size,old,z,target,n,a,delta))) return false;
@@ -265,7 +297,7 @@ void main() {
     if (count >= FIREFLY_SUPPORT && peak(current) > ceiling) current *= ceiling/peak(current);
     vec4 history;
     float age = 1.0;
-    if (reproject(p,size,z,n,a,tag,history)) {
+    if (reproject(p,size,z,n,a,tag,current,history)) {
         vec3 mean = (sum + current)/(count+1.0);
         vec3 variance = (squares + current*current)/(count+1.0) - mean*mean;
         vec3 radius = 2.0*sqrt(max(variance,vec3(0.0))) + 0.125*mean + 0.01;

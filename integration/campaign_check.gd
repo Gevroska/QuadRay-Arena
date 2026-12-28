@@ -7,6 +7,33 @@ const TIER_ENDS := [0, 4, 8, 12, 16, 20, 24, 25]
 const DIFFICULTIES := ["I Can Win", "Bring It On", "Hurt Me Plenty", "Hardcore", "NIGHTMARE!"]
 const PREVIEW_TITLE := "Windward Observatory Deck"
 
+class RecoveryProfile extends "res://profile.gd":
+    var restore_on_write := false
+    var interrupt_after_archive := false
+    var staged := ""
+    var interrupted := false
+
+    func _write_new(file_name: String, text: String) -> Error:
+        var status := super._write_new(file_name, text)
+        if status != OK or _damaged.is_empty() or not file_name.begins_with(_damaged + ".tmp-"):
+            return status
+        staged = file_name
+        if restore_on_write:
+            restore_on_write = false
+            status = _dir.rename(_damaged, _damaged + ".broken")
+            if status == OK:
+                status = _dir.rename(_damaged + ".saved", _damaged)
+        return status
+
+    func _preserve_damaged(target: String) -> Error:
+        var status := super._preserve_damaged(target)
+        if status == OK and interrupt_after_archive:
+            # Move only the verified scratch file so the real final rename fails.
+            interrupt_after_archive = false
+            status = _dir.rename(staged, staged + ".held")
+            interrupted = status == OK
+        return status
+
 # Observe the menu's own font, available width and placement even in headless runs.
 class Campaign extends "res://campaign.gd":
     var fitted: Dictionary[String, Vector2] = {}
@@ -252,6 +279,91 @@ func _check_recovery() -> void:
     _selection(1, 3, "advance after recovery")
     _check(not career.recovered and NOTICE not in menu.fitted, "clear warning after repair")
 
+func _check_recovery_retry() -> void:
+    var key := "c".repeat(64)
+    var awards := [1, 0, 0, 0, 3, 0]
+    for skill in range(1, Profile.SKILLS + 1):
+        var career := Profile.new()
+        if (career.open_profile(folder, "classic", skill, key) != OK
+                or career.record(0, skill, 2, Profile.EMPTY) != OK
+                or career.record(0, skill, 2, Profile.EMPTY) != OK):
+            _check(false, "create retry banks")
+            return
+        var target := career._current
+        var directory := career._dir
+        if (directory.rename(target, target + ".saved") != OK or career._write_new(target, "{}") != OK
+                or career.open_profile(folder, "classic", skill, key) != OK or not career.recovered):
+            _check(false, "recover retry fixture")
+            return
+        # A restored bank blocks the pending win. Moving it aside lets Retry
+        # save the win once without touching either preserved file.
+        if (directory.rename(target, target + ".broken") != OK
+                or directory.rename(target + ".saved", target) != OK
+                or career.record(0, skill, 1, awards) != ERR_BUSY or career.is_unlocked(1)
+                or career.medal_totals() != Profile.EMPTY or not career.recovered
+                or directory.rename(target, target + ".saved") != OK):
+            _check(false, "protect restored bank on retry")
+            return
+        if (career.record(0, skill, 1, awards) != OK or career.recovered
+                or career.open_profile(folder, "classic", skill, key) != OK or career.recovered
+                or career.best_rank(0, skill) != 1 or career.medal_totals() != awards
+                or FileAccess.get_file_as_string(folder.path_join(target + ".broken")) != "{}"
+                or not directory.file_exists(target + ".saved")):
+            _check(false, "retry after moving the damaged bank aside")
+            return
+        menu.resume_catalog(records, career)
+        _selection(1, skill, "retry opens tier one at skill %d" % skill)
+
+func _check_recovery_publication() -> void:
+    var key := "d".repeat(64)
+    var awards := [1, 0, 0, 0, 3, 0]
+    for skill in range(1, Profile.SKILLS + 1):
+        var career := RecoveryProfile.new()
+        if (career.open_profile(folder, "classic", skill, key) != OK
+                or career.record(0, skill, 2, Profile.EMPTY) != OK
+                or career.record(0, skill, 2, [0, 0, 0, 0, 1, 0]) != OK):
+            _check(false, "create publication fixture")
+            return
+        var target := career._current
+        var restored := FileAccess.get_file_as_bytes(folder.path_join(target))
+        var directory := career._dir
+        if (directory.rename(target, target + ".saved") != OK or career._write_new(target, "{}") != OK
+                or career.open_profile(folder, "classic", skill, key) != OK or not career.recovered):
+            _check(false, "recover publication fixture")
+            return
+        var active_path := folder.path_join(career._current)
+        var original := FileAccess.get_file_as_bytes(active_path)
+        career.restore_on_write = true
+        if (career.record(0, skill, 1, awards) != ERR_BUSY or career.restore_on_write
+                or FileAccess.get_file_as_bytes(folder.path_join(target)) != restored
+                or FileAccess.get_file_as_bytes(active_path) != original or not career.recovered
+                or career.medal_totals() != Profile.EMPTY or career.is_unlocked(1)):
+            _check(false, "reject a valid bank restored during the scratch write")
+            return
+        if (directory.rename(target, target + ".saved") != OK
+                or directory.rename(target + ".broken", target) != OK):
+            _check(false, "restore corrupt fixture before interrupted publication")
+            return
+        career.interrupt_after_archive = true
+        if (career.record(0, skill, 1, awards) == OK or not career.interrupted or not career.recovered
+                or directory.file_exists(target) or FileAccess.get_file_as_bytes(active_path) != original
+                or career.medal_totals() != Profile.EMPTY or career.is_unlocked(1)):
+            _check(false, "failed final rename keeps the recovered career and pending awards")
+            return
+        var archived := ""
+        for file in directory.get_files():
+            if file.begins_with(target + ".damaged-"):
+                archived = folder.path_join(file)
+        if (archived.is_empty() or career.record(0, skill, 1, awards) != OK or career.recovered
+                or career.open_profile(folder, "classic", skill, key) != OK or career.recovered
+                or career.best_rank(0, skill) != 1 or career.medal_totals() != awards
+                or FileAccess.get_file_as_bytes(active_path) != original
+                or FileAccess.get_file_as_string(archived) != "{}"):
+            _check(false, "retry publishes once and preserves the archived bank")
+            return
+        menu.resume_catalog(records, career)
+        _selection(1, skill, "retry after interrupted publication at skill %d" % skill)
+
 func _check_reset() -> void:
     _reopen(0, 1, "empty reset slot", 6)
     _click(340, 35)
@@ -445,6 +557,8 @@ func _run() -> void:
     await process_frame
     _check(menu.size == Vector2(960, 540), "fill host")
     await _check_recovery()
+    _check_recovery_retry()
+    _check_recovery_publication()
     await _check_reset()
     _reopen(0, 1, "fresh career begins with training")
     progress.settings.name = "Test Pilot"

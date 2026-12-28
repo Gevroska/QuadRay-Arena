@@ -467,6 +467,19 @@ func _check_banks(target: String) -> Error:
         return ERR_BUSY
     return OK
 
+# A player can move the corrupt bank aside while a result awaits retry.
+# Recheck after writing the scratch file. Never archive a repaired bank.
+func _preserve_damaged(target: String) -> Error:
+    var status := _read(target, {})
+    if status == ERR_FILE_NOT_FOUND:
+        return OK
+    if status != ERR_FILE_CORRUPT:
+        return ERR_BUSY if status == OK else status
+    var backup := target + ".damaged-" + str(Time.get_ticks_usec())
+    if _dir.is_link(backup) or _dir.file_exists(backup) or _dir.dir_exists(backup):
+        return ERR_ALREADY_EXISTS
+    return _dir.rename(target, backup)
+
 # Only publish validated bytes. A same-directory rename replaces the inactive
 # bank. Interruption leaves the active bank intact. Preserve corrupt files.
 func _commit(next: Dictionary) -> Error:
@@ -500,15 +513,12 @@ func _commit(next: Dictionary) -> Error:
     if _dir.is_link(target) or _dir.dir_exists(target):
         return ERR_FILE_BAD_PATH
     if _damaged == target:
-        var backup := target + ".damaged-" + str(Time.get_ticks_usec())
-        if _dir.is_link(backup) or _dir.file_exists(backup) or _dir.dir_exists(backup):
-            return ERR_ALREADY_EXISTS
-        status = _dir.rename(target, backup)
+        status = _preserve_damaged(target)
         if status != OK:
             return status
-        _damaged = ""
     status = _dir.rename(scratch, target)
     if status == OK:
+        _damaged = ""
         _current = target
         _progress = next
         if _bank == Bank.CONFIGS:

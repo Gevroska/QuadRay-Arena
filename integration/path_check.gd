@@ -2121,13 +2121,8 @@ func _slope_readback(frame: int, phase: Vector2) -> String:
 
 # Only the producers are synthetic. Drive the actual resolve banks, jitter
 # correction and spatial passes with repeatable, noise-free primary guides.
-const CONTRAST_SIZE := Vector2i(160, 64)
-
-class ContrastScene extends "res://path_scene.gd":
-    var sample_frame := 0
-    func generation() -> int: return 1
-    func frame_id() -> int: return sample_frame
-    func extent() -> Vector2i: return CONTRAST_SIZE
+const ContrastScene := preload("res://path_contrast_check.gd")
+const CONTRAST_SIZE := ContrastScene.CONTRAST_SIZE
 
 class ContrastMotion extends "res://motion_pass.gd":
     func is_bound_to(source: Scene) -> bool: return source is ContrastScene
@@ -2237,6 +2232,7 @@ func _contrast_probe() -> String:
             issue = _contrast_frames(source, target)
             if issue.is_empty(): issue = _contrast_jitter(source, vectors, target)
             if issue.is_empty(): issue = _contrast_halton(source, vectors, target)
+            if issue.is_empty(): issue = source.check_pan(rd, vectors, target)
         else:
             issue = "start_" + target.last_error
     target.close()

@@ -121,7 +121,9 @@ def history_age(current: Guide, expected_depth: float, history: list[tuple[Guide
 
 
 def texture_history(center: Guide, samples: list[tuple[float, Guide, float, int]],
-                    *, partial: bool = True, motion: float = 0.) -> tuple[float, int] | None:
+                    *, partial: bool = True, motion: tuple[float, float] = (0., 0.),
+                    support: list[tuple[Guide, float, float, float]] | None = None,
+                    current: float = 0.) -> tuple[float, int] | None:
     """Flat-wall fixture. Each tap carries weight, guides, red radiance and age."""
     if any(g.moving != center.moving or not isfinite(v) or v < 0 or not 1 <= age <= 16
            for _, g, v, age in samples):
@@ -129,8 +131,9 @@ def texture_history(center: Guide, samples: list[tuple[float, Guide, float, int]
     kept = [tap for tap in samples if compatible(center, tap[1])]
     coverage = sum(w for w, *_ in kept)
     limit = 16
+    correction = 1.
     if len(kept) != len(samples):
-        if (not partial or motion or center.moving or center.emissive or center.roughness < .4
+        if (not partial or hypot(*motion) > .5 or center.moving or center.emissive or center.roughness < .4
                 or coverage < .5 or center.depth <= 0):
             return None
         for _, g, _, _ in samples:
@@ -143,13 +146,34 @@ def texture_history(center: Guide, samples: list[tuple[float, Guide, float, int]
                             for w, g, _, _ in kept) / coverage
             if abs(predicted - a) > .02 * a:
                 return None
+            if channel == 0 and a > 0:
+                correction = a / predicted
         limit = 4
+        if hypot(*motion):
+            # Valid current hits under the entire old footprint, including
+            # discarded taps. Missing motion or depth support is a rejection.
+            if not support or len(support) != len(samples):
+                return None
+            for guide, dx, dy, target in support:
+                if (guide.moving or guide.emissive or guide.normal != center.normal
+                        or guide.roughness != center.roughness
+                        or not all(isfinite(b) and b >= 0 for b in guide.diffuse)
+                        or not abs(guide.depth / center.depth - 1) <= .0001
+                        or not abs(target / guide.depth - 1) <= .0001
+                        or not hypot(dx - motion[0], dy - motion[1]) <= .002 * hypot(*motion)):
+                    return None
+            limit = 2
     value = sum(w * transport(v, center.diffuse[0], g.diffuse[0], center.roughness)
                 for w, g, v, _ in kept) / coverage
+    if limit == 2:
+        value *= correction
+        if abs(value - current) > .125 * (value + current) + .01:
+            return None
     return value, min(limit, 1 + min(age for _, _, _, age in kept))
 
 
-def tiled_wall(partial: bool, noise: float) -> tuple[float, float, float]:
+def tiled_wall(partial: bool, noise: float,
+               motion: tuple[float, float] = (0., 0.)) -> tuple[float, float, float]:
     """Return reset rate, relative lighting RMS and frame-to-frame lighting RMS."""
     phases = [(x / 16, y / 18) for x, y in ((0, -3), (-4, 3), (4, -7), (-6, -1),
                                             (2, 5), (-2, -5), (6, 1), (-7, 7))]
@@ -162,11 +186,12 @@ def tiled_wall(partial: bool, noise: float) -> tuple[float, float, float]:
         previous = phases[(frame - 1) % 8]
         # Bilinear sampling in linear light. The seam between repeating
         # tiles crosses the dark grout. Wrap the screen patch as well.
+        offset = (motion[0] * frame, motion[1] * frame)
         guides = {}
         raw = {}
         for p in pixels:
             a = sum(w * (.055 if x % 4 == 0 or y % 4 == 0 else .30)
-                    for (x, y), w in taps(p, (0, 0), jitter, (0, 0)).items())
+                    for (x, y), w in taps(p, offset, jitter, (0, 0)).items())
             guides[p] = replace(WALL, diffuse=(a,) * 3)
             raw[p] = a * rng.uniform(1 - noise, 1 + noise)
         current = {}
@@ -174,9 +199,11 @@ def tiled_wall(partial: bool, noise: float) -> tuple[float, float, float]:
             a = guide.diffuse[0]
             value, age = raw[p], 1
             if last:
-                samples = [(w, *last[x % 8, y % 8])
-                           for (x, y), w in taps(p, (0, 0), jitter, previous).items()]
-                projected = texture_history(guide, samples, partial=partial)
+                weights = taps(p, motion, jitter, previous)
+                samples = [(w, *last[x % 8, y % 8]) for (x, y), w in weights.items()]
+                support = [(guides[x % 8, y % 8], *motion, WALL.depth) for x, y in weights]
+                projected = texture_history(guide, samples, partial=partial and p in weights,
+                                            motion=motion, support=support, current=value)
                 if projected:
                     old, count = projected
                     patch = [((p[0] + x) % 8, (p[1] + y) % 8) for x in (-1, 0, 1) for y in (-1, 0, 1)]
@@ -613,21 +640,21 @@ class PathResolveTests(unittest.TestCase):
     def test_jittered_texture_keeps_matching_light_only(self):
         code = "".join(TEMPORAL.split())
         self.assertEqual([LIMITS[k] for k in ("MIN_TEXTURE_WEIGHT", "MAX_TEXTURE_BIAS")], [.5, .02])
-        for check in ("tag==1.0&&delta==vec2(0.0)&&n.w>=PLANE_ROUGHNESS",
-                      "stationary=stationary&&old_n==n&&abs(d-target)<=PLANE_ERROR*target",
+        for check in ("tag==1.0&&z>0.0&&length(delta)<=PLANE_MAX_MOTION&&n.w>=PLANE_ROUGHNESS",
+                      "flat_world=flat_world&&old_n==n&&abs(d-target)<=PLANE_ERROR*target",
                       "if(!valid_guides(d,old_n,old_a))returnfalse;",
-                      "if(stationary&&!similar_diffuse(a.rgb,old_a.rgb)){texture_edge=true;continue;}",
+                      "if(flat_world&&!similar_diffuse(a.rgb,old_a.rgb)){texture_edge=true;continue;}",
                       "coverage+=weight;projected_diffuse+=weight*at_center(old_a.rgb,a.rgb,old_a.rgb,min(n.w,old_n.w))",
-                      "if(!stationary||check_plane||coverage<MIN_TEXTURE_WEIGHT)returnfalse;",
+                      "if(!flat_world||check_plane||coverage<MIN_TEXTURE_WEIGHT)returnfalse;",
                       "abs(projected_diffuse-expected),MAX_TEXTURE_BIAS*expected",
-                      "rgb/=coverage;age=min(age,3.0);"):
+                      "rgb/=coverage;if(delta==vec2(0.0)){age=min(age,3.0);"):
             self.assertIn(check, code)
         edge = replace(WALL, diffuse=(.05,) * 3)
         samples = [(.375, WALL, .4, 8), (.125, WALL, .8, 6), (.5, edge, 100., 1)]
         value, age = texture_history(WALL, samples)
         self.assertAlmostEqual(value, .5)
         self.assertEqual(age, 4)
-        self.assertIsNone(texture_history(WALL, samples, motion=.001))
+        self.assertIsNone(texture_history(WALL, samples, motion=(.001, 0.)))
         self.assertIsNone(texture_history(WALL, [(.499, WALL, .4, 8), (.501, edge, .5, 6)]))
         # A near-black green channel fails the unit-light bound even when
         # the ordinary albedo test accepts both red and green.
@@ -663,6 +690,49 @@ class PathResolveTests(unittest.TestCase):
         _, error, change = tiled_wall(True, 0.)
         self.assertLess(error, .003)
         self.assertLess(change, .004)
+
+    def test_partial_texture_pan_requires_flat_world_flow(self):
+        code = "".join(TEMPORAL.split())
+        for check in ("if (!flat_flow(p,base,f,delta,z,n)) return false;",
+                      "texelFetch(primary,q,0).x >= pc.world_count",
+                      "a.a != 1.0 || texelFetch(normals,q,0) != n",
+                      "abs(texelFetch(expected_depth,q,0).r-d) <= PLANE_ERROR*d",
+                      "length(texelFetch(motion,q,0).rg-delta) <= PLANE_FLOW_ERROR*length(delta)",
+                      "abs(rgb-current),0.125*(rgb+current)+vec3(0.01)))) return false; age = 1.0;"):
+            self.assertIn("".join(check.split()), code)
+        edge = replace(WALL, diffuse=(.05,) * 3)
+        samples = [(.75, WALL, .4, 8), (.25, edge, 100., 6)]
+        flow = [(WALL, .25, 0., 8.), (edge, .25, 0., 8.)]
+
+        def pan(support=flow, current=.41, old=samples, dx=.25):
+            return texture_history(WALL, old, motion=(dx, 0.), support=support, current=current)
+
+        value, age = pan()
+        self.assertAlmostEqual(value, .4)
+        self.assertEqual(age, 2)
+        for current in (0., .25, .6, 100.):
+            self.assertIsNone(pan(current=current))
+        self.assertIsNone(pan(flow[:1]))
+        self.assertIsNone(pan([(WALL, .501, 0., 8.)] * 2, dx=.501))
+        for bad in (replace(edge, moving=True), replace(edge, emissive=True),
+                    replace(edge, roughness=.49), replace(edge, normal=(.1, 0, .995)),
+                    replace(edge, depth=7.98), replace(edge, diffuse=(nan,) * 3), SKY):
+            self.assertIsNone(pan([flow[0], (bad, .25, 0., bad.depth)]))
+            self.assertIsNone(pan(old=[samples[0], (.25, bad, .4, 6)]))
+        for dx, dy, target in ((.251, 0., 8.), (.25, .001, 8.), (.25, 0., 7.98),
+                               (nan, 0., 8.), (.25, 0., inf)):
+            self.assertIsNone(pan([flow[0], (edge, dx, dy, target)]))
+
+    def test_repeating_texture_during_camera_pan(self):
+        for motion in ((.25, 0.), (.125, .25)):
+            baseline = tiled_wall(False, .25, motion)
+            filtered = tiled_wall(True, .25, motion)
+            self.assertLess(filtered[0], .75 * baseline[0])
+            self.assertLess(filtered[1], .92 * baseline[1])
+            self.assertLess(filtered[2], .90 * baseline[2])
+            _, error, change = tiled_wall(True, 0., motion)
+            self.assertLess(error, .003)
+            self.assertLess(change, .004)
 
     def test_vertical_jitter_on_receding_plane(self):
         code = "".join(TEMPORAL.split())

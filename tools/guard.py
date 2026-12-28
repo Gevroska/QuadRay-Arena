@@ -38,7 +38,7 @@ integration/dlss.hpp integration/latency.hpp integration/motion.glsl
 integration/path_camera.gd integration/path_camera_check.gd integration/path_materials.gd
 integration/path_materials_check.gd integration/path_present.frag integration/path_present.gd
 integration/path_exposure.glsl integration/path_present.vert integration/path_view.gd integration/path_view_check.gd
-integration/motion_pass.gd integration/path_check.gd integration/path_scene.gd
+integration/motion_pass.gd integration/path_check.gd integration/path_contrast_check.gd integration/path_scene.gd
 integration/path_trace.glsl integration/reconstruction.hpp integration/view_packet.hpp
 tests/test_dlss.py tests/test_latency.py tests/test_path_trace.py tests/test_path_resolve.py
 integration/path_resolve.gd integration/path_spatial.glsl integration/path_temporal.glsl
