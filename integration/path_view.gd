@@ -48,7 +48,7 @@ const ISSUES := ["unknown", "light", "map", "memory", "actor", "mesh", "material
 static func packet_issue(frame: PackedByteArray, tail: int, epoch: int) -> String:
     if tail < 0 or tail + 48 > frame.size(): return "short"
     var version := frame.decode_u32(tail)
-    if version not in [0x51524601, 0x51524602, 0x51524603, 0x51524604]: return "version"
+    if version < 0x51524601 or version > 0x51524606: return "version"
     var word := frame.decode_u32(tail + 44)
     if word & 0x80000000:
         var issue := frame.decode_u32(tail + 36) - 0x51520000
@@ -63,8 +63,7 @@ static func packet_issue(frame: PackedByteArray, tail: int, epoch: int) -> Strin
     var counts := frame.decode_u32(tail + 24)
     var dynamic_count := counts & 0xffff
     var lamps := counts >> 16
-    if (dynamic_count > 32 or lamps > 4064 + int(version == 0x51524604)
-            or (version >= 0x51524603) != (lamps > 0)):
+    if dynamic_count > 32 or not Probe.valid_lamp_count(version, lamps):
         return "counts"
     if frame.decode_u32(tail + 28) >> dynamic_count: return "mask"
     return "length"
@@ -97,11 +96,13 @@ func prepare(frame: PackedByteArray, pos: int, fetch: Callable = Probe._fetch) -
         _received = epoch
     var counts := frame.decode_u32(tail + 24)
     var first := tail + 48 + Probe.light_count(counts) * 32
-    if not _cache.update(epoch, data, frame.slice(first), fetch):
+    var end := first + frame.decode_u32(tail + 32)
+    if not _cache.update(epoch, data, frame.slice(first, end), fetch):
         return {"epoch": epoch, "error": _cache.last_error}
     return {"epoch": epoch, "seq": frame.decode_u32(52), "time_ms": frame.decode_u32(tail + 8),
         "continuity": frame.decode_u32(tail + 44),
-        "map_lights": counts >> 16, "sun": frame.decode_u32(tail) == 0x51524604,
+        "map_lights": counts >> 16, "sun": frame.decode_u32(tail) in [0x51524604, 0x51524606],
+        "brushes": frame.slice(end),
         "camera": frame.slice(pos, pos + 56), "lights": frame.slice(tail + 48, first),
         "planes": Vector2(frame.decode_float(tail + 16), frame.decode_float(tail + 20)),
         "pack": _cache.pack, "revision": _cache.revision, "actors": _cache.actors,
@@ -345,7 +346,8 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary) -
     if _revision != packet.revision or moving > _capacity or _scene.extent() != extent:
         if not _start(rd, extent, packet, moving): return false
     if not _camera.prepare(epoch, seq, packet.time_ms, packet.camera, packet.planes,
-            _scene.world_count, moving, extent, output, packet.continuity):
+            _scene.world_count, moving, extent, output, packet.continuity,
+            packet.actors, packet.get("brushes", PackedByteArray())):
         return _fallback("camera")
     var lights := scene_lights(packet)
     if _timing and _submitted > 0:

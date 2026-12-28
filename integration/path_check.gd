@@ -4,6 +4,7 @@ extends SceneTree
 # Optional GPU probe in a disposable standalone Godot project. The render
 # thread owns every RID. Readbacks are explicit test synchronization only.
 const Scene := preload("res://path_scene.gd")
+const Camera := preload("res://path_camera.gd")
 const Motion := preload("res://motion_pass.gd")
 const Resolve := preload("res://path_resolve.gd")
 const Present := preload("res://path_present.gd")
@@ -62,11 +63,11 @@ func _report(reason: String, lit: float, blocked: float, recovered: float) -> vo
     print("QR_PATH_CHECK ", reason, " lit=", lit, " blocked=", blocked, " recovered=", recovered)
     quit(0 if reason == "ok" else 2)
 
-func _quad(x: float, y: float, width: float) -> PackedByteArray:
+func _quad(x: float, y: float, width: float, z: float = 0.0) -> PackedByteArray:
     var geometry := PackedByteArray()
     for uv: Vector2 in [Vector2.ZERO, Vector2.DOWN, Vector2.ONE,
             Vector2.ZERO, Vector2.ONE, Vector2.RIGHT]:
-        var v := PackedFloat32Array([x, y + width * (2 * uv.x - 1), width * (2 * uv.y - 1),
+        var v := PackedFloat32Array([x, y + width * (2 * uv.x - 1), z + width * (2 * uv.y - 1),
                 uv.x, uv.y, 0, 0, -1, 0, 0]).to_byte_array()
         v.encode_u32(24, 0xffffffff)
         geometry.append_array(v)
@@ -247,12 +248,68 @@ func _draw_sample(frame: int) -> void:
         _finish("occlusion")
         return
     resolver.close()
+    var failure := _brush_motion()
+    if not failure.is_empty():
+        _finish(failure)
+        return
     flow.close()
     scene.close()
     if scene.last_error == "release_hit_range":
         _finish(scene.last_error)
         return
     _emitter_sample(2, 1)
+
+# At x=4, one unit along +Y or +Z moves the previous sample eight pixels
+# right or down relative to the current hit. Jitter must cancel out.
+func _brush_motion() -> String:
+    var view := Camera.new()
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
+    var planes := Vector2(1, 32)
+    var centers: Array[Vector2] = [Vector2(-0.5, 0.25), Vector2.ZERO, Vector2(0.25, -0.25), Vector2.ZERO]
+    var expected: Array[Vector2] = [Vector2.ZERO, Vector2(4, -2), Vector2.ZERO, Vector2(-2, 2)]
+    for i in centers.size():
+        var frame := scene.frame_id() + 1
+        # Insert an unrelated triangle ahead of the brush. Reuse brush 7
+        # in a new snapshot, then require recovery on the next frame.
+        var first_triangle := int(i != 0)
+        var moving := PackedByteArray()
+        if first_triangle != 0: moving = _quad(-2, 0, 1).slice(0, Scene.TRIANGLE_BYTES)
+        moving.append_array(_quad(4, centers[i].x, 1, centers[i].y))
+        var snapshot := 41 if i < 2 else 42
+        var brushes := PackedInt32Array([0x51525001, 71 + i, snapshot, 1, 7, first_triangle, 2]).to_byte_array()
+        if (not view.prepare(1, frame, frame * 16, camera, planes, scene.world_count,
+                first_triangle + 2, SIZE, SIZE, 1, moving, brushes) or view.reset != (i == 0)):
+            return "brush_camera_%d" % i
+        if not scene.cast_frame(1, frame, camera, moving, PackedByteArray(), Vector3.ZERO,
+                view.jitter, planes, frame * 16):
+            return "brush_cast_" + scene.last_error
+        if not flow.dispatch(1, frame, view.params, view.poses) or not view.commit(frame):
+            return "brush_motion_%d" % i
+        var vectors := rd.texture_get_data(flow.motion, 0)
+        var mask := rd.texture_get_data(flow.validity, 0)
+        var depth := rd.texture_get_data(scene.depth, 0)
+        var previous := rd.texture_get_data(flow.previous_depth, 0)
+        if (mask.size() != SIZE.x * SIZE.y or vectors.size() != mask.size() * 4
+                or depth.size() != vectors.size() or previous.size() != vectors.size()):
+            return "brush_readback_%d" % i
+        # Probe both triangles and the static wall. A new brush snapshot
+        # invalidates only the brush, even when the camera history survives.
+        for point: Vector2i in [Vector2i(29, 34), Vector2i(35, 28), Vector2i(8, 8)]:
+            var wall := point.x == 8
+            var pixel := point.y * SIZE.x + point.x
+            var offset := pixel * 4
+            var delta := Vector2(vectors.decode_half(offset), vectors.decode_half(offset + 2))
+            var valid := i > 0 and (wall or i != 2)
+            var distance_units := 8.0 if wall else 4.0
+            var z := depth.decode_float(offset)
+            var old_z := previous.decode_float(offset)
+            if (not delta.is_finite() or delta.distance_to(Vector2.ZERO if wall else expected[i]) > 0.01
+                    or mask[pixel] != (255 if valid else 0)
+                    or not is_finite(z) or absf(z - distance_units) > 0.001
+                    or not is_finite(old_z) or absf(old_z - (distance_units if valid else 0.0)) > 0.001):
+                return "brush_correspondence_%d_%d" % [i, pixel]
+    print("QR_PATH_BRUSH frames=", centers.size())
+    return ""
 
 # Each pair repeats the small and large off-camera red emitter. Generations
 # 2/3 are static, 4/5 move both triangles, 6/7 split them across the BLASes.

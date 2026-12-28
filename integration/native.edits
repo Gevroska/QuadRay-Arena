@@ -3,6 +3,37 @@
 @@ client/cl_cgame.c 28 0
 +#include "play_bus.h"
 +#define QR_OBSERVE_VIEW 1
++// Brush witness v1, client thread. Only a unique solid inline mover in
++// this exact nonfuture snapshot can identify immutable BSP topology.
++// Model numbers are 8 bits on the wire. No entity numbers cross the API.
++static void QR_BrushIdentity(const clSnapshot_t *sample, int time) {
++    static unsigned serial;
++    unsigned seen[8] = {0}, mask[8] = {0};
++    unsigned snapshot = 0;
++    serial = serial < 0x7fffffffu ? serial + 1u : 1u;
++    if (!re.StageBrushView) return;
++    if (sample && sample->messageNum > 0 && sample->parseEntitiesNum >= 0 &&
++        sample->serverTime <= time && sample->numEntities > 0 &&
++        sample->numEntities <= MAX_ENTITIES_IN_SNAPSHOT &&
++        cl.parseEntitiesNum >= sample->parseEntitiesNum &&
++        cl.parseEntitiesNum - sample->parseEntitiesNum >= sample->numEntities &&
++        cl.parseEntitiesNum - sample->parseEntitiesNum < MAX_PARSE_ENTITIES) {
++        snapshot = (unsigned)sample->messageNum;
++        for (int i = 0; i < sample->numEntities; ++i) {
++            unsigned index = (unsigned)(sample->parseEntitiesNum + i) & (MAX_PARSE_ENTITIES - 1);
++            const entityState_t *item = &cl.parseEntities[index];
++            if (item->solid != SOLID_BMODEL || item->modelindex < 1 || item->modelindex > 255) continue;
++            unsigned word = (unsigned)item->modelindex >> 5;
++            unsigned bit = 1u << (item->modelindex & 31);
++            // ET_MOVER is 4 in the pinned arena protocol. A second use of
++            // this model disqualifies it even if one of them is not drawn.
++            if (item->eType == 4 && !(seen[word] & bit)) mask[word] |= bit;
++            else mask[word] &= ~bit;
++            seen[word] |= bit;
++        }
++    }
++    re.StageBrushView(time, serial, snapshot, mask);
++}
 +// Client-thread observer for developer path views. The latest received
 +// snapshot can be ahead of the submitted camera. Never use a future state.
 +// State fields follow the pinned arena VM conventions. No game code runs here.
@@ -19,6 +50,7 @@
 +            break;
 +        }
 +    }
++    QR_BrushIdentity(sample, time);
 +    if (!sample) { known=0; return 0; }
 +    const playerState_t *ps=&sample->ps;
 +    // Follow target, movement type, teleport toggle, follow mode, team,
@@ -164,13 +196,57 @@
 +            QR_Image(scaled_width,scaled_height,scaledBuffer );
 @@ renderergl1/tr_image.c 886 0
 +	QR_ImageStart(image->texnum,image->flags);
+@@ renderercommon/tr_public.h 27 1
++// Paired private renderer API v1. Reject unmodified renderer DLLs.
++#define REF_API_VERSION 0x515201
+@@ renderercommon/tr_public.h 102 0
++    void (*StageBrushView)(int, unsigned, unsigned, const unsigned *);
+@@ renderergl1/tr_bsp.c 1313 0
++    s_worldData.numBModels = count;
+@@ renderergl1/tr_scene.c 288 0
++// The synchronous scene submission consumes this copy once on the client
++// thread. The backend sees only the trRefdef_t stored in its draw command.
++static struct {
++    int time;
++    unsigned serial, snapshot, mask[8];
++} qr_pending_view;
++
++void RE_StageBrushView(int time, unsigned serial, unsigned snapshot, const unsigned *mask) {
++    qr_pending_view.time = time;
++    qr_pending_view.serial = serial;
++    qr_pending_view.snapshot = snapshot;
++    memcpy(qr_pending_view.mask, mask, sizeof(qr_pending_view.mask));
++}
++
++static void QR_BindBrushView(trRefdef_t *dest, const refdef_t *view) {
++    dest->qr_serial = dest->qr_snapshot = 0;
++    memset(dest->qr_brush, 0, sizeof(dest->qr_brush));
++    if (qr_pending_view.serial && view->time == qr_pending_view.time &&
++        !(view->rdflags & RDF_NOWORLDMODEL)) {
++        dest->qr_serial = qr_pending_view.serial;
++        dest->qr_snapshot = qr_pending_view.snapshot;
++        memcpy(dest->qr_brush, qr_pending_view.mask, sizeof(dest->qr_brush));
++    }
++    qr_pending_view.serial = 0;
++}
++
+@@ renderergl1/tr_scene.c 291 0
++    QR_BindBrushView(&tr.refdef, fd);
 @@ renderergl1/tr_init.c 1271 0
 +    extern void QR_EndCapture(void);
 +    QR_EndCapture();
+@@ renderergl1/tr_init.c 1373 0
++    re.StageBrushView = RE_StageBrushView;
 @@ renderergl1/tr_local.h 325 0
 +    unsigned qr_surface_light;
 +    float qr_sun_direction[3], qr_sun_irradiance[3];
 +    int qr_sun_state;
+@@ renderergl1/tr_local.h 417 0
++    unsigned qr_serial, qr_snapshot, qr_brush[8];
+@@ renderergl1/tr_local.h 714 0
++    int numBModels;
+@@ renderergl1/tr_local.h 1383 0
++void RE_StageBrushView(int time, unsigned serial, unsigned snapshot, const unsigned *mask);
 @@ renderergl1/tr_shader.c 23 0
 +#include <errno.h>
 +#include <float.h>

@@ -22,6 +22,87 @@ static unsigned qr_lamp_epoch;
 static int qr_lamp_count;
 static unsigned qr_frame_lamps;
 static QRWorld *qr_actors;
+static int qr_continuous;
+
+// Optional v5/v6 tail, renderer thread only. Offsets count actor triangles
+// in this frame, including untracked models. No engine handles cross the bus.
+typedef struct {
+    uint32_t magic, serial, snapshot, count;
+    uint32_t ranges[255][3];
+} QRBrushRanges;
+typedef char QRBrushSize[sizeof(QRBrushRanges) == 16 + 255 * 12 ? 1 : -1];
+static QRBrushRanges qr_ranges;
+static unsigned qr_range_bytes; // Reserved by qr_frame_size for this write only.
+
+static void qr_clear_ranges(void) {
+    memset(&qr_ranges, 0, sizeof(qr_ranges));
+    qr_range_bytes = 0;
+}
+
+static const model_t *qr_submitted_model(const refEntity_t *entity) {
+    int handle = entity->hModel;
+    if (entity->reType != RT_MODEL || handle <= 0 || handle >= tr.numModels ||
+        handle >= MAX_MOD_KNOWN) return NULL;
+    return tr.models[handle];
+}
+
+// Validate membership before dereferencing the submitted brush. The world
+// model is zero and only 1..255 have a corresponding snapshot mask bit.
+static int qr_inline_index(const bmodel_t *brush) {
+    if (!brush || !tr.world->bmodels || tr.world->numBModels <= 0 ||
+        tr.world->numBModels > MAX_MAP_MODELS) return -1;
+    uintptr_t base = (uintptr_t)tr.world->bmodels, address = (uintptr_t)brush;
+    if (address < base) return -1;
+    uintptr_t delta = address - base;
+    if (delta % sizeof(*brush) || delta / sizeof(*brush) >= (unsigned)tr.world->numBModels)
+        return -1;
+    return (int)(delta / sizeof(*brush));
+}
+
+// Only right-handed rigid motion supplies history. Keep scaled, hidden
+// and deformed geometry in the regular actor packet as before.
+static int qr_rigid_brush(const refEntity_t *entity, const bmodel_t *brush) {
+    if (entity->nonNormalizedAxes || (entity->renderfx & (RF_THIRD_PERSON | RF_CROSSHAIR))) return 0;
+    for (int i = 0; i < 3; ++i) {
+        const float *a = entity->axis[i], *b = entity->axis[(i + 1) % 3];
+        const float *c = entity->axis[(i + 2) % 3];
+        double squared = 0;
+        if (!qr_world_finite(entity->origin[i]) || fabsf(entity->origin[i]) > 131072) return 0;
+        for (int j = 0; j < 3; ++j) {
+            int k = (j + 1) % 3, l = (j + 2) % 3;
+            if (!qr_world_finite(a[j]) || fabs((double)a[k] * b[l] - (double)a[l] * b[k] - c[j]) > 0.0001)
+                return 0;
+            squared += (double)a[j] * a[j];
+        }
+        if (fabs(squared - 1.0) > 0.0001) return 0;
+    }
+    // Called only after successful extraction without omitted surfaces.
+    for (int i = 0; i < brush->numSurfaces; ++i)
+        if (qr_world_shader(brush->firstSurface[i].shader)->numDeforms) return 0;
+    return 1;
+}
+
+// Check both local and rounded world positions. Translation alone can
+// collapse a very small triangle when stored in single precision.
+static int qr_brush_triangles(const QRWorld *out, unsigned first) {
+    for (unsigned i = first; i < out->triangles; ++i) {
+        const QRWorldVertex *v = out->vertices + i * 3;
+        double a[3], b[3], area2 = 0;
+        for (int j = 0; j < 3; ++j) {
+            for (int k = 0; k < 3; ++k)
+                if (fabsf(v[k].xyz[j]) > 131072) return 0;
+            a[j] = (double)v[1].xyz[j] - v[0].xyz[j];
+            b[j] = (double)v[2].xyz[j] - v[0].xyz[j];
+        }
+        for (int j = 0; j < 3; ++j) {
+            int k = (j + 1) % 3, l = (j + 2) % 3;
+            double cross = a[k] * b[l] - a[l] * b[k];
+            area2 += cross * cross;
+        }
+        if (area2 <= 1e-12) return 0;
+    }
+    return first < out->triangles;
+}
 
 // A respawning item can start at exactly zero scale. All its vertices
 // coincide at the finite origin, so there is no triangle to intersect.
@@ -46,17 +127,25 @@ static int qr_collect_actors(QRWorld *out, const trRefdef_t *view) {
     QRWorldLookup lookup = {0};
     if (view->num_entities < 0 || view->num_entities > MAX_REFENTITIES ||
         (view->num_entities && !view->entities)) return 0;
+    // Count aliases before filtering. Even a skipped weapon submission
+    // makes the correspondence with a snapshot mover ambiguous.
+    unsigned submitted[256] = {0};
+    if (qr_continuous && tr.world && view->qr_serial && view->qr_snapshot) {
+        for (int i = 0; i < view->num_entities; ++i) {
+            const model_t *model = qr_submitted_model(&view->entities[i].e);
+            if (!model || model->type != MOD_BRUSH) continue;
+            int index = qr_inline_index(model->bmodel);
+            if (index > 0 && index < 256) ++submitted[index];
+        }
+    }
     for (int i = 0; i < view->num_entities; ++i) {
         const refEntity_t *entity = &view->entities[i].e;
-        int handle = entity->hModel;
-        if (entity->reType != RT_MODEL || handle <= 0 || handle >= tr.numModels ||
-            handle >= MAX_MOD_KNOWN || !tr.models[handle] ||
-            (entity->renderfx & (RF_FIRST_PERSON | RF_DEPTHHACK))) {
+        const model_t *model = qr_submitted_model(entity);
+        if (!model || (entity->renderfx & (RF_FIRST_PERSON | RF_DEPTHHACK))) {
             ++qr_frame.skipped;
             continue;
         }
         lookup.actor_flags = entity->renderfx & RF_THIRD_PERSON ? QR_ACTOR_INDIRECT : 0u;
-        const model_t *model = tr.models[handle];
         if (model->type == MOD_MESH) {
             // Solid brush movers suppress legacy stencil shadows too, but
             // must still block light when a door closes.
@@ -69,11 +158,12 @@ static int qr_collect_actors(QRWorld *out, const trRefdef_t *view) {
         } else if (model->type == MOD_BRUSH && tr.world && model->bmodel != tr.world->bmodels) {
             qr_scene_issue = QR_SCENE_BRUSH;
             const bmodel_t *brush = model->bmodel;
-            if (!brush || !tr.world->surfaces || brush->numSurfaces < 0 ||
+            int index = qr_inline_index(brush);
+            if (index <= 0 || !tr.world->surfaces || brush->numSurfaces < 0 ||
                 brush->numSurfaces > tr.world->numsurfaces) return 0;
             uintptr_t delta = (uintptr_t)brush->firstSurface - (uintptr_t)tr.world->surfaces;
             size_t stride = sizeof(msurface_t);
-            unsigned start = out->triangles * 3;
+            unsigned first = out->triangles, omitted = out->omitted;
             if (delta % stride || delta / stride > (unsigned)(tr.world->numsurfaces - brush->numSurfaces))
                 return 0;
             // Collision-only movers have a valid empty range, sometimes
@@ -83,8 +173,18 @@ static int qr_collect_actors(QRWorld *out, const trRefdef_t *view) {
                 continue;
             }
             if (!qr_world_brush(out, &lookup, brush, ids)) return 0;
-            for (unsigned j = start; j < out->triangles * 3; ++j)
+            int track = index < 256 && submitted[index] == 1 &&
+                (view->qr_brush[index / 32] & (1u << (index % 32))) &&
+                omitted == out->omitted && qr_rigid_brush(entity, brush) && qr_brush_triangles(out, first);
+            for (unsigned j = first * 3; j < out->triangles * 3; ++j)
                 if (!qr_actor_transform(&out->vertices[j], entity)) return 0;
+            if (track && qr_brush_triangles(out, first)) {
+                // At most one range per nonzero mask bit, in append order.
+                uint32_t *range = qr_ranges.ranges[qr_ranges.count++];
+                range[0] = (unsigned)index;
+                range[1] = first;
+                range[2] = out->triangles - first;
+            }
         } else {
             ++qr_frame.skipped;
         }
@@ -131,9 +231,9 @@ static void qr_append_sun(const world_t *world) {
     if (qr_world_sun(model, sun.xyz, sun.rgb)) qr_lamps[qr_lamp_count++] = sun;
 }
 
-static int qr_continuous;
 static QRWorld *qr_stream_world;
 void QR_EndCapture(void) {
+    qr_clear_ranges();
     if (qr_stream_world) UnmapViewOfFile(qr_stream_world);
     qr_stream_world = NULL;
     qr_lamp_epoch = 0;
@@ -146,7 +246,10 @@ void QR_EndCapture(void) {
 
 static void qr_discard_frame(void) {
     if (!qr_continuous) QR_EndCapture();
-    else memset(&qr_frame, 0, sizeof(qr_frame));
+    else {
+        qr_clear_ranges();
+        memset(&qr_frame, 0, sizeof(qr_frame));
+    }
 }
 
 void QR_CaptureActors(float near_plane, float far_plane) {
@@ -195,7 +298,15 @@ void QR_CaptureActors(float near_plane, float far_plane) {
     qr_scene_issue = QR_SCENE_MEMORY;
     if (!qr_actors) return;
     qr_scene_issue = QR_SCENE_ACTOR;
-    if (!qr_collect_actors(qr_actors, &backEnd.refdef)) return;
+    if (!qr_collect_actors(qr_actors, &backEnd.refdef)) {
+        qr_clear_ranges();
+        return;
+    }
+    if (qr_ranges.count) {
+        qr_ranges.magic = 0x51525001u;
+        qr_ranges.serial = backEnd.refdef.qr_serial;
+        qr_ranges.snapshot = backEnd.refdef.qr_snapshot;
+    }
     qr_actors->state = 3;
     qr_actors->version = QR_ACTOR_VERSION;
     qr_actors->generation = (unsigned)epoch;
@@ -207,6 +318,7 @@ void QR_CaptureActors(float near_plane, float far_plane) {
 
 // A rejected or oversized diagnostic must never truncate the raster frame.
 static unsigned qr_frame_size(unsigned available) {
+    qr_range_bytes = 0;
     if (!qr_frame.version || qr_frame.generation != (unsigned)shared->epoch ||
         available < sizeof(qr_frame)) return 0;
     unsigned size = sizeof(qr_frame) + (qr_frame.count + qr_frame_lamps) * sizeof(QRPoint) + qr_frame.bytes;
@@ -214,9 +326,14 @@ static unsigned qr_frame_size(unsigned available) {
         if (!qr_frame.failed) qr_scene_issue = QR_SCENE_CAPACITY;
         qr_frame.failed = 1;
         qr_frame.count = qr_frame.bytes = qr_frame_lamps = 0;
+        qr_clear_ranges();
         return sizeof(qr_frame);
     }
-    return size;
+    if (qr_ranges.count) {
+        unsigned tail = 16u + qr_ranges.count * 12u;
+        if (tail <= available - size) qr_range_bytes = tail;
+    }
+    return size + qr_range_bytes;
 }
 
 static void qr_write_frame(unsigned char *dst) {
@@ -231,10 +348,11 @@ static void qr_write_frame(unsigned char *dst) {
         // v3 retains the dynamic additive mask and the v2 camera word.
         // The high half of the count gives the trailing static lights.
         if (qr_frame_lamps) {
-            // In v4 only, the final static record is a typed directional sun.
+            // In v4 and v6 the final static record is a typed directional sun.
             header.version = qr_lamps[qr_frame_lamps - 1].reserved == 1 ? 0x51524604u : 0x51524603u;
             header.count |= qr_frame_lamps << 16;
         }
+        if (qr_range_bytes) header.version = header.version == 0x51524604u ? 0x51524606u : 0x51524605u;
         LONG64 stamp = qr_view_stamp ? InterlockedCompareExchange64(qr_view_stamp, 0, 0) : 0;
         header.failed = qr_frame.failed ? 0x80000000u :
             ((unsigned)stamp == qr_frame.time_ms ? (unsigned)((uint64_t)stamp >> 32) : 0);
@@ -252,5 +370,6 @@ static void qr_write_frame(unsigned char *dst) {
         dst += map_bytes;
         memcpy(dst, qr_actors, QR_ACTOR_PREFIX);
         memcpy(dst + QR_ACTOR_PREFIX, qr_actors->vertices, qr_frame.bytes - QR_ACTOR_PREFIX);
+        if (qr_range_bytes) memcpy(dst + qr_frame.bytes, &qr_ranges, qr_range_bytes);
     }
 }

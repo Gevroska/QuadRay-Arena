@@ -57,6 +57,86 @@ class IntegrationTests(unittest.TestCase):
                 self.assertRaises(ValueError, self.apply_recipe, recipe)
                 self.assertEqual(source.read_bytes(), b"a\nb\nc\n")
 
+    @unittest.skipUnless(os.environ.get("QUADRAY_LAB") and shutil.which("gcc"),
+                         "Needs gcc and an external lab")
+    def test_brush_witness(self):
+        recipe = (build.HERE / "native.edits").read_text(encoding="utf-8").splitlines()
+
+        def extract(first, last):
+            start = next(i for i, line in enumerate(recipe) if line.startswith(first))
+            end = next(i for i in range(start + 1, len(recipe)) if recipe[i].startswith(last))
+            self.assertTrue(all(line.startswith("+") for line in recipe[start:end]))
+            return "\n".join(line[1:] for line in recipe[start:end])
+
+        code = r"""
+#include <assert.h>
+#include <string.h>
+enum { MAX_PARSE_ENTITIES=16, MAX_ENTITIES_IN_SNAPSHOT=8, SOLID_BMODEL=0xffffff, RDF_NOWORLDMODEL=1 };
+typedef struct { int parseEntitiesNum, numEntities, messageNum, serverTime; } clSnapshot_t;
+typedef struct { int modelindex, solid, eType; } entityState_t;
+typedef struct { unsigned qr_serial, qr_snapshot, qr_brush[8]; } trRefdef_t;
+typedef struct { int time, rdflags; } refdef_t;
+static struct { int parseEntitiesNum; entityState_t parseEntities[16]; } cl;
+static struct { void (*StageBrushView)(int, unsigned, unsigned, const unsigned *); } re;
+""" + extract("+static void QR_BrushIdentity(", "+// Client-thread observer") + "\n" + extract(
+            "+// The synchronous scene submission", "@@ ") + r"""
+static void empty(const trRefdef_t *view) {
+    assert(!view->qr_snapshot);
+    for (int i=0;i<8;i++) assert(!view->qr_brush[i]);
+}
+int main(void) {
+    re.StageBrushView = RE_StageBrushView;
+    refdef_t fd = { 300, 0 };
+    clSnapshot_t s = { 14, 5, 23, 280 };
+    cl.parseEntitiesNum = 19;
+    cl.parseEntities[14] = (entityState_t){31, SOLID_BMODEL, 4};
+    cl.parseEntities[15] = (entityState_t){255, SOLID_BMODEL, 4};
+    cl.parseEntities[0] = (entityState_t){4, SOLID_BMODEL, 4};
+    cl.parseEntities[1] = (entityState_t){4, SOLID_BMODEL, 0};
+    cl.parseEntities[2] = (entityState_t){1, 0, 4};
+    trRefdef_t view;
+    QR_BrushIdentity(&s, 300);
+    QR_BindBrushView(&view, &fd);
+    assert(view.qr_serial==1 && view.qr_snapshot==23);
+    assert(view.qr_brush[0]==0x80000000u && view.qr_brush[7]==0x80000000u);
+    QR_BindBrushView(&view, &fd);
+    empty(&view);
+    assert(!view.qr_serial);
+    cl.parseEntities[2] = cl.parseEntities[0];
+    QR_BrushIdentity(&s, 300);
+    QR_BindBrushView(&view, &fd);
+    assert(view.qr_serial==2 && view.qr_brush[0]==0x80000000u);
+    QR_BrushIdentity(&s, 299);
+    QR_BindBrushView(&view, &fd);
+    empty(&view);
+    QR_BrushIdentity(&s, 300);
+    fd.rdflags=RDF_NOWORLDMODEL;
+    QR_BindBrushView(&view, &fd);
+    empty(&view);
+    fd.rdflags=0;
+    for (int i=0;i<7;i++) {
+        clSnapshot_t t = s;
+        if (i==0) t.parseEntitiesNum=3;
+        if (i==1) t.parseEntitiesNum=16;
+        if (i==2) t.serverTime=301;
+        if (i==3) t.messageNum=0;
+        if (i==4) t.numEntities=9;
+        if (i==5) t.parseEntitiesNum=-1;
+        QR_BrushIdentity(i==6 ? NULL : &t, 300);
+        QR_BindBrushView(&view,&fd);
+        empty(&view);
+    }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory(dir=build.external("QUADRAY_LAB"), prefix="brush-") as temp:
+            work = Path(temp)
+            env = dict(os.environ, TEMP=temp, TMP=temp, TMPDIR=temp)
+            (work / "brush.c").write_text(code, encoding="ascii", newline="\n")
+            subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "brush.c", "-o", "brush.exe"],
+                           cwd=work, env=env, check=True, timeout=90)
+            subprocess.run([work / "brush.exe"], cwd=work, env=env, check=True, timeout=10)
+
     def test_native_layers_replace_the_comparison_transfer(self):
         # Apply the real layers to blank translation units. This isolates
         # integration changes from upstream stencil diagnostics. No engine

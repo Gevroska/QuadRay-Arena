@@ -116,7 +116,13 @@ typedef struct {
 } refEntity_t;
 typedef struct { char name[64]; shader_t *shader; } skinSurface_t;
 typedef struct { int numSurfaces; skinSurface_t *surfaces; } skin_t;
-typedef struct { bmodel_t *bmodels; msurface_t *surfaces; int numsurfaces; const char *entityString; } world_t;
+typedef struct {
+    bmodel_t *bmodels;
+    msurface_t *surfaces;
+    int numsurfaces;
+    const char *entityString;
+    int numBModels;
+} world_t;
 static struct {
     world_t *world;
     int numModels;
@@ -313,14 +319,15 @@ static void malformed(void) {
 }
 
 #ifdef _WIN32
-enum { MAX_MOD_KNOWN = 4, MOD_BRUSH = 2, MAX_REFENTITIES = 1023, RT_MODEL = 1,
-       RF_FIRST_PERSON = 4, RF_THIRD_PERSON = 8, RF_DEPTHHACK = 16, RF_NOSHADOW = 32 };
+enum { MAX_MOD_KNOWN = 4, MAX_MAP_MODELS = 1024, MOD_BRUSH = 2, MAX_REFENTITIES = 1023, RT_MODEL = 1,
+       RF_FIRST_PERSON = 4, RF_THIRD_PERSON = 8, RF_DEPTHHACK = 16, RF_NOSHADOW = 32, RF_CROSSHAIR = 64 };
 typedef struct { refEntity_t e; } wrapped_t;
 typedef struct { float origin[3], color[3], radius; int additive; } dlight_t;
 typedef struct {
     int time, num_entities, num_dlights;
     wrapped_t *entities;
     dlight_t *dlights;
+    unsigned qr_serial, qr_snapshot, qr_brush[8];
 } trRefdef_t;
 static struct { trRefdef_t refdef; } backEnd;
 static struct { LONG connected, epoch; } bus = {1, 23}, *shared = &bus;
@@ -335,9 +342,9 @@ static void actor_visibility(void) {
     drawVert_t verts[3] = {{.xyz = {1, 2, 0}}, {.xyz = {2, 2, 0}}, {.xyz = {1, 3, 0}}};
     srfTriangles_t face = {SF_TRIANGLES, 3, 3, indices, verts};
     msurface_t surface = {&face.surfaceType, &shaders[1]};
-    bmodel_t terrain = {&surface, 1}, mover = {&surface, 1};
-    world_t map = {&terrain, &surface, 1, "{}"};
-    model_t brush = {.type = MOD_BRUSH, .bmodel = &mover};
+    bmodel_t models[] = {{&surface, 1}, {&surface, 1}};
+    world_t map = {models, &surface, 1, "{}", 2};
+    model_t brush = {.type = MOD_BRUSH, .bmodel = &models[1]};
     tr.world = &map;
     tr.models[2] = &brush;
     wrapped_t submitted[] = {{entity}, {entity}, {entity}};
@@ -364,24 +371,24 @@ static void actor_visibility(void) {
 
     // Empty draw ranges need no triangles. Keep tracing the two real
     // models and still reject negative counts and invalid ranges.
-    mover.numSurfaces = 0;
+    models[1].numSurfaces = 0;
     for (int i = 0; i < 2; ++i) {
-        mover.firstSurface = &surface + i;
+        models[1].firstSurface = &surface + i;
         QR_CaptureActors(4, 2048);
         assert(!qr_frame.failed && qr_frame.skipped == 1 && qr_actors->triangles == 2);
         assert(qr_actors->surfaces == 2 && qr_actors->materials == 2);
     }
-    mover.firstSurface = NULL;
+    models[1].firstSurface = NULL;
     QR_CaptureActors(4, 2048);
     assert(qr_frame.failed && qr_scene_issue == QR_SCENE_BRUSH);
-    mover.firstSurface = &surface;
-    mover.numSurfaces = -1;
+    models[1].firstSurface = &surface;
+    models[1].numSurfaces = -1;
     QR_CaptureActors(4, 2048);
     assert(qr_frame.failed && qr_scene_issue == QR_SCENE_BRUSH);
-    mover.numSurfaces = 2;
+    models[1].numSurfaces = 2;
     QR_CaptureActors(4, 2048);
     assert(qr_frame.failed && qr_scene_issue == QR_SCENE_BRUSH);
-    mover.numSurfaces = 1;
+    models[1].numSurfaces = 1;
 
     // Both flags coexist with a shader's emission, approximation and alpha test.
     submitted[1].e.renderfx = both;
@@ -392,7 +399,7 @@ static void actor_visibility(void) {
     assert(!qr_frame.failed && qr_frame.approximate == 2 && qr_actors->materials == 2);
     assert(qr_actors->table[1].flags == ((17u << 16) | 0x4001u));
     assert(qr_actors->table[0].flags == ((17u << 16) | 0xc001u) && qr_actors->table[0].cutoff == 0.5f);
-    assert(qr_extract_world(&world, &terrain, texture_ids));
+    assert(qr_extract_world(&world, &models[0], texture_ids));
     assert(world.table[0].flags == ((17u << 16) | 1u));
     shaders[1].qr_surface_light = stages[1].stateBits = 0;
 
@@ -420,7 +427,7 @@ static void actor_visibility(void) {
     submitted[0].e.hModel = 0;
     submitted[0].e.renderfx = both;
     submitted[1].e.renderfx = both;
-    brush.bmodel = &terrain;
+    brush.bmodel = &models[0];
     submitted[2].e = entity;
     QR_CaptureActors(4, 2048);
     assert(!qr_frame.failed && qr_frame.skipped == 2 && !qr_frame.approximate);
@@ -429,6 +436,163 @@ static void actor_visibility(void) {
     tr.world = NULL;
     backEnd.refdef.entities = NULL;
     backEnd.refdef.num_entities = 0;
+}
+
+// Compare the actual wire bytes, including compact actor payload and
+// the first byte beyond the reserved frame. No partial tail is permitted.
+static void check_ranges(unsigned version, unsigned triangles, unsigned lamps,
+                         unsigned room, unsigned count, const uint32_t *expected) {
+    static unsigned char bytes[48 + 64 + QR_ACTOR_PREFIX + 360 + 41];
+    QR_CaptureActors(4, 2048);
+    assert(!qr_frame.failed && qr_actors && qr_actors->triangles == triangles);
+    unsigned actors = QR_ACTOR_PREFIX + triangles * 120;
+    unsigned offset = 48 + lamps * 32;
+    unsigned base = offset + actors, length = base + (count ? 16 + count * 12 : 0);
+    assert(base + room < sizeof(bytes) && qr_frame_size(base + room) == length);
+    bytes[length] = 123;
+    qr_write_frame(bytes);
+    QRActorHeader header;
+    memcpy(&header, bytes, 48);
+    assert(header.version == 0x51524600u + version && header.bytes == actors);
+    assert(header.count == (lamps << 16) && bytes[length] == 123 && !header.failed);
+    assert(!memcmp(bytes + offset, qr_actors, QR_ACTOR_PREFIX));
+    assert(!memcmp(bytes + offset + QR_ACTOR_PREFIX, qr_actors->vertices, triangles * 120));
+    if (count) {
+        uint32_t prefix[] = {0x51525001u, backEnd.refdef.qr_serial, backEnd.refdef.qr_snapshot, count};
+        assert(!memcmp(bytes + base, prefix, sizeof(prefix)));
+        assert(!memcmp(bytes + base + sizeof(prefix), expected, count * 12));
+    }
+}
+
+static void brush_ranges(QRWorld *section) {
+    int indices[] = {0, 1, 2};
+    drawVert_t verts[3] = {{.xyz = {0, 0, 0}}, {.xyz = {1, 0, 0}}, {.xyz = {0, 1, 0}}};
+    srfTriangles_t face = {SF_TRIANGLES, 3, 3, indices, verts};
+    surfaceType_t aperture = SF_FACE;
+    shader_t sky = {.qr_sun_direction = {1, 0, 0}, .qr_sun_irradiance = {255, 0, 0}};
+    msurface_t surfaces[] = {{&aperture, &sky}, {&face.surfaceType, &shaders[1]},
+                             {&face.surfaceType, &shaders[2]}};
+    bmodel_t models[257] = {{surfaces, 1}, {surfaces + 1, 1}};
+    models[255] = models[256] = models[1];
+    world_t map = {models, surfaces, 3, "{}", 257};
+    model_t high = {.type = MOD_BRUSH, .bmodel = &models[255]};
+    model_t low = {.type = MOD_BRUSH, .bmodel = &models[1]};
+    tr.world = &map;
+    tr.numModels = 4;
+    tr.models[2] = &high;
+    tr.models[3] = &low;
+    wrapped_t entries[] = {{entity}, {entity}, {entity}};
+    entries[0].e.hModel = 2;
+    entries[0].e.renderfx = RF_NOSHADOW;
+    entries[2].e.hModel = 3;
+    trRefdef_t *view = &backEnd.refdef;
+    *view = (trRefdef_t){.time = 5678, .num_entities = 3, .entities = entries,
+                         .qr_serial = 17, .qr_snapshot = 53, .qr_brush = {2u, [7] = 1u << 31}};
+    section->generation = (unsigned)++shared->epoch;
+    const uint32_t initial[] = {255, 0, 1, 1, 2, 1}, reordered[] = {1, 0, 1, 255, 2, 1};
+    // Two tracked movers surround an untracked MD3 with handle 1.
+    check_ranges(5, 3, 0, 40, 2, initial);
+    check_ranges(2, 3, 0, 39, 0, NULL);
+    wrapped_t swap = entries[0];
+    entries[0] = entries[2];
+    entries[2] = swap;
+    ++view->qr_serial;
+    check_ranges(5, 3, 0, 40, 2, reordered);
+    view->qr_brush[7] = 0;
+    check_ranges(5, 3, 0, 28, 1, reordered);
+    view->qr_brush[0] = 0;
+    check_ranges(2, 3, 0, 40, 0, NULL);
+    view->qr_brush[0] = 2;
+    view->qr_serial = 0;
+    check_ranges(2, 3, 0, 40, 0, NULL);
+    view->qr_serial = 19;
+    view->qr_snapshot = 0;
+    check_ranges(2, 3, 0, 40, 0, NULL);
+    view->qr_snapshot = 54;
+
+    // Aliased handles and skipped duplicates cannot identify the mover.
+    high.bmodel = low.bmodel;
+    check_ranges(2, 3, 0, 40, 0, NULL);
+    entries[2].e.renderfx = RF_FIRST_PERSON;
+    check_ranges(2, 2, 0, 40, 0, NULL);
+    entries[2].e.renderfx = RF_DEPTHHACK;
+    check_ranges(2, 2, 0, 40, 0, NULL);
+    entries[2].e.reType = 0;
+    check_ranges(5, 2, 0, 28, 1, reordered);
+    view->num_entities = 1;
+    refEntity_t *item = &entries[0].e;
+    item->renderfx = RF_THIRD_PERSON;
+    check_ranges(2, 1, 0, 40, 0, NULL);
+    item->renderfx = RF_CROSSHAIR;
+    check_ranges(2, 1, 0, 40, 0, NULL);
+    item->renderfx = RF_NOSHADOW;
+    item->axis[2][2] = -1;
+    check_ranges(2, 1, 0, 40, 0, NULL);
+    item->axis[2][2] = 2;
+    check_ranges(2, 1, 0, 40, 0, NULL);
+    item->axis[2][2] = 1;
+    verts[2].xyz[1] = 0.0001f;
+    item->origin[0] = 65536;
+    check_ranges(2, 1, 0, 40, 0, NULL);
+    item->origin[0] = 10;
+    verts[2].xyz[1] = 1;
+    indices[2] = 1;
+    check_ranges(2, 1, 0, 40, 0, NULL);
+    indices[2] = 2;
+    models[1].numSurfaces = 2;
+    shaders[2].numDeforms = 1;
+    check_ranges(2, 2, 0, 40, 0, NULL);
+    shaders[2].numDeforms = 0;
+    stages[2].stateBits = GLS_SRCBLEND_BITS;
+    check_ranges(2, 1, 0, 40, 0, NULL);
+    assert(qr_frame.omitted == 1);
+    stages[2].stateBits = 0;
+    const uint32_t pair[] = {1, 0, 2};
+    check_ranges(5, 2, 0, 28, 1, pair);
+    models[1].numSurfaces = 1;
+
+    // The highest out-of-mask model remains valid geometry. Never wrap
+    // its mask bit or dereference a misaligned or one-past pointer.
+    low.bmodel = &models[256];
+    check_ranges(2, 1, 0, 40, 0, NULL);
+    low.bmodel = models + 257;
+    QR_CaptureActors(4, 2048);
+    assert(qr_frame.failed && qr_scene_issue == QR_SCENE_BRUSH);
+    low.bmodel = (bmodel_t *)((unsigned char *)models + 1);
+    QR_CaptureActors(4, 2048);
+    assert(qr_frame.failed && qr_scene_issue == QR_SCENE_BRUSH);
+    low.bmodel = models + 1;
+    map.numBModels = -1;
+    QR_CaptureActors(4, 2048);
+    assert(qr_frame.failed && qr_scene_issue == QR_SCENE_BRUSH);
+    map.numBModels = 257;
+    view->num_entities = 2;
+    entries[1].e.axis[2][2] = 0;
+    QR_CaptureActors(4, 2048);
+    assert(qr_frame.failed && !qr_ranges.count && qr_frame_size(4096) == 48);
+    view->num_entities = 1;
+    map.entityString = "{ classname light origin \"1 2 3\" light 10 }";
+    section->generation = (unsigned)++shared->epoch;
+    check_ranges(5, 1, 1, 28, 1, reordered);
+    check_ranges(3, 1, 1, 27, 0, NULL);
+    sky.isSky = 1;
+    section->generation = (unsigned)++shared->epoch;
+    check_ranges(6, 1, 2, 28, 1, reordered);
+    check_ranges(4, 1, 2, 27, 0, NULL);
+    assert(qr_frame_size(48) == 48 && qr_frame.failed && !qr_ranges.count && !qr_range_bytes);
+    // Even a valid witness cannot upgrade one-shot diagnostics.
+    section->state = 2;
+    qr_continuous = 0;
+    check_ranges(1, 1, 0, 40, 0, NULL);
+    qr_continuous = 1;
+    section->state = 4;
+    check_ranges(6, 1, 2, 28, 1, reordered);
+    QR_EndCapture();
+    assert(!qr_ranges.count && !qr_range_bytes && !qr_frame.version);
+    tr.models[2] = tr.models[3] = NULL;
+    tr.numModels = 3;
+    tr.world = NULL;
+    *view = (trRefdef_t){0};
 }
 
 static void frame_packet(void) {
@@ -443,7 +607,7 @@ static void frame_packet(void) {
     tr.numModels = 3;
     tr.models[1] = &model;
     dlight_t point = {{-3, 5, 6}, {1, 0.5f, 0}, 16, 1};
-    backEnd.refdef = (trRefdef_t){1234, 3, 1, entries, &point};
+    backEnd.refdef = (trRefdef_t){1234, 3, 1, entries, &point, 0, 0, {0}};
     QR_CaptureActors(2, 1024);
     unsigned char bytes[48 + 32 + QR_ACTOR_PREFIX + 240];
     assert(qr_frame_size(32) == 0 && qr_frame_size(47) == 0 && !qr_frame.failed);
@@ -626,6 +790,7 @@ static void frame_packet(void) {
     assert(!qr_frame.failed && qr_frame.skipped == 1 && qr_actors->triangles == 2);
     entries[0].e = entity;
     actor_visibility();
+    brush_ranges(section);
     assert(!qr_world_retire(section, (unsigned)shared->epoch + 1));
     assert(qr_world_retire(section, (unsigned)shared->epoch));
     assert(!qr_world_retire(section, (unsigned)shared->epoch));
@@ -696,6 +861,7 @@ static struct { clSnapshot_t snap, snapshots[PACKET_BACKUP]; } cl;
 static LONG64 stamp;
 static QRBus *unused;
 #define qr_connect() ((QRBus *)&unused)
+#define QR_BrushIdentity(sample, time) ((void)0)
 #define getenv(name) "1"
 """ + observer + r"""
 static refdef_t view = { 100, 0, 0, QR_W, QR_H, 0 };

@@ -124,6 +124,115 @@ func _continuity() -> void:
         _check(view.prepare(1, frame, frame * 16, camera, PLANES, 10, 0, INPUT_SIZE, PERFORMANCE, 1)
                 and view.reset and view.commit(frame), "recover after identity %d" % invalid)
 
+static func _triangle(origin: Vector3, turned := false) -> PackedByteArray:
+    # A quarter turn around +Z moves the second vertex and rotates the normal.
+    var edge := Vector3.LEFT if turned else Vector3.UP
+    var normal := Vector3.UP if turned else Vector3.RIGHT
+    var data := PackedByteArray()
+    for uv: Vector2 in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN]:
+        var point := origin + uv.x * edge + uv.y * Vector3.BACK
+        data.append_array(PackedFloat32Array([point.x, point.y, point.z, uv.x, uv.y]).to_byte_array())
+        data.append_array(PackedInt32Array([7, -1]).to_byte_array())
+        data.append_array(PackedFloat32Array([normal.x, normal.y, normal.z]).to_byte_array())
+    return data
+
+static func _poses(mesh: PackedByteArray) -> PackedByteArray:
+    var data := PackedByteArray()
+    for p in range(0, mesh.size(), 40):
+        data.append_array(mesh.slice(p, p + 12))
+        data.append_array(PackedFloat32Array([1]).to_byte_array())
+    return data
+
+static func _ranges(serial: int, snapshot: int, records: Array) -> PackedByteArray:
+    return PackedInt32Array([0x51525001, serial, snapshot, records.size() / 3] + records).to_byte_array()
+
+static func _stage(view: Camera, frame: int, actors: PackedByteArray,
+        brushes: PackedByteArray, continuity := 11) -> bool:
+    return view.prepare(1, frame, frame * 16, _camera(), PLANES, 10, actors.size() / 120,
+            INPUT_SIZE, PERFORMANCE, continuity, actors, brushes)
+
+func _brush_motion() -> void:
+    var view := Camera.new()
+    var door := _triangle(Vector3(8, -3, 0)) + _triangle(Vector3(8, -3, 1))
+    var lifted := _triangle(Vector3(8, -3, 4)) + _triangle(Vector3(8, -3, 5))
+    var hinge := _triangle(Vector3(6, 1, -2))
+    var turned := _triangle(Vector3(6, 1, -2), true)
+    var invalid := PackedByteArray()
+    invalid.resize(48)
+    invalid.fill(0)
+    _check(_stage(view, 1, door + hinge, _ranges(40, 5, [1,0,2, 255,2,1]))
+            and view.reset and view.poses.count(0) == 144 and view.commit(1), "brush seed")
+    # Reorder keys and insert an untracked lookalike. The triangle indices
+    # and even the size of the dynamic packet differ between submissions.
+    var moved := turned + hinge + lifted
+    _check(_stage(view, 2, moved, _ranges(41, 5, [255,0,1, 1,2,2]))
+            and not view.reset and view.poses == _poses(hinge) + invalid + _poses(door)
+            and view.commit(2), "rotated and translated brushes follow keys")
+    _check(_stage(view, 3, moved, _ranges(42, 5, [255,0,1, 1,2,2]))
+            and view.poses == _poses(turned) + invalid + _poses(lifted),
+            "most recent committed brush poses")
+    _check(not view.commit(4) and view.poses.is_empty() and not view.commit(3), "failed brush commit")
+    _check(_stage(view, 4, moved, _ranges(43, 5, [255,0,1, 1,2,2]))
+            and view.reset and view.poses.count(0) == 192 and view.commit(4), "failed brush cut")
+
+    for attribute: int in [12, 16, 20, 24]:
+        var changed := moved.duplicate()
+        var last := changed.size() - 40 + attribute
+        changed[last] = changed[last] ^ 1
+        var pair := Camera.new()
+        _check(_stage(pair, 1, moved, _ranges(1, 1, [255,0,1, 1,2,2])) and pair.commit(1)
+                and _stage(pair, 2, changed, _ranges(2, 1, [255,0,1, 1,2,2]))
+                and pair.poses == _poses(turned) + invalid + invalid + invalid,
+                "late attribute change rejects whole brush %d" % attribute)
+
+func _brush_gaps() -> void:
+    var triangle := _triangle(Vector3(4, 1, 0))
+    var actors := triangle + triangle
+    var seed := _ranges(10, 7, [1,0,2])
+    var next := _ranges(11, 7, [1,0,2])
+    for changed: PackedByteArray in [_ranges(10, 7, [1,0,2]), _ranges(12, 7, [1,0,2]),
+            _ranges(11, 8, [1,0,2]), _ranges(11, 7, [1,0,1]), _ranges(11, 7, [2,0,2]),
+            PackedByteArray()]:
+        var pair := Camera.new()
+        _check(_stage(pair, 1, actors, seed) and pair.commit(1) and _stage(pair, 2, actors, changed)
+                and not pair.reset and pair.poses.count(0) == 96 and pair.commit(2),
+                "serial, snapshot, count, key or metadata gap")
+        if changed.is_empty():
+            _check(_stage(pair, 3, actors, next) and pair.poses.count(0) == 96,
+                    "missing sidecar clears committed brushes")
+    for ids: Array in [[0,0], [-1,-1], [1,0], [0,1], [1,2]]:
+        var pair := Camera.new()
+        _check(_stage(pair, 1, actors, seed, ids[0]) and pair.commit(1)
+                and _stage(pair, 2, actors, next, ids[1]) and pair.poses.count(0) == 96,
+                "brush continuity " + str(ids))
+    var view := Camera.new()
+    _check(_stage(view, 1, actors, seed) and view.commit(1) and _stage(view, 3, actors, next)
+            and view.reset and view.poses.count(0) == 96, "camera cut overrides brush continuity")
+
+func _invalid_brushes() -> void:
+    var view := Camera.new()
+    var triangle := _triangle(Vector3(4, 1, 0))
+    var actors := triangle + triangle
+    var valid := _ranges(1, 1, [1,0,1])
+    var bad_version := valid.duplicate()
+    bad_version.encode_u32(0, 0x51525002)
+    var oversized := valid.duplicate()
+    oversized.encode_u32(12, 256)
+    oversized.resize(16 + 256 * 12)
+    for malformed: PackedByteArray in [bad_version, oversized, valid.slice(0, 15),
+            valid.slice(0, 27), valid + PackedByteArray([0]), _ranges(1, 1, []),
+            _ranges(0, 1, [1,0,1]), _ranges(-1, 1, [1,0,1]), _ranges(1, 0, [1,0,1]),
+            _ranges(1, -1, [1,0,1]), _ranges(1, 1, [0,0,1]), _ranges(1, 1, [256,0,1]),
+            _ranges(1, 1, [1,0,0]), _ranges(1, 1, [1,1,2]), _ranges(1, 1, [1,-1,1]),
+            _ranges(1, 1, [1,1,-1]), _ranges(1, 1, [1,0,1, 1,1,1]),
+            _ranges(1, 1, [1,0,2, 2,1,1]), _ranges(1, 1, [1,1,1, 2,0,1])]:
+        _check(not _stage(view, 1, actors, malformed) and view.reset
+                and view.poses.is_empty() and view.params.is_empty(), "invalid brush packet")
+    _check(not _stage(view, 1, PackedByteArray(), valid)
+            and not _stage(view, 1, actors.slice(0, 239), valid), "missing or partial actor bytes")
+    _check(_stage(view, 1, actors, valid) and view.reset and view.commit(1),
+            "recover from malformed ranges")
+
 func _cycle(output: Vector2i, period: int, last: Vector2) -> void:
     var view := Camera.new()
     var camera := _camera()
@@ -228,6 +337,9 @@ func _initialize() -> void:
     _motion()
     _cuts()
     _continuity()
+    _brush_motion()
+    _brush_gaps()
+    _invalid_brushes()
     _cycle(INPUT_SIZE, 8, Vector2(1.0 / 16.0, 8.0 / 9.0) - Vector2(0.5, 0.5))
     _cycle(PERFORMANCE, 32, Vector2(1.0 / 64.0, 64.0 / 81.0) - Vector2(0.5, 0.5))
     _cycle(ULTRA_PERFORMANCE, 72, Vector2(9.0 / 128.0, 8.0 / 81.0) - Vector2(0.5, 0.5))

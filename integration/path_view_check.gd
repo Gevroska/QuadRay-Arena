@@ -323,6 +323,36 @@ func _run() -> String:
     if (not four.get("sun", false) or four.map_lights != 2 or four.actors != combined.actors
             or four.lights != three.lights + sun or View.scene_lights(four) != four.lights
             or not View.Scene._valid_lights(four.lights)): return "sun_with_actors"
+    # A range extension must not change the actor payload or the sun.
+    var ranges := PackedInt32Array([0x51525001, 7, 42, 1, 3, 0, 1]).to_byte_array()
+    for base: PackedByteArray in [mixed, daylight]:
+        var extended := base.duplicate()
+        var has_sun := base == daylight
+        var start := base.size() - actor.size()
+        extended.encode_u32(128, 0x51524606 if has_sun else 0x51524605)
+        extended.encode_u32(start + 4, Atlas.ACTOR_VERSION)
+        if View.Probe.valid_frame(extended, 128, 8): return "missing_ranges"
+        extended.append_array(ranges)
+        var sample := view.prepare(extended, 64, _fetch)
+        if (sample.get("brushes") != ranges or sample.actors != combined.actors
+                or sample.sun != has_sun or sample.lights != (four.lights if has_sun else three.lights)):
+            return "brush_split"
+        if View.Probe.valid_frame(extended.slice(0, -1), 128, 8): return "short_ranges"
+        for damage in [[128, 0x51524604], [128, 0x51524607], [160, 0], [start + 4, Atlas.VERSION],
+                [base.size(), 0], [base.size() + 12, 0], [base.size() + 12, 2], [base.size() + 12, 256]]:
+            var bad := extended.duplicate()
+            bad.encode_u32(damage[0], damage[1])
+            if View.Probe.valid_frame(bad, 128, 8): return "invalid_ranges"
+    var dark := mixed.slice(0, 176)
+    dark.encode_u32(128, 0x51524605)
+    dark.encode_u32(152, 0)
+    dark.encode_u32(156, 0)
+    dark.append_array(actor)
+    dark.encode_u32(180, Atlas.ACTOR_VERSION)
+    dark.append_array(ranges)
+    if not View.Probe.valid_frame(dark, 128, 8): return "brush_no_lights"
+    dark.encode_u32(128, 0x51524606)
+    if View.Probe.valid_frame(dark, 128, 8): return "brush_missing_sun"
     var just_sun := raw.slice(0, 176)
     just_sun.encode_u32(128, 0x51524604)
     just_sun.encode_u32(152, 1 << 16)

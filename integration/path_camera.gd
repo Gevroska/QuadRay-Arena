@@ -9,6 +9,9 @@ const MAX_STEP_MS := 250
 const MAX_STEP_UNITS := 128.0
 const MAX_SIDE := 16384
 const NATIVE_PHASES := 8
+const BRUSH_VERSION := 0x51525001
+const TRIANGLE_BYTES := 120
+const VERTEX_BYTES := 40
 
 var params := PackedByteArray()
 var poses := PackedByteArray()
@@ -28,10 +31,23 @@ var _axes := Basis.IDENTITY
 var _projection := Vector3.ZERO
 var _clip := PackedByteArray()
 
+# Committed history owns only the rebased vertices of trusted inline models.
+# Borrow the immutable actor packet until commit, with byte ranges [begin, end).
+var _brush_meshes: Dictionary[int, PackedByteArray] = {}
+var _brush_serial := 0
+var _brush_snapshot := 0
+var _pending_actors := PackedByteArray()
+var _pending_ranges: Dictionary[int, Vector2i] = {}
+
 func discard() -> void:
     # Keep sequence watermarks. A failed submission cannot be replayed.
     _pending = false
     _clip = PackedByteArray()
+    _brush_meshes.clear()
+    _brush_serial = 0
+    _brush_snapshot = 0
+    _pending_actors = PackedByteArray()
+    _pending_ranges.clear()
     params = PackedByteArray()
     poses = PackedByteArray()
     jitter = Vector2.ZERO
@@ -43,6 +59,14 @@ func _reject() -> bool:
 
 func commit(frame: int) -> bool:
     if not _pending or frame != _frame: return _reject()
+    _brush_meshes.clear()
+    for key in _pending_ranges:
+        var span := _pending_ranges[key]
+        var mesh := _pending_actors.slice(span.x, span.y)
+        if mesh.size() != span.y - span.x: return _reject()
+        _brush_meshes[key] = mesh
+    _pending_actors = PackedByteArray()
+    _pending_ranges.clear()
     _pending = false
     return true
 
@@ -115,12 +139,65 @@ func _cut(time_ms: int, eye: Vector3, axes: Basis, projection: Vector3) -> bool:
     # Trace of the relative rotation is 1 + 2*cos(angle). Include roll cuts.
     return axes.x.dot(_axes.x) + axes.y.dot(_axes.y) + axes.z.dot(_axes.z) <= 2.0
 
+# The producer guarantees complete BSP triangle order within each unique
+# inline model. Check the entire range before marking any vertex valid.
+func _match_brush(previous: PackedByteArray, actors: PackedByteArray, span: Vector2i) -> void:
+    if previous.size() != span.y - span.x: return
+    for p in range(0, previous.size(), VERTEX_BYTES):
+        # Compare UV, rebased material and tint bitwise. World-space normals
+        # can rotate with the brush, just as positions can move.
+        if (previous.decode_u64(p + 12) != actors.decode_u64(span.x + p + 12)
+                or previous.decode_u64(p + 20) != actors.decode_u64(span.x + p + 20)):
+            return
+    var dst := span.x / VERTEX_BYTES * 16
+    for p in range(0, previous.size(), VERTEX_BYTES):
+        poses.encode_u64(dst, previous.decode_u64(p))
+        poses.encode_u32(dst + 8, previous.decode_u32(p + 8))
+        poses.encode_float(dst + 12, 1.0)
+        dst += 16
+
+func _stage_brushes(actors: PackedByteArray, brushes: PackedByteArray,
+        moving_count: int, continuity: int) -> bool:
+    if brushes.is_empty():
+        return actors.is_empty() or actors.size() == moving_count * TRIANGLE_BYTES
+    if (actors.size() != moving_count * TRIANGLE_BYTES or brushes.size() < 16
+            or brushes.decode_u32(0) != BRUSH_VERSION):
+        return false
+    var serial := brushes.decode_u32(4)
+    var snapshot := brushes.decode_u32(8)
+    var count := brushes.decode_u32(12)
+    if (serial < 1 or serial > 0x7fffffff or snapshot < 1 or snapshot > 0x7fffffff
+            or count < 1 or count > 255 or brushes.size() != 16 + count * 12):
+        return false
+    var end := 0
+    for p in range(16, brushes.size(), 12):
+        var key := brushes.decode_u32(p)
+        var first := brushes.decode_u32(p + 4)
+        var length := brushes.decode_u32(p + 8)
+        if (key < 1 or key > 255 or _pending_ranges.has(key) or first < end
+                or length < 1 or first + length > moving_count):
+            return false
+        end = first + length
+        _pending_ranges[key] = Vector2i(first, end) * TRIANGLE_BYTES
+    if continuity <= 0:
+        _pending_ranges.clear()
+        return true
+    if (not reset and _continuity > 0 and snapshot == _brush_snapshot
+            and serial == _brush_serial + 1):
+        for key in _pending_ranges:
+            if _brush_meshes.has(key):
+                _match_brush(_brush_meshes[key], actors, _pending_ranges[key])
+    _pending_actors = actors
+    _brush_serial = serial
+    _brush_snapshot = snapshot
+    return true
+
 # Standalone callers may omit continuity to use only the camera heuristics.
 # A transport value of zero never authorizes reuse, even after another zero.
 func prepare(generation: int, frame: int, time_ms: int, camera: PackedByteArray,
         planes: Vector2, world_count: int, moving_count: int,
         input_extent: Vector2i = Vector2i.ZERO, output_extent: Vector2i = Vector2i.ZERO,
-        continuity: int = -1) -> bool:
+        continuity: int = -1, actors := PackedByteArray(), brushes := PackedByteArray()) -> bool:
     var period := _period(input_extent, output_extent)
     if (period == 0 or _pending or generation <= 0 or generation < _generation or frame <= _frame
             or continuity < -1 or continuity > 0x7fffffff
@@ -142,10 +219,10 @@ func prepare(generation: int, frame: int, time_ms: int, camera: PackedByteArray,
     _phase = 1 if reset else _phase % period + 1
     jitter = _halton(_phase)
 
-    # latency::PreviousPose. No stable actor/triangle identity is available
-    # in this stream, so every dynamic correspondence stays invalid.
+    # latency::PreviousPose. Unsupported meshes and missing ranges stay invalid.
     if poses.resize(moving_count * 48) != OK: return _reject()
     poses.fill(0)
+    if not _stage_brushes(actors, brushes, moving_count, continuity): return _reject()
     params = current.duplicate()
     params.append_array(current if reset else _clip)
     if params.resize(160) != OK: return _reject()

@@ -30,7 +30,7 @@ func submit(frame: PackedByteArray, pos: int) -> void:
     var num_lights := light_count(frame.decode_u32(tail+24))
     var first_actor := tail + 48 + num_lights * 32
     var lights := frame.slice(tail+48, first_actor)
-    var actors := frame.slice(first_actor)
+    var actors := frame.slice(first_actor, first_actor + frame.decode_u32(tail + 32))
     var pack := Atlas.new()
     if not data is PackedByteArray or not pack.build_pair(data, actors, epoch, _fetch):
         print("QR_WORLD_FAIL packet ", pack.last_error)
@@ -49,6 +49,13 @@ func submit(frame: PackedByteArray, pos: int) -> void:
 static func light_count(counts: int) -> int:
     return (counts & 0xffff) + (counts >> 16)
 
+# Only versions 3, 4 and 6 require a map light. Versions 4 and 6 end
+# with the explicit sun. Version 5 also supports a level without lights.
+static func valid_lamp_count(version: int, count: int) -> bool:
+    if version < 0x51524603: return count == 0
+    var sun := version in [0x51524604, 0x51524606]
+    return (count > 0 or version == 0x51524605) and count <= 4064 + int(sun)
+
 static func valid_frame(frame: PackedByteArray, tail: int, epoch: int) -> bool:
     if tail < 0 or tail + 48 > frame.size() or epoch <= 0: return false
     var version := frame.decode_u32(tail)
@@ -56,20 +63,31 @@ static func valid_frame(frame: PackedByteArray, tail: int, epoch: int) -> bool:
     # The reserved zero in v1 is also the unknown view identity in v2.
     if version == 0x51524601:
         if continuity != 0: return false
-    elif version not in [0x51524602, 0x51524603, 0x51524604] or continuity > 0x7fffffff:
+    elif version < 0x51524602 or version > 0x51524606 or continuity > 0x7fffffff:
         return false
     # The producer reserves this tag for a failed snapshot only.
     if (frame.decode_u32(tail+36) & 0xffff0000) == 0x51520000: return false
     var counts := frame.decode_u32(tail+24)
     var moving := counts & 0xffff
     var lamps := counts >> 16
-    var sun := version == 0x51524604
-    if (version >= 0x51524603) != (lamps > 0) or lamps > 4064 + int(sun): return false
+    var sun := version in [0x51524604, 0x51524606]
+    if not valid_lamp_count(version, lamps): return false
     var size := frame.decode_u32(tail+32)
     var end := tail + 48 + light_count(counts) * 32
     if (frame.decode_u32(tail+4) != epoch or moving > 32
             or (frame.decode_u32(tail+28) >> moving) != 0
-            or end + size != frame.size()): return false
+            or end + size > frame.size()): return false
+    var extra := end + size
+    if version >= 0x51524605:
+        # A v5/6 trailer follows a compact actor packet. Check its envelope
+        # before fetching the world. The camera checks each range against
+        # validated, rebased geometry before authorizing correspondence.
+        if (size < Atlas.PREFIX + 120 or frame.decode_u32(end + 4) != Atlas.ACTOR_VERSION
+                or extra + 16 > frame.size() or frame.decode_u32(extra) != 0x51525001):
+            return false
+        var entries := frame.decode_u32(extra + 12)
+        if entries < 1 or entries > 255 or extra + 16 + 12 * entries != frame.size(): return false
+    elif extra != frame.size(): return false
     # The scene validates every light. Prevent an older packet from claiming a sun.
     return counts == 0 or frame.decode_u32(end-4) == int(sun)
 
