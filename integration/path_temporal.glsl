@@ -39,6 +39,25 @@ const float FIREFLY_SUPPORT = 4.0;
 bool finite4(vec4 x) { return !any(isnan(x)) && !any(isinf(x)); }
 float peak(vec3 x) { return max(max(x.r,x.g),x.b); }
 
+// Transport a tap to the receiving texel before averaging. A common
+// irradiance then retains diffuse texture. The floor bounds sensitivity
+// near black. Keep glossy radiance unscaled and bypass primary emitters.
+const float DIFFUSE_FLOOR = 0.01;
+bool similar_diffuse(vec3 a, vec3 b) {
+    vec3 delta = abs(a-b);
+    return peak(delta) <= ALBEDO_LIMIT
+        && all(lessThanEqual(3.0*delta,a+b+vec3(2.0*DIFFUSE_FLOOR)));
+}
+
+vec3 at_center(vec3 rgb, vec3 a, vec3 b, float roughness) {
+    // Fade both reflectances toward the same midpoint. Swapping the
+    // endpoints must invert the correction even at intermediate gloss.
+    float t = smoothstep(0.10,0.40,roughness);
+    vec3 mid = 0.5*(a+b);
+    vec3 ratio = (mix(mid,a,t)+vec3(DIFFUSE_FLOOR))/(mix(mid,b,t)+vec3(DIFFUSE_FLOOR));
+    return rgb*ratio;
+}
+
 bool valid_guides(float z, vec4 n, vec4 a) {
     if (isnan(z) || isinf(z) || z < 0.0 || !finite4(n) || !finite4(a)) return false;
     if (z == 0.0) return n == vec4(0.0) && a == vec4(0.0);
@@ -52,7 +71,7 @@ bool matches(float target, vec4 n, vec4 a, float z, vec4 other_n, vec4 other_a) 
     if (a.a != 1.0 || other_a.a != 1.0) return false;
     return abs(z-target) <= max(DEPTH_FLOOR,DEPTH_SCALE*target)
         && dot(n.xyz,other_n.xyz) >= NORMAL_MIN && abs(n.w-other_n.w) <= ROUGHNESS_LIMIT
-        && peak(abs(a.rgb-other_a.rgb)) <= ALBEDO_LIMIT;
+        && similar_diffuse(a.rgb,other_a.rgb);
 }
 
 // Reject the whole bilinear footprint at a silhouette. Renormalizing isolated
@@ -74,12 +93,13 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, out vec4 history) {
         float weight = (x == 0 ? 1.0-f.x : f.x) * (y == 0 ? 1.0-f.y : f.y);
         if (weight <= 0.0) continue;
         ivec2 q = base + ivec2(x,y);
-        if (!matches(target,n,a,texelFetch(previous_depth,q,0).r,
-                     texelFetch(previous_normals,q,0),texelFetch(previous_diffuse,q,0))) return false;
+        vec4 old_n = texelFetch(previous_normals,q,0);
+        vec4 old_a = texelFetch(previous_diffuse,q,0);
+        if (!matches(target,n,a,texelFetch(previous_depth,q,0).r,old_n,old_a)) return false;
         vec4 tap = texelFetch(previous_color,q,0);
         if (!finite4(tap) || tap.a < 1.0 || tap.a > MAX_HISTORY
             || any(lessThan(tap.rgb,vec3(0.0)))) return false;
-        rgb += weight*tap.rgb;
+        rgb += weight*at_center(tap.rgb,a.rgb,old_a.rgb,min(n.w,old_n.w));
         age = min(age,tap.a);
     }
     // Primary motion cannot track reflected objects or moving illumination.
@@ -116,11 +136,12 @@ void main() {
         for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x) {
             ivec2 q = p + ivec2(x,y);
             if (q == p || any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size))) continue;
-            if (!matches(z,n,a,texelFetch(depth,q,0).r,
-                         texelFetch(normals,q,0),texelFetch(diffuse,q,0))) continue;
+            vec4 other_n = texelFetch(normals,q,0);
+            vec4 other_a = texelFetch(diffuse,q,0);
+            if (!matches(z,n,a,texelFetch(depth,q,0).r,other_n,other_a)) continue;
             vec3 c = texelFetch(radiance,q,0).rgb;
             if (!finite4(vec4(c,0.0))) continue;
-            c = max(c,vec3(0.0));
+            c = at_center(max(c,vec3(0.0)),a.rgb,other_a.rgb,min(n.w,other_n.w));
             brightest = max(brightest,peak(c));
             sum += c;
             squares += c*c;

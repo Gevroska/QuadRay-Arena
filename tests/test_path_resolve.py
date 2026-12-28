@@ -61,6 +61,19 @@ WALL = Guide(8)
 SKY = Guide(0, (0, 0, 0), 0, (0, 0, 0))
 
 
+def ratio(center: float, neighbor: float) -> float:
+    return (center + LIMITS["DIFFUSE_FLOOR"]) / (neighbor + LIMITS["DIFFUSE_FLOOR"])
+
+
+def transport(value: float, center: float, neighbor: float, roughness: float) -> float:
+    """Single channel, with the smaller of the two linear roughness values."""
+    t = min(1., max(0., (roughness - .10) / .30))
+    scale = t * t * (3 - 2 * t)
+    midpoint = (center + neighbor) / 2
+    return value * ratio(midpoint + scale * (center - midpoint),
+                         midpoint + scale * (neighbor - midpoint))
+
+
 def compatible(target: Guide, other: Guide) -> bool:
     if target.depth == 0 or other.depth == 0:
         return target == other == SKY
@@ -70,7 +83,8 @@ def compatible(target: Guide, other: Guide) -> bool:
     return (abs(target.depth - other.depth) <= tolerance
             and sum(a * b for a, b in zip(target.normal, other.normal)) >= LIMITS["NORMAL_MIN"]
             and abs(target.roughness - other.roughness) <= LIMITS["ROUGHNESS_LIMIT"]
-            and max(abs(a - b) for a, b in zip(target.diffuse, other.diffuse)) <= LIMITS["ALBEDO_LIMIT"])
+            and all(abs(a - b) <= LIMITS["ALBEDO_LIMIT"] and .5 <= ratio(a, b) <= 2
+                    for a, b in zip(target.diffuse, other.diffuse)))
 
 
 def taps(pixel: tuple[int, int], motion: tuple[float, float],
@@ -98,8 +112,11 @@ def history_age(current: Guide, expected_depth: float, history: list[tuple[Guide
     return min(int(LIMITS["MAX_HISTORY"]), 1 + min(count for _, count in history))
 
 
-def limit_peak(rgb: tuple[float, float, float], neighbors: list[tuple[Guide, float]]) -> tuple[float, ...]:
-    peaks = [peak for guide, peak in neighbors if compatible(WALL, guide)]
+def limit_peak(rgb: tuple[float, float, float], neighbors: list[tuple[Guide, float]],
+               center: Guide = WALL) -> tuple[float, ...]:
+    """Neutral diffuse guides with scalar neighbor radiance."""
+    peaks = [transport(peak, center.diffuse[0], guide.diffuse[0], min(center.roughness, guide.roughness))
+             for guide, peak in neighbors if compatible(center, guide)]
     if len(peaks) < LIMITS["FIREFLY_SUPPORT"]:
         return rgb
     ceiling = LIMITS["FIREFLY_GAIN"] * max(peaks) + LIMITS["FIREFLY_FLOOR"]
@@ -150,8 +167,88 @@ class PathResolveTests(unittest.TestCase):
                          [(1, 0, 0, 0), (2, 0, 0, 0), (4, 1, 0, 0)])
         self.assertRegex(SPATIAL, r"pc\.last_pass\s*!=\s*0u\s*\?\s*1\.0\s*:")
         spatial = constants(SPATIAL)
-        for key in ("DEPTH_FLOOR", "DEPTH_SCALE", "NORMAL_MIN", "ROUGHNESS_LIMIT", "ALBEDO_LIMIT"):
+        for key in ("DEPTH_FLOOR", "DEPTH_SCALE", "NORMAL_MIN", "ROUGHNESS_LIMIT",
+                    "ALBEDO_LIMIT", "DIFFUSE_FLOOR"):
             self.assertEqual(spatial[key], LIMITS[key], key)
+
+    def test_diffuse_helpers_and_tap_order(self):
+        temporal, spatial = ("".join(source.split()) for source in (TEMPORAL, SPATIAL))
+        for name in ("similar_diffuse", "at_center"):
+            pattern = rf"{name}\([^{{}}]*\)\{{[^{{}}]*\}}"
+            self.assertEqual(re.search(pattern, temporal)[0], re.search(pattern, spatial)[0])
+        self.assertIn("vec3delta=abs(a-b);returnpeak(delta)<=ALBEDO_LIMIT"
+                      "&&all(lessThanEqual(3.0*delta,a+b+vec3(2.0*DIFFUSE_FLOOR)));", temporal)
+        self.assertIn("floatt=smoothstep(0.10,0.40,roughness);vec3mid=0.5*(a+b);"
+                      "vec3ratio=(mix(mid,a,t)+vec3(DIFFUSE_FLOOR))/"
+                      "(mix(mid,b,t)+vec3(DIFFUSE_FLOOR));returnrgb*ratio;", temporal)
+        self.assertIn("&&similar_diffuse(a.rgb,other_a.rgb);", temporal)
+        self.assertIn("&&similar_diffuse(a.rgb,albedo_depth_tile[center].rgb);", spatial)
+        # Transform each history tap before interpolation and each neighbor
+        # before computing either highlight support or spatial color weights.
+        self.assertIn("rgb+=weight*at_center(tap.rgb,a.rgb,old_a.rgb,min(n.w,old_n.w));", temporal)
+        self.assertIn("c=at_center(max(c,vec3(0.0)),a.rgb,other_a.rgb,min(n.w,other_n.w));"
+                      "brightest=max(brightest,peak(c));sum+=c;", temporal)
+        self.assertRegex(spatial, r"c=at_center\(c,a,b,min\(n.w,m.w\)\);[^{}]+color_edge=peak\(abs\(base.rgb-c\)")
+
+    def test_absolute_and_relative_diffuse_edges(self):
+        self.assertEqual(LIMITS["ALBEDO_LIMIT"], .08)
+        self.assertEqual(LIMITS["DIFFUSE_FLOOR"], .01)
+        # Only one channel changes. A bright channel must not mask a dark edge.
+        for a, b, allowed in ((.5, .579, True), (.5, .581, False),
+                              (0, .01, True), (0, .011, False), (.01, .07, False)):
+            left = replace(WALL, diffuse=(.8, a, .4))
+            right = replace(WALL, diffuse=(.8, b, .4))
+            for center, tap in ((left, right), (right, left)):
+                with self.subTest(center=center, tap=tap):
+                    self.assertEqual(compatible(center, tap), allowed)
+                    self.assertEqual(history_age(center, 8, [(tap, 5)]), 6 if allowed else 1)
+        dark = replace(WALL, diffuse=(0, 0, 0))
+        highlight = replace(WALL, diffuse=(.07, .07, .07))
+        support = [(dark, .5)] * 4
+        spark = (256, 64, 16)
+        self.assertEqual(limit_peak(spark, support + [(highlight, 512)], dark), (4.25, 1.0625, .265625))
+        # A nearby accepted tap contributes half its peak at this dark center.
+        dim = replace(WALL, diffuse=(.01, .01, .01))
+        self.assertEqual(limit_peak(spark, support + [(dim, 2)], dark), (8.25, 2.0625, .515625))
+
+    def test_transport_bounds_and_glossy_bypass(self):
+        for center, neighbor, factor in ((0, .01, .5), (.01, 0, 2)):
+            for roughness in (0, .10):
+                self.assertEqual(transport(64, center, neighbor, roughness), 64)
+            for roughness in (.15, .25, .35):
+                result = transport(64, center, neighbor, roughness)
+                self.assertGreater(result, min(64, 64 * factor))
+                self.assertLess(result, max(64, 64 * factor))
+                self.assertAlmostEqual(transport(result, neighbor, center, roughness), 64)
+            for roughness in (.40, 1):
+                self.assertEqual(transport(64, center, neighbor, roughness), 64 * factor)
+        for albedo in (0, .01, .5, 1):
+            for roughness in (0, .25, 1):
+                self.assertEqual(transport(64, albedo, albedo, roughness), 64)
+
+    def test_jittered_stripes_keep_diffuse_contrast(self):
+        # Periodic one-pixel vertical stripes under constant irradiance.
+        # A half-pixel jitter change gives equal weight to opposite stripes.
+        # The spatial [1,2,1] pass also gives them equal weight before edge
+        # penalties. Wider passes land on the same stripe.
+        albedo = (.10, .12)
+        guides = [replace(WALL, diffuse=(a,) * 3) for a in albedo]
+        self.assertTrue(compatible(*guides))
+        raw = [3 * a for a in albedo]
+        history = raw
+        for age in range(2, 17):
+            jitter = .25 if age % 2 else -.25
+            accumulated = []
+            for i, a in enumerate(albedo):
+                weights = taps((8 + i, 8), (0, 0), (jitter, jitter), (-jitter, -jitter))
+                projected = sum(w * transport(history[x % 2], a, albedo[x % 2], .5)
+                                for (x, _), w in weights.items())
+                accumulated.append((projected * (age - 1) + raw[i]) / age)
+            history = accumulated
+            resolved = [(history[i] + transport(history[1-i], a, albedo[1-i], .5)) / 2
+                        for i, a in enumerate(albedo)]
+            self.assertGreater(resolved[1] - resolved[0], .9 * (raw[1] - raw[0]))
+            self.assertAlmostEqual(sum(resolved), sum(raw), delta=.001)
 
     def test_workgroups_and_push_layouts(self):
         for source, fields in (

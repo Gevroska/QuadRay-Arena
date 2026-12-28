@@ -1567,4 +1567,135 @@ func _scrolling_mask(camera: PackedByteArray) -> void:
             _finish("scroll_light_%d_%f_%f" % [i,red,distance_units])
             return
     print("QR_PATH_SCROLL_MASK frames=6")
-    _finish("ok")
+    var issue := _contrast_probe()
+    _finish("ok" if issue.is_empty() else "contrast_" + issue)
+
+# Only the producers are synthetic. Drive the actual resolve banks, jitter
+# correction and spatial passes with repeatable, noise-free primary guides.
+const CONTRAST_SIZE := Vector2i(96, 64)
+
+class ContrastScene extends "res://path_scene.gd":
+    var sample_frame := 0
+    func generation() -> int: return 1
+    func frame_id() -> int: return sample_frame
+    func extent() -> Vector2i: return CONTRAST_SIZE
+
+class ContrastMotion extends "res://motion_pass.gd":
+    func is_bound_to(source: Scene) -> bool: return source is ContrastScene
+    func is_current(source: Scene, epoch: int, frame: int) -> bool:
+        return is_bound_to(source) and epoch == source.generation() and frame == source.frame_id()
+
+func _contrast_input(image: Image, format_id: RenderingDevice.DataFormat) -> RID:
+    var fmt := RDTextureFormat.new()
+    fmt.width = image.get_width()
+    fmt.height = image.get_height()
+    fmt.format = format_id
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    return rd.texture_create(fmt, RDTextureView.new(), [image.get_data()])
+
+func _contrast_probe() -> String:
+    var source := ContrastScene.new()
+    var vectors := ContrastMotion.new()
+    var target := Resolve.new()
+    var size := source.extent()
+    var light := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGBAH)
+    var guide := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGBAH)
+    # Top tiles have unit illumination. Bottom tiles have the very same
+    # radiance variations on a flat gray guide, so the variations are noise.
+    for x in 64:
+        var width := 1 if x < 32 else 4
+        var gray := 0.10 if (x & width) == 0 else 0.12
+        light.fill_rect(Rect2i(x, 0, 1, 64), Color(gray, gray, gray))
+        guide.fill_rect(Rect2i(x, 0, 1, 32), Color(gray, gray, gray))
+    guide.fill_rect(Rect2i(0, 32, 64, 32), Color(0.11, 0.11, 0.11))
+    # A legitimate bright texel under uniform 40x illumination.
+    light.fill_rect(Rect2i(64, 0, 32, 64), Color(0.04, 0.04, 0.04))
+    guide.fill_rect(Rect2i(64, 0, 32, 64), Color(0.001, 0.001, 0.001))
+    light.set_pixel(80, 32, Color(2.8, 2.8, 2.8))
+    guide.set_pixel(80, 32, Color(0.07, 0.07, 0.07))
+    source.radiance = _contrast_input(light, Scene.HDR)
+    source.diffuse = _contrast_input(guide, Scene.HDR)
+    guide.fill(Color(0, 0, 1, 0.49))
+    source.normals = _contrast_input(guide, Scene.HDR)
+    var distance := Image.create_empty(size.x, size.y, false, Image.FORMAT_RF)
+    distance.fill(Color(8, 0, 0))
+    source.depth = _contrast_input(distance, Scene.SCALAR)
+    vectors.previous_depth = source.depth
+    var motion := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGH)
+    motion.fill(Color.BLACK)
+    vectors.motion = _contrast_input(motion, RenderingDevice.DATA_FORMAT_R16G16_SFLOAT)
+    var valid := Image.create_empty(size.x, size.y, false, Image.FORMAT_R8)
+    valid.fill(Color.WHITE)
+    vectors.validity = _contrast_input(valid, RenderingDevice.DATA_FORMAT_R8_UNORM)
+    var inputs: Array[RID] = [source.radiance, source.diffuse, source.normals, source.depth,
+            vectors.motion, vectors.validity]
+    var issue := "textures"
+    if not RID() in inputs:
+        if target.start(source, vectors):
+            issue = _contrast_frames(source, target)
+        else:
+            issue = "start_" + target.last_error
+    target.close()
+    for handle in inputs:
+        if handle.is_valid(): rd.free_rid(handle)
+    return issue
+
+func _contrast_frames(source: ContrastScene, target: Resolve) -> String:
+    var failures := PackedStringArray()
+    for frame in range(1, 4):
+        source.sample_frame = frame
+        # Stress half-pixel reprojection without changing the guide pattern,
+        # then hold the phase to distinguish rejection from disabled history.
+        var jitter := Vector2.ZERO if frame == 1 else Vector2(-0.5, 0)
+        if not target.resolve(1, frame, jitter, frame == 1):
+            return "dispatch_%d_%s" % [frame, target.last_error]
+        var history := rd.texture_get_data(target.history_for_check(), 0)
+        var resolved := rd.texture_get_data(target.color, 0)
+        if history.size() != CONTRAST_SIZE.x * CONTRAST_SIZE.y * 8 or resolved.size() != history.size():
+            return "readback_%d" % frame
+        var bright := history.decode_half((32 * CONTRAST_SIZE.x + 80) * 8)
+        print("QR_PATH_CONTRAST_BRIGHT frame=%d temporal=%.6f error=%.6f" % [frame, bright, bright - 2.8])
+        if not is_finite(bright) or absf(bright - 2.8) > 0.01:
+            failures.append("frame%d_temporal_bright_%.6f" % [frame, bright])
+        for width: int in [1, 4]:
+            var failure := _contrast_tile(history, resolved, frame, width)
+            if not failure.is_empty(): failures.append(failure)
+    return ",".join(failures)
+
+func _contrast_tile(history: PackedByteArray, resolved: PackedByteArray, frame: int, width: int) -> String:
+    # A seven-pixel spatial radius plus the half-pixel lookup fits inside
+    # the excluded eight-pixel border. Each stripe class has 128 samples.
+    var start := 8 if width == 1 else 40
+    var means := Vector2.ZERO
+    var squared_error := 0.0
+    var min_age := 16.0
+    for y in range(8, 24):
+        for x in range(start, start + 16):
+            var p := (y * CONTRAST_SIZE.x + x) * 8
+            var q := p + 32 * CONTRAST_SIZE.x * 8
+            var value := resolved.decode_half(p)
+            var error := resolved.decode_half(q) - 0.11
+            var age := history.decode_half(p + 6)
+            var control_age := history.decode_half(q + 6)
+            if (not is_finite(value) or not is_finite(error) or not is_finite(age)
+                    or control_age != frame or age != frame):
+                return "frame%d_width%d_pixel%d_%d_age%s_control%s" % [frame, width, x, y, age, control_age]
+            if frame == 2 and width == 1:
+                # A half-pixel footprint blends both previous stripes, then
+                # combines that result with the current sample at age two.
+                var expected := 0.100385 if (x & 1) == 0 else 0.119545
+                var temporal := history.decode_half(p)
+                if not is_finite(temporal) or absf(temporal - expected) > 0.0002:
+                    return "reprojection_%d_%f" % [x, temporal]
+            min_age = minf(min_age, age)
+            means[int((x & width) != 0)] += value / 128.0
+            squared_error += error * error / 256.0
+    var retained := (means.y - means.x) / 0.02
+    var bias := 0.5 * (means.x + means.y) - 0.11
+    var rms := sqrt(squared_error)
+    var report := "frame=%d width=%d low=%.6f high=%.6f retention=%.4f bias=%.6f noise_rms=%.6f min_age=%d" % [
+            frame, width, means.x, means.y, retained, bias, rms, min_age]
+    print("QR_PATH_CONTRAST ", report)
+    if (retained < 0.80 or absf(bias) > 0.001 or rms > 0.005):
+        return report
+    return ""

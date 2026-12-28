@@ -29,6 +29,25 @@ shared vec4 albedo_depth_tile[SIDE*SIDE];
 bool finite4(vec4 x) { return !any(isnan(x)) && !any(isinf(x)); }
 float peak(vec3 x) { return max(max(x.r,x.g),x.b); }
 
+// Transport a tap to the receiving texel before averaging. A common
+// irradiance then retains diffuse texture. The floor bounds sensitivity
+// near black. Keep glossy radiance unscaled and bypass primary emitters.
+const float DIFFUSE_FLOOR = 0.01;
+bool similar_diffuse(vec3 a, vec3 b) {
+    vec3 delta = abs(a-b);
+    return peak(delta) <= ALBEDO_LIMIT
+        && all(lessThanEqual(3.0*delta,a+b+vec3(2.0*DIFFUSE_FLOOR)));
+}
+
+vec3 at_center(vec3 rgb, vec3 a, vec3 b, float roughness) {
+    // Fade both reflectances toward the same midpoint. Swapping the
+    // endpoints must invert the correction even at intermediate gloss.
+    float t = smoothstep(0.10,0.40,roughness);
+    vec3 mid = 0.5*(a+b);
+    vec3 ratio = (mix(mid,a,t)+vec3(DIFFUSE_FLOOR))/(mix(mid,b,t)+vec3(DIFFUSE_FLOOR));
+    return rgb*ratio;
+}
+
 // Even the widest pass checks every intervening pixel. A sparse kernel
 // checking only its endpoints would jump across one-pixel fences.
 bool compatible(int center, int i, float previous_z) {
@@ -37,7 +56,7 @@ bool compatible(int center, int i, float previous_z) {
     vec4 ref = normal_tile[center];
     return a.w > 0.0 && abs(a.w-previous_z) <= max(DEPTH_FLOOR,DEPTH_SCALE*previous_z)
         && dot(n.xyz,ref.xyz) >= NORMAL_MIN && abs(n.w-ref.w) <= ROUGHNESS_LIMIT
-        && peak(abs(a.rgb-albedo_depth_tile[center].rgb)) <= ALBEDO_LIMIT;
+        && similar_diffuse(a.rgb,albedo_depth_tile[center].rgb);
 }
 
 bool connected(int center, ivec2 dir, int stride) {
@@ -104,8 +123,7 @@ void main() {
         int i = center + stride*(x+y*SIDE);
         vec3 b = albedo_depth_tile[i].rgb;
         vec4 m = normal_tile[i];
-        // Relative albedo protects dark patterns. No division by an albedo
-        // channel is needed to reconstruct glossy or emissive contributions.
+        c = at_center(c,a,b,min(n.w,m.w));
         float texture_edge = peak(abs(a-b)/(a+b+vec3(0.04)));
         float color_edge = peak(abs(base.rgb-c))/(peak(base.rgb+c)+0.04);
         vec3 dn = n.xyz-m.xyz;
