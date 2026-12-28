@@ -255,7 +255,7 @@ func _run() -> void:
             quit(3)
             return
     # Recreate the desktop at each launch to require disk-backed selection.
-    for visit in 3:
+    for visit in 4:
         var host := Host.new()
         root.add_child(host)
         await process_frame
@@ -270,7 +270,7 @@ func _run() -> void:
         host.poll_catalog()
         var panel := host.campaign
         if (not panel.visible or panel._focus != "play" or not host.launches.is_empty()
-                or panel._stage != (24 if visit == 0 else 25) or panel._skill != (5 if visit == 2 else 4)
+                or panel._stage != (24 if visit == 0 else 25) or panel._skill != (5 if visit >= 2 else 4)
                 or host.profile.is_complete() != (visit > 0) or host.profile.recovered):
             quit(6)
             return
@@ -319,9 +319,22 @@ func _run() -> void:
                 quit(14)
                 return
             _key(KEY_ESCAPE)
-        elif (host.profile.best_rank(25, 4) != 1 or host.profile.best_rank(25, 5) != 2
-                or host.profile.medal_totals()[4] != 6):
-            quit(15)
+        elif visit == 2:
+            if (host.profile.best_rank(25, 4) != 1 or host.profile.best_rank(25, 5) != 2
+                    or host.profile.medal_totals()[4] != 6):
+                quit(15)
+                return
+            # A win on another skill improves its own rank without completing the career again.
+            _key(KEY_ENTER)
+            if (not host.finish(25, 5, 1) or panel._focus != "back" or "next" in panel._actions
+                    or panel._save_notice() != "Progress saved" or not panel._unlock_notice().is_empty()):
+                quit(17)
+                return
+            _key(KEY_ENTER)
+        elif (host.profile.best_rank(25, 4) != 1 or host.profile.best_rank(25, 5) != 1
+                or host.profile.best_awards(25, 4)[4] != 2 or host.profile.best_awards(25, 5)[4] != 2
+                or host.profile.medal_totals()[4] != 8):
+            quit(18)
             return
         _key(KEY_ESCAPE)
         if panel.visible or not host.menu.visible or host.connecting or not host.launches.is_empty():

@@ -577,7 +577,9 @@ func save_result() -> void:
     if not saving or result.is_empty(): return
     var following := 1 if stage == 0 else 5 + 4 * floori((stage - 1) / 4.0)
     var was_open := profile.is_unlocked(following)
+    var was_complete := profile.is_complete()
     var saved := profile.record(stage, skill, result.rank, result.awards) == OK
+    result.new_completion = saved and not was_complete and profile.is_complete()
     result.new_tier = 0
     if saved and not was_open and profile.is_unlocked(following):
         result.new_tier = 1 + floori((following - 1) / 4.0)

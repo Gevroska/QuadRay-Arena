@@ -254,8 +254,8 @@ static func _first_unwon(career: Profile) -> int:
 
 func _save_notice() -> String:
     if _pending or _result.is_empty(): return ""
-    # The career remains complete even after a later defeat on another skill.
-    return "Campaign complete" if _result.rank == 1 and _progress.is_complete() else "Progress saved"
+    # Only the save that completes the career earns this notice.
+    return "Campaign complete" if _result.get("new_completion", false) else "Progress saved"
 
 func _unlock_notice() -> String:
     if _pending or _result.is_empty() or _result.rank != 1:
