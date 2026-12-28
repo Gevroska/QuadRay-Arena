@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// QuadRay Arena changes to ioquake3, 2026-12-27. See NOTICE.md and COPYING.
+// QuadRay Arena changes to ioquake3, 2026-12-27 and 2026-12-28. See NOTICE.md and COPYING.
 @@ client/cl_cgame.c 28 0
 +#include "play_bus.h"
 +#define QR_OBSERVE_VIEW 1
@@ -175,8 +175,10 @@
 +        QRDesktopBus *desktop=(QRDesktopBus *)bus;
 +        if (desktop->playback) qr_player=desktop;
 +        QR_DemoFrame(desktop);
-+    }
-+    if (closing) { Cbuf_AddText("quit\n"); return; }
++        // QuadRay Arena 2026-12-28. A queued wait can outlast the host's graceful shutdown window.
++        // Dispatch the fixed engine command here, after recorder finalization.
++        if (closing) { Cbuf_ExecuteText(EXEC_NOW,"quit"); return; }
++    } else if (closing) { Cbuf_AddText("quit\n"); return; }
 @@ client/cl_main.c 3038 0
 +    if (clc.demoplaying) msec=QR_DemoMsec(msec);
 @@ renderergl1/tr_backend.c 914 2

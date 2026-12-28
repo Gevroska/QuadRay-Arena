@@ -795,6 +795,7 @@ static struct { struct { int valid; } snap; } cl;
 static QRDesktopBus controls;
 static QRBus *const bus = &controls.campaign.base;
 static int network, commands, starts, stops, fail_start;
+static int desktop_mode, close_on_start, continued, wait_frames, queued_quits, quits;
 
 static int NET_IsLocalAddress(int address) { return address == LOCAL; }
 static int Cvar_VariableIntegerValue(const char *key) {
@@ -809,6 +810,7 @@ static void CL_Record_f(void) {
     assert(!clc.demorecording && commands == starts + 1);
     ++starts;
     clc.demorecording = !fail_start;
+    if (close_on_start) bus->shutdown = 1; // Arrives after the frame sampled shutdown.
 }
 static void CL_StopRecord_f(void) {
     assert(clc.demorecording);
@@ -818,7 +820,35 @@ static void CL_StopRecord_f(void) {
 
 // CLIENT FRAME
 
+enum { EXEC_NOW };
+static void Cbuf_AddText(const char *text) {
+    assert(!strcmp(text, "quit\n"));
+    ++queued_quits;
+}
+static void run_queue(void) {
+    if (wait_frames) {
+        --wait_frames;
+        return;
+    }
+    quits += queued_quits;
+    queued_quits = 0;
+}
+static void Cbuf_ExecuteText(int mode, const char *text) {
+    assert(mode == EXEC_NOW && !strcmp(text, "quit"));
+    assert(!clc.demorecording && (!starts || (stops == 1 && controls.record_state == 2)));
+    ++quits;
+}
+static void client_frame(void) {
+#define getenv(key) (desktop_mode && !strcmp(key, "QR_DESKTOP") ? "1" : NULL)
+    // SHUTDOWN HOOK
+#undef getenv
+    ++continued;
+}
+
 static void reset(void) {
+    qr_player = NULL;
+    desktop_mode = wait_frames = 1;
+    close_on_start = continued = queued_quits = quits = 0;
     controls.version = QR_DESKTOP_CONTROLS;
     controls.record_request = controls.record_state = controls.playback = 0;
     bus->epoch = 7;
@@ -880,9 +910,41 @@ int main(void) {
     assert(controls.record_state == 2 && !stops);
 
     reset();
+    controls.record_request = qr_record_code(7, 1);
+    client_frame();
+    assert(continued == 1 && clc.demorecording && !quits && !queued_quits);
+    bus->shutdown = 1;
+    client_frame();
+    assert(continued == 1 && quits == 1 && !queued_quits && wait_frames == 1);
+    assert(stops == 1 && controls.record_state == 2);
+
+    reset();
+    close_on_start = 1;
+    controls.record_request = qr_record_code(7, 1);
+    client_frame();
+    assert(bus->shutdown && continued == 1 && !quits && !queued_quits);
+    assert(stops == 1 && controls.record_state == 2 && !clc.demorecording);
+    client_frame();
+    assert(continued == 1 && quits == 1 && !queued_quits && stops == 1);
+
+    reset();
+    desktop_mode = 0;
+    controls.playback = clc.demoplaying = 1;
+    client_frame();
+    assert(continued == 1 && !qr_player && controls.playback == 1 && !quits && !queued_quits);
+    bus->shutdown = 1;
+    client_frame();
+    assert(continued == 1 && !quits && queued_quits == 1);
+    run_queue(); // A pending wait defers the non-desktop command.
+    assert(!quits && queued_quits == 1);
+    run_queue();
+    assert(quits == 1 && !queued_quits);
+
+    reset();
     assert(QR_DemoMsec(15) == 15);
     controls.playback = 1;
-    qr_player = &controls;
+    client_frame();
+    assert(qr_player == &controls && continued == 1 && !quits && !queued_quits);
     assert(QR_DemoMsec(15) == 15);
     bus->epoch = bus->connected = cl.snap.valid = 0;
     clc.demoplaying = 1;
@@ -908,6 +970,13 @@ int main(void) {
     clc.demoplaying = 0; // Playback vanished without a normal EOF notification.
     QR_DemoFrame(&controls);
     assert(controls.playback == -1 && !commands && !starts && !stops);
+
+    reset();
+    controls.playback = 2;
+    clc.demoplaying = bus->shutdown = 1;
+    client_frame();
+    assert(!continued && quits == 1 && !queued_quits && controls.playback == 2);
+    assert(qr_player == &controls && !commands && !starts && !stops);
 }
 """
 
@@ -969,11 +1038,13 @@ int main(void) {
         lines = source[start:source.index("\n+}", start) + 3].splitlines()
         clock = source[source.index("+volatile LONG qr_demo_muted;"):source.index("+void QR_DemoEnd(")]
         frame = "\n".join(line.removeprefix("+") for line in clock.splitlines() + lines)
+        hunk = source.split("@@ client/cl_main.c 3016 1\n", 1)[1].split("\n@@", 1)[0]
+        hook = "\n".join(line.removeprefix("+") for line in hunk.splitlines())
+        harness = DEMO_FRAME.replace("// CLIENT FRAME", frame).replace("// SHUTDOWN HOOK", hook)
         with tempfile.TemporaryDirectory(dir=build.external("QUADRAY_LAB"), prefix="demo-frame-") as temp:
             work = Path(temp)
             env = dict(os.environ, TEMP=temp, TMP=temp, TMPDIR=temp)
-            (work / "frame.c").write_text(DEMO_FRAME.replace("// CLIENT FRAME", frame),
-                                          encoding="ascii", newline="\n")
+            (work / "frame.c").write_text(harness, encoding="ascii", newline="\n")
             subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", build.HERE,
                             "frame.c", "-o", "frame.exe"], cwd=work, env=env, check=True, timeout=90)
             subprocess.run([work / "frame.exe"], cwd=work, env=env, check=True, timeout=10)

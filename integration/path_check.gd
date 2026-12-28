@@ -1948,7 +1948,7 @@ func _absorber(camera: PackedByteArray) -> String:
 
 # Only the producers are synthetic. Drive the actual resolve banks, jitter
 # correction and spatial passes with repeatable, noise-free primary guides.
-const CONTRAST_SIZE := Vector2i(128, 64)
+const CONTRAST_SIZE := Vector2i(160, 64)
 
 class ContrastScene extends "res://path_scene.gd":
     var sample_frame := 0
@@ -2005,10 +2005,33 @@ func _contrast_probe() -> String:
         light.fill_rect(row, Color(value, value, value))
         guide.fill_rect(row, Color(diffuse, diffuse, diffuse))
         distance.fill_rect(row, Color(z, 0, 0))
+    # Alternate albedo under correlated 0.7x/1.3x lighting and under
+    # uniform lighting on the same slope. Flat controls isolate an albedo
+    # jump above 0.08 and a pair straddling the roughness threshold.
+    for y in 64:
+        var row := Rect2i(128, y, 16, 1)
+        var high := (y & 1) == 0
+        var diffuse := 0.16 if high else 0.09
+        var value := 0.208 if high else 0.063
+        if y >= 16 and y < 32: value = diffuse
+        if y >= 32 and y < 48 and high: diffuse = 0.18
+        light.fill_rect(row, Color(value, value, value))
+        guide.fill_rect(row, Color(diffuse, diffuse, diffuse))
+        if y < 32: distance.fill_rect(row, Color(800.0 / (100.0 + y), 0, 0))
+        # A near-black texture under uniform 40x lighting, first gray
+        # and then with a bright red channel masking the green edge.
+        row = Rect2i(144, y, 16, 1)
+        var dark := 0.010 if high else 0.001
+        var red := dark if y < 32 else 0.125
+        light.fill_rect(row, Color(40.0 * red, 40.0 * dark, 40.0 * dark))
+        guide.fill_rect(row, Color(red, dark, dark))
+        distance.fill_rect(row, Color(800.0 / (100.0 + y), 0, 0))
     source.radiance = _contrast_input(light, Scene.HDR)
     source.diffuse = _contrast_input(guide, Scene.HDR)
     guide.fill(Color(0, 0, 1, 0.49))
     guide.fill_rect(Rect2i(96, 32, 32, 16), Color(0, 0, 1, 0.04))
+    for y in range(48, 64):
+        guide.fill_rect(Rect2i(128, y, 16, 1), Color(0, 0, 1, 0.42 if (y & 1) == 0 else 0.38))
     source.normals = _contrast_input(guide, Scene.HDR)
     source.depth = _contrast_input(distance, Scene.SCALAR)
     vectors.previous_depth = source.depth
@@ -2050,6 +2073,9 @@ func _contrast_frames(source: ContrastScene, target: Resolve) -> String:
             failures.append("frame%d_temporal_bright_%.6f" % [frame, bright])
         var plane := _contrast_plane(history, resolved, frame)
         if not plane.is_empty(): failures.append(plane)
+        if frame == 1:
+            var rough := _contrast_rough(history, resolved)
+            if not rough.is_empty(): failures.append(rough)
         for width: int in [1, 4]:
             var failure := _contrast_tile(history, resolved, frame, width)
             if not failure.is_empty(): failures.append(failure)
@@ -2081,6 +2107,48 @@ func _contrast_plane(history: PackedByteArray, resolved: PackedByteArray, frame:
             or absf(samples[4] - 8.0) > 0.01 or absf(samples[5] - 8.0) > 0.01):
         return "plane_%d" % frame
     return ""
+
+func _contrast_rough(history: PackedByteArray, resolved: PackedByteArray) -> String:
+    # The central pair in each strip has a seven-pixel margin. Only
+    # stride one can mix the alternating rows on the receding plane.
+    var samples := PackedFloat32Array()
+    for y: int in [7, 8, 23, 24, 39, 40, 55, 56]:
+        var offset := (y * CONTRAST_SIZE.x + 136) * 8
+        var expected := 0.208 if (y & 1) == 0 else 0.063
+        if y == 23: expected = 0.09
+        if y == 24: expected = 0.16
+        var input := history.decode_half(offset)
+        var value := resolved.decode_half(offset)
+        if not is_finite(input) or absf(input - expected) > 0.001 or not is_finite(value):
+            return "rough_input_%d" % y
+        samples.append(value)
+    # Include the 0.01 floor in the transport ratio. The original filter
+    # leaves a lighting gap near 0.51 here, as on the mixed-roughness pair.
+    var low := samples[0] / 0.10
+    var high := samples[1] / 0.17
+    var mixed := samples[7] / 0.17 - samples[6] / 0.10
+    print("QR_PATH_ROUGH gap=%.6f mean=%.6f texture=%.6f edge=%.6f mixed=%.6f" % [
+            absf(high - low), (low + high) * 0.5, samples[3] - samples[2], samples[5] - samples[4], mixed])
+    if (absf(high - low) > 0.15 or absf((low + high) * 0.5 - 0.927) > 0.02
+            or absf(samples[2] - 0.09) > 0.005 or absf(samples[3] - 0.16) > 0.005
+            or absf(samples[4] - 0.063) > 0.001 or absf(samples[5] - 0.208) > 0.001
+            or mixed < 0.45 or mixed > 0.55):
+        return "rough_filter"
+    # Measure green in both cases. The transport floor dominates the
+    # dark endpoint, so require contrast relative to the actual radiance.
+    var dark_failures := PackedStringArray()
+    for y: int in [15, 47]:
+        var p := (y * CONTRAST_SIZE.x + 152) * 8 + 2
+        var q := p + CONTRAST_SIZE.x * 8
+        var dim := history.decode_half(p)
+        var bright := history.decode_half(q)
+        var retained := (resolved.decode_half(q) - resolved.decode_half(p)) / 0.36
+        print("QR_PATH_DARK y=%d retention=%.6f" % [y, retained])
+        if (not is_finite(dim) or absf(dim - 0.04) > 0.001
+                or not is_finite(bright) or absf(bright - 0.4) > 0.001
+                or not is_finite(retained) or retained < 0.70):
+            dark_failures.append("rough_dark_%d" % y)
+    return ",".join(dark_failures)
 
 func _contrast_tile(history: PackedByteArray, resolved: PackedByteArray, frame: int, width: int) -> String:
     # A seven-pixel spatial radius plus the half-pixel lookup fits inside

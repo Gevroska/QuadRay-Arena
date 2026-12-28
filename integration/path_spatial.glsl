@@ -142,10 +142,18 @@ void main() {
         vec3 b = albedo_depth_tile[i].rgb;
         vec4 m = normal_tile[i];
         c = at_center(c,a,b,min(n.w,m.w));
-        float texture_edge = peak(abs(a-b)/(a+b+vec3(0.04)));
+        vec3 texture_edge = abs(a-b)/(a+b+vec3(0.04));
         float color_edge = peak(abs(base.rgb-c))/(peak(base.rgb+c)+0.04);
         vec3 dn = n.xyz-m.xyz;
-        float penalty = 64.0*texture_edge*texture_edge + 24.0*dot(dn,dn)
+        // Adjacent rough taps already compensate for diffuse texture.
+        // Keep the strong penalty per channel where the stabilizing floor
+        // dominates that correction, even beside a brighter channel.
+        vec3 cost = vec3(64.0);
+        if (stride == 1 && min(n.w,m.w) >= 0.40) {
+            vec3 support = smoothstep(vec3(DIFFUSE_FLOOR),vec3(4.0*DIFFUSE_FLOOR),min(a,b));
+            cost = mix(cost,vec3(8.0),support);
+        }
+        float penalty = peak(cost*texture_edge*texture_edge) + 24.0*dot(dn,dn)
                       + 0.5*age*color_edge*color_edge;
         float weight = float((2-abs(x))*(2-abs(y)))*exp2(-penalty);
         sum += weight*c;

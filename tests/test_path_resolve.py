@@ -381,6 +381,33 @@ class PathResolveTests(unittest.TestCase):
         dim = replace(WALL, diffuse=(.01, .01, .01))
         self.assertEqual(limit_peak(spark, support + [(dim, 2)], dark), (8.25, 2.0625, .515625))
 
+    def test_adjacent_texture_weight_protects_dark_channels(self):
+        code = re.sub(r"\s+", "", SPATIAL)
+        self.assertIn("if(stride==1&&min(n.w,m.w)>=0.40)", code)
+        self.assertIn("smoothstep(vec3(DIFFUSE_FLOOR),vec3(4.0*DIFFUSE_FLOOR),min(a,b))", code)
+        self.assertIn("cost=mix(cost,vec3(8.0),support)", code)
+        self.assertIn("peak(cost*texture_edge*texture_edge)", code)
+
+        def weight(a, b, step=1, roughness=.40):
+            # Relative weight for a valid tap, before normal and color terms.
+            def penalty(x, y):
+                t = min(1., max(0., (min(x, y) - .01) / .03))
+                cost = 64.
+                if step == 1 and roughness >= .40:
+                    cost -= 56 * t * t * (3 - 2 * t)
+                return cost * ((x - y) / (x + y + .04)) ** 2
+
+            return 2 ** -max(penalty(x, y) for x, y in zip(a, b))
+
+        for low, high, cost in ((.001, .010, 64), (.01, .02, 64), (.025, .04, 36),
+                                (.04, .07, 8), (.09, .16, 8)):
+            a, b = (.125, low, .05), (.125, high, .05)
+            edge = (high - low) / (low + high + .04)
+            self.assertAlmostEqual(weight(a, b), 2 ** (-cost * edge ** 2))
+            self.assertEqual(weight(a, b), weight(b, a))
+            for step, roughness in ((1, .399), (2, .40), (4, 1.)):
+                self.assertAlmostEqual(weight(a, b, step, roughness), 2 ** (-64 * edge ** 2))
+
     def test_transport_bounds_and_glossy_bypass(self):
         for center, neighbor, factor in ((0, .01, .5), (.01, 0, 2)):
             for roughness in (0, .10):

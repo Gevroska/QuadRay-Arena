@@ -39,6 +39,8 @@ The diffuse guide helps separate texture from lighting noise. Temporal history, 
 
 At grazing angles a continuous floor can exceed the usual 0.5% depth change between rows. The one-pixel spatial pass can accept a larger change up to 3% when the center, neighbor and opposite neighbor all have linear roughness of at least 0.40 and pass the normal and diffuse checks. The center must match the midpoint in reciprocal depth to within 0.01%. Wider passes and temporal rejection keep the ordinary depth threshold.
 
+Adjacent rough samples already compensate for texture differences. When both linear roughness values reach 0.40, the first spatial pass reduces the texture penalty per channel. The coefficient stays at 64 through a minimum diffuse value of 0.01 and drops smoothly to 8 at 0.04. Use the darker of the two samples in each channel, then take the largest weighted squared difference across channels. This protects near-black detail where the diffuse floor limits compensation. Wider passes and pairs with a glossier sample retain the coefficient of 64. All surface rejection tests still apply.
+
 At 1280 × 720, the two history banks and two spatial textures require about 63.3 MiB before allocator overhead. The resolved image is linear HDR and excludes HUD elements. Borrow it only for the matching successful frame and close the denoiser before its inputs. RR consumes the raw path signal and bypasses this filter. The independent pass cannot track every reflected object with primary motion. Test lighting changes and high-contrast cutouts on hardware before using it as a gameplay preset.
 
 ## Native world diagnostic
