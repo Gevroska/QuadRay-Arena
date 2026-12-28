@@ -25,6 +25,7 @@ func _initialize() -> void:
         return
     _initial()
     _discovery()
+    _restored_slots()
     _switch()
     _path_preset()
     _damage()
@@ -121,12 +122,49 @@ func _discovery() -> void:
             and not Slots.is_fresh(root, ["free"]), "interrupted save")
     _check(Slots.is_fresh(folder, ALL), "no recursive discovery")
 
+func _restored_slots() -> void:
+    var root := folder.path_join("restored")
+    var key := "f".repeat(64)
+    var profile := Profile.new()
+    _check(directory.make_dir("restored") == OK and profile.open_profile(root, "live", 7, key) == OK
+            and profile.save() == OK and profile.save() == OK, "paired career banks")
+    var dir := DirAccess.open(root)
+    _check(dir != null and dir.remove("profile-live-7-%s.a.json" % key) == OK, "restore second bank only")
+    for template in ["profile-live-0-%s.b.json.tmp-1", "profile-live-1-%s.a.json.damaged-2",
+            "profile-live-2-%sx.a.json", "profile-live-3-%s.c.json", "setup-live-4-%s.b.json"]:
+        _check(profile._write_new(template % key, "{}") == OK, "unrelated career filename")
+    _check(dir.make_dir("profile-live-5-%s.b.json" % key) == OK, "directory is not a career")
+    var rows := Slots.entries(root, "live")
+    for slot in rows.size():
+        _check(rows[slot].used == (slot == 7), "recognize only a direct career bank")
+    _check(not Slots.entries(root, "classic")[7].used and Slots.latest(root, ALL).is_empty(),
+            "restored career cannot select player or mode")
+    if OS.get_name() == "Windows":
+        var mixed := "Profile-CLASSIC-6-%s.A.Json" % key.to_upper()
+        var path := root.path_join(mixed)
+        _check(profile.open_profile(root, "classic", 6, key) == OK
+                and profile._write_new(mixed, profile._encode(Profile._empty_profile(1))) == OK,
+                "create mixed-case Classic bank")
+        _check(Slots.entries(root, "classic")[6].used, "mixed-case bank marks its slot used")
+        _check(FileAccess.set_hidden_attribute(path, true) == OK and FileAccess.get_hidden_attribute(path),
+                "hide restored bank")
+        _check(Slots.entries(root, "classic")[6].used and not Slots.entries(root, "live")[6].used
+                and Slots.latest(root, ALL).is_empty(), "hidden bank marks only its own slot used")
+        _check(FileAccess.set_hidden_attribute(path, false) == OK, "restore visible attribute")
+
 func _switch() -> void:
     var profile := Profile.new()
     var key := "a".repeat(64)
     _check(profile.open_profile(folder, "classic", 0, key) == OK, "campaign open")
     _check(profile.record(0, 3, 2, Profile.EMPTY) == OK, "campaign save")
     _check(not Slots.is_fresh(folder, ALL) and Slots.is_fresh(folder, ["free"]), "campaign alone")
+    var before := _bank_bytes(folder)
+    for mode in ALL:
+        var entries := Slots.entries(folder, mode)
+        for slot in entries.size():
+            _check(entries[slot].used == (mode == "classic" and slot == 0),
+                    "restored career marks only its own slot used")
+    _check(_bank_bytes(folder) == before, "listing leaves restored career intact")
     _check(Slots.latest(folder, ALL) == {}, "ignore campaign banks")
     _check(profile.open_profile(folder, "classic", 0) == OK, "legacy open")
     profile.settings.name = "Original"

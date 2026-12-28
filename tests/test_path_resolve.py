@@ -5,10 +5,11 @@ These tests inspect shader source. They do not execute GLSL or measure image qua
 """
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
-from math import floor, inf, isfinite, log2, nan
+from math import floor, hypot, inf, isfinite, log2, nan
 from pathlib import Path
 import re
 from statistics import geometric_mean
+from struct import Struct
 import unittest
 
 
@@ -60,6 +61,7 @@ class Guide:
     roughness: float = .5
     diffuse: tuple[float, float, float] = (.5, .5, .5)
     emissive: bool = False
+    moving: bool = False
 
 
 WALL = Guide(8)
@@ -112,18 +114,20 @@ def history_age(current: Guide, expected_depth: float, history: list[tuple[Guide
     if reset or not valid or (current.depth == 0) != (expected_depth == 0):
         return 1
     predicted = replace(current, depth=expected_depth)
-    if not all(compatible(predicted, guide) for guide, _ in history):
+    if not all(current.moving == guide.moving and compatible(predicted, guide) for guide, _ in history):
         return 1
     return min(int(LIMITS["MAX_HISTORY"]), 1 + min(count for _, count in history))
 
 
 def plane_support(now: dict[tuple[int, int], Guide], old: dict[tuple[int, int], Guide],
                   shift: tuple[float, float], *, motion: tuple[float, float] = (0, 0),
+                  flow: dict[tuple[int, int], tuple[float, float, float]] | None = None,
                   expected: float | None = None) -> bool:
-    """CPU expectation for a stationary lookup that failed ordinary depth rejection."""
+    """Flow contains (dx, dy, expected depth) for valid support pixels only."""
     center = now[0, 0]
     target = center.depth if expected is None else expected
-    if (motion != (0, 0) or not 0 < max(map(abs, shift)) < 1 or not isfinite(target) or center.depth <= 0
+    speed = hypot(*motion)
+    if (not speed <= .5 or not 0 < max(map(abs, shift)) < 1 or not isfinite(target) or center.depth <= 0
             or abs(target / center.depth - 1) > .0001):
         return False
 
@@ -131,23 +135,36 @@ def plane_support(now: dict[tuple[int, int], Guide], old: dict[tuple[int, int], 
         return (sample.roughness >= .40 and abs(sample.depth / reference - 1) <= .03
                 and compatible(center, replace(sample, depth=center.depth)))
 
+    def coherent(key: tuple[int, int]) -> bool:
+        if not speed:
+            return True
+        if not flow or key not in flow:
+            return False
+        dx, dy, prior = flow[key]
+        z = now[key].depth
+        return (abs(prior / z - 1) <= .0001
+                and hypot(dx*z - motion[0]*center.depth, dy*z - motion[1]*center.depth) <= .002*speed*z)
+
     gradient = [0., 0.]
     for axis, step in enumerate(((1, 0), (0, 1))):
-        if shift[axis] == 0:
+        if not speed and shift[axis] == 0:
             continue
-        pair = [now.get((step[0] * sign, step[1] * sign), SKY) for sign in (-1, 1)]
-        if not all(supported(sample, center.depth) for sample in pair):
+        pair = [(-step[0], -step[1]), step]
+        if not all(supported(now.get(key, SKY), center.depth) and coherent(key) for key in pair):
             return False
-        lo, hi = [1 / sample.depth for sample in pair]
+        lo, hi = [1 / now[key].depth for key in pair]
         if abs(center.depth * (hi + lo) / 2 - 1) > .0001:
             return False
         gradient[axis] = (hi - lo) / 2
+    if abs(sum(v*g for v, g in zip(motion, gradient))) > .001*speed*hypot(*gradient):
+        return False
     for x, y in taps((0, 0), (0, 0), (0, 0), shift):
         here, before = now.get((x, y), SKY), old.get((x, y), SKY)
-        if not supported(here, center.depth) or not supported(before, target):
+        if (center.moving != before.moving or not supported(here, center.depth)
+                or not supported(before, target)):
             return False
-        if x and y and abs(1 / here.depth - 1 / center.depth
-                           - x * gradient[0] - y * gradient[1]) * center.depth > .0001:
+        if x and y and (not coherent((x, y)) or abs(1 / here.depth - 1 / center.depth
+                        - x * gradient[0] - y * gradient[1]) * center.depth > .0001):
             return False
         predicted = 1 / target + center.depth / target * (
             (x - shift[0]) * gradient[0] + (y - shift[1]) * gradient[1])
@@ -358,14 +375,18 @@ class PathResolveTests(unittest.TestCase):
 
     def test_temporal_descriptors(self):
         names = ["radiance", "depth", "normals", "diffuse", "motion", "validity", "expected_depth",
-                 "previous_color", "previous_depth", "previous_normals", "previous_diffuse"]
-        self.assertEqual(descriptors(TEMPORAL), [(i, "sampler2D", name) for i, name in enumerate(names)] + [
-            (11, "rgba16f", "accumulated"), (12, "r32f", "saved_depth"),
-            (13, "rgba16f", "saved_normals"), (14, "rgba16f", "saved_diffuse")])
+                 "primary", "previous_color", "previous_depth", "previous_normals", "previous_diffuse"]
+        inputs = [(i, "usampler2D" if name == "primary" else "sampler2D", name)
+                  for i, name in enumerate(names)]
+        self.assertEqual(descriptors(TEMPORAL), inputs + [
+            (12, "rgba16f", "accumulated"), (13, "r32f", "saved_depth"),
+            (14, "rgba16f", "saved_normals"), (15, "rgba16f", "saved_diffuse")])
         sources = re.search(r"func\s+_sources\b.*?return\s*\[([^]]+)\]", HOST, re.S)[1]
         self.assertEqual(re.findall(r"(_\w+)\.(\w+)", sources),
                          [("_scene", name) for name in names[:4]] +
-                         [("_motion", name) for name in ("motion", "validity", "previous_depth")])
+                         [("_motion", name) for name in ("motion", "validity", "previous_depth")] +
+                         [("_scene", "primary")])
+        self.assertIn("params.encode_u32(12, _scene.world_count)", HOST)
 
     def test_spatial_descriptors_and_dispatch(self):
         self.assertEqual(descriptors(SPATIAL), [
@@ -488,7 +509,7 @@ class PathResolveTests(unittest.TestCase):
 
     def test_workgroups_and_push_layouts(self):
         for source, fields in (
-            (TEMPORAL, ["vec2 previous_jitter_minus_current", "uint reset", "uint reserved"]),
+            (TEMPORAL, ["vec2 previous_jitter_minus_current", "uint reset", "uint world_count"]),
             (SPATIAL, ["uint step_width", "uint last_pass", "uint reserved0", "uint reserved1"]),
         ):
             sizes = dict(re.findall(r"local_size_([xyz])\s*=\s*(\d+)", source))
@@ -516,7 +537,7 @@ class PathResolveTests(unittest.TestCase):
                          [.03, .0001, .40])
         for check in ("delta!=vec2(0.0)", "abs(target-z)>PLANE_ERROR*z",
                       "abs(front+back)>2.0*PLANE_ERROR", "abs(target/d-predicted)<=PLANE_ERROR",
-                      "!jitter_plane(p,size,old,z,target,n,a)", "abs(offset),2.0*radius"):
+                      "!jitter_plane(p,size,old,z,target,n,a,delta)", "abs(offset),2.0*radius"):
             self.assertIn(check, code)
         now = {(0, y): Guide(8 / (1 + .016 * (y + .25)), roughness=.45) for y in (-1, 0, 1)}
         old = {(0, y): Guide(8 / (1 + .016 * y), roughness=.45) for y in (0, 1)}
@@ -545,9 +566,10 @@ class PathResolveTests(unittest.TestCase):
 
     def test_traced_slope_motion_and_reveal(self):
         # Intersect the native 64x64 view rays with X - Z/2 = intercept.
-        # Verify that motion alone vetoes frame three and the panel alone
+        # A step along Y leaves the plane unchanged. The panel alone
         # vetoes the left patch on frame four, even inside the 3% bound.
         phases = [(0, -1/6), (-1/4, 1/6), (1/4, -7/18), (-3/8, -1/18), (1/8, 5/18)]
+        half = Struct("<e")
         for frame, (prior, phase) in enumerate(zip(phases, phases[1:]), 2):
             for row in range(30, 34):
                 def patch(jitter, intercept=8):
@@ -556,13 +578,19 @@ class PathResolveTests(unittest.TestCase):
 
                 now, old = patch(phase), patch(prior)
                 center = now[0, 0]
-                dx = -32 * .0625 / center.depth if frame == 3 else 0
+                # The producer stores each unjittered vector in RG16F.
+                translation = -32 * .0625 if frame == 3 else 0
+                flow = {q: (half.unpack(half.pack(translation / guide.depth))[0], 0, guide.depth)
+                        for q, guide in now.items()}
+                dx = flow[0, 0][0]
                 shift = (dx + prior[0] - phase[0], prior[1] - phase[1])
                 footprint = taps((0, 0), (dx, 0), phase, prior)
                 self.assertEqual(len(footprint), 4)
                 self.assertTrue(any(not compatible(center, old[q]) for q in footprint))
                 self.assertTrue(plane_support(now, old, shift))
-                self.assertEqual(plane_support(now, old, shift, motion=(dx, 0)), frame != 3)
+                self.assertTrue(plane_support(now, old, shift, motion=(dx, 0), flow=flow))
+                if frame == 3:
+                    self.assertFalse(plane_support(now, old, shift, motion=(dx, 0)))
                 if frame == 4:
                     panel = patch(prior, 7.88)
                     for x, y in footprint:
@@ -573,6 +601,73 @@ class PathResolveTests(unittest.TestCase):
                             up = -(row + y - 31.5 - prior[1]) * z / 32
                             self.assertLess(max(abs(left - 3), abs(up)), 1.25)
                     self.assertFalse(plane_support(now, panel, shift))
+
+    def test_subpixel_translation_requires_coherent_flow(self):
+        code = "".join(TEMPORAL.split())
+        self.assertEqual([LIMITS[k] for k in ("PLANE_MAX_MOTION", "PLANE_FLOW_ERROR", "PLANE_TANGENT_ERROR")],
+                         [.5, .002, .001])
+        for check in ("length(delta)>PLANE_MAX_MOTION", "texelFetch(validity,q,0).r>0.5",
+                      "abs(target-d)<=PLANE_ERROR*d", "length(v-delta*(z/d))<=PLANE_FLOW_ERROR*length(delta)",
+                      "abs(dot(gradient,delta))>PLANE_TANGENT_ERROR*length(gradient)*length(delta)",
+                      "dir[axis]==0&&delta==vec2(0.0)", "!support(p+dir,z,n,a,delta,corner)"):
+            self.assertIn(check, code)
+        now = {(x, y): Guide(8 / (1 + .016 * (y + .25))) for x in (-1, 0, 1) for y in (-1, 0, 1)}
+        old = {(x, y): Guide(8 / (1 + .016 * y)) for x, y in now}
+        flow = {q: (2 / g.depth, 0., g.depth) for q, g in now.items()}
+        dx = flow[0, 0][0]
+        shift = (dx, .25)
+        self.assertTrue(plane_support(now, old, shift, motion=(dx, 0), flow=flow))
+        for q in ((-1, 0), (1, 0), (0, -1), (0, 1), (1, 1)):
+            partial = flow.copy()
+            vx, vy, z = partial.pop(q)
+            self.assertFalse(plane_support(now, old, shift, motion=(dx, 0), flow=partial))
+            for bad in ((-vx, vy, z), (vx, vy, z * 1.001), (vx, nan, z), (vx, vy, inf)):
+                self.assertFalse(plane_support(now, old, shift, motion=(dx, 0), flow=flow | {q: bad}))
+        # Even when jitter cancels horizontal motion, require horizontal support.
+        self.assertTrue(plane_support(now, old, (0, .25), motion=(dx, 0), flow=flow))
+        self.assertFalse(plane_support(now | {(-1, 0): SKY}, old, (0, .25), motion=(dx, 0), flow=flow))
+        for q in taps((0, 0), (dx, 0), (0, 0), (0, .25)):
+            for bad in (SKY, Guide(7.98), replace(old[q], roughness=.39), replace(old[q], emissive=True)):
+                self.assertFalse(plane_support(now, old | {q: bad}, shift, motion=(dx, 0), flow=flow))
+        # Coherent fields that cross contours or exceed the speed bound.
+        for tx, ty in ((2, .008), (5, 0)):
+            field = {q: (tx / g.depth, ty / g.depth, g.depth) for q, g in now.items()}
+            vx, vy, _ = field[0, 0]
+            self.assertFalse(plane_support(now, old, (vx, .25 + vy), motion=(vx, vy), flow=field))
+
+    def test_slope_probe_independent_projected_depth(self):
+        probe = (SOURCE / "path_check.gd").read_text(encoding="utf-8")
+        contrast = probe.split("func _contrast_probe()", 1)[1].split("func _contrast_frames(", 1)[0]
+        self.assertIn("vectors.previous_depth = _contrast_input(distance, Scene.SCALAR)", contrast)
+        self.assertIn("vectors.previous_depth", contrast.split("var inputs: Array[RID] = [", 1)[1].split("]", 1)[0])
+        self.assertIn("rd.texture_update(vectors.previous_depth, 0, projected)", contrast)
+        self.assertIn("rd.texture_update(vectors.previous_depth, 0, depth.get_data())", contrast)
+        # Probe x=129, row 32. The bad projection at x=128 is outside
+        # the previous bilinear footprint and passes ordinary depth tolerance.
+        now = {(x, y): Guide(8 / (1 + .016 * (y + .25))) for x in (-1, 0, 1) for y in (-1, 0, 1)}
+        old = {(x, y): Guide(8 / (1 + .016 * y)) for x, y in now}
+        flow = {q: (2 / g.depth, 0., g.depth) for q, g in now.items()}
+        dx = flow[0, 0][0]
+        self.assertNotIn((-1, 0), taps((0, 0), (dx, 0), (0, 0), (0, .25)))
+        self.assertTrue(compatible(now[-1, 0], Guide(8)))
+        self.assertTrue(plane_support(now, old, (dx, .25), motion=(dx, 0), flow=flow))
+        flow[-1, 0] = (dx, 0., 8.)
+        self.assertFalse(plane_support(now, old, (dx, .25), motion=(dx, 0), flow=flow))
+
+    def test_motion_along_diagonal_depth_contour(self):
+        # A slope in both axes can retain history even without jitter.
+        # Translation along (1, -2) leaves 2*x + y, hence depth, unchanged.
+        plane = {(x, y): Guide(8 / (1 + .008 * (2*x + y))) for x in (-1, 0, 1) for y in (-1, 0, 1)}
+        for direction in (-1, 1):
+            velocity = (direction / 8, -direction / 4)
+            flow = {q: (direction / g.depth, -2 * direction / g.depth, g.depth) for q, g in plane.items()}
+            footprint = taps((0, 0), velocity, (0, 0), (0, 0))
+            self.assertTrue(any(not compatible(WALL, plane[q]) for q in footprint))
+            self.assertTrue(plane_support(plane, plane, velocity, motion=velocity, flow=flow))
+            self.assertFalse(plane_support(plane, plane, velocity, motion=velocity, flow=flow, expected=8.01))
+            # A uniform image-space shift is incoherent on this slope.
+            uniform = {q: (*velocity, g.depth) for q, g in plane.items()}
+            self.assertFalse(plane_support(plane, plane, velocity, motion=velocity, flow=uniform))
 
     def test_diagonal_plane_checks_every_corner(self):
         positions = [(x, y) for x in (-1, 0, 1) for y in (-1, 0, 1)]
@@ -595,6 +690,40 @@ class PathResolveTests(unittest.TestCase):
         self.assertEqual(history_age(WALL, 8, [(WALL, 5)], reset=True), 1)
         self.assertEqual(history_age(WALL, 8, [(WALL, 5)], valid=False), 1)
         self.assertEqual(history_age(WALL, 0, [(SKY, 5)], valid=False), 1)
+
+    def test_actor_reveal_within_ordinary_depth_band(self):
+        code = "".join(TEMPORAL.split())
+        self.assertIn("uintid=texelFetch(primary,p,0).x;", code)
+        self.assertIn("floattag=a.a==1.0&&id>=pc.world_count&&id!=0xffffffffu?2.0:a.a;", code)
+        self.assertIn("imageStore(saved_diffuse,p,sane?vec4(a.rgb,tag):vec4(0.0));", code)
+        self.assertIn("old_a=texelFetch(previous_diffuse,q,0);if(old_a.a!=tag)returnfalse;old_a.a=a.a;", code)
+        brush = Guide(7.98, moving=True)
+        self.assertTrue(compatible(WALL, brush))
+        self.assertEqual(history_age(brush, brush.depth, [(WALL, 3)]), 1)
+        self.assertEqual(history_age(brush, brush.depth, [(brush, 3)]), 4)
+        self.assertEqual(history_age(brush, brush.depth, [(brush, 3)], reset=True), 1)
+        # Frame two of the traced probe. Reconstruct the old brush footprint
+        # from the ray intersections, including the partially covered column.
+        for column, coverage in ((23, 1.), (18, .25), (8, 0.)):
+            weights = taps((column, 32), (0, 0), (-.25, 1/6), (0, -1/6))
+            samples = []
+            total = 0.
+            for (x, y), weight in weights.items():
+                left = (31.5 - x) * brush.depth / 32
+                up = (31.5 - y - 1/6) * brush.depth / 32
+                covered = max(abs(left - 2), abs(up)) <= 1.25
+                samples.append((brush if covered else WALL, 1))
+                total += weight * covered
+            self.assertAlmostEqual(total, coverage)
+            self.assertEqual(history_age(WALL, 8, samples), 1 if coverage else 2)
+
+    def test_actor_class_precedes_slope_recovery(self):
+        for moving in (False, True):
+            now = {(0, y): Guide(8 / (1 + .016 * (y + .25)), moving=moving) for y in (-1, 0, 1)}
+            old = {(0, y): Guide(8 / (1 + .016 * y), moving=moving) for y in (0, 1)}
+            self.assertTrue(plane_support(now, old, (0, .25)))
+            old[0, 1] = replace(old[0, 1], moving=not moving)
+            self.assertFalse(plane_support(now, old, (0, .25)))
 
     def test_predicted_depth_and_disocclusion(self):
         self.assertRegex(TEMPORAL, r"(\w+)\s*=\s*texelFetch\s*\(\s*expected_depth\b[^;]*;"

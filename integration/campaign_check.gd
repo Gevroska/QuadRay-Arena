@@ -331,6 +331,32 @@ func _check_reset() -> void:
     _check(not progress.has_career_results() and progress.medal_totals() == Profile.EMPTY
             and progress.settings.name == "Reset Pilot", "reset clears results and retains player")
 
+func _check_single_stage_navigation(texture: Texture2D) -> void:
+    menu.preview_source = func(_index: int) -> Texture2D: return texture
+    for stage in [0, 25]:
+        menu.show_catalog(records, progress, stage, 1)
+        var arena := "stage%d" % stage
+        _check(menu._bounds.get("preview") == Rect2(730, 144, 178, 137), arena + " preview hit area")
+        for level in range(1, 4):
+            var center := menu._bounds["skill%d" % level].get_center()
+            _click(roundi(center.x), roundi(center.y))
+            _key(KEY_UP)
+            _check(menu._focus == arena, "%s above skill %d" % [arena, level])
+            _key(KEY_DOWN)
+            _check(menu._focus == "skill3" and menu._skill == level and events.is_empty(),
+                    arena + " arrows keep the selected difficulty")
+        for step in menu._actions.size():
+            if menu._focus == "preview": break
+            _key(KEY_TAB)
+        _check(menu._focus == "preview", arena + " Tab reaches preview")
+        _key(KEY_RIGHT)
+        _check(menu._focus == "tier0", arena + " Right leaves preview")
+        _key(KEY_LEFT)
+        _key(KEY_ENTER)
+        _check(menu._expanded and menu._focus == "preview", arena + " Left returns to preview")
+        _key(KEY_P)
+        _check(not menu._expanded and events.is_empty(), arena + " P closes preview")
+
 func _check_previews() -> void:
     var image := Image.create_empty(32, 16, false, Image.FORMAT_RGB8)
     image.fill(Color.RED)
@@ -371,6 +397,10 @@ func _check_previews() -> void:
     _check(menu.cells.get(Vector2(458, 164)) == PREVIEW_TITLE and menu.title_pixels >= 16,
             "full bold arena title fits beside the preview")
     _check(menu._bounds.get("preview") == Rect2(730, 144, 178, 137), "preview keeps its hit area")
+    _key(KEY_DOWN)
+    _check(menu._focus == "stage2", "Down stays in the four-arena list")
+    _key(KEY_UP)
+    _check(menu._focus == "stage1", "Up stays in the four-arena list")
     _click(805, 208)
     _check(menu._expanded, "pointer opens preview")
     menu.hide()
@@ -380,6 +410,7 @@ func _check_previews() -> void:
     _key(KEY_P)
     _check(not menu._expanded and menu._preview == null and "preview" not in menu._actions
             and calls == [0, 1, 2], "missing preview clears old texture")
+    _check_single_stage_navigation(training)
     menu.show_catalog(records, progress, 0, 1)
     _key(KEY_P)
     menu.preview_source = Callable()
@@ -570,6 +601,12 @@ func _run() -> void:
     _reopen(4, 2, "unfinished last arena takes priority over earlier gaps")
     _key(KEY_ENTER)
     _expect("4/2")
+    _click(205, 95)
+    _key(KEY_ENTER)
+    _check(menu._focus == "tier1" and menu._stage == 4 and menu._skill == 2 and events.is_empty(),
+            "reselecting the active tier keeps the restored retry")
+    _click(145, 445)
+    _expect("4/2")
     _win(1, 1)
     _win(4, 5)
     _win(2, 4)
@@ -579,6 +616,10 @@ func _run() -> void:
     _check(menu._unlock_notice().is_empty(), "no unlock for replaying a won arena")
     _key(KEY_ENTER)
     _check(menu._stage == 3 and menu._skill == 4, "replay skips wins at other difficulties")
+    _click(205, 95)
+    _click(385, 383)
+    _click(145, 445)
+    _expect("3/5")
     _reopen(3, 4, "reopen skips wins at other difficulties")
     _win(3, 4)
     result.index = 3

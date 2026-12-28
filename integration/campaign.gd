@@ -198,9 +198,12 @@ func _activate(action: String) -> void:
         if _progress.is_unlocked(_stage):
             play.emit(_stage, _skill)
     elif action.begins_with("tier"):
-        _tier = action.trim_prefix("tier").to_int()
-        _stage = TIERS[_tier]
-        _catalog()
+        # Reselecting the current tier must keep the next arena or retry.
+        var tier := action.trim_prefix("tier").to_int()
+        if tier != _tier:
+            _tier = tier
+            _stage = TIERS[_tier]
+            _catalog()
         _focus = action
     elif action.begins_with("stage"):
         _stage = action.trim_prefix("stage").to_int()
@@ -211,6 +214,16 @@ func _activate(action: String) -> void:
         queue_redraw()
 
 func _move_row(direction: int) -> void:
+    # In Training and Final the preview sits between the only arena and the
+    # first difficulty row. Keep vertical movement in the left column.
+    if "preview" in _actions and TIERS[_tier + 1] - TIERS[_tier] == 1:
+        var arena := "stage%d" % TIERS[_tier]
+        if direction > 0 and _focus == arena and "skill3" in _actions:
+            _focus = "skill3"
+            return
+        if direction < 0 and _focus in ["skill1", "skill2", "skill3"] and arena in _actions:
+            _focus = arena
+            return
     # Keep Down from the final arena on the middle difficulty after wrapping.
     var from_stage := _focus.begins_with("stage")
     super._move_row(direction)

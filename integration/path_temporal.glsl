@@ -11,18 +11,19 @@ layout(set=0, binding=3) uniform sampler2D diffuse;
 layout(set=0, binding=4) uniform sampler2D motion;
 layout(set=0, binding=5) uniform sampler2D validity;
 layout(set=0, binding=6) uniform sampler2D expected_depth;
-layout(set=0, binding=7) uniform sampler2D previous_color;
-layout(set=0, binding=8) uniform sampler2D previous_depth;
-layout(set=0, binding=9) uniform sampler2D previous_normals;
-layout(set=0, binding=10) uniform sampler2D previous_diffuse;
-layout(set=0, binding=11, rgba16f) uniform writeonly image2D accumulated;
-layout(set=0, binding=12, r32f) uniform writeonly image2D saved_depth;
-layout(set=0, binding=13, rgba16f) uniform writeonly image2D saved_normals;
-layout(set=0, binding=14, rgba16f) uniform writeonly image2D saved_diffuse;
+layout(set=0, binding=7) uniform usampler2D primary;
+layout(set=0, binding=8) uniform sampler2D previous_color;
+layout(set=0, binding=9) uniform sampler2D previous_depth;
+layout(set=0, binding=10) uniform sampler2D previous_normals;
+layout(set=0, binding=11) uniform sampler2D previous_diffuse;
+layout(set=0, binding=12, rgba16f) uniform writeonly image2D accumulated;
+layout(set=0, binding=13, r32f) uniform writeonly image2D saved_depth;
+layout(set=0, binding=14, rgba16f) uniform writeonly image2D saved_normals;
+layout(set=0, binding=15, rgba16f) uniform writeonly image2D saved_diffuse;
 layout(push_constant, std430) uniform Temporal {
     vec2 previous_jitter_minus_current;
     uint reset;
-    uint reserved;
+    uint world_count;
 } pc;
 
 const float MAX_HISTORY = 16.0;
@@ -32,6 +33,9 @@ const float DEPTH_SCALE = 0.005;
 const float PLANE_LIMIT = 0.03;
 const float PLANE_ERROR = 0.0001;
 const float PLANE_ROUGHNESS = 0.40;
+const float PLANE_MAX_MOTION = 0.5;
+const float PLANE_FLOW_ERROR = 0.002;
+const float PLANE_TANGENT_ERROR = 0.001;
 const float NORMAL_MIN = 0.95;
 const float ROUGHNESS_LIMIT = 0.08;
 const float ALBEDO_LIMIT = 0.08;
@@ -83,34 +87,45 @@ bool matches(float target, vec4 n, vec4 a, float z, vec4 other_n, vec4 other_a) 
 
 // Fit normalized reciprocal depth to the current frame only. A matching
 // material on the other side of a step must not define the slope by itself.
-bool support(ivec2 q, float z, vec4 n, vec4 a, out float slope) {
+bool support(ivec2 q, float z, vec4 n, vec4 a, vec2 delta, out float slope) {
     float d = texelFetch(depth,q,0).r;
     vec4 m = texelFetch(normals,q,0);
     vec4 b = texelFetch(diffuse,q,0);
     if (!(d > 0.0 && abs(d-z) <= PLANE_LIMIT*z && m.w >= PLANE_ROUGHNESS)
         || !valid_guides(d,m,b) || !same_material(n,a,m,b)) return false;
     slope = z/d-1.0;
+    if (delta != vec2(0.0)) {
+        // A translation parallel to the image plane preserves forward depth.
+        // Motion in pixels times depth is constant, up to RG16F rounding.
+        float target = texelFetch(expected_depth,q,0).r;
+        vec2 v = texelFetch(motion,q,0).rg;
+        if (!(texelFetch(validity,q,0).r > 0.5 && abs(target-d) <= PLANE_ERROR*d
+            && length(v-delta*(z/d)) <= PLANE_FLOW_ERROR*length(delta))) return false;
+    }
     return true;
 }
 
-bool jitter_plane(ivec2 p, ivec2 size, vec2 old, float z, float target, vec4 n, vec4 a) {
+bool jitter_plane(ivec2 p, ivec2 size, vec2 old, float z, float target, vec4 n, vec4 a, vec2 delta) {
     vec2 shift = old-vec2(p);
     if (z <= 0.0 || abs(target-z) > PLANE_ERROR*z || shift == vec2(0.0)
         || any(greaterThanEqual(abs(shift),vec2(1.0)))) return false;
     ivec2 dir = ivec2(sign(shift));
     vec2 gradient = vec2(0.0);
     for (int axis=0; axis<2; ++axis) {
-        if (dir[axis] == 0) continue;
+        if (dir[axis] == 0 && delta == vec2(0.0)) continue;
         if (p[axis] == 0 || p[axis] == size[axis]-1) return false;
         ivec2 unit = axis == 0 ? ivec2(1,0) : ivec2(0,1);
         float front, back;
-        if (!support(p+unit,z,n,a,front) || !support(p-unit,z,n,a,back)
+        if (!support(p+unit,z,n,a,delta,front) || !support(p-unit,z,n,a,delta,back)
             || abs(front+back) > 2.0*PLANE_ERROR) return false;
         gradient[axis] = 0.5*(front-back);
     }
+    // Only motion along a depth contour preserves the reciprocal-depth
+    // gradient used below. Fit both axes even if jitter cancels one shift.
+    if (abs(dot(gradient,delta)) > PLANE_TANGENT_ERROR*length(gradient)*length(delta)) return false;
     if (dir.x != 0 && dir.y != 0) {
         float corner;
-        if (!support(p+dir,z,n,a,corner)
+        if (!support(p+dir,z,n,a,delta,corner)
             || abs(corner-dot(gradient,vec2(dir))) > PLANE_ERROR) return false;
     }
     // Recheck even the taps inside the ordinary depth tolerance. A single
@@ -127,7 +142,7 @@ bool jitter_plane(ivec2 p, ivec2 size, vec2 old, float z, float target, vec4 n, 
 
 // Reject the whole bilinear footprint at a silhouette. Renormalizing isolated
 // surviving taps could keep pulling old foreground into newly visible pixels.
-bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, out vec4 history) {
+bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag, out vec4 history) {
     if (pc.reset != 0u) return false;
     if (!(texelFetch(validity,p,0).r > 0.5)) return false;
     vec2 delta = texelFetch(motion,p,0).rg;
@@ -148,10 +163,14 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, out vec4 history) {
         ivec2 q = base + ivec2(x,y);
         vec4 old_n = texelFetch(previous_normals,q,0);
         vec4 old_a = texelFetch(previous_diffuse,q,0);
+        // A newly visible wall may have the same material and nearly the
+        // same depth as the brush that covered it. Reject even one such tap.
+        if (old_a.a != tag) return false;
+        old_a.a = a.a;
         roughness = min(roughness,old_n.w);
         if (!matches(target,n,a,texelFetch(previous_depth,q,0).r,old_n,old_a)) {
-            // Only a depth mismatch due to jitter can be reconsidered.
-            if (delta != vec2(0.0) || roughness < PLANE_ROUGHNESS
+            // Reconsider depth only for jitter or a small lateral step.
+            if (length(delta) > PLANE_MAX_MOTION || roughness < PLANE_ROUGHNESS
                 || !valid_guides(texelFetch(previous_depth,q,0).r,old_n,old_a)
                 || !same_material(n,a,old_n,old_a)) return false;
             check_plane = true;
@@ -163,7 +182,7 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, out vec4 history) {
         age = min(age,tap.a);
     }
     if (check_plane && (roughness < PLANE_ROUGHNESS
-        || !jitter_plane(p,size,old,z,target,n,a))) return false;
+        || !jitter_plane(p,size,old,z,target,n,a,delta))) return false;
     // Primary motion cannot track reflected objects or moving illumination.
     float limit = (z > 0.0 && n.w < 0.1) || dot(delta,delta) > 64.0 ? 4.0 : MAX_HISTORY;
     history = vec4(rgb,min(age+1.0,limit));
@@ -182,7 +201,11 @@ void main() {
     // A negative sentinel invalidates this pixel next frame, including for sky.
     imageStore(saved_depth,p,vec4(sane ? z : -1.0));
     imageStore(saved_normals,p,sane ? n : vec4(0.0));
-    imageStore(saved_diffuse,p,sane ? a : vec4(0.0));
+    // Only the private history distinguishes filterable world (1) from
+    // moving geometry (2). Triangle indices can change between frames.
+    uint id = texelFetch(primary,p,0).x;
+    float tag = a.a == 1.0 && id >= pc.world_count && id != 0xffffffffu ? 2.0 : a.a;
+    imageStore(saved_diffuse,p,sane ? vec4(a.rgb,tag) : vec4(0.0));
     if (!sane) {
         imageStore(accumulated,p,vec4(0.0,0.0,0.0,1.0));
         return;
@@ -216,7 +239,7 @@ void main() {
     if (count >= FIREFLY_SUPPORT && peak(current) > ceiling) current *= ceiling/peak(current);
     vec4 history;
     float age = 1.0;
-    if (reproject(p,size,z,n,a,history)) {
+    if (reproject(p,size,z,n,a,tag,history)) {
         vec3 mean = (sum + current)/(count+1.0);
         vec3 variance = (squares + current*current)/(count+1.0) - mean*mean;
         vec3 radius = 2.0*sqrt(max(variance,vec3(0.0))) + 0.125*mean + 0.01;

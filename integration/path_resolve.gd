@@ -76,7 +76,7 @@ func history_for_check() -> RID:
 
 func _sources() -> Array[RID]:
     return [_scene.radiance, _scene.depth, _scene.normals, _scene.diffuse,
-            _motion.motion, _motion.validity, _motion.previous_depth]
+            _motion.motion, _motion.validity, _motion.previous_depth, _scene.primary]
 
 func _current(generation: int, frame: int) -> bool:
     return (_rd != null and generation == _generation and _motion.is_current(_scene, generation, frame)
@@ -163,7 +163,8 @@ func _setup() -> bool:
     if not _sampler.is_valid(): return _fail("sampler")
 
     # Each temporal bank holds linear HDR with sample count in alpha, then
-    # depth, normal with roughness, and diffuse. Spatial writes never feed back.
+    # depth, normal with roughness, and diffuse with the history class in
+    # alpha. Spatial writes never feed back.
     var a := _bank()
     var b := _bank()
     _output = _texture(Scene.HDR)
@@ -201,6 +202,7 @@ func resolve(generation: int, frame: int, jitter: Vector2, reset: bool) -> bool:
     var delta := Vector2.ZERO if restart else _jitter - jitter
     var params := PackedFloat32Array([delta.x, delta.y, 0, 0]).to_byte_array()
     params.encode_u32(8, int(restart))
+    params.encode_u32(12, _scene.world_count)
     if not _dispatch(_temporal, _temporal_sets[_write], params): return false
     if not _dispatch(_spatial, _spatial_sets[_write], PackedInt32Array([1, 0, 0, 0]).to_byte_array()):
         return false

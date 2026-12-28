@@ -42,12 +42,33 @@ static func is_fresh(folder: String, supported: Array) -> bool:
     directory.list_dir_end()
     return true
 
+# A restored career can outlive its menu identity. Only count direct bank
+# filenames here. Campaign loading still validates the selected content key
+# and bank data before accepting progress, names or settings.
+static func _career_slots(folder: String, mode: String) -> Dictionary:
+    var found := {}
+    if mode not in MODES or not Profile._valid_root(folder):
+        return found
+    var directory := DirAccess.open(folder)
+    if directory == null:
+        return found
+    var bank := RegEx.new()
+    if bank.compile(r"^profile-%s-([0-7])-[0-9a-f]{64}\.[ab]\.json\z" % mode) != OK:
+        return found
+    directory.include_hidden = true
+    for file in directory.get_files():
+        var match_name := bank.search(file.to_lower())
+        if match_name != null and not directory.is_link(file):
+            found[match_name.get_string(1).to_int()] = true
+    return found
+
 static func entries(folder: String, mode: String) -> Array:
     var result := []
+    var careers := _career_slots(folder, mode)
     for slot in COUNT:
         var profile := Profile.new()
         var available := profile.open_profile(folder, mode, slot) == OK
-        var used := available and profile._current != ""
+        var used := available and (profile._current != "" or careers.has(slot))
         if available and not used:
             var options := Profile.new()
             used = options.open_setup(folder, mode, slot) == OK and options._current != ""
