@@ -27,7 +27,8 @@ func submit(frame: PackedByteArray, pos: int) -> void:
     if not valid_frame(frame, tail, epoch):
         print("QR_WORLD_FAIL frame")
         return
-    var num_lights := light_count(frame.decode_u32(tail+24))
+    var counts := frame.decode_u32(tail+24)
+    var num_lights := light_count(counts)
     var first_actor := tail + 48 + num_lights * 32
     var lights := frame.slice(tail+48, first_actor)
     var actors := frame.slice(first_actor, first_actor + frame.decode_u32(tail + 32))
@@ -42,7 +43,7 @@ func submit(frame: PackedByteArray, pos: int) -> void:
             pack.actors.size() / 120, num_lights, frame.decode_u32(tail+12),
             frame.decode_u32(tail+36), frame.decode_u32(tail+40)]
     RenderingServer.call_on_render_thread(_probe.bind(pack, epoch, frame.decode_u32(52),
-            frame.slice(pos, pos+56), planes, lights, stats, frame.decode_u32(tail+8)))
+            frame.slice(pos, pos+56), planes, lights, stats, frame.decode_u32(tail+8), counts & 0xffff))
 
 # Only call after validating the actor header. v3 sends the static records
 # immediately after all dynamic lights. Only dynamic lights have a mask.
@@ -122,7 +123,7 @@ static func with_eye_light(camera: PackedByteArray, lights: PackedByteArray) -> 
     return result
 
 static func _probe(pack: Atlas, epoch: int, sequence: int, camera: PackedByteArray,
-        planes: Vector2, lights: PackedByteArray, stats: String, time_ms: int) -> void:
+        planes: Vector2, lights: PackedByteArray, stats: String, time_ms: int, dynamic_count: int) -> void:
     var rd := RenderingServer.get_rendering_device()
     if not Scene.supported(rd):
         print("QR_WORLD_FAIL unsupported")
@@ -144,7 +145,7 @@ static func _probe(pack: Atlas, epoch: int, sequence: int, camera: PackedByteArr
         var exposed := with_eye_light(camera, lights)
         if scene.cast_frame(epoch, sequence, camera, pack.actors, exposed,
                 Vector3(0.1, 0.1, 0.1), Vector2.ZERO, planes, time_ms,
-                exposed.size() > lights.size()):
+                exposed.size() > lights.size(), dynamic_count):
             result = _read(rd, scene, planes)
     scene.close()
     rd.free_rid(image)

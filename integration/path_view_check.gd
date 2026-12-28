@@ -150,6 +150,18 @@ func _run() -> String:
     if (not View.Scene._valid_lights(spot + local + spot + sun)
             or View.Probe.with_eye_light(camera, spot + sun) != spot + eye + sun):
         return "ordered_spots"
+    # Transient lights precede all static lights, the eye point and sun.
+    var flashes := PackedByteArray()
+    for i in 32: flashes.append_array(local)
+    if (not View.Scene._valid_lights(flashes, 32)
+            or not View.Scene._valid_lights(flashes + spot + eye + sun, 32, true)
+            or View.Scene._valid_lights(flashes + local, 33)
+            or View.Scene._valid_lights(local, -1)
+            or View.Scene._valid_lights(PackedByteArray(), 1)
+            or View.Scene._valid_lights(local + sun, 2)
+            or View.Scene._valid_lights(local + spot, 2)
+            or View.Scene._valid_lights(local + eye + sun, 2, true)):
+        return "dynamic_prefix"
     for tag in [0x40003fff, 0x4fffc000, 0x50000000, 0x80000000, 0xffffffff]:
         var invalid := spot.duplicate()
         invalid.encode_u32(28, tag)
@@ -301,7 +313,8 @@ func _run() -> String:
     if (two.get("seq") != 2 or one.time_ms != 1234 or one.pack != two.pack
             or two.get("continuity") != 0x7fffffff or one.continuity != 0
             or two.revision != one.revision or requested != [-7]): return "reuse"
-    if two.map_lights or View.scene_lights(two).size() != 64 or two.lights.size() != 32:
+    if (two.map_lights or two.dynamic_count != 1 or View.scene_lights(two).size() != 64
+            or two.lights.size() != 32):
         return "eye_light"
     raw.encode_u32(172, 0)
     var old := raw.duplicate()
@@ -315,7 +328,7 @@ func _run() -> String:
     if (three.get("epoch") != 8 or three.get("continuity") != 0
             or three.pack == two.pack or three.revision <= two.revision
             or requested != [-7, -8]): return "restart"
-    if (three.map_lights != 1 or three.lights.size() != 64 or three.lights.decode_float(32) != 4
+    if (three.dynamic_count != 1 or three.map_lights != 1 or three.lights.size() != 64 or three.lights.decode_float(32) != 4
             or View.scene_lights(three) != raw.slice(176) or not three.actors.is_empty()): return "map_lights"
     if view.prepare(old, 64, _fetch).get("error") != "retired" or requested != [-7, -8]:
         return "stale_after_restart"
@@ -371,7 +384,8 @@ func _run() -> String:
         var received := view.prepare(sample, 64, _fetch)
         if (not received.get("spots", false) or received.sun != solar_spot
                 or received.actors != combined.actors or received.brushes.is_empty() == tracked
-                or not View.Scene._valid_lights(received.lights)): return "spot_mix"
+                or received.dynamic_count != 1
+                or not View.Scene._valid_lights(received.lights, received.dynamic_count)): return "spot_mix"
         sample.encode_u32(128, version & ~View.Probe.SPOTS)
         if View.Probe.valid_frame(sample, 128, 8): return "undeclared_spot"
         sample.encode_u32(128, version)
@@ -394,7 +408,7 @@ func _run() -> String:
     just_sun.append_array(sun)
     var solar := view.prepare(just_sun, 64, _fetch)
     if (not solar.get("sun", false) or solar.map_lights != 1 or not solar.actors.is_empty()
-            or View.scene_lights(solar) != sun): return "sun_without_eye"
+            or solar.dynamic_count != 0 or View.scene_lights(solar) != sun): return "sun_without_eye"
     if (view.begin(null, RID(), Vector2i(16, 16), three)
             or view.desktop_status() != "FALLBACK"): return "unsupported"
     var retired := view.prepare(raw, 64, _fetch)

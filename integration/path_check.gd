@@ -935,7 +935,116 @@ func _spot_sample(index: int) -> void:
     if index + 1 < SPOT_CASES.size():
         _next_spot.call_deferred(index + 1)
     else:
+        for phase: String in ["off", "on", "shadow", "clear", "moved", "gone", "restored", "away", "bounce"]:
+            var failure := _flash_sample(phase)
+            if not failure.is_empty():
+                _finish("flash_" + phase + "_" + failure)
+                return
+        var issue := _flash_history()
+        resolver.close()
+        flow.close()
+        if not issue.is_empty():
+            _finish("flash_history_" + issue)
+            return
         _next_gi.call_deferred(1)
+
+# Warm the actual motion and temporal resolve, then switch the red group
+# without a camera cut. The blue channel must survive both transitions.
+func _flash_history() -> String:
+    if not flow.start(scene) or not resolver.start(scene, flow): return "start"
+    var view := Camera.new()
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 0.001,0.001]).to_byte_array()
+    var planes := Vector2(1, 32)
+    var counts := [0, 0, 0, 1, 32, 0]
+    var ages := [1, 2, 3, 1, 2, 1]
+    var origin_x := 8.0 - 1.0 / 64.0
+    var blue := SUN_RED * 4.0 / pow(origin_x - 6.0, 2)
+    for i in counts.size():
+        var frame := scene.frame_id() + 1
+        var n: int = counts[i]
+        var lights := PackedByteArray()
+        for j in n:
+            lights.append_array(PackedFloat32Array([0,0,0,0, 64.0/n,0,0,0]).to_byte_array())
+        lights.append_array(_blue_bank())
+        if (not view.prepare(8, frame, frame * 16, camera, planes, scene.world_count, 0, SIZE, SIZE, 1)
+                or view.reset != (i == 0)
+                or not scene.cast_frame(8, frame, camera, PackedByteArray(), lights, Vector3.ZERO,
+                        view.jitter, planes, frame * 16, false, n)
+                or not flow.dispatch(8, frame, view.params, view.poses)
+                or not resolver.resolve(8, frame, view.jitter, view.reset) or not view.commit(frame)):
+            return "dispatch_%d" % i
+        var pixels := rd.texture_get_data(resolver.color, 0)
+        var history := rd.texture_get_data(resolver.history_for_check(), 0)
+        if pixels.size() != SIZE.x * SIZE.y * 8 or history.size() != pixels.size(): return "readback"
+        var red := SUN_RED * 64.0 / (origin_x * origin_x) if n else 0.0
+        for y in range(16, 48):
+            for x in range(16, 48):
+                var p := (y * SIZE.x + x) * 8
+                var color := Vector3(pixels.decode_half(p), pixels.decode_half(p+2), pixels.decode_half(p+4))
+                if (not color.is_finite() or color.distance_to(Vector3(red, 0, blue)) > 0.002
+                        or history.decode_half(p+6) != ages[i]):
+                    return "response_%d_%s_%s" % [i, color, history.decode_half(p+6)]
+    print("QR_PATH_FLASH_HISTORY frames=6 samples=6144")
+    return ""
+
+func _blue_bank() -> PackedByteArray:
+    var lights := PackedByteArray()
+    var blue := PackedFloat32Array([6,0,0,0, 0,0,4.0/256.0,0]).to_byte_array()
+    for i in 256: lights.append_array(blue)
+    return lights
+
+func _flash_sample(test: String) -> String:
+    # All 4096 rays land within 0.008 units per axis of normal incidence.
+    # Equal power-of-two strata give the same total blue power on every draw.
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 0.001,0.001]).to_byte_array()
+    var lights := PackedByteArray()
+    var active := test not in ["off", "gone"]
+    var indirect := test in ["away", "bounce"]
+    var light_x := 2.0 if test == "moved" else 0.0
+    if active:
+        # Behind and beyond the receiver edge, only the rear wall sees red.
+        if indirect: lights = PackedFloat32Array([9,16,0,0, 64,0,0,0]).to_byte_array()
+        else: lights = PackedFloat32Array([light_x,0,0,0, 64,0,0,0]).to_byte_array()
+    lights.append_array(_blue_bank())
+    var moving := PackedByteArray()
+    if test in ["shadow", "clear"]:
+        # The camera-hidden actor passes between the flash and the blue lights.
+        moving = _quad(4, 0.0 if test == "shadow" else 1.0, 0.02)
+        for p in range(0, moving.size(), Scene.VERTEX_BYTES): moving.encode_u32(p + 20, 4)
+    if test == "bounce": moving = _quad(-1, 0, 4)
+    if not scene.cast_frame(8, scene.frame_id() + 1, camera, moving, lights, Vector3.ZERO,
+            Vector2.ZERO, Vector2(1, 32), 0, false, int(active)):
+        return scene.last_error
+    var pixels := rd.texture_get_data(scene.radiance, 0)
+    var z := rd.texture_get_data(scene.depth, 0)
+    var count := SIZE.x * SIZE.y
+    if pixels.size() != count * 8 or z.size() != count * 4: return "readback"
+    var origin_x := 8.0 - 1.0 / 64.0
+    var expected_blue := SUN_RED * 4.0 / pow(origin_x - 6.0, 2)
+    var expected_red := 0.0
+    if active and not indirect and test != "shadow":
+        expected_red = SUN_RED * 64.0 / pow(origin_x - light_x, 2)
+    var extra := 0
+    var hits := 0
+    var minimum := Vector2(INF, INF)
+    for pixel in count:
+        var depth := z.decode_float(pixel * 4)
+        var red := pixels.decode_half(pixel * 8)
+        var blue_value := pixels.decode_half(pixel * 8 + 4)
+        if (not is_finite(depth) or absf(depth - 8.0) > 0.001 or not is_finite(red)
+                or not is_finite(blue_value) or pixels.decode_half(pixel * 8 + 2) != 0.0
+                or red < 0.0 or red < expected_red - 0.0005 or blue_value < expected_blue - 0.0005):
+            return "receiver_%d_%f_%f" % [pixel, red, blue_value]
+        # Allow half-float rounding and rare positive returns off the tiny actor.
+        minimum = minimum.min(Vector2(red, blue_value))
+        if red > expected_red + 0.0005 or blue_value > expected_blue + 0.0005: extra += 1
+        if red > 0.0: hits += 1
+    if test == "bounce":
+        if hits < 128 or hits > count / 2: return "indirect_%d" % hits
+    elif maxi(extra, hits if expected_red == 0.0 else 0) > (4 if not moving.is_empty() else 0):
+        return "response_%d_%d" % [hits, extra]
+    print("QR_PATH_FLASH case=", test, " lit=", hits, " min_rb=", minimum)
+    return ""
 
 func _next_gi(vertices: int) -> void:
     await process_frame

@@ -4,6 +4,7 @@
 These synthetic CPU checks do not qualify GLSL compilation or GPU behavior.
 """
 from pathlib import Path
+from statistics import mean, pvariance
 from struct import Struct, unpack_from
 import math
 import os
@@ -24,7 +25,7 @@ MATERIAL = Struct("<8f4I")
 LAYER_UV = Struct("<8f")
 LIGHT = Struct("<8f")
 CAMERA = Struct("<14f")
-VIEW = Struct("<20fIIQ4f")
+VIEW = Struct("<20fIIQ4f4I")
 EYE = (0, 0, 0)
 FORWARD = (1, 0, 0)
 LEFT = (0, 1, 0)
@@ -82,13 +83,13 @@ def layer_coordinates(vertices, weights, record, seconds):
     return cover, background if any(values) else cover
 
 
-def light_strata(count):
+def light_strata(count, base=0):
     """Return each candidate's offset, population and random slot count."""
     extent = max(count, 8)
     span = 1 << ((count - 1) // 8).bit_length()
     for i in range(min(count, 8)):
         first = i * extent // 8
-        yield first, (i + 1) * extent // 8 - first, span
+        yield base + first, (i + 1) * extent // 8 - first, span
 
 
 def fold_slot(slot, width, span):
@@ -106,6 +107,10 @@ def scramble(word):
 
 def sample_lights(strata, importance, visible_response, key):
     """Replicate the shader reservoir with supplied proxy and true scalar responses."""
+    if not strata:
+        return 0.0
+    if len(strata) == 1:
+        return visible_response[strata[0][0]]
     total = chosen_weight = response = 0.0
     forced = key & 127
     for i, (first, width, span) in enumerate(strata):
@@ -118,6 +123,14 @@ def sample_lights(strata, importance, visible_response, key):
             chosen_weight = weight
     weighted_pdf = chosen_weight / total if total else 0
     return response / ((1 - len(strata) / 128) * weighted_pdf + 1 / 128)
+
+
+def local_terms(dynamic_count, importance, response, key):
+    """Sample map and dynamic lights from one local array. The sun is separate."""
+    lamps = list(light_strata(len(importance) - dynamic_count, dynamic_count))
+    moving = list(light_strata(dynamic_count))
+    return (sample_lights(lamps, importance, response, key),
+            sample_lights(moving, importance, response, scramble(key ^ 0x85ebca6b)))
 
 
 def emitter_mean(half_width, source_x=-2):
@@ -317,8 +330,12 @@ class PathTraceTests(unittest.TestCase):
         self.assertEqual(unpack_from("<f", material, 28), (.75,))
         frame = (1 << 62) + 99
         view = VIEW.pack(*EYE, 1.5, *FORWARD, .75, *LEFT, -.5, *UP, .25,
-                         .1, .2, .3, 0, 2, 1, frame, 1, 32, 0, 0)
-        self.assertEqual(len(view), 112)
+                         .1, .2, .3, 0, 2, 1, frame, 1, 32, 0, 0, 1, 0, 0, 0)
+        self.assertEqual(len(view), 128)
+        self.assertEqual(unpack_from("<4I", view, 112), (1, 0, 0, 0))
+        self.assertRegex(SHADER, r"vec4 planes;.*\s+uvec4 groups;")
+        self.assertIn("sources.size(), sun_count]).to_byte_array())\n"
+                      "    pc.append_array(PackedInt32Array([dynamic_count, 0, 0, 0]).to_byte_array())", SCENE)
         self.assertEqual(unpack_from("<2f", view, 96), (1, 32))
         self.assertEqual(unpack_from("<4I", view, 80), (2, 1, 99, 1 << 30))
         self.assertIn("pc.encode_u64(88,frame_id)", SCENE)
@@ -433,13 +450,16 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("distance_to_light-BIAS, skip_mask, SKY, true", SHADER)
 
     def test_only_selected_eye_light_ignores_camera_hidden_blockers(self):
-        selection = SHADER.split("float choose_light(")[1].split("vec3 direct_light(")[0]
-        direct = SHADER.split("vec3 direct_light(")[1].split("vec3 direct_emitter(")[0]
+        selection = SHADER.split("float choose_light(")[1].split("vec3 light_group(")[0]
+        group = SHADER.split("vec3 light_group(")[1].split("vec3 direct_light(")[0]
         self.assertIn("out uint selected_index", selection)
+        self.assertIn("Light candidate = lights[first+slot];", selection)
         self.assertRegex(selection, r"selected = candidate;\s+selected_index = first\+slot;")
-        self.assertIn("choose_light(s,origin,count,random_word(),source,selected_index)", direct)
-        self.assertIn("uint skip_mask = NO_SHADOW;", direct)
-        self.assertIn("if (selected_index + 1u == uint(view.sky.w)) skip_mask |= CAMERA_HIDDEN;", direct)
+        self.assertIn("choose_light(s,origin,base,count,key,source,selected_index)", group)
+        self.assertIn("uint skip_mask = NO_SHADOW;", group)
+        self.assertIn("if (selected_index + 1u == uint(view.sky.w)) skip_mask |= CAMERA_HIDDEN;", group)
+        self.assertIn("var eye_end := lights.size() - sun_count * LIGHT_BYTES", SCENE)
+        self.assertIn("pc.encode_float(76, float(eye_end / LIGHT_BYTES))", SCENE)
         # Two lights may be colocated. Only the tagged index sees through the
         # local actor. A real blocker still blocks both lights.
         origin = (8, .25, 0)
@@ -447,7 +467,10 @@ class PathTraceTests(unittest.TestCase):
         actor = square(2, 0, 0, 2, material=1)
         wall = square(4, 0, 0, 2)
         materials = [MATERIAL.pack(1, 1, 1, 0, 0, 0, 0, .7, x, 0, 1, 1) for x in (0, 1 << 30)]
-        for eye, selected, lit in ((0, 0, False), (1, 0, True), (2, 0, False), (2, 1, True)):
+        # With 32 dynamic points, one map point, the eye and a final sun,
+        # only absolute index 33 (the penultimate record) gets the exception.
+        for eye, selected, lit in ((0, 0, False), (1, 0, True), (2, 0, False), (2, 1, True),
+                                   (34, 1, False), (34, 32, False), (34, 33, True), (34, 34, False)):
             mask = 1 << 31
             if selected + 1 == eye:
                 mask |= 1 << 30
@@ -639,25 +662,107 @@ class PathTraceTests(unittest.TestCase):
             self.assertEqual(expected, [1.0] * width)
 
     def test_local_light_sampling_budget_and_sphere_support(self):
-        selection = SHADER.split("float choose_light(")[1].split("vec3 direct_light(")[0]
+        selection = SHADER.split("float choose_light(")[1].split("vec3 light_group(")[0]
+        group = SHADER.split("vec3 light_group(")[1].split("vec3 direct_light(")[0]
         direct = SHADER.split("vec3 direct_light(")[1].split("vec3 direct_emitter(")[0]
-        self.assertIn("if (count == 0u) return vec3(0.0)", direct)
-        self.assertRegex(selection, r"if \(count == 1u\) \{\s+selected = lights\[0\];\s+"
-                                    r"selected_index = 0u;\s+return 1.0;")
+        self.assertIn("uint count = view.counts.y;", direct)
+        self.assertLess(direct.index("if (count == 0u) return vec3(0.0)"),
+                        direct.index("uint key = random_word()"))
+        self.assertIn("uint moving = view.groups.x;", direct)
+        self.assertEqual(direct.count("light_group("), 2)
+        self.assertRegex(direct, r"vec3 result = light_group\(s,origin,wo,moving,count-moving,key\);\s+"
+                                 r"if \(moving != 0u\) \{\s+"
+                                 r"result \+= light_group\(s,origin,wo,0u,moving,scramble\(key \^ 0x85ebca6bu\)\);")
+        self.assertLess(group.index("if (count == 0u) return vec3(0.0)"), group.index("choose_light("))
+        self.assertRegex(selection, r"if \(count == 1u\) \{\s+selected = lights\[base\];\s+"
+                                    r"selected_index = base;\s+return 1.0;")
         self.assertNotIn("random", re.sub(r"//.*", "", selection))
-        self.assertEqual(direct.count("random_word()"), 1)
-        self.assertEqual((selection + direct).count("trace_scene("), 1)
+        self.assertEqual((selection + group + direct).count("random_word()"), 1)
+        self.assertEqual(group.count("trace_scene("), 1)
+        self.assertNotIn("trace_scene(", selection + direct)
+        self.assertIn("uint first = base + i*extent/LIMIT;", selection)
+        self.assertIn("uint width = base + (i+1u)*extent/LIMIT - first;", selection)
         self.assertIn("strata = min(count,LIMIT)", selection)
         self.assertIn("float weight = mass * light_importance", selection)
         self.assertIn("uniform_slot >= strata && u*total < weight", selection)
         self.assertIn("chosen_weight / total", selection)
         self.assertIn("(1.0 - float(strata)/128.0) * weighted_pdf + 1.0/128.0", selection)
         self.assertIn("chosen_mass / probability", selection)
-        self.assertIn("correction*falloff", direct)
+        self.assertIn("correction*falloff", group)
         # A sphere can illuminate this point despite a center below the horizon.
         self.assertIn("min(dot(s.normal,offset),dot(s.geometric,offset)) + r", SHADER)
         self.assertIn("if (d2 <= r*r) return peak / (r*r)", SHADER)
-        self.assertIn("falloff = 4.0 / (r*r)", direct)
+        self.assertIn("falloff = 4.0 / (r*r)", group)
+
+    def test_local_group_boundaries(self):
+        view = (SOURCE / "path_view.gd").read_text(encoding="utf-8")
+        probe = (SOURCE / "world_trace.gd").read_text(encoding="utf-8")
+        self.assertIn('"dynamic_count": counts & 0xffff', view)
+        self.assertIn("lights.size() > packet.lights.size(), packet.dynamic_count)", view)
+        self.assertIn("frame.decode_u32(tail+8), counts & 0xffff)", probe)
+        self.assertIn("exposed.size() > lights.size(), dynamic_count)", probe)
+        self.assertIn("const MAX_DYNAMIC_LIGHTS := 32", SCENE)
+        self.assertIn("eye_light: bool = false, dynamic_count: int = 0) -> bool:", SCENE)
+        self.assertIn("if not _valid_lights(lights, dynamic_count, eye_light):", SCENE)
+        self.assertIn("local_count := data.size() / LIGHT_BYTES - _sun_count(data)", SCENE)
+        self.assertIn("local_count > MAX_LIGHTS or dynamic_count < 0 or dynamic_count > MAX_DYNAMIC_LIGHTS", SCENE)
+        self.assertIn("or dynamic_count > local_count - int(eye_light)", SCENE)
+        self.assertIn("if p < dynamic_count * LIGHT_BYTES and kind != 0: return false", SCENE)
+        for moving in (0, 1, 8, 9, 32):
+            for lamps in (0, 1, 8, 9, 4096 - moving):
+                with self.subTest(moving=moving, lamps=lamps):
+                    # Walk all ranges in packet order. The terminal sun at
+                    # index moving + lamps must never enter either reservoir.
+                    end = 0
+                    for base, count in ((0, moving), (moving, lamps)):
+                        for first, width, span in light_strata(count, base):
+                            self.assertEqual(first, end)
+                            self.assertTrue(0 < width <= span <= 512)
+                            end += width
+                        self.assertEqual(end, base + count)
+        self.assertEqual(local_terms(0, [], [], 0), (0, 0))
+        self.assertEqual(local_terms(1, [0], [3], 0), (0, 3))
+        self.assertEqual(local_terms(1, [0, 0], [3, 5], 0), (5, 3))
+
+    def test_one_frame_flash_avoids_pooled_dilution_and_variance(self):
+        # Isolate a flash in one color channel. All 127 fixtures have
+        # nonzero proxy weight in other channels but no response here.
+        n = 16384
+        proxy = [64] + [1] * 127
+        flash = [4] + [0] * 127
+        pooled = list(light_strata(len(proxy)))
+        old, new = [], []
+        for i in range(n):
+            key = scramble(i)
+            old.append(sample_lights(pooled, proxy, flash, key))
+            lamps, moving = local_terms(1, proxy, flash, key)
+            self.assertEqual(lamps, 0)
+            new.append(moving)
+        # Only one of the 16 slots in the first stratum carries the
+        # flash, even before reservoir replacement and visibility.
+        self.assertGreater(old.count(0), .90 * n)
+        self.assertAlmostEqual(mean(old), 4, delta=.5)
+        self.assertGreater(pvariance(old), 200)
+        self.assertEqual(mean(new), 4)
+        self.assertEqual(pvariance(new), 0)
+
+    def test_map_samples_are_stable_with_dynamic_prefix(self):
+        # Compare a nonconstant map channel with and without a dynamic
+        # prefix for each key. Visibility differs from proxy importance.
+        lamps = [int(i % 3 != 0) for i in range(127)]
+        baseline = list(light_strata(len(lamps)))
+        proxy = [1] * len(lamps)
+        fixed_samples, moving_samples = [], []
+        for i in range(4096):
+            key = scramble(i)
+            static = sample_lights(baseline, proxy, lamps, key)
+            self.assertEqual(local_terms(0, proxy, lamps, key), (static, 0))
+            fixed, moving = local_terms(2, [1, 1] + proxy, [4, 0] + lamps, key)
+            self.assertEqual(fixed, static)
+            fixed_samples.append(fixed)
+            moving_samples.append(moving)
+        self.assertAlmostEqual(mean(fixed_samples), sum(lamps), delta=3)
+        self.assertAlmostEqual(mean(moving_samples), 4, delta=.25)
 
     def test_light_resampling_retains_visibility_and_reduces_sparse_variance(self):
         # Eight nearby lights in different rooms, two occluded. Other sources

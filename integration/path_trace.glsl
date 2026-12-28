@@ -42,6 +42,7 @@ layout(push_constant, std430) uniform View {
     vec4 sky; // environment RGB, one-based eye light index or zero
     uvec4 counts; // world triangles, local light count, low and high frame words
     vec4 planes; // forward near/far distances, moving emitter count, sun present
+    uvec4 groups; // dynamic light prefix, three reserved zeros
 } view;
 
 const float PI = 3.14159265359;
@@ -346,10 +347,11 @@ float light_importance(Surface s, vec3 origin, Light source) {
 
 // Draw one candidate per nonempty stratum, then resample one for visibility.
 // The caller spends the same one random word as uniform light selection.
-float choose_light(Surface s, vec3 origin, uint count, uint key, out Light selected, out uint selected_index) {
+float choose_light(Surface s, vec3 origin, uint base, uint count, uint key,
+                   out Light selected, out uint selected_index) {
     if (count == 1u) {
-        selected = lights[0];
-        selected_index = 0u;
+        selected = lights[base];
+        selected_index = base;
         return 1.0;
     }
     const uint LIMIT = 8u;
@@ -366,8 +368,8 @@ float choose_light(Surface s, vec3 origin, uint count, uint key, out Light selec
     float chosen_mass = 0.0;
     for (uint i = 0u; i < strata; ++i) {
         uint word = scramble(key + i*0x9e3779b9u);
-        uint first = i*extent/LIMIT;
-        uint width = (i+1u)*extent/LIMIT - first;
+        uint first = base + i*extent/LIMIT;
+        uint width = base + (i+1u)*extent/LIMIT - first;
         // Fold excess slots once. IDs reached twice have half the inverse
         // proposal probability. No retries or rounding at uneven boundaries.
         uint slot = word & (span-1u);
@@ -395,12 +397,11 @@ float choose_light(Surface s, vec3 origin, uint count, uint key, out Light selec
 // Sample a point, a focused point or a uniformly radiant sphere. Intensity is
 // specified at one unit. Radius softens shadows without changing far-field power.
 // Do not duplicate these analytical lights as emissive triangles.
-vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
-    uint count = view.counts.y;
+vec3 light_group(Surface s, vec3 origin, vec3 wo, uint base, uint count, uint key) {
     if (count == 0u) return vec3(0.0);
     Light source;
     uint selected_index;
-    float correction = choose_light(s,origin,count,random_word(),source,selected_index);
+    float correction = choose_light(s,origin,base,count,key,source,selected_index);
     if (correction == 0.0) return vec3(0.0);
     vec3 offset = source.center_radius.xyz - origin;
     float d2 = dot(offset,offset);
@@ -437,6 +438,20 @@ vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
     if (distance_to_light > 2.0*BIAS &&
         trace_scene(origin, wi, 0.001, distance_to_light-BIAS, skip_mask, SKY, true).id != SKY) return vec3(0.0);
     return bsdf * source.intensity.rgb * (correction*falloff);
+}
+
+// A one-frame flash must not compete with hundreds of map fixtures for
+// inclusion. Keep the map's key and draw order stable when points appear.
+vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
+    uint count = view.counts.y;
+    if (count == 0u) return vec3(0.0);
+    uint key = random_word();
+    uint moving = view.groups.x;
+    vec3 result = light_group(s,origin,wo,moving,count-moving,key);
+    if (moving != 0u) {
+        result += light_group(s,origin,wo,0u,moving,scramble(key ^ 0x85ebca6bu));
+    }
+    return result;
 }
 
 vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool continuation) {

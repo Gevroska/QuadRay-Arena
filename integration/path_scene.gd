@@ -14,6 +14,7 @@ const ACTOR_VISIBILITY := 0xc0000000
 const UV_BYTES := 32
 const LIGHT_BYTES := 32
 const MAX_LIGHTS := 4096
+const MAX_DYNAMIC_LIGHTS := 32
 const MAX_PATH_VERTICES := 4
 const MAX_TRIANGLES := 1048576
 const MAX_MATERIALS := 65536
@@ -257,14 +258,19 @@ static func _spot_tag(kind: int) -> bool:
 static func _sun_count(data: PackedByteArray) -> int:
     return int(data.size() >= LIGHT_BYTES and data.decode_u32(data.size()-4) == 1)
 
-static func _valid_lights(data: PackedByteArray) -> bool:
-    if data.size() % LIGHT_BYTES != 0 or data.size() > (MAX_LIGHTS + _sun_count(data)) * LIGHT_BYTES:
+# The optional eye point and final sun are outside the dynamic prefix.
+static func _valid_lights(data: PackedByteArray, dynamic_count: int = 0, eye_light: bool = false) -> bool:
+    if data.size() % LIGHT_BYTES != 0: return false
+    var local_count := data.size() / LIGHT_BYTES - _sun_count(data)
+    if (local_count > MAX_LIGHTS or dynamic_count < 0 or dynamic_count > MAX_DYNAMIC_LIGHTS
+            or dynamic_count > local_count - int(eye_light)):
         return false
     for p in range(0,data.size(),LIGHT_BYTES):
         var point := _vector(data,p)
         var rgb := _vector(data,p+16)
         var radius := data.decode_float(p+12)
         var kind := data.decode_u32(p+28)
+        if p < dynamic_count * LIGHT_BYTES and kind != 0: return false
         if kind == 1:
             if (p + LIGHT_BYTES != data.size() or not point.is_finite()
                     or absf(point.length_squared() - 1.0) > 0.001 or radius != 0.0
@@ -551,14 +557,14 @@ func _update_uv(time_ms: int) -> bool:
 # reflected objects, even outside the camera frustum. Never truncate a scene.
 func cast_frame(generation: int, frame_id: int, camera: PackedByteArray, moving: PackedByteArray,
         lights: PackedByteArray, sky: Vector3, jitter: Vector2, planes: Vector2,
-        time_ms: int = 0, eye_light: bool = false) -> bool:
+        time_ms: int = 0, eye_light: bool = false, dynamic_count: int = 0) -> bool:
     if _rd == null or generation != _generation or frame_id <= _last_frame:
         return _fail("stale_frame")
     var sources := PackedInt32Array()
     if (moving.size() > _capacity * TRIANGLE_BYTES
             or not _valid_mesh(moving, _material_count, _material_kind, world_count, sources)):
         return _fail("moving")
-    if not _valid_lights(lights):
+    if not _valid_lights(lights, dynamic_count, eye_light):
         return _fail("lights")
     var pc := _view(camera,sky,jitter)
     if pc.is_empty() or not planes.is_finite() or planes.x <= 0.0 or planes.y <= planes.x or planes.y > 524288.0:
@@ -581,6 +587,7 @@ func cast_frame(generation: int, frame_id: int, camera: PackedByteArray, moving:
     pc.encode_u64(88,frame_id)
     # MAX_TRIANGLES is below the exact integer limit of float32.
     pc.append_array(PackedFloat32Array([planes.x, planes.y, sources.size(), sun_count]).to_byte_array())
+    pc.append_array(PackedInt32Array([dynamic_count, 0, 0, 0]).to_byte_array())
     if not sources.is_empty():
         var ids := sources.to_byte_array()
         if ids.size() != sources.size() * 4 or _rd.buffer_update(

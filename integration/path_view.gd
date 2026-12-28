@@ -101,7 +101,7 @@ func prepare(frame: PackedByteArray, pos: int, fetch: Callable = Probe._fetch) -
         return {"epoch": epoch, "error": _cache.last_error}
     return {"epoch": epoch, "seq": frame.decode_u32(52), "time_ms": frame.decode_u32(tail + 8),
         "continuity": frame.decode_u32(tail + 44),
-        "map_lights": counts >> 16, "sun": Probe.has_sun(frame.decode_u32(tail)),
+        "dynamic_count": counts & 0xffff, "map_lights": counts >> 16, "sun": Probe.has_sun(frame.decode_u32(tail)),
         "spots": bool(frame.decode_u32(tail) & Probe.SPOTS),
         "brushes": frame.slice(end),
         "camera": frame.slice(pos, pos + 56), "lights": frame.slice(tail + 48, first),
@@ -356,7 +356,7 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary) -
         rd.capture_timestamp(_timing_key + "/start")
     if not _scene.cast_frame(epoch, seq, packet.camera, packet.actors, lights,
             Vector3(0.1, 0.1, 0.1), _camera.jitter, packet.planes, packet.time_ms,
-            lights.size() > packet.lights.size()):
+            lights.size() > packet.lights.size(), packet.dynamic_count):
         return _fallback("trace_" + _scene.last_error, epoch)
     if not _timing_key.is_empty(): rd.capture_timestamp(_timing_key + "/cast")
     if not _motion.dispatch(epoch, seq, _camera.params, _camera.poses):
