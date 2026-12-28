@@ -173,25 +173,35 @@ static func _valid_mesh(data: PackedByteArray, material_count: int,
         return false
     if not static_table.is_empty() and static_table.size() != material_count * MATERIAL_BYTES:
         return false
-    var material := 0
-    for p in range(0,data.size(),VERTEX_BYTES):
-        if p % TRIANGLE_BYTES == 0:
-            material = data.decode_u32(p+20)
-            if material >= material_count: return false
-            if not static_table.is_empty() and (static_table.decode_u32(material * MATERIAL_BYTES + 32) & ACTOR_VISIBILITY):
-                return false
-            var kind := 0 if mask.is_empty() else mask[material]
-            if kind == SKY_APERTURE or kind == LAYERED: return false
-            if kind == EMISSIVE:
-                var appended := sources.size() + 1
-                sources.append(offset + p / TRIANGLE_BYTES)
-                if sources.size() != appended: return false
-        if (data.decode_u32(p+20) != material
-                or not _bounded(_vector(data,p),131072.0)
-                or not _in_range(absf(data.decode_float(p+12)),1048576.0)
-                or not _in_range(absf(data.decode_float(p+16)),1048576.0)
-                or not _bounded(_vector(data,p+28),1.01)):
+    # Read IEEE 754 binary32 magnitudes in place. Clearing the sign bit
+    # preserves magnitude order. Both infinities and all NaNs sort above
+    # these finite limits. This avoids vector construction and mesh copies.
+    const MAGNITUDE := 0x7fffffff
+    const POSITION_MAX := 0x48000000 # 131072
+    const UV_MAX := 0x49800000 # 1048576
+    const NORMAL_MAX := 0x3f8147ae # Largest binary32 value at most 1.01
+    for start in range(0, data.size(), TRIANGLE_BYTES):
+        var material := data.decode_u32(start + 20)
+        if material >= material_count: return false
+        if not static_table.is_empty() and (static_table.decode_u32(material * MATERIAL_BYTES + 32) & ACTOR_VISIBILITY):
             return false
+        var kind := 0 if mask.is_empty() else mask[material]
+        if kind == SKY_APERTURE or kind == LAYERED: return false
+        if kind == EMISSIVE:
+            var appended := sources.size() + 1
+            sources.append(offset + start / TRIANGLE_BYTES)
+            if sources.size() != appended: return false
+        for i in range(start, start + TRIANGLE_BYTES, VERTEX_BYTES):
+            if (data.decode_u32(i + 20) != material
+                    or (data.decode_u32(i) & MAGNITUDE) > POSITION_MAX
+                    or (data.decode_u32(i + 4) & MAGNITUDE) > POSITION_MAX
+                    or (data.decode_u32(i + 8) & MAGNITUDE) > POSITION_MAX
+                    or (data.decode_u32(i + 12) & MAGNITUDE) > UV_MAX
+                    or (data.decode_u32(i + 16) & MAGNITUDE) > UV_MAX
+                    or (data.decode_u32(i + 28) & MAGNITUDE) > NORMAL_MAX
+                    or (data.decode_u32(i + 32) & MAGNITUDE) > NORMAL_MAX
+                    or (data.decode_u32(i + 36) & MAGNITUDE) > NORMAL_MAX):
+                return false
     return true
 
 # Each material contains float4s (linear tint RGB, alpha cutoff) and

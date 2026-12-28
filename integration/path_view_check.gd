@@ -98,6 +98,39 @@ func _check_times() -> String:
     if not view._time_lines(_markers(view, 1, 26)).is_empty(): return "time_stale"
     return ""
 
+func _check_mesh_words(sample: PackedByteArray, mask: PackedByteArray, table: PackedByteArray) -> String:
+    # Vary one word at a time in the final triangle, after a valid prefix.
+    var data := sample.duplicate()
+    var start := data.size() - View.Scene.TRIANGLE_BYTES
+    var mode := "static" if mask.is_empty() else "moving"
+    var ids := PackedInt32Array()
+    for corner in 3:
+        var base := start + corner * View.Scene.VERTEX_BYTES
+        # RGBA8 can look like a float NaN, infinity or a negative integer.
+        data.encode_u32(base + 24, [0xffffffff, 0x7f800000, 0x80000000][corner])
+        data.encode_u32(base + 20, 0)
+        if View.Scene._valid_mesh(data, 4, mask, 0, ids, table):
+            return "mesh_%s_mismatch_%d" % [mode, corner]
+        data.encode_u32(base + 20, sample.decode_u32(base + 20))
+        for field: int in [0, 4, 8, 12, 16, 28, 32, 36]:
+            var pos := base + field
+            var limit := 131072.0 if field < 12 else (1048576.0 if field < 20 else 1.01)
+            data.encode_float(pos, limit)
+            # Increment the positive float32 encoding by one ULP before applying the sign.
+            var edge := data.decode_u32(pos)
+            for sign_bit: int in [0, 0x80000000]:
+                for bits: int in [0, edge, edge + 1, 0x7f800000, 0x7fc00000]:
+                    data.encode_u32(pos, bits | sign_bit)
+                    var valid := View.Scene._valid_mesh(data, 4, mask, 0, ids, table)
+                    if valid != (bits == 0 or bits == edge):
+                        return "mesh_%s_corner_%d_byte_%d_%08x" % [mode, corner, field, bits | sign_bit]
+            data.encode_u32(pos, 0)
+    for index: int in [3, 4, 0x80000000, 0xffffffff]:
+        for corner in 3: data.encode_u32(start + corner * View.Scene.VERTEX_BYTES + 20, index)
+        if View.Scene._valid_mesh(data, 4, mask, 0, ids, table) != (index == 3):
+            return "mesh_%s_index_%08x" % [mode, index]
+    return ""
+
 func _run() -> String:
     var desktop_error := _check_desktop()
     if not desktop_error.is_empty(): return desktop_error
@@ -142,12 +175,26 @@ func _run() -> String:
         return "emitter_indices"
     var mask := PackedByteArray([0, 1, 1, 1])
     var ids := PackedInt32Array()
+    var mesh_error := _check_mesh_words(geometry, PackedByteArray(), materials)
+    if not mesh_error.is_empty(): return mesh_error
+    mesh_error = _check_mesh_words(geometry, PackedByteArray([0, 0, 0, 0]), PackedByteArray())
+    if not mesh_error.is_empty(): return mesh_error
+    if not View.Scene._valid_mesh(PackedByteArray(), 4, mask): return "mesh_empty"
+    for size: int in [40, 80, 119, 121, 239]:
+        if View.Scene._valid_mesh(geometry.slice(0, size), 4): return "mesh_size_%d" % size
+    for delta: int in [-1, 1]:
+        var table := materials.duplicate()
+        table.resize(materials.size() + delta)
+        if View.Scene._valid_mesh(geometry, 4, PackedByteArray(), 0, ids, table):
+            return "mesh_table_size_%d" % table.size()
+        if View.Scene._valid_mesh(geometry.slice(0, 120), 4 + delta, mask):
+            return "mesh_mask_count_%d" % (4 + delta)
+    ids.append(3)
     if (not View.Scene._valid_mesh(geometry, 4, mask, 7, ids)
-            or ids != PackedInt32Array([7, 9, 10, 11])): return "moving_emitter_ids"
+            or ids != PackedInt32Array([3, 7, 9, 10, 11])): return "moving_emitter_ids"
     ids.clear()
     if (not View.Scene._valid_mesh(geometry.slice(120, 240), 4, mask, 7, ids)
             or not ids.is_empty()): return "moving_emitter_removed"
-    if View.Scene._valid_mesh(geometry, 3, mask, 7, ids): return "moving_emitter_mask"
     mask[1] = View.Scene.SKY_APERTURE
     if View.Scene._valid_mesh(geometry, 4, mask, 7, ids): return "moving_sky_aperture"
     if not View.Scene._valid_mesh(geometry, 4): return "static_sky_aperture"
@@ -188,9 +235,6 @@ func _run() -> String:
             return "static_visibility"
         if not View.Scene._valid_mesh(geometry.slice(120,240), 4, PackedByteArray(), 0,
                 PackedInt32Array(), materials): return "static_unused_visibility"
-    materials.encode_u32(48+32, 0)
-    geometry.encode_u32(20, 4)
-    if View.Scene._valid_mesh(geometry, 4, mask, 7, ids): return "moving_bad_material"
     var view := View.new()
     var raw := PackedByteArray()
     raw.resize(64 + 64 + 48 + 32)
