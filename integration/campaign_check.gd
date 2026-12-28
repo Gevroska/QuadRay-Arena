@@ -34,6 +34,18 @@ class RecoveryProfile extends "res://profile.gd":
             interrupted = status == OK
         return status
 
+class RestoreProfile extends "res://profile.gd":
+    var backup := ""
+    var restore_to := ""
+
+    func _write_new(file_name: String, text: String) -> Error:
+        var status := super._write_new(file_name, text)
+        if status == OK and not backup.is_empty():
+            status = _dir.rename(backup, restore_to)
+            if status == OK:
+                backup = ""
+        return status
+
 # Observe the menu's own font, available width and placement even in headless runs.
 class Campaign extends "res://campaign.gd":
     var fitted: Dictionary[String, Vector2] = {}
@@ -364,6 +376,44 @@ func _check_recovery_publication() -> void:
         menu.resume_catalog(records, career)
         _selection(1, skill, "retry after interrupted publication at skill %d" % skill)
 
+func _check_final_restore() -> void:
+    var key := "e".repeat(64)
+    var awards := [1, 0, 0, 0, 7, 0]
+    for slot in [0, 1]:
+        var career := RestoreProfile.new()
+        if career.open_profile(folder, "classic", slot, key) != OK:
+            _check(false, "open final restore fixture")
+            return
+        for stage in 25:
+            if career.record(stage, 4, 1, Profile.EMPTY) != OK:
+                _check(false, "unlock final for restore")
+                return
+        if career.record(25, 4, 1, awards) != OK:
+            _check(false, "complete restore fixture")
+            return
+        # Remove the final win, then restore it to either bank while a loss
+        # is being saved against the older, still healthy tier-six victory.
+        var target := career._current
+        var original := FileAccess.get_file_as_bytes(folder.path_join(target))
+        career.backup = target + ".saved"
+        if (career._dir.rename(target, career.backup) != OK
+                or career.open_profile(folder, "classic", slot, key) != OK
+                or career.recovered or not career.is_unlocked(25) or career.is_complete()):
+            _check(false, "resume before the final")
+            return
+        career.restore_to = target if slot == 0 else career._current
+        if (career.record(25, 4, 2, Profile.EMPTY) != ERR_BUSY or not career.backup.is_empty()
+                or career.last_stage != 24 or career.best_rank(25, 4) != 0
+                or FileAccess.get_file_as_bytes(folder.path_join(career.restore_to)) != original):
+            _check(false, "stale loss must preserve the restored final victory")
+            return
+        if (career.open_profile(folder, "classic", slot, key) != OK or career.recovered
+                or not career.is_complete() or career.medal_totals() != awards):
+            _check(false, "restored final win survives reopening")
+            return
+        menu.resume_catalog(records, career)
+        _selection(25, 4, "restored final stage and difficulty")
+
 func _check_reset() -> void:
     _reopen(0, 1, "empty reset slot", 6)
     _click(340, 35)
@@ -559,6 +609,7 @@ func _run() -> void:
     await _check_recovery()
     _check_recovery_retry()
     _check_recovery_publication()
+    _check_final_restore()
     await _check_reset()
     _reopen(0, 1, "fresh career begins with training")
     progress.settings.name = "Test Pilot"

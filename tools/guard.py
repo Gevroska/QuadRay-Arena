@@ -82,6 +82,7 @@ integration/calibration.gd integration/calibration_check.gd
 integration/commands.gd integration/commands_check.gd integration/console.gd integration/console_check.gd
 integration/display.gd integration/video.gd integration/video_session.gd integration/video_platform.gd
 integration/video_check.gd integration/display_check.gd
+integration/dlss_model.gd integration/dlss_model_check.gd integration/dlss_page.gd integration/dlss_page_check.gd
 integration/sound.gd integration/sound_check.gd integration/sound_output.hpp integration/sound_session.hpp
 integration/content.gd integration/content_check.gd integration/runtime_check.hpp tests/test_runtime_check.py
 integration/demo_store.hpp tests/test_demo_store.py

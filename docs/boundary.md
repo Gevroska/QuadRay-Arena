@@ -297,7 +297,7 @@ CONTENT_DISCARD drops the pending result. CONTENT_USE with the verified mode tra
 
 ## Input calibration v1
 
-The Godot owner thread checks the validated state directory on ordinary startup. Look only at direct entry names for supported modes and slots. Any player, campaign, setup, named config, appearance, binding, audio or display bank suppresses the welcome page, including damaged banks, retained backups and interrupted writes. Skip the welcome page on discovery failure or an automated launch. Skipping calibration does not save a player or change the selection.
+The Godot owner thread checks the validated state directory on ordinary startup. Look only at direct entry names for supported modes and slots. Any player, campaign, setup, named config, appearance, binding, audio, display or DLSS bank suppresses the welcome page, including damaged banks, retained backups and interrupted writes. Skip the welcome page on discovery failure or an automated launch. Skipping calibration does not save a player or change the selection.
 
 A calibration session copies the Setup draft and the selected player's binding map into a separate router. Start captures the mouse. Escape, focus loss, hiding the panel or leaving the scene drops held actions and releases capture. The exercise works in a flat 960 × 540 design space and counts individual attack presses. It sends no engine input, starts no match and records no input history. Returning from the panel can update sensitivity and inversion only. Apply in Setup performs the existing validated save.
 

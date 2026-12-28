@@ -185,6 +185,10 @@
 !/integration/console_check.gd
 !/integration/display.gd
 !/integration/video.gd
+!/integration/dlss_model.gd
+!/integration/dlss_model_check.gd
+!/integration/dlss_page.gd
+!/integration/dlss_page_check.gd
 !/integration/video_session.gd
 !/integration/video_platform.gd
 !/integration/video_check.gd

@@ -52,7 +52,8 @@ bool same_surface(int center, int i) {
     vec4 a = albedo_depth_tile[i];
     vec4 n = normal_tile[i];
     vec4 ref = normal_tile[center];
-    return a.w > 0.0 && dot(n.xyz,ref.xyz) >= NORMAL_MIN && abs(n.w-ref.w) <= ROUGHNESS_LIMIT
+    return a.w != 0.0 && (a.w < 0.0) == (albedo_depth_tile[center].w < 0.0)
+        && dot(n.xyz,ref.xyz) >= NORMAL_MIN && abs(n.w-ref.w) <= ROUGHNESS_LIMIT
         && similar_diffuse(a.rgb,albedo_depth_tile[center].rgb);
 }
 
@@ -61,14 +62,14 @@ bool same_surface(int center, int i) {
 // Restore adjacent taps only where the opposite sample confirms that
 // slope. Restrict this to the fully diffuse-compensated roughness range.
 bool compatible(int center, int i, float previous_z, bool adjacent) {
-    float z = albedo_depth_tile[i].w;
+    float z = abs(albedo_depth_tile[i].w);
     if (abs(z-previous_z) <= max(DEPTH_FLOOR,DEPTH_SCALE*previous_z))
         return same_surface(center,i);
     if (!adjacent || min(normal_tile[center].w,normal_tile[i].w) < 0.40
         || abs(z-previous_z) > 0.03*previous_z || !same_surface(center,i)) return false;
     int opposite = 2*center-i;
     if (normal_tile[opposite].w < 0.40 || !same_surface(center,opposite)) return false;
-    float back = albedo_depth_tile[opposite].w;
+    float back = abs(albedo_depth_tile[opposite].w);
     // Relative midpoint residual in reciprocal depth, without division.
     return abs(previous_z*(z+back)-2.0*z*back) <= 0.0002*z*back;
 }
@@ -79,7 +80,7 @@ bool connected(int center, ivec2 dir, int stride) {
     bool adjacent = stride == 1;
     int i = center;
     for (int k=0; k<stride; ++k) {
-        float z = albedo_depth_tile[i].w;
+        float z = abs(albedo_depth_tile[i].w);
         // A diagonal must not pass between two disconnected corners.
         if (dir.x != 0 && dir.y != 0 &&
             (!compatible(center,i+dir.x,z,adjacent)
@@ -106,8 +107,11 @@ void main() {
         vec4 n = texelFetch(normals,q,0);
         vec4 albedo = texelFetch(diffuse,q,0);
         vec4 a = vec4(albedo.rgb,texelFetch(depth,q,0).r);
-        if (albedo.a != 1.0 || !finite4(n) || !finite4(a) || abs(dot(n.xyz,n.xyz)-1.0) >= 0.01
-            || n.w < 0.0 || n.w > 1.0 || any(lessThan(a.rgb,vec3(0.0)))) a.w = -1.0;
+        // Reuse the depth sign in this tile only. Positive is world,
+        // negative is moving geometry and zero excludes a tap entirely.
+        if ((albedo.a != 1.0 && albedo.a != 2.0) || a.w <= 0.0 || !finite4(n) || !finite4(a) || abs(dot(n.xyz,n.xyz)-1.0) >= 0.01
+            || n.w < 0.0 || n.w > 1.0 || any(lessThan(a.rgb,vec3(0.0)))) a.w = 0.0;
+        else if (albedo.a == 2.0) a.w = -a.w;
         normal_tile[i] = n;
         albedo_depth_tile[i] = a;
     }
@@ -119,7 +123,7 @@ void main() {
     base.rgb = max(base.rgb,vec3(0.0));
     float age = clamp(base.a,1.0,16.0);
     float alpha = pc.last_pass != 0u ? 1.0 : age;
-    if (albedo_depth_tile[center].w <= 0.0) {
+    if (albedo_depth_tile[center].w == 0.0) {
         imageStore(filtered,p,vec4(base.rgb,alpha));
         return;
     }

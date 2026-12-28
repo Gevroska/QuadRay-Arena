@@ -305,11 +305,13 @@ class BoundaryTests(unittest.TestCase):
 
     def test_video_manifest(self):
         for name in ("display.gd", "video.gd", "video_session.gd", "video_platform.gd",
-                     "video_check.gd", "display_check.gd"):
+                     "video_check.gd", "display_check.gd", "dlss_model.gd", "dlss_page.gd",
+                     "dlss_model_check.gd", "dlss_page_check.gd"):
             guard.check("integration/" + name, b"source")
             self.assertRaises(ValueError, guard.check, "integration/" + name, b"source", "120000")
             self.assertRaises(ValueError, guard.check, "integration/" + name, b"MZfixture")
-        for path in ("display.a.json", "display.b.json.tmp-77", "video.cfg", "video.gd.uid", "video.png"):
+        for path in ("display.a.json", "display.b.json.tmp-77", "video.cfg", "video.gd.uid", "video.png",
+                     "dlss.a.json", "dlss.b.json", "dlss_page.gd.uid", "dlss_model.bin", "nvngx_dlss.dll"):
             self.assertRaises(ValueError, guard.check, "integration/" + path, b"text")
 
     def test_appearance_manifest(self):

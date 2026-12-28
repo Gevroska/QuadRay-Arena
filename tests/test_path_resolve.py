@@ -292,13 +292,13 @@ def limit_peak(rgb: tuple[float, float, float], neighbors: list[tuple[Guide, flo
     return tuple(value / max(rgb) * ceiling for value in rgb)
 
 
-def connected(steps: list[tuple[Guide, ...]]) -> bool:
+def connected(steps: list[tuple[Guide, ...]], center: Guide = WALL) -> bool:
     """Each step contains any side cells touched by a diagonal, then the destination."""
-    reference = WALL
+    reference = center
     for cells in steps:
-        if not all(compatible(reference, guide) for guide in cells):
+        if not all(guide.moving == center.moving and compatible(reference, guide) for guide in cells):
             return False
-        reference = replace(WALL, depth=cells[-1].depth)
+        reference = replace(center, depth=cells[-1].depth)
     return True
 
 
@@ -970,6 +970,29 @@ class PathResolveTests(unittest.TestCase):
         # A bright background seen through a gap cannot influence the foreground estimate.
         self.assertEqual(limit_peak(spark, support + [(SKY, 512)]), limit_peak(spark, support))
         self.assertEqual(limit_peak(spark, support[:3] + [(SKY, 0)] * 5), spark)
+
+    def test_spatial_taps_follow_current_history_class(self):
+        # The private diffuse alpha is the class, even where ordinary
+        # material and depth checks alone would admit the other surface.
+        self.assertIn("[source, _scene.depth, _scene.normals, tagged]", HOST)
+        self.assertIn("for bank in [a, b]:", HOST)
+        self.assertEqual(HOST.count("bank[3]))"), 3)
+        self.assertIn("var first := 3 * _write", HOST)
+        self.assertIn("(a.w < 0.0) == (albedo_depth_tile[center].w < 0.0)", SPATIAL)
+        self.assertIn("else if (albedo.a == 2.0) a.w = -a.w;", SPATIAL)
+        self.assertIn("abs(albedo_depth_tile[opposite].w)", SPATIAL)
+        self.assertEqual(SPATIAL.count("abs(albedo_depth_tile[i].w)"), 2)
+        actor = replace(WALL, depth=7.99, moving=True)
+        for center, obstacle in ((WALL, actor), (actor, WALL)):
+            self.assertTrue(compatible(center, obstacle))
+            for width in (1, 2, 4):
+                self.assertTrue(connected([(center,)] * width, center))
+                for i in range(width):
+                    for cells in ((obstacle,), (obstacle, center, center),
+                                  (center, obstacle, center), (center, center, obstacle)):
+                        steps = [(center,)] * width
+                        steps[i] = cells
+                        self.assertFalse(connected(steps, center))
 
     def test_spatial_taps_cannot_jump_cutouts(self):
         self.assertRegex(SPATIAL, r"!\s*connected\s*\([^)]*\)\s*\)\s*continue\b")

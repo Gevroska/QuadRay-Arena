@@ -33,10 +33,10 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 40 + len(desktop.PATH_FILES))
+        self.assertEqual(len(files), 42 + len(desktop.PATH_FILES))
         self.assertIn("hud_layout.gd", files)
         self.assertIn("lan.gd", files)
-        self.assertTrue({"players.gd", "appearance.gd", "pose_mesh.gd", "pose_config.gd", "pose_view.gd", "slots.gd", "setup.gd", "commands.gd", "console.gd", "preferences.gd", "bindings.gd", "controls.gd", "display.gd", "video_session.gd", "video_platform.gd", "sound.gd", "content.gd", "video.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
+        self.assertTrue({"players.gd", "appearance.gd", "pose_mesh.gd", "pose_config.gd", "pose_view.gd", "slots.gd", "setup.gd", "commands.gd", "console.gd", "preferences.gd", "bindings.gd", "controls.gd", "display.gd", "video_session.gd", "video_platform.gd", "sound.gd", "content.gd", "video.gd", "dlss_model.gd", "dlss_page.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
         self.assertFalse(any(name.endswith("_check.gd") for name in files))
         self.assertIn("player.tscn", files)
         self.assertIn("match.gd", files)
@@ -152,7 +152,7 @@ int main() {
                        QR_SLOT_TEST=str(work / "saves"))
             for name, data in avatars.resources().items():
                 (work / Path(name).name).write_bytes(data)
-            for check in ("hud_layout", "lan", "players", "appearance", "pose_mesh", "pose_config", "pose_view", "slots", "campaign", "ui", "skirmish", "rotation", "setup", "commands", "console", "bindings", "controls", "calibration", "preview", "display", "video", "sound", "content"):
+            for check in ("hud_layout", "lan", "players", "appearance", "pose_mesh", "pose_config", "pose_view", "slots", "campaign", "ui", "skirmish", "rotation", "setup", "commands", "console", "bindings", "controls", "calibration", "preview", "display", "video", "dlss_model", "dlss_page", "sound", "content"):
                 script = check + "_check.gd"
                 shutil.copyfile(desktop.HERE / script, work / script)
                 result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
@@ -1464,6 +1464,42 @@ func run() -> void:
     if probe.setup.visible or not probe.video.visible or "preview" not in probe.video._actions:
         quit(42)
         return
+    probe.video._activate("mode")
+    probe.video._activate("dlss")
+    if not probe.dlss_page.visible or probe.video.visible or not probe.dlss_writable:
+        quit(150)
+        return
+    probe.dlss_page._activate("mode")
+    probe.dlss_page._activate("target")
+    if (probe.dlss_page._available() or not probe.dlss_page._choices.is_empty()
+            or probe.dlss_page._result.effective != "unconfirmed"
+            or not probe.dlss_page._result.requested.is_empty()):
+        quit(154)
+        return
+    probe.dlss_page._activate("apply")
+    if not probe.video.visible or probe.video._draft.mode != 1 or probe.dlss_page.visible:
+        quit(151)
+        return
+    probe.video._activate("dlss")
+    if probe.dlss_page._draft.mode != "sr" or probe.dlss_page._draft.target != "4k":
+        quit(152)
+        return
+    probe.dlss_page._activate("back")
+    probe.video._draft.fps = 137
+    probe.video._activate("dlss")
+    probe.display_session._checking = true
+    probe.display_session._settle = 0
+    output.actual.fps = 111
+    probe.update_video()
+    probe.dlss_page._activate("back")
+    if probe.video._draft != probe.display_session.current or probe.video._message.is_empty():
+        quit(153)
+        return
+    probe.display_session = preload("res://video_session.gd").new(output)
+    probe.display_session.open(folder, false, Time.get_ticks_msec())
+    probe.display_session.current = preload("res://display.gd").DEFAULTS.duplicate()
+    output.actual = probe.display_session.current.duplicate()
+    probe.refresh_video()
     probe.video._activate("mode")
     probe.video._activate("preview")
     if output.actual.mode != 1 or not probe.video.is_confirming() or probe.video._focus != "revert":

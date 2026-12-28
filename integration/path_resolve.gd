@@ -135,8 +135,8 @@ func _bindings(shader: RID, sampled: Array[RID], written: Array[RID]) -> RID:
         entries.append(item)
     return _rd.uniform_set_create(entries, shader, 0)
 
-func _filter(shader: RID, source: RID, target: RID) -> RID:
-    return _bindings(shader, [source, _scene.depth, _scene.normals, _scene.diffuse], [target])
+func _filter(shader: RID, source: RID, target: RID, tagged: RID) -> RID:
+    return _bindings(shader, [source, _scene.depth, _scene.normals, tagged], [target])
 
 func _accumulate(shader: RID, previous: Array[RID], current: Array[RID]) -> RID:
     var sampled := _inputs.duplicate()
@@ -173,8 +173,12 @@ func _setup() -> bool:
         return _fail("textures")
     _accumulated = [a[0], b[0]]
     _temporal_sets = [_accumulate(temporal, b, a), _accumulate(temporal, a, b)]
-    _spatial_sets = [_filter(spatial, a[0], _output), _filter(spatial, b[0], _output),
-            _filter(spatial, _output, scratch), _filter(spatial, scratch, _output)]
+    # All three passes read the current bank's tagged diffuse guide.
+    # Do not feed spatial output back into either history bank.
+    for bank in [a, b]:
+        _spatial_sets.append(_filter(spatial, bank[0], _output, bank[3]))
+        _spatial_sets.append(_filter(spatial, _output, scratch, bank[3]))
+        _spatial_sets.append(_filter(spatial, scratch, _output, bank[3]))
     if RID() in _temporal_sets or RID() in _spatial_sets: return _fail("bindings")
     return true
 
@@ -204,11 +208,12 @@ func resolve(generation: int, frame: int, jitter: Vector2, reset: bool) -> bool:
     params.encode_u32(8, int(restart))
     params.encode_u32(12, _scene.world_count)
     if not _dispatch(_temporal, _temporal_sets[_write], params): return false
-    if not _dispatch(_spatial, _spatial_sets[_write], PackedInt32Array([1, 0, 0, 0]).to_byte_array()):
+    var first := 3 * _write
+    if not _dispatch(_spatial, _spatial_sets[first], PackedInt32Array([1, 0, 0, 0]).to_byte_array()):
         return false
-    if not _dispatch(_spatial, _spatial_sets[2], PackedInt32Array([2, 0, 0, 0]).to_byte_array()):
+    if not _dispatch(_spatial, _spatial_sets[first + 1], PackedInt32Array([2, 0, 0, 0]).to_byte_array()):
         return false
-    if not _dispatch(_spatial, _spatial_sets[3], PackedInt32Array([4, 1, 0, 0]).to_byte_array()):
+    if not _dispatch(_spatial, _spatial_sets[first + 2], PackedInt32Array([4, 1, 0, 0]).to_byte_array()):
         return false
     _write = 1 - _write
     _last = frame

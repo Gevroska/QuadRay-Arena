@@ -39,6 +39,7 @@ func _initialize() -> void:
     _display_discovery()
     _audio_banks()
     _audio_discovery()
+    _dlss_banks()
     _career_reset()
     _career_failures()
     _check(directory.make_dir("banks") == OK and Profile.self_test(folder.path_join("banks")) == OK,
@@ -741,6 +742,48 @@ func _bank_bytes(root: String, exclude: String = "") -> Dictionary:
             banks[file_name] = FileAccess.get_file_as_bytes(root.path_join(file_name))
     return banks
 
+func _dlss_banks() -> void:
+    var root := folder.path_join("scaling")
+    _check(directory.make_dir("scaling") == OK, "scaling fixture")
+    var bank := Profile.new()
+    _check(bank.open_dlss(root) == OK and bank.settings == Profile.DLSS_DEFAULTS
+            and Slots.is_fresh(root, ALL), "new profile defaults to native with Auto saved")
+    for bad in [{"target": "1080p"}, {"mode": "both"}, {"rr_preferred": "Finest"},
+            {"sr_manual": 1}, {"sr_manual": true}, {"sr_preferred": 11},
+            {"rr_effective": "F"}, {"gpu": "device"}]:
+        bank.settings = Profile.DLSS_DEFAULTS.duplicate()
+        bank.settings.merge(bad, true)
+        _check(bank.save() == ERR_INVALID_DATA and Slots.is_fresh(root, ALL), "reject invalid DLSS record")
+    bank.settings = Profile.DLSS_DEFAULTS.duplicate()
+    for feature: String in ["sr", "rr"]:
+        for target: String in ["1440p", "4k"]:
+            for manual: bool in [true, false]:
+                bank.settings.mode = feature
+                bank.settings.target = target
+                bank.settings[feature + "_manual"] = manual
+                if manual: bank.settings[feature + "_preferred"] = "K" if feature == "sr" else "F"
+                var wanted := bank.settings.duplicate()
+                _check(bank.save() == OK and not Slots.is_fresh(root, ["free"]), "shared DLSS bank")
+                bank = Profile.new()
+                _check(bank.open_dlss(root) == OK and bank.settings == wanted, "DLSS round trip")
+    _check(bank.settings.sr_preferred == "K" and bank.settings.rr_preferred == "F"
+            and not bank.settings.sr_manual and not bank.settings.rr_manual,
+            "returning to Auto preserves both independent letters")
+    _check(Slots.latest(root, ALL).is_empty(), "DLSS preferences cannot select a player")
+    var stale := Profile.new()
+    var prior := bank.settings.duplicate()
+    _check(stale.open_dlss(root) == OK, "open a second DLSS handle")
+    bank.settings.mode = "off"
+    _check(bank.save() == OK and stale.save() == ERR_BUSY, "reject a stale DLSS writer")
+    var damaged := bank._current
+    var original := "scaling/" + damaged
+    _check(directory.rename(original, original + ".original") == OK and bank._write_new(damaged, "{") == OK
+            and bank.open_dlss(root) == OK and bank.recovered and bank.settings == prior,
+            "recover the earlier DLSS preferences")
+    _check(directory.rename(original, original + ".moved") == OK and bank.save() == OK
+            and not bank.recovered and bank.open_dlss(root) == OK and bank.settings == prior,
+            "retry when the damaged DLSS bank has already been moved")
+
 func _career_reset() -> void:
     var root := folder.path_join("career")
     var key := "a".repeat(64)
@@ -757,7 +800,7 @@ func _career_reset() -> void:
             _check(not profile.has_career_results() and profile.reset_career() == ERR_INVALID_PARAMETER
                     and profile.is_unlocked(1), "only versioned Classic campaigns support reset")
     for open_bank in [profile.open_setup.bind(root, "classic", 1), profile.open_bindings.bind(root, "classic", 1),
-            profile.open_display.bind(root), profile.open_audio.bind(root)]:
+            profile.open_display.bind(root), profile.open_audio.bind(root), profile.open_dlss.bind(root)]:
         _check(open_bank.call() == OK and profile.save() == OK and not profile.matches_career(root, 1, key)
                 and not profile.has_career_results() and profile.reset_career() == ERR_INVALID_PARAMETER,
                 "settings banks reject reset")

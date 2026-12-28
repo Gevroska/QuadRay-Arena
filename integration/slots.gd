@@ -18,7 +18,7 @@ static func is_fresh(folder: String, supported: Array) -> bool:
         if not mode is String or mode not in MODES or supported.count(mode) != 1:
             return false
     var bank := RegEx.new()
-    if bank.compile(r"^(?:display|audio|(profile|setup|bindings|appearance|configs)-([a-z]+)-([0-9])(-[0-9a-f]{64})?)" +
+    if bank.compile(r"^(?:display|audio|dlss|(profile|setup|bindings|appearance|configs)-([a-z]+)-([0-9])(-[0-9a-f]{64})?)" +
             r"\.[ab]\.json(?:\.(?:tmp|damaged)-[0-9]+)?$") != OK:
         return false
     var directory := DirAccess.open(folder)
@@ -31,7 +31,7 @@ static func is_fresh(folder: String, supported: Array) -> bool:
     while not entry.is_empty():
         var found := bank.search(entry.to_lower())
         if found != null:
-            # Display and audio have no player or mode. Only campaigns carry a version key.
+            # Display, DLSS and audio have no player or mode. Only campaigns carry a version key.
             var kind := found.get_string(1)
             if kind.is_empty() or (found.get_string(2) in supported and found.get_string(3).to_int() < COUNT
                     and (kind != "appearance" or found.get_string(2) == "classic")

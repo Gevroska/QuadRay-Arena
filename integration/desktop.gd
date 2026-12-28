@@ -25,6 +25,12 @@ var audio_welcome := false
 var audio_trial: Dictionary = {}
 var match_output := "-"
 var video := preload("res://video.gd").new()
+const ModelPolicy := preload("res://dlss_model.gd")
+var dlss_page := preload("res://dlss_page.gd").new()
+var dlss_bank := Profile.new()
+var dlss_writable := false
+var dlss_root := ""
+var display_changed := false
 var display_session := preload("res://video_session.gd").new(preload("res://video_platform.gd").new())
 var video_focus_lost := false
 var video_welcome := false
@@ -477,7 +483,7 @@ func home() -> void:
     calibration.hide()
     welcoming = false
     if sound.visible: close_sound()
-    if video.visible: close_video()
+    if video.visible or dlss_page.visible: close_video()
     setup.hide()
     players.hide()
     campaign.hide()
@@ -1353,10 +1359,55 @@ func attach_video() -> void:
     video.hide()
     setup.video_requested.connect(show_video)
     video.back.connect(close_video)
+    add_child(dlss_page)
+    dlss_page.hide()
+    video.dlss_requested.connect(show_dlss)
+    dlss_page.back.connect(leave_dlss)
+    dlss_page.apply.connect(save_dlss)
     video.preview.connect(preview_video)
     video.keep.connect(keep_video)
     video.revert.connect(revert_video)
     get_window().focus_exited.connect(video_lost_focus)
+
+# Main thread. No support is inferred from the GPU name or a saved letter.
+func dlss_context() -> Dictionary:
+    return {"gpu": RenderingServer.get_video_adapter_name()}
+
+func show_dlss() -> void:
+    if not video.visible or not display_session.trial.is_empty(): return
+    display_changed = false
+    dlss_root = save_folder
+    dlss_bank = Profile.new()
+    dlss_writable = (not dlss_root.is_empty() and dlss_root == state
+            and initialize_storage() == "READY" and dlss_bank.open_dlss(dlss_root) == OK)
+    video.hide()
+    dlss_page.show()
+    dlss_page.show_dlss(dlss_bank.settings if dlss_writable else Profile.DLSS_DEFAULTS, dlss_context(), ModelPolicy.evaluate,
+            "" if dlss_writable else "Preferences unavailable. Cancel to return to Video.", dlss_writable)
+
+func leave_dlss(message := "") -> void:
+    if not dlss_page.visible: return
+    dlss_page.hide()
+    dlss_writable = false
+    dlss_root = ""
+    video.show()
+    if display_changed or video_screens != display_session.platform.screens() or not display_session.available():
+        refresh_video()
+    else:
+        video.resume_display(message)
+
+func save_dlss(values: Dictionary) -> void:
+    if not dlss_page.visible: return
+    if (dlss_writable and not active and not connecting and not retiring
+            and dlss_root == state and dlss_root == save_folder and Profile.valid_dlss(values)
+            and initialize_storage() == "READY"):
+        var previous := dlss_bank.settings
+        dlss_bank.settings = values.duplicate()
+        if dlss_bank.save() == OK:
+            leave_dlss("Preferences saved. DLSS is inactive." if values.mode != "off" else "DLSS off.")
+            return
+        dlss_bank.settings = previous
+    dlss_page.save_failed("Could not save DLSS preferences. Cancel to return to Video.")
 
 func show_video(first_run := false) -> void:
     if not setup.visible or active or retiring or connecting or reading_catalog or testing: return
@@ -1406,6 +1457,7 @@ func revert_video() -> void:
     refresh_video()
 
 func close_video() -> void:
+    if dlss_page.visible: leave_dlss()
     if not video.visible: return
     display_session.cancel(Time.get_ticks_msec())
     video_focus_lost = false
@@ -1418,8 +1470,11 @@ func update_video() -> void:
         revert_video()
         return
     var now := Time.get_ticks_msec()
-    if display_session.poll(now) and video.visible:
-        refresh_video()
+    if display_session.poll(now):
+        if dlss_page.visible:
+            display_changed = true
+            dlss_page.refresh_context(dlss_context())
+        elif video.visible: refresh_video()
     elif video.visible and not display_session.trial.is_empty():
         video.countdown(display_session.seconds(now))
 
@@ -2507,7 +2562,7 @@ func leave(success := false) -> void:
 func shutdown() -> void:
     close_console()
     if sound.visible: close_sound()
-    if video.visible: close_video()
+    if video.visible or dlss_page.visible: close_video()
     if saving:
         if retiring: close_after_save = true
         else: campaign.confirm_unsaved_exit()

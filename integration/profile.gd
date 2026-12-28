@@ -25,7 +25,7 @@ var recovered: bool:
 
 const Bindings := preload("res://bindings.gd")
 const Display := preload("res://display.gd")
-enum Bank { PROFILE, SETUP, BINDINGS, DISPLAY, AUDIO, APPEARANCE, CONFIGS }
+enum Bank { PROFILE, SETUP, BINDINGS, DISPLAY, AUDIO, APPEARANCE, CONFIGS, DLSS }
 var _bank := Bank.PROFILE
 var _career_slot := -1
 var career_slot: int:
@@ -224,6 +224,26 @@ static func _valid_progress(data: Dictionary) -> bool:
         return data.last_stage == 0 and data.last_skill == 1 and data.medals == EMPTY
     return not data.rows[_index(data.last_stage, data.last_skill)].is_empty()
 
+# Global preferences only. Support, resolution and effective presets originate
+# from the current device and are never restored from a save.
+const DLSS_DEFAULTS := {"mode": "off", "target": "1440p", "sr_manual": false,
+        "rr_manual": false, "sr_preferred": "", "rr_preferred": ""}
+
+static func valid_dlss(values: Dictionary) -> bool:
+    if values.size() != DLSS_DEFAULTS.size() or not values.has_all(DLSS_DEFAULTS.keys()):
+        return false
+    for key in DLSS_DEFAULTS:
+        if typeof(values[key]) != typeof(DLSS_DEFAULTS[key]): return false
+    if values.mode not in ["off", "sr", "rr"] or values.target not in ["1440p", "4k"]:
+        return false
+    for feature in ["sr", "rr"]:
+        var letter: String = values[feature + "_preferred"]
+        if letter.is_empty():
+            if values[feature + "_manual"]: return false
+        elif letter.length() != 1 or letter < "A" or letter > "Z":
+            return false
+    return true
+
 # JSON numbers arrive as floats. Canonicalize only integral, bounded values
 # before checking the digest. A setup bank never carries campaign rows.
 func _valid_setup(data: Dictionary) -> bool:
@@ -243,6 +263,7 @@ func _valid_setup(data: Dictionary) -> bool:
             if not _integer(codes[i], -LIMIT, LIMIT): return false
             codes[i] = int(codes[i])
         return Bindings.valid(codes)
+    if _bank == Bank.DLSS: return valid_dlss(values)
     if _bank == Bank.DISPLAY:
         for key in Display.DEFAULTS:
             if not _integer(values.get(key), -1, LIMIT): return false
@@ -329,6 +350,9 @@ func open_appearance(folder: String, slot: int) -> Error:
 func open_bindings(folder: String, mode: String, slot: int) -> Error:
     return _open(folder, mode, slot, "", Bank.BINDINGS)
 
+func open_dlss(folder: String) -> Error:
+    return _open(folder, "", -1, "", Bank.DLSS)
+
 # Display v1 is shared by every mode and player in this local directory.
 func open_display(folder: String) -> Error:
     return _open(folder, "", -1, "", Bank.DISPLAY)
@@ -347,6 +371,7 @@ func _open(folder: String, mode: String, slot: int, version_key: String, bank: B
         Bank.SETUP: settings = Preferences.DEFAULTS.duplicate()
         Bank.BINDINGS: settings = {"keys": Bindings.defaults()}
         Bank.DISPLAY: settings = Display.DEFAULTS.duplicate()
+        Bank.DLSS: settings = DLSS_DEFAULTS.duplicate()
         Bank.AUDIO: settings = AUDIO_DEFAULTS.duplicate()
         Bank.APPEARANCE: settings = {"choice": ""}
         Bank.CONFIGS: settings = {}
@@ -354,7 +379,7 @@ func _open(folder: String, mode: String, slot: int, version_key: String, bank: B
     _damaged = ""
     if not _valid_root(folder):
         return ERR_INVALID_PARAMETER
-    if bank not in [Bank.DISPLAY, Bank.AUDIO] and (mode not in ["classic", "free", "live"] or slot < 0 or slot > 7):
+    if bank not in [Bank.DISPLAY, Bank.AUDIO, Bank.DLSS] and (mode not in ["classic", "free", "live"] or slot < 0 or slot > 7):
         return ERR_INVALID_PARAMETER
     if bank == Bank.APPEARANCE and (mode != "classic" or version_key != ""):
         return ERR_INVALID_PARAMETER
@@ -367,6 +392,8 @@ func _open(folder: String, mode: String, slot: int, version_key: String, bank: B
         return DirAccess.get_open_error()
     if bank == Bank.DISPLAY:
         _prefix = "display"
+    elif bank == Bank.DLSS:
+        _prefix = "dlss"
     elif bank == Bank.AUDIO:
         _prefix = "audio"
     elif bank == Bank.APPEARANCE:
@@ -488,6 +515,7 @@ func _commit(next: Dictionary) -> Error:
         Bank.PROFILE: valid = _valid_settings(settings)
         Bank.SETUP: valid = Preferences.valid(settings)
         Bank.DISPLAY: valid = Display.valid(settings)
+        Bank.DLSS: valid = valid_dlss(settings)
         Bank.AUDIO: valid = _valid_audio(settings)
         Bank.APPEARANCE: valid = _valid_appearance(settings)
         Bank.CONFIGS: valid = _valid_configs(next.settings, false)
@@ -510,8 +538,12 @@ func _commit(next: Dictionary) -> Error:
     status = _read(scratch, check)
     if status != OK or check != next:
         return ERR_FILE_CANT_WRITE
-    if _dir.is_link(target) or _dir.dir_exists(target):
-        return ERR_FILE_BAD_PATH
+    # A backup restored during the scratch write can replace either bank,
+    # even when both were healthy at open. Reject the stale result before
+    # renaming anything. The host must still serialize writers.
+    status = _check_banks(target)
+    if status != OK:
+        return status
     if _damaged == target:
         status = _preserve_damaged(target)
         if status != OK:

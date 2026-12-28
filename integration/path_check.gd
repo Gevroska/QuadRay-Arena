@@ -2215,7 +2215,8 @@ func _contrast_probe() -> String:
     fmt.width = size.x
     fmt.height = size.y
     fmt.format = Scene.IDS
-    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    fmt.usage_bits = (RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+            | RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT)
     source.primary = rd.texture_create(fmt, RDTextureView.new(), [hits])
     vectors.previous_depth = _contrast_input(distance, Scene.SCALAR)
     var motion := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGH)
@@ -2233,6 +2234,7 @@ func _contrast_probe() -> String:
             if issue.is_empty(): issue = _contrast_jitter(source, vectors, target)
             if issue.is_empty(): issue = _contrast_halton(source, vectors, target)
             if issue.is_empty(): issue = source.check_pan(rd, vectors, target)
+            if issue.is_empty(): issue = source.check_reveal(rd, vectors, target)
         else:
             issue = "start_" + target.last_error
     target.close()

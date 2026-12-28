@@ -4,6 +4,7 @@ extends "res://front.gd"
 # Main thread only. The host owns the display, timeout, persistence and visibility.
 # Every host reply replaces the draft or opens a separate one-shot decision.
 signal back()
+signal dlss_requested()
 signal preview(values: Dictionary)
 signal keep()
 signal revert()
@@ -16,6 +17,7 @@ const FIELDS := ["monitor", "mode", "resolution", "fps", "sync"]
 const CUSTOM := Rect2(178, 264, 104, 34)
 const SET_CAP := Rect2(416, 264, 94, 34)
 const TITLES := {
+    "dlss": "DLSS settings",
     "monitor": "Monitor", "mode": "Display mode", "resolution": "Window size",
     "fps": "Frame limit", "sync": "Vertical sync", "defaults": "Restore defaults",
     "custom": "Custom", "cancel_cap": "Cancel", "set_cap": "Set",
@@ -84,6 +86,7 @@ func _layout(focus: String = "") -> void:
             continue
         _add(field, 52, 94 + i * 55, 506, 44)
     _add("defaults", 52, 420, 194, 46)
+    _add("dlss", 258, 420, 194, 46)
     _add("cancel", 576, 420, 160, 46)
     if Display.supports(_draft, _screens):
         _add("preview", 748, 420, 160, 46)
@@ -183,6 +186,11 @@ func _edit_cap(key: Key, digit: int) -> void:
         if _cap_text.length() <= str(Display.MAX_FPS).length():
             _cap_text += str(digit)
 
+func resume_display(message: String) -> void:
+    _pending = false
+    _message = message
+    _layout("dlss")
+
 func _activate(action: String) -> void:
     if _pending or action not in _actions:
         return
@@ -196,6 +204,7 @@ func _activate(action: String) -> void:
     _release()
     match action:
         "cancel": back.emit()
+        "dlss": dlss_requested.emit()
         "preview": preview.emit(_draft.duplicate())
         "keep": keep.emit()
         "revert": revert.emit()
