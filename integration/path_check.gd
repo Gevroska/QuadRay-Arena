@@ -27,6 +27,7 @@ const RESPONSE_CODES := [146, 136, 143, 150, 156]
 const SUN_CASES := ["no_sun", "miss", "open", "opaque", "recovered", "cutout",
         "solid_mask", "behind", "primary"]
 const ACTOR_MASKS := [0, 0x40000000, 0x80000000, 0xc0000000]
+const SPOT_CASES := ["point", "cone", "shadow", "away", "bounce", "folded", "selection"]
 # White diffuse plus dielectric GGX at normal incidence, (0.96 + 0.01 / 0.7^4) / pi.
 const SUN_RED := 0.31883488
 var scene := Scene.new()
@@ -43,6 +44,7 @@ var atlas: RID
 var first := 0.0
 var shadow := 0.0
 var restored := 0.0
+var point_reference := Vector2.ZERO
 
 func _initialize() -> void:
     RenderingServer.call_on_render_thread(_start)
@@ -752,9 +754,87 @@ func _eye_sample(eye_light: bool) -> void:
         return
     if eye_light:
         print("QR_PATH_EYE_LIGHT ordinary=dark eye=", minimum)
-        _next_layered.call_deferred()
+        _next_spot.call_deferred(0)
     else:
         _next_eye.call_deferred(true)
+
+func _next_spot(index: int) -> void:
+    await process_frame
+    RenderingServer.call_on_render_thread(_spot_sample.bind(index))
+
+func _spot_sample(index: int) -> void:
+    # Keep the white receiver at x=8. Column 28 lands at y=1, exactly
+    # halfway through the penumbra after the 1/64 surface origin offset.
+    var test: String = SPOT_CASES[index]
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
+    var moving := PackedByteArray()
+    var lights := PackedFloat32Array([0,0,0,0, 64,0,0,0]).to_byte_array()
+    var distance_x := 8.0 - 1.0 / 64.0
+    if test != "point":
+        lights.encode_u32(28, 0x40000000 | 16382 | (8191 << 14)) # +X
+        lights.encode_float(12, 1.0 / (0.95 * distance_x))
+    if test == "shadow":
+        # Hidden from the camera only. Block the entire cone at x=4.
+        moving = _quad(4, 0, 0.75)
+        for p in range(0, moving.size(), Scene.VERTEX_BYTES):
+            moving.encode_u32(p + 20, 4)
+    if test in ["away", "bounce", "selection"]:
+        lights.encode_u32(28, 0x40000000 | (8191 << 14)) # -X
+        lights.encode_float(12, 8.0)
+        # The rear wall alone can return light to the receiver.
+        if test == "bounce": moving = _quad(-1, 0, 4)
+        if test == "selection":
+            # A very bright reversed spot must have zero importance. Only
+            # the sampler's uniform 1/128 safety slot should select it.
+            lights.encode_float(16, 1.0e8)
+            lights.append_array(PackedFloat32Array([0,0,0,0, 64,0,0,0]).to_byte_array())
+    if test == "folded":
+        # Quantized lower-hemisphere axis (2,1,-1) in a narrow cone.
+        lights.encode_u32(28, 0x40000000 | 14334 | (12287 << 14))
+        lights.encode_float(4, -distance_x * 0.5)
+        lights.encode_float(8, distance_x * 0.5)
+        lights.encode_float(12, 0.001)
+    var frame := SUN_CASES.size() + ACTOR_MASKS.size() + 4 + index
+    if not scene.cast_frame(8, frame, camera, moving, lights, Vector3.ZERO,
+            Vector2(0.5, 0.5), Vector2(1, 32)):
+        _finish("spot_" + test + "_" + scene.last_error)
+        return
+    var pixels := rd.texture_get_data(scene.radiance, 0)
+    var z := rd.texture_get_data(scene.depth, 0)
+    if pixels.size() != SIZE.x * SIZE.y * 8 or z.size() != SIZE.x * SIZE.y * 4:
+        _finish("spot_readback")
+        return
+    var hits := 0
+    for i in SIZE.x * SIZE.y:
+        var red := pixels.decode_half(i * 8)
+        var depth := z.decode_float(i * 4)
+        if not is_finite(red) or red < 0.0 or not is_finite(depth) or absf(depth - 8.0) > 0.001:
+            _finish("spot_receiver_" + test)
+            return
+        if red > 0.0: hits += 1
+    var center := (32 * SIZE.x + 32) * 8
+    var axis := pixels.decode_half(center)
+    var edge := pixels.decode_half(center - 4 * 8)
+    var outside := pixels.decode_half(center - 5 * 8)
+    var valid := false
+    match test:
+        "point":
+            point_reference = Vector2(axis, edge)
+            valid = absf(axis - SUN_RED * 64.0 / (distance_x * distance_x)) < 0.001 and edge > 0.25
+        "cone":
+            valid = axis == point_reference.x and absf(edge - 0.5 * point_reference.y) < 0.001 and outside == 0.0
+        "shadow", "away": valid = hits == 0
+        "bounce": valid = hits > 32
+        "folded": valid = axis > 0.15 and hits == 1
+        "selection": valid = hits > SIZE.x * SIZE.y * 0.95
+    if not valid:
+        _finish("spot_%s_%f_%f_%f_%d" % [test, axis, edge, outside, hits])
+        return
+    print("QR_PATH_SPOT case=", test, " axis=", axis, " edge=", edge, " lit=", hits)
+    if index + 1 < SPOT_CASES.size():
+        _next_spot.call_deferred(index + 1)
+    else:
+        _next_layered.call_deferred()
 
 func _next_layered() -> void:
     await process_frame

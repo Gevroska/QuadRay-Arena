@@ -305,6 +305,24 @@ vec3 sample_direction(Surface s, vec3 wo) {
     return reflect(-wo, around(s.normal, cosine));
 }
 
+// Spot v1 packs a 14+14 bit octahedral emission axis into intensity.w.
+// The radius slot holds the tangent of the outer half-angle instead.
+const uint SPOT = 0x40000000u;
+float spot_factor(uint tag, vec3 from_light, float tangent) {
+    vec2 p = vec2(tag & 0x3fffu,(tag >> 14u) & 0x3fffu) / 8191.0 - 1.0;
+    vec3 axis = vec3(p,1.0-abs(p.x)-abs(p.y));
+    if (axis.z < 0.0) {
+        vec2 signs = mix(vec2(1.0),vec2(-1.0),lessThan(p,vec2(0.0)));
+        axis.xy = (1.0-abs(p.yx))*signs;
+    }
+    axis = normalize(axis);
+    float projection = dot(from_light,axis);
+    if (projection <= 0.0) return 0.0;
+    // A cross product retains the lateral distance even for very narrow cones.
+    float lateral = length(cross(from_light,axis));
+    return 1.0-smoothstep(0.9,1.0,lateral/(projection*tangent));
+}
+
 // Approximate incident irradiance only for choosing a light. Allow spheres
 // crossing either horizon and the full two-sided distribution inside one.
 float light_importance(Surface s, vec3 origin, Light source) {
@@ -314,6 +332,11 @@ float light_importance(Surface s, vec3 origin, Light source) {
     float r = source.center_radius.w;
     vec3 power = source.intensity.rgb;
     float peak = max(power.r,max(power.g,power.b));
+    uint tag = floatBitsToUint(source.intensity.w);
+    if ((tag & SPOT) != 0u) {
+        peak *= spot_factor(tag,-offset,r);
+        r = 0.0;
+    }
     if (d2 <= r*r) return peak / (r*r);
     float height = min(dot(s.normal,offset),dot(s.geometric,offset)) + r;
     return peak * clamp(height * inversesqrt(d2),0.0,1.0) / d2;
@@ -367,7 +390,7 @@ float choose_light(Surface s, vec3 origin, uint count, uint key, out Light selec
     return chosen_mass / probability;
 }
 
-// Sample a point or a uniformly radiant sphere in solid angle. Intensity is
+// Sample a point, a focused point or a uniformly radiant sphere. Intensity is
 // specified at one unit. Radius softens shadows without changing far-field power.
 // Do not duplicate these analytical lights as emissive triangles.
 vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
@@ -385,7 +408,11 @@ vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
     vec3 wi = offset / d;
     float distance_to_light = d;
     float falloff = 1.0 / d2;
-    if (r > 0.0) {
+    uint tag = floatBitsToUint(source.intensity.w);
+    if ((tag & SPOT) != 0u) {
+        falloff *= spot_factor(tag,-offset,r);
+        if (falloff == 0.0) return vec3(0.0);
+    } else if (r > 0.0) {
         if (d > r) {
             float cos_max = sqrt(max(0.0, 1.0-r*r/d2));
             float cosine = mix(cos_max,1.0,random01());

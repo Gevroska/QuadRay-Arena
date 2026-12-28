@@ -455,6 +455,11 @@ static void check_ranges(unsigned version, unsigned triangles, unsigned lamps,
     memcpy(&header, bytes, 48);
     assert(header.version == 0x51524600u + version && header.bytes == actors);
     assert(header.count == (lamps << 16) && bytes[length] == 123 && !header.failed);
+    if (version & 0x10) {
+        QRPoint spot;
+        memcpy(&spot, bytes + 48, sizeof(spot));
+        assert(spot.reserved == 0x4fffbffe && spot.radius == 1.0f);
+    }
     assert(!memcmp(bytes + offset, qr_actors, QR_ACTOR_PREFIX));
     assert(!memcmp(bytes + offset + QR_ACTOR_PREFIX, qr_actors->vertices, triangles * 120));
     if (count) {
@@ -571,6 +576,16 @@ static void brush_ranges(QRWorld *section) {
     QR_CaptureActors(4, 2048);
     assert(qr_frame.failed && !qr_ranges.count && qr_frame_size(4096) == 48);
     view->num_entities = 1;
+    map.entityString = "{ classname light origin \"0 0 0\" target aim }"
+                       "{ classname target_position targetname aim origin \"0 0 -64\" }";
+    section->generation = (unsigned)++shared->epoch;
+    check_ranges(0x15, 1, 1, 28, 1, reordered);
+    check_ranges(0x13, 1, 1, 27, 0, NULL);
+    sky.isSky = 1;
+    section->generation = (unsigned)++shared->epoch;
+    check_ranges(0x16, 1, 2, 28, 1, reordered);
+    check_ranges(0x14, 1, 2, 27, 0, NULL);
+    sky.isSky = 0;
     map.entityString = "{ classname light origin \"1 2 3\" light 10 }";
     section->generation = (unsigned)++shared->epoch;
     check_ranges(5, 1, 1, 28, 1, reordered);

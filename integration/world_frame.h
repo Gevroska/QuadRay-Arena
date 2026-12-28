@@ -20,6 +20,7 @@ static QRPoint qr_points[32];
 static QRPoint qr_lamps[QR_LAMP_CAP + 1u]; // One optional v4 sun follows all map points.
 static unsigned qr_lamp_epoch;
 static int qr_lamp_count;
+static int qr_has_spots; // Valid only for qr_lamp_epoch on the renderer thread.
 static unsigned qr_frame_lamps;
 static QRWorld *qr_actors;
 static int qr_continuous;
@@ -238,6 +239,7 @@ void QR_EndCapture(void) {
     qr_stream_world = NULL;
     qr_lamp_epoch = 0;
     qr_lamp_count = 0;
+    qr_has_spots = 0;
     qr_frame_lamps = 0;
     if (qr_actors) VirtualFree(qr_actors, 0, MEM_RELEASE);
     qr_actors = NULL;
@@ -286,6 +288,9 @@ void QR_CaptureActors(float near_plane, float far_plane) {
     if (qr_continuous && tr.world) {
         if (qr_lamp_epoch != (unsigned)epoch) {
             qr_lamp_count = qr_map_lamps(tr.world->entityString, qr_lamps, QR_LAMP_CAP);
+            qr_has_spots = 0;
+            for (int i = 0; i < qr_lamp_count; ++i)
+                if (qr_lamps[i].reserved) qr_has_spots = 1;
             qr_append_sun(tr.world);
             qr_lamp_epoch = (unsigned)epoch;
         }
@@ -353,6 +358,9 @@ static void qr_write_frame(unsigned char *dst) {
             header.count |= qr_frame_lamps << 16;
         }
         if (qr_range_bytes) header.version = header.version == 0x51524604u ? 0x51524606u : 0x51524605u;
+        // Spot v1 changes the meaning of radius and the last word. An
+        // earlier reader must decline this frame, never trace it as a sphere.
+        if (qr_frame_lamps && qr_has_spots) header.version |= 0x10u;
         LONG64 stamp = qr_view_stamp ? InterlockedCompareExchange64(qr_view_stamp, 0, 0) : 0;
         header.failed = qr_frame.failed ? 0x80000000u :
             ((unsigned)stamp == qr_frame.time_ms ? (unsigned)((uint64_t)stamp >> 32) : 0);

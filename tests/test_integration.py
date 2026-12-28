@@ -259,14 +259,16 @@ int main(void) {
         (self.root / "engine.txt").write_text("QR_ACTIVE local net=0\n", encoding="ascii")
         sample = "QR_PATH_VIEW generation=1 triangles=4 moving=2 lights=3 map_lights=2 skipped=0"
         fallback = "QR_PATH_FALLBACK packet"
-        lines = [sample, fallback, sample + " unexpected", fallback + " unexpected", "QR_PATH_FALLBACK /file"]
+        spotted = sample + " sun=0 spots=2"
+        lines = [sample, spotted, fallback, sample + " unexpected", fallback + " unexpected",
+                 spotted + " unexpected", sample + " spots=1", "QR_PATH_FALLBACK /file"]
         (self.root / "presentation.txt").write_text("\n".join(lines), encoding="ascii")
         for enabled in (True, False):
             opts.path_view = enabled
             with patch("builtins.print") as output:
                 play.verify(self.root, opts, "native", 0)
                 self.assertEqual([call.args[0] for call in output.call_args_list],
-                                 [sample, fallback] if enabled else [])
+                                 [sample, spotted, fallback] if enabled else [])
 
     def test_path_submissions(self):
         opts = SimpleNamespace(mode="classic", preset="faithful", deny_rt=False, warm=False,
@@ -284,6 +286,13 @@ int main(void) {
             solar = row.replace("skipped=0", "skipped=0 sun=1")
             play.verify_path(solar.replace("lights=1 map_lights=0", "lights=4097 map_lights=4065") + end, opts, 1, 8)
             play.verify_path(solar.replace("map_lights=0", "map_lights=1") + end, opts, 1, 8)
+            spotted = solar.replace("sun=1", "sun=1 spots=2")
+            play.verify_path(spotted.replace("lights=1 map_lights=0", "lights=3 map_lights=3") + end, opts, 1, 8)
+            play.verify_path(spotted.replace("sun=1 spots=2", "sun=0 spots=0") + end, opts, 1, 8)
+            for invalid in [spotted.replace("lights=1 map_lights=0", "lights=3 map_lights=2"),
+                            spotted.replace("sun=1 spots=2", "sun=0 spots=-1"),
+                            spotted.replace("sun=1 spots=2", "spots=0")]:
+                self.assertRaises(ValueError, play.verify_path, invalid + end, opts, 1, 8)
             self.assertRaises(ValueError, play.verify_path, solar + end, opts, 1, 8)
             self.assertRaises(ValueError, play.verify_path, solar.replace("sun=1", "sun=2") + end, opts, 1, 8)
             for report in (row, end, row + end * 2, row + end + "QR_PATH_FALLBACK motion",

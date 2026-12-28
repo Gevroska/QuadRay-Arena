@@ -247,6 +247,12 @@ static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> boo
 
 # Local lights use tag zero, center, radius and RGB intensity at one unit.
 # One optional final tag-one record carries direction and RGB irradiance.
+# Spot v1 encodes two unsigned octahedral coordinates. The upper endpoint
+# 16383 is unused so both poles and an exact zero are representable.
+static func _spot_tag(kind: int) -> bool:
+    return ((kind & 0xf0000000) == 0x40000000 and (kind & 0x3fff) != 0x3fff
+            and ((kind >> 14) & 0x3fff) != 0x3fff)
+
 static func _sun_count(data: PackedByteArray) -> int:
     return int(data.size() >= LIGHT_BYTES and data.decode_u32(data.size()-4) == 1)
 
@@ -262,6 +268,9 @@ static func _valid_lights(data: PackedByteArray) -> bool:
             if (p + LIGHT_BYTES != data.size() or not point.is_finite()
                     or absf(point.length_squared() - 1.0) > 0.001 or radius != 0.0
                     or not _rgb(rgb,65504.0) or rgb == Vector3.ZERO): return false
+        elif _spot_tag(kind):
+            if (not _bounded(point,131072.0) or not _in_range(radius,1024.0)
+                    or radius < 0.001 or not _rgb(rgb,1.0e12) or rgb == Vector3.ZERO): return false
         elif (kind != 0 or not _bounded(point,131072.0) or not _in_range(radius,131072.0)
                 or not _rgb(rgb,1.0e12)):
             return false

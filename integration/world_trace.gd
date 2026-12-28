@@ -49,11 +49,21 @@ func submit(frame: PackedByteArray, pos: int) -> void:
 static func light_count(counts: int) -> int:
     return (counts & 0xffff) + (counts >> 16)
 
-# Only versions 3, 4 and 6 require a map light. Versions 4 and 6 end
-# with the explicit sun. Version 5 also supports a level without lights.
+# Spot v1 uses bit 4 only on versions carrying static lights. Preserve the
+# original version numbers and layouts when no targeted light survived.
+const SPOTS := 0x10
+
+static func valid_version(version: int) -> bool:
+    return ((version >= 0x51524601 and version <= 0x51524606)
+            or (version >= 0x51524613 and version <= 0x51524616))
+
+static func has_sun(version: int) -> bool:
+    return (version & ~SPOTS) in [0x51524604, 0x51524606]
+
 static func valid_lamp_count(version: int, count: int) -> bool:
     if version < 0x51524603: return count == 0
-    var sun := version in [0x51524604, 0x51524606]
+    var sun := has_sun(version)
+    if (version & SPOTS) and count <= int(sun): return false
     return (count > 0 or version == 0x51524605) and count <= 4064 + int(sun)
 
 static func valid_frame(frame: PackedByteArray, tail: int, epoch: int) -> bool:
@@ -63,14 +73,14 @@ static func valid_frame(frame: PackedByteArray, tail: int, epoch: int) -> bool:
     # The reserved zero in v1 is also the unknown view identity in v2.
     if version == 0x51524601:
         if continuity != 0: return false
-    elif version < 0x51524602 or version > 0x51524606 or continuity > 0x7fffffff:
+    elif not valid_version(version) or continuity > 0x7fffffff:
         return false
     # The producer reserves this tag for a failed snapshot only.
     if (frame.decode_u32(tail+36) & 0xffff0000) == 0x51520000: return false
     var counts := frame.decode_u32(tail+24)
     var moving := counts & 0xffff
     var lamps := counts >> 16
-    var sun := version in [0x51524604, 0x51524606]
+    var sun := has_sun(version)
     if not valid_lamp_count(version, lamps): return false
     var size := frame.decode_u32(tail+32)
     var end := tail + 48 + light_count(counts) * 32
@@ -78,7 +88,7 @@ static func valid_frame(frame: PackedByteArray, tail: int, epoch: int) -> bool:
             or (frame.decode_u32(tail+28) >> moving) != 0
             or end + size > frame.size()): return false
     var extra := end + size
-    if version >= 0x51524605:
+    if (version & ~SPOTS) >= 0x51524605:
         # A v5/6 trailer follows a compact actor packet. Check its envelope
         # before fetching the world. The camera checks each range against
         # validated, rebased geometry before authorizing correspondence.
@@ -88,8 +98,17 @@ static func valid_frame(frame: PackedByteArray, tail: int, epoch: int) -> bool:
         var entries := frame.decode_u32(extra + 12)
         if entries < 1 or entries > 255 or extra + 16 + 12 * entries != frame.size(): return false
     elif extra != frame.size(): return false
-    # The scene validates every light. Prevent an older packet from claiming a sun.
-    return counts == 0 or frame.decode_u32(end-4) == int(sun)
+    # The scene checks numeric fields. Enforce the packet-specific order
+    # here, including dynamic-only mask ownership and a single terminal sun.
+    if sun and frame.decode_u32(end-4) != 1: return false
+    var spots := false
+    var start := tail + 48
+    for p in range(start, end - 32 * int(sun), 32):
+        var tag := frame.decode_u32(p + 28)
+        if not tag: continue
+        if p < start + moving * 32 or not Scene._spot_tag(tag): return false
+        spots = true
+    return spots == bool(version & SPOTS)
 
 # Insert the diagnostic point after the local records, never after the sun.
 # Keep the original packet immutable and prefer real sources at full capacity.

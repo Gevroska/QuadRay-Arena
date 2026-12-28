@@ -331,7 +331,8 @@ def path_timings(report, spans):
 
 def verify_path(report, opts, last_epoch, delivered):
     samples = re.findall(r"^QR_PATH_VIEW generation=([1-9]\d*) triangles=([1-9]\d*) "
-                         r"moving=(\d+) lights=(\d+) map_lights=(\d+) skipped=(\d+)(?: sun=([01]))?$", report, re.MULTILINE)
+                         r"moving=(\d+) lights=(\d+) map_lights=(\d+) skipped=(\d+)(?: sun=([01])(?: spots=([0-9]{1,4}))?)?$",
+                         report, re.MULTILINE)
     totals = re.findall(r"^QR_PATH_SUMMARY frames=(\d+) resets=(\d+) fallbacks=(\d+)$",
                         report, re.MULTILINE)
     counts = re.findall(r"^QR_PATH_COVERAGE generation=([1-9]\d*) eligible=(\d+) submitted=(\d+) reused=(\d+)$",
@@ -351,10 +352,12 @@ def verify_path(report, opts, last_epoch, delivered):
     for number, sample in enumerate(samples, 1):
         epoch, triangles, moving, lights, lamps, skipped = map(int, sample[:6])
         sun = int(sample[6] or 0)
+        spots = int(sample[7] or 0)
         require(epoch == number and triangles <= 1048576 and moving <= 1048576
-                and 0 <= lamps - sun <= 4064 and 0 <= lights - lamps <= 32
+                and spots <= lamps - sun <= 4064 and 0 <= lights - lamps <= 32
                 and skipped <= 1023 + 1048576, "Invalid path sample.")
-        print("Path view generation", epoch, "map points", lamps - sun, "sun", sun, "eye light", lamps == 0)
+        print("Path view generation", epoch, "map points", lamps - sun - spots, "spots", spots,
+              "sun", sun, "eye light", lamps == 0)
     check = getattr(opts, "check_targets", False)
     pixels_total = 1280 * 720 if check else 960 * 540
     required_sets = []
@@ -408,7 +411,8 @@ def verify(run, opts, target, delivered, last_epoch=0):
             if re.fullmatch(r"QR_PATH_FALLBACK [a-z0-9_]{1,64}", line):
                 print(line)
             elif re.fullmatch(r"QR_PATH_VIEW generation=[1-9][0-9]{0,9} triangles=[1-9][0-9]{0,6} "
-                              r"moving=[0-9]{1,7} lights=[0-9]{1,4} map_lights=[0-9]{1,4} skipped=[0-9]{1,7}(?: sun=[01])?", line):
+                              r"moving=[0-9]{1,7} lights=[0-9]{1,4} map_lights=[0-9]{1,4} skipped=[0-9]{1,7}"
+                              r"(?: sun=[01](?: spots=[0-9]{1,4})?)?", line):
                 print(line)
     require(re.search(r"QR_ACTIVE [^\n]+ net=0", log), "Engine did not enter offline play.")
     require(not any(error in report for error in ("ERROR:", "QR_NATIVE_FAIL", "QR_RAY_ERROR")),

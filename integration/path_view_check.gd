@@ -144,6 +144,20 @@ func _run() -> String:
         return "ordered_sun"
     var camera := PackedFloat32Array([7, 8, 9]).to_byte_array()
     var eye := PackedFloat32Array([7, 8, 9, 0, 32768, 32768, 32768, 0]).to_byte_array()
+    var spot := local.duplicate()
+    spot.encode_float(12, 1.0)
+    spot.encode_u32(28, 0x4fffbffe)
+    if (not View.Scene._valid_lights(spot + local + spot + sun)
+            or View.Probe.with_eye_light(camera, spot + sun) != spot + eye + sun):
+        return "ordered_spots"
+    for tag in [0x40003fff, 0x4fffc000, 0x50000000, 0x80000000, 0xffffffff]:
+        var invalid := spot.duplicate()
+        invalid.encode_u32(28, tag)
+        if View.Scene._valid_lights(invalid): return "spot_tag"
+    for slope in [0.0, -1.0, 0.0009, 1024.1, INF, NAN]:
+        var invalid := spot.duplicate()
+        invalid.encode_float(12, slope)
+        if View.Scene._valid_lights(invalid): return "spot_cone"
     var original := local + sun
     var probe := View.Probe.with_eye_light(camera, original)
     if (probe != local + eye + sun or original != local + sun or not View.Scene._valid_lights(probe)
@@ -343,6 +357,26 @@ func _run() -> String:
             var bad := extended.duplicate()
             bad.encode_u32(damage[0], damage[1])
             if View.Probe.valid_frame(bad, 128, 8): return "invalid_ranges"
+    for version in [0x51524613, 0x51524614, 0x51524615, 0x51524616]:
+        var solar_spot: bool = View.Probe.has_sun(version)
+        var tracked: bool = version >= 0x51524615
+        var sample := (daylight if solar_spot else mixed).duplicate()
+        sample.encode_u32(128, version)
+        if tracked:
+            sample.encode_u32(sample.size() - actor.size() + 4, Atlas.ACTOR_VERSION)
+            sample.append_array(ranges)
+        if View.Probe.valid_frame(sample, 128, 8): return "missing_spot"
+        sample.encode_float(220, 1.0)
+        sample.encode_u32(236, 0x4fffbffe)
+        var received := view.prepare(sample, 64, _fetch)
+        if (not received.get("spots", false) or received.sun != solar_spot
+                or received.actors != combined.actors or received.brushes.is_empty() == tracked
+                or not View.Scene._valid_lights(received.lights)): return "spot_mix"
+        sample.encode_u32(128, version & ~View.Probe.SPOTS)
+        if View.Probe.valid_frame(sample, 128, 8): return "undeclared_spot"
+        sample.encode_u32(128, version)
+        sample.encode_u32(204, 0x4fffbffe)
+        if View.Probe.valid_frame(sample, 128, 8): return "dynamic_spot"
     var dark := mixed.slice(0, 176)
     dark.encode_u32(128, 0x51524605)
     dark.encode_u32(152, 0)
