@@ -194,6 +194,29 @@ func _base_uv(packet: PackedByteArray) -> String:
         return "base_uv_legacy"
     return ""
 
+func _actor_unlit(packet: PackedByteArray) -> String:
+    var actor := packet.duplicate()
+    actor.encode_u32(4, Atlas.ACTOR_VERSION)
+    if not result.build_pair(packet, actor, 7, _fetch): return "actor_unlit_setup"
+    var expected := result.materials.duplicate()
+    var off := 4 * 48 + 32
+    var x := expected.decode_u32(off)
+    for visibility in [0, 0x4000, 0x8000, 0xc000]:
+        actor.encode_u32(36, visibility | 7)
+        expected.encode_u32(off, x | 0x4000 | (visibility << 16))
+        if not result.build_pair(packet, actor, 7, _fetch) or result.materials != expected:
+            return "actor_unlit_pack"
+    for pair in [[32, 0], [36, 0x10007], [36, 0xc00f], [40, 0x3f000000], [4, Atlas.VERSION]]:
+        var bad := actor.duplicate()
+        bad.encode_u32(pair[0], pair[1])
+        calls.clear()
+        if result.build_pair(packet, bad, 7, _fetch) or not _cleared() or not calls.is_empty():
+            return "actor_unlit_invalid"
+    var world := _static_packet(packet)
+    world.encode_u32(36, 7)
+    if not _reject(world): return "actor_unlit_static"
+    return ""
+
 func _separate_emission(packet: PackedByteArray) -> String:
     const POWER := 960 << 16
     var world := _static_packet(packet)
@@ -376,6 +399,8 @@ func _run() -> String:
     if not layer_error.is_empty(): return layer_error
     var uv_error := _base_uv(packet)
     if not uv_error.is_empty(): return uv_error
+    var unlit_error := _actor_unlit(packet)
+    if not unlit_error.is_empty(): return unlit_error
     var emission_error := _separate_emission(packet)
     if not emission_error.is_empty(): return emission_error
     if not _success(packet):

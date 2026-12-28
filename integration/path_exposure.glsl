@@ -6,6 +6,7 @@ layout(local_size_x=16, local_size_y=8) in;
 layout(set=0, binding=0) uniform sampler2D lighting;
 layout(set=0, binding=1, std430) buffer Exposure { float stops; uint initialized; };
 layout(set=0, binding=2) uniform sampler2D linear_depth;
+layout(set=0, binding=4) uniform usampler2D primary;
 layout(push_constant, std430) uniform Frame { float seconds; uint first; vec2 jitter; } frame;
 shared vec2 values[128];
 
@@ -31,7 +32,9 @@ void main() {
             guide = clamp(ivec2(floor(center+frame.jitter)),ivec2(0),guide_size-1);
         }
         float z = texelFetch(linear_depth,guide,0).r;
-        if (!(z > 0.0) || isinf(z)) continue;
+        // Identity images bypass exposure. A close pickup must not dim
+        // the surrounding scene as its label swings into view.
+        if (!(z > 0.0) || isinf(z) || (texelFetch(primary, guide, 0).w & 1u) != 0u) continue;
         vec3 rgb = texelFetch(lighting,pixel,0).rgb;
         float luma = dot(rgb,vec3(0.2126,0.7152,0.0722));
         if (isnan(luma) || isinf(luma)) continue;

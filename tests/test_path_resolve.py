@@ -33,12 +33,12 @@ def descriptors(source: str) -> list[tuple[int, str, str]]:
     """Read sampled inputs and storage outputs independently of declaration order."""
     result = []
     for layout, kind, name in re.findall(
-            r"layout\s*\(([^)]*)\)\s*uniform\s+(sampler2D|writeonly\s+image2D)\s+(\w+)\s*;", source):
+            r"layout\s*\(([^)]*)\)\s*uniform\s+(u?sampler2D|writeonly\s+image2D)\s+(\w+)\s*;", source):
         fields = {field.strip() for field in re.sub(r"\s*=\s*", "=", layout).split(",")}
         binding, = (int(f[8:]) for f in fields if f.startswith("binding="))
         fields.remove("set=0")
         fields.remove(f"binding={binding}")
-        if kind == "sampler2D":
+        if kind in ("sampler2D", "usampler2D"):
             fields.add(kind)
         fmt, = fields
         result.append((binding, fmt, name))
@@ -183,17 +183,24 @@ class PathExposureTests(unittest.TestCase):
 
     def test_meter_bindings_and_dispatch(self):
         self.assertEqual(descriptors(METER), [(0, "sampler2D", "lighting"),
-                                              (2, "sampler2D", "linear_depth")])
+                                              (2, "sampler2D", "linear_depth"),
+                                              (4, "usampler2D", "primary")])
         self.assert_source(METER,
             "layout(set=0, binding=1, std430) buffer Exposure { float stops; uint initialized; };",
             "layout(push_constant, std430) uniform Frame { float seconds; uint first; vec2 jitter; } frame;")
         self.assert_source(VIEW, "_present.meter(_camera.jitter)")
         self.assert_source(PRESENTER,
             "for image: RID in [color, depth, device_depth]",
-            "storage.binding = 1 storage.add_id(_exposure)",
+            "storage.add_id(_exposure)",
+            "storage.binding = 3 entries.append(storage)",
+            "for image: RID in [primary, radiance]: var item := RDUniform.new() "
+            "item.binding = entries.size() item.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE "
+            "item.add_id(_nearest) item.add_id(image) entries.append(item)",
+            "meter_storage.binding = 1 meter_storage.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER "
+            "meter_storage.add_id(_exposure)",
             "guide.binding = 2 guide.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE "
             "guide.add_id(_nearest) guide.add_id(depth)",
-            "_meter_set = rd.uniform_set_create([entries[0], storage, guide], _meter_shader, 0)",
+            "_meter_set = rd.uniform_set_create([entries[0], meter_storage, guide, entries[4]], _meter_shader, 0)",
             "func meter(jitter: Vector2) -> bool:",
             "if not jitter.is_finite(): return _fail(\"meter_jitter\")",
             "params.resize(16)",
@@ -217,7 +224,7 @@ class PathExposureTests(unittest.TestCase):
             "vec2 center = (vec2(pixel)+0.5)*vec2(guide_size)/vec2(color_size); "
             "guide = clamp(ivec2(floor(center+frame.jitter)), ivec2(0), guide_size-1); }",
             "texelFetch(linear_depth, guide, 0)",
-            "if (!(z > 0.0) || isinf(z)) continue;",
+            "if (!(z > 0.0) || isinf(z) || (texelFetch(primary, guide, 0).w & 1u) != 0u) continue;",
             "texelFetch(lighting, pixel, 0)",
             "luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));",
             "if (isnan(luma) || isinf(luma)) continue;",

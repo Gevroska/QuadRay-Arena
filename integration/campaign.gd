@@ -252,6 +252,11 @@ static func _first_unwon(career: Profile) -> int:
             return stage
     return -1
 
+func _save_notice() -> String:
+    if _pending or _result.is_empty(): return ""
+    # The career remains complete even after a later defeat on another skill.
+    return "Campaign complete" if _result.rank == 1 and _progress.is_complete() else "Progress saved"
+
 func _unlock_notice() -> String:
     if _pending or _result.is_empty() or _result.rank != 1:
         return ""
@@ -428,8 +433,7 @@ func _draw_result() -> void:
         elif _result.rank != 1 and "play" in _actions:
             _text(Vector2(458, 380), "Retry on " + difficulty, 16, BONE, 450)
             _text(Vector2(458, 405), "Change difficulty in Campaign.", 16, STEEL, 450)
-        var saved := "Campaign complete" if _progress.is_complete() else "Progress saved"
-        _text(Vector2(458, 449), saved, 18, FIRE, 238, false, true)
+        _text(Vector2(458, 449), _save_notice(), 18, FIRE, 238, false, true)
 
 func _draw() -> void:
     _gradient(Rect2(Vector2.ZERO, size), Color("191920"), INK)

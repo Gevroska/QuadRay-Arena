@@ -48,26 +48,44 @@ vec3 at_center(vec3 rgb, vec3 a, vec3 b, float roughness) {
     return rgb*ratio;
 }
 
-// Even the widest pass checks every intervening pixel. A sparse kernel
-// checking only its endpoints would jump across one-pixel fences.
-bool compatible(int center, int i, float previous_z) {
+bool same_surface(int center, int i) {
     vec4 a = albedo_depth_tile[i];
     vec4 n = normal_tile[i];
     vec4 ref = normal_tile[center];
-    return a.w > 0.0 && abs(a.w-previous_z) <= max(DEPTH_FLOOR,DEPTH_SCALE*previous_z)
-        && dot(n.xyz,ref.xyz) >= NORMAL_MIN && abs(n.w-ref.w) <= ROUGHNESS_LIMIT
+    return a.w > 0.0 && dot(n.xyz,ref.xyz) >= NORMAL_MIN && abs(n.w-ref.w) <= ROUGHNESS_LIMIT
         && similar_diffuse(a.rgb,albedo_depth_tile[center].rgb);
 }
 
+// Forward depth can change by more than 0.5% per pixel on a plane at
+// grazing incidence. Its reciprocal is affine in screen coordinates.
+// Restore adjacent taps only where the opposite sample confirms that
+// slope. Restrict this to the fully diffuse-compensated roughness range.
+bool compatible(int center, int i, float previous_z, bool adjacent) {
+    float z = albedo_depth_tile[i].w;
+    if (abs(z-previous_z) <= max(DEPTH_FLOOR,DEPTH_SCALE*previous_z))
+        return same_surface(center,i);
+    if (!adjacent || min(normal_tile[center].w,normal_tile[i].w) < 0.40
+        || abs(z-previous_z) > 0.03*previous_z || !same_surface(center,i)) return false;
+    int opposite = 2*center-i;
+    if (normal_tile[opposite].w < 0.40 || !same_surface(center,opposite)) return false;
+    float back = albedo_depth_tile[opposite].w;
+    // Relative midpoint residual in reciprocal depth, without division.
+    return abs(previous_z*(z+back)-2.0*z*back) <= 0.0002*z*back;
+}
+
+// Even the widest pass checks every intervening pixel. A sparse kernel
+// checking only its endpoints would jump across one-pixel fences.
 bool connected(int center, ivec2 dir, int stride) {
+    bool adjacent = stride == 1;
     int i = center;
     for (int k=0; k<stride; ++k) {
         float z = albedo_depth_tile[i].w;
         // A diagonal must not pass between two disconnected corners.
         if (dir.x != 0 && dir.y != 0 &&
-            (!compatible(center,i+dir.x,z) || !compatible(center,i+dir.y*SIDE,z))) return false;
+            (!compatible(center,i+dir.x,z,adjacent)
+             || !compatible(center,i+dir.y*SIDE,z,adjacent))) return false;
         i += dir.x + dir.y*SIDE;
-        if (!compatible(center,i,z)) return false;
+        if (!compatible(center,i,z,adjacent)) return false;
     }
     return true;
 }

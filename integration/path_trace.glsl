@@ -55,6 +55,7 @@ const uint SKY = 0xffffffffu;
 // Dynamic material rect.x reserves these bits above both atlas coordinates.
 const uint CAMERA_HIDDEN = 0x40000000u;
 const uint NO_SHADOW = 0x80000000u;
+const uint ACTOR_UNLIT = 0x4000u; // Atlas X bit 14. No scene emission.
 const uint LIGHT_ONLY = 0x4000u; // Atlas Y bit 14, never part of a coordinate.
 const vec3 F0 = vec3(0.04);
 const float SPECULAR_CHANCE = 0.32;
@@ -229,6 +230,7 @@ struct Surface {
     vec3 color;
     vec3 emission;
     float roughness;
+    bool unlit;
 };
 
 // Both the light sample and the BSDF hit must use the same current set.
@@ -272,7 +274,8 @@ Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf, bool camera_hit) {
             emission *= bsdf_term / (hit.distance*hit.distance + bsdf_term);
         }
     }
-    return Surface(g, n, color, emission, m.emission_roughness.a);
+    return Surface(g, n, color, emission, m.emission_roughness.a,
+                   camera_hit && (m.rect.x & ACTOR_UNLIT) != 0u);
 }
 
 // Dielectric GGX and Lambert diffuse share a mixture PDF for path sampling.
@@ -556,11 +559,11 @@ void write_guides(ivec2 p, Hit hit, vec3 ray, vec3 origin, Surface s) {
     imageStore(depth, p, vec4(hit.distance * dot(ray,view.forward_tan_y.xyz)));
     imageStore(normals, p, vec4(s.normal,linear_roughness(s.roughness)));
     // Diffuse alpha marks filter eligibility. Keep primary emitters sharp.
-    float filterable = any(greaterThan(s.emission,vec3(0.0))) ? 0.0 : 1.0;
+    float filterable = s.unlit || any(greaterThan(s.emission,vec3(0.0))) ? 0.0 : 1.0;
     imageStore(diffuse, p, vec4(s.color*(1.0-F0),filterable));
     imageStore(specular, p, vec4(F0,1.0));
     imageStore(hit_distance, p, vec4(length_spec));
-    imageStore(primary, p, uvec4(hit.id,floatBitsToUint(hit.weights.yz),0u));
+    imageStore(primary, p, uvec4(hit.id,floatBitsToUint(hit.weights.yz),s.unlit ? 1u : 0u));
 }
 
 void sky_guides(ivec2 p) {
@@ -600,6 +603,12 @@ void main() {
         Surface s = evaluate(hit,wo,previous_pdf,bounce == 0);
         origin += ray*hit.distance + s.geometric*BIAS;
         if (bounce == 0) write_guides(p,hit,ray,origin,s);
+        // Preserve the primary hit, depth and motion. The presenter reads
+        // these linear texels directly for identity-colored actor surfaces.
+        if (s.unlit) {
+            result = s.color;
+            break;
+        }
         result += throughput * (s.emission + direct_light(s,origin,wo));
         if (view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);
         bool continuation = bounce + 1 < MAX_BOUNCES;

@@ -18,6 +18,9 @@
 // denote a nonblocking additive area source with no UV transform.
 #define QR_WORLD_LIGHT_ONLY 0x8003u
 #define QR_ACTOR_VERSION 0x51525703u
+// Actor v3 only. Exact low bits 0..2 combined, plus optional visibility.
+// An identity-colored opaque image is unlit at the primary hit only.
+#define QR_ACTOR_UNLIT 0x0007u
 #define QR_ACTOR_INDIRECT 0x4000u
 #define QR_ACTOR_NO_SHADOW 0x8000u
 #define QR_WORLD_TRIANGLES 1048576u

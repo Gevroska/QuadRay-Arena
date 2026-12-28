@@ -164,6 +164,186 @@ int main() {
 
     @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
                          "Needs the external Godot editor and lab")
+    def test_campaign_final_replay(self):
+        lab = desktop.external("QUADRAY_LAB")
+        with tempfile.TemporaryDirectory(dir=lab, prefix="final-") as tmp:
+            work = Path(tmp)
+            desktop.project(work)
+            (work / "saves").mkdir()
+            (work / "final.gd").write_text("""# SPDX-License-Identifier: GPL-2.0-or-later
+extends SceneTree
+
+# The normal desktop owns all menu wiring and persistence. Replace only the
+# native boundary. No game, renderer or real player bank participates.
+class Career extends "res://profile.gd":
+    var fail_next := false
+
+    func _write_new(file_name: String, text: String) -> Error:
+        if fail_next:
+            fail_next = false
+            return ERR_FILE_CANT_WRITE
+        return super._write_new(file_name, text)
+
+class Host extends "res://desktop.gd":
+    var bank := Career.new()
+    var launches: Array[String] = []
+    var outcome := ""
+    var catalog := []
+
+    func initialize_storage() -> String:
+        set_process(false)
+        loaded = true
+        profile = bank
+        for index in 26:
+            catalog.append({"index": index, "title": "Arena %d" % index, "map": "fixture%d" % index,
+                    "opponents": ["Opponent"], "fraglimit": 2, "timelimit": 0})
+        return "READY"
+
+    func arena_texture(_index: int, _roster: bool) -> Texture2D:
+        return null
+
+    func control(request: String) -> String:
+        if request in ["WINDOW", "CLEAR_CATALOG", "PLAYER Pilot"] or request.begins_with("SETUP "):
+            return "READY"
+        if request == "CATALOG ": return "CHECKING"
+        if request == "CATALOG_STATUS": return "CATALOG " + JSON.stringify(catalog)
+        if request == "CATALOG_KEY": return "a".repeat(64)
+        if request == "PATH 0" or request.begins_with("STAGE "):
+            launches.append(request)
+            return "READY" if request == "PATH 0" else "CHECKING"
+        if request == "RESULT":
+            var reply := outcome
+            outcome = ""
+            return reply
+        if request == "STOP": return "IDLE"
+        push_error("Unexpected host request")
+        return "UNEXPECTED"
+
+    func finish(arena: int, level: int, rank: int) -> bool:
+        if (not connecting or active or campaign.visible
+                or launches != ["PATH 0", "STAGE %d %d" % [arena, level]]):
+            return false
+        launches.clear()
+        var score := 3 - rank
+        var board := [{"slot": 0, "place": rank, "score": score, "player": true},
+                      {"slot": 1, "place": 3 - rank, "score": rank, "player": false}]
+        if rank == 2: board.reverse()
+        outcome = "RESULT " + JSON.stringify({"index": arena, "skill": level, "rank": rank,
+                "score": score, "awards": [0,0,0,0,score,0], "board": board})
+        ready_for_play = true
+        return result_pending() and campaign.visible and not connecting and outcome.is_empty()
+
+func _initialize() -> void:
+    _run.call_deferred()
+
+func _key(code: Key) -> void:
+    for down in [true, false]:
+        var event := InputEventKey.new()
+        event.keycode = code
+        event.pressed = down
+        root.push_input(event, true)
+
+func _run() -> void:
+    var folder := OS.get_environment("QUADRAY_STATE")
+    var seed := preload("res://profile.gd").new()
+    if (preload("res://slots.gd").choose(folder, "classic", 3, "Pilot", "faithful") != OK
+            or seed.open_profile(folder, "classic", 3, "a".repeat(64)) != OK):
+        quit(2)
+        return
+    for arena in 24:
+        if seed.record(arena, 4, 1, seed.EMPTY) != OK:
+            quit(3)
+            return
+    # Recreate the desktop at each launch to require disk-backed selection.
+    for visit in 3:
+        var host := Host.new()
+        root.add_child(host)
+        await process_frame
+        if host.testing or host.menu._focus != "play" or host.player_slots.classic != 3:
+            quit(4)
+            return
+        _key(KEY_TAB)
+        _key(KEY_ENTER)
+        if not host.reading_catalog:
+            quit(5)
+            return
+        host.poll_catalog()
+        var panel := host.campaign
+        if (not panel.visible or panel._focus != "play" or not host.launches.is_empty()
+                or panel._stage != (24 if visit == 0 else 25) or panel._skill != (5 if visit == 2 else 4)
+                or host.profile.is_complete() != (visit > 0) or host.profile.recovered):
+            quit(6)
+            return
+        if visit == 0:
+            _key(KEY_ENTER)
+            if (not host.finish(24, 4, 1) or panel._focus != "next" or panel._unlock_notice() != "Final unlocked"):
+                quit(7)
+                return
+            _key(KEY_ENTER)
+            if panel._stage != 25 or not host.launches.is_empty():
+                quit(8)
+                return
+            _key(KEY_ENTER)
+            if not host.finish(25, 4, 2) or panel._focus != "play" or host.profile.is_complete():
+                quit(9)
+                return
+            _key(KEY_ENTER)
+            host.bank.fail_next = true
+            if (not host.finish(25, 4, 1) or panel._actions != ["retry"] or not host.saving
+                    or not panel._save_notice().is_empty()
+                    or host.profile.is_complete() or host.profile.medal_totals()[4] != 3):
+                quit(10)
+                return
+            _key(KEY_ENTER)
+            if (host.saving or panel._save_notice() != "Campaign complete"
+                    or not host.profile.is_complete() or host.profile.medal_totals()[4] != 5
+                    or panel._focus != "back" or "next" in panel._actions or not panel._unlock_notice().is_empty()):
+                quit(11)
+                return
+            _key(KEY_ENTER)
+            if not panel._result.is_empty() or panel._stage != 25 or panel._skill != 4:
+                quit(12)
+                return
+        elif visit == 1:
+            # From Play, move up to difficulty four, then right to five.
+            _key(KEY_UP)
+            _key(KEY_RIGHT)
+            _key(KEY_ENTER)
+            if panel._skill != 5 or host.profile.best_rank(25, 5) != 0 or not host.launches.is_empty():
+                quit(13)
+                return
+            _key(KEY_TAB)
+            _key(KEY_ENTER)
+            if (not host.finish(25, 5, 2) or panel._focus != "play" or "next" in panel._actions
+                    or panel._save_notice() != "Progress saved"):
+                quit(14)
+                return
+            _key(KEY_ESCAPE)
+        elif (host.profile.best_rank(25, 4) != 1 or host.profile.best_rank(25, 5) != 2
+                or host.profile.medal_totals()[4] != 6):
+            quit(15)
+            return
+        _key(KEY_ESCAPE)
+        if panel.visible or not host.menu.visible or host.connecting or not host.launches.is_empty():
+            quit(16)
+            return
+        host.free()
+    print("QR_FINAL_OK")
+    quit(0)
+""", encoding="ascii", newline="\n")
+            env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
+                       TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp,
+                       QUADRAY_STATE=str(work / "saves"))
+            # A user argument skips hardware setup and installation discovery.
+            result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
+                                     "--path", ".", "--script", "final.gd", "--log-file", "test.log",
+                                     "--", "--synthetic-final"], cwd=work, env=env, capture_output=True, timeout=60)
+            log = (work / "test.log").read_text(encoding="utf-8")
+            self.assertEqual(result.returncode, 0, "campaign final replay")
+            self.assertTrue("ERROR:" not in log and "QR_FINAL_OK" in log, "campaign final replay")
+
+    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
+                         "Needs the external Godot editor and lab")
     def test_completed_campaign_transitions(self):
         lab = desktop.external("QUADRAY_LAB")
         with tempfile.TemporaryDirectory(dir=lab, prefix="transitions-") as tmp:

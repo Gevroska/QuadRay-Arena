@@ -150,6 +150,30 @@ static int qr_md3_pose(QRWorld *out, const md3Surface_t *s, const refEntity_t *e
     return 1;
 }
 
+// A single identity pass uses the texture's own color. Keep the opaque
+// geometry and the entity's visibility policy for every ray and LOD.
+static int qr_md3_unlit(const shader_t *active, const unsigned *texture_ids) {
+    if (!qr_continuous || !active || active->isSky || active->defaultShader ||
+        active->numDeforms || active->polygonOffset || active->sort != SS_OPAQUE ||
+        active->qr_surface_light || active->qr_sun_state || active->multitextureEnv ||
+        active->numUnfoggedPasses != 1) return 0;
+    const shaderStage_t *stage = active->stages[0];
+    if (!stage || !stage->active || stage->isDetail || stage->stateBits != GLS_DEPTHMASK_TRUE ||
+        stage->rgbGen != CGEN_IDENTITY ||
+        (stage->alphaGen != AGEN_IDENTITY && stage->alphaGen != AGEN_SKIP)) return 0;
+    for (int i = 1; i < MAX_SHADER_STAGES; ++i)
+        if (active->stages[i]) return 0;
+    const textureBundle_t *base = stage->bundle, *extra = base + 1;
+    if (base->tcGen != TCGEN_TEXTURE || base->isLightmap || base->isVideoMap ||
+        base->numTexMods || base->numImageAnimations || extra->image[0] ||
+        extra->isLightmap || extra->isVideoMap || extra->numTexMods ||
+        extra->numImageAnimations) return 0;
+    for (size_t i = 1; i < sizeof(base->image) / sizeof(base->image[0]); ++i)
+        if (base->image[i] || extra->image[i]) return 0;
+    unsigned id = qr_world_texture_id(base->image[0], texture_ids);
+    return id && id < QR_TEXTURES;
+}
+
 // The primary camera needs GL1's view-dependent coordinates. The native
 // draw packet already carries them, including the second UV set when GL1
 // folds an additive texture into the opaque draw. Both callers supply the
@@ -238,11 +262,13 @@ static int qr_world_md3(QRWorld *out, QRWorldLookup *lookup, const model_t *mode
             ++out->omitted;
             continue;
         }
+        if (qr_md3_unlit(active, texture_ids))
+            material.flags = QR_ACTOR_UNLIT;
         // Hide only this surface from primary rays. Keep the entity's shadow
         // policy and leave the lookup flags unchanged for adjacent surfaces.
         // The rasterizer chooses a projected LOD independently. A different
         // shader at that LOD could otherwise leave a hole in both paths.
-        if (model->numLods == 1 && qr_md3_native_base(active, texture_ids))
+        else if (model->numLods == 1 && qr_md3_native_base(active, texture_ids))
             material.flags |= QR_ACTOR_INDIRECT;
         int index = qr_world_intern(out, lookup, material);
         qr_scene_issue = QR_SCENE_POSE;

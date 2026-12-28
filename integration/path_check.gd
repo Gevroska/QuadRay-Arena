@@ -35,6 +35,8 @@ const MIXED_CODES := [13, 13, 57, 57, 51]
 const SUN_CASES := ["no_sun", "miss", "open", "opaque", "recovered", "cutout",
         "solid_mask", "behind", "primary"]
 const ACTOR_MASKS := [0, 0x40000000, 0x80000000, 0xc0000000]
+const ACTOR_CASES := [0, 0x40000000, 0x80000000, 0xc0000000,
+        0x4000, 0x40004000, 0x80004000, 0xc0004000]
 const SPOT_CASES := ["point", "cone", "shadow", "away", "bounce", "folded", "selection"]
 # White diffuse plus dielectric GGX at normal incidence, (0.96 + 0.01 / 0.7^4) / pi.
 const SUN_RED := 0.31883488
@@ -744,7 +746,47 @@ func _start_present() -> void:
         _finish("present_midtone")
         return
     print("QR_PATH_MIDTONE code=", color[0])
+    for larger: bool in [false, true]:
+        for bright: bool in [false, true]:
+            reason = _identity_sample(larger, bright)
+            if not reason.is_empty():
+                _finish("identity_%s_%s_%s" % [larger, bright, reason])
+                return
+    print("QR_PATH_IDENTITY exposures=2 scales=2")
+    for value: float in [0.0, 1.0]:
+        reason = _identity_meter(value)
+        if not reason.is_empty():
+            _finish("identity_meter_" + reason)
+            return
+    print("QR_PATH_IDENTITY_METER cases=2")
     _meter_sample(0)
+
+func _identity_meter(value: float) -> String:
+    # The left half is a normal midtone. The right half is an actor
+    # label alternating between black and white. Both use valid depth.
+    var hdr := Image.create_empty(SIZE.x, SIZE.y, false, Image.FORMAT_RGBAH)
+    var depth := Image.create_empty(SIZE.x, SIZE.y, false, Image.FORMAT_RF)
+    var device := Image.create_empty(SIZE.x, SIZE.y, false, Image.FORMAT_RF)
+    hdr.fill(Color(0.0625, 0.0625, 0.0625))
+    depth.fill(Color(4, 0, 0))
+    device.fill(Color(0.5, 0, 0))
+    var primary := PackedByteArray()
+    primary.resize(SIZE.x * SIZE.y * 16)
+    primary.fill(0)
+    for y in SIZE.y:
+        for x in range(SIZE.x >> 1, SIZE.x):
+            hdr.set_pixel(x, y, Color(value, value, value))
+            primary.encode_u32((y * SIZE.x + x) * 16 + 12, 1)
+    var inputs := _present_images(hdr, depth, device, primary, hdr)
+    var issue := _present_draw(inputs, Vector2.ZERO)
+    if issue.is_empty():
+        var pixels := rd.texture_get_data(attachments[0], 0)
+        if pixels.size() != SIZE.x * SIZE.y * 4 or absi(pixels[0] - 39) > 1:
+            issue = "wall"
+    presenter.close()
+    for image in inputs:
+        if image.is_valid(): rd.free_rid(image)
+    return issue
 
 func _meter_inputs(frame: int) -> Array[RID]:
     # The 64 x 32 grid selects odd rows. Keep intervening rows at sky
@@ -849,22 +891,33 @@ func _present_inputs(jitter: Vector2, bright: bool, distance_units: float, unifo
     device.set_pixel(19, 20, Color(1.0 - 1.0 / distance_units, 0, 0))
     return _present_images(hdr, depth, device)
 
-func _present_images(hdr: Image, depth: Image, device: Image) -> Array[RID]:
+func _present_images(hdr: Image, depth: Image, device: Image,
+        primary: PackedByteArray = PackedByteArray(), radiance: Image = null) -> Array[RID]:
     var fmt := RDTextureFormat.new()
     fmt.width = hdr.get_width()
     fmt.height = hdr.get_height()
     fmt.format = RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
     fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
     var inputs: Array[RID] = [rd.texture_create(fmt, RDTextureView.new(), [hdr.get_data()])]
-    fmt.width = SIZE.x
-    fmt.height = SIZE.y
-    fmt.format = RenderingDevice.DATA_FORMAT_R32_SFLOAT
+    fmt.width = depth.get_width()
+    fmt.height = depth.get_height()
+    fmt.format = Scene.SCALAR
     for guide: Image in [depth, device]:
         inputs.append(rd.texture_create(fmt, RDTextureView.new(), [guide.get_data()]))
+    if primary.is_empty():
+        primary.resize(fmt.width * fmt.height * 16)
+        primary.fill(0)
+    fmt.format = Scene.IDS
+    inputs.append(rd.texture_create(fmt, RDTextureView.new(), [primary]))
+    if radiance == null:
+        radiance = Image.create_empty(fmt.width, fmt.height, false, Image.FORMAT_RGBAH)
+        radiance.fill(Color.BLACK)
+    fmt.format = Scene.HDR
+    inputs.append(rd.texture_create(fmt, RDTextureView.new(), [radiance.get_data()]))
     return inputs
 
 func _present_draw(inputs: Array[RID], jitter: Vector2) -> String:
-    if not presenter.start(rd, framebuffer, inputs[0], inputs[1], inputs[2]):
+    if not presenter.start(rd, framebuffer, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4]):
         return "present_" + presenter.last_error
     if not presenter.meter(jitter): return "present_meter"
     var list := rd.draw_list_begin(framebuffer, RenderingDevice.DRAW_CLEAR_ALL,
@@ -873,6 +926,79 @@ func _present_draw(inputs: Array[RID], jitter: Vector2) -> String:
     presenter.draw(list, jitter)
     rd.draw_list_end()
     return presenter.last_error
+
+# The 64-square display receives either native or reconstructed color.
+# Shift the 32-square guide by -3/8 so output column 34 hits the actor
+# and 32 hits the wall. Omitting jitter would exchange those assignments.
+func _identity_sample(larger: bool, bright: bool) -> String:
+    var side := 32 if larger else 64
+    var center := side >> 1
+    var jitter := Vector2(-0.375, 0.0 if larger else 0.25)
+    var row := 33 if larger else 32
+    var actor := 34 if larger else 32
+    var wall := 32 if larger else 33
+    # Fresh meters clamp to -2.5 or +6 stops. Only the wall should respond.
+    var field := 0.5 if bright else 1.0 / 4096.0
+    var hdr := Image.create_empty(SIZE.x, SIZE.y, false, Image.FORMAT_RGBAH)
+    hdr.fill(Color(field, field, field))
+    hdr.fill_rect(Rect2i(wall, row, 1, 2), Color(0.0625, 0.0625, 0.0625))
+    hdr.fill_rect(Rect2i(actor, row, 1, 2), Color(2, 0, 2))
+    var depth := Image.create_empty(side, side, false, Image.FORMAT_RF)
+    var device := Image.create_empty(side, side, false, Image.FORMAT_RF)
+    depth.fill(Color(2, 0, 0))
+    device.fill(Color(0.5, 0, 0))
+    var primary := PackedByteArray()
+    primary.resize(side * side * 16)
+    primary.fill(0)
+    var raw := Image.create_empty(side, side, false, Image.FORMAT_RGBAH)
+    raw.fill(Color(0, 1, 1))
+    # A one-pixel column surrounded by unrelated colors. Only vertical
+    # interpolation is valid. Both probes land 1/4 of a row below center.
+    for y: int in [center, center + 1]:
+        primary.encode_u32((y * side + center) * 16 + 12, 1)
+        raw.set_pixel(center, y, Color(0.5, 0.0625 if y == center else 0.3125, 0.03125))
+        depth.set_pixel(center, y, Color(4, 0, 0))
+        device.set_pixel(center, y, Color(0.75, 0, 0))
+    var inputs := _present_images(hdr, depth, device, primary, raw)
+    var reason := ""
+    if RID() in inputs:
+        reason = "inputs"
+    elif not larger and not bright:
+        # Reject absent and wrongly typed guides before recording a draw.
+        for bad: RID in [RID(), inputs[1]]:
+            if presenter.start(rd, framebuffer, inputs[0], inputs[1], inputs[2], bad, inputs[4]):
+                reason = "accepted_primary"
+                break
+            if presenter.start(rd, framebuffer, inputs[0], inputs[1], inputs[2], inputs[3], bad):
+                reason = "accepted_radiance"
+                break
+    if reason.is_empty(): reason = _present_draw(inputs, jitter)
+    if reason.is_empty(): reason = _identity_readback(row, actor, wall, bright)
+    presenter.close()
+    for image in inputs:
+        if image.is_valid(): rd.free_rid(image)
+    return reason
+
+func _identity_readback(row: int, actor: int, wall: int, bright: bool) -> String:
+    var color := rd.texture_get_data(attachments[0], 0)
+    var distance_map := rd.texture_get_data(attachments[1], 0)
+    var device := rd.texture_get_data(attachments[2], 0)
+    var bytes := SIZE.x * SIZE.y * 4
+    if color.size() != bytes or distance_map.size() != bytes or device.size() != bytes:
+        return "readback"
+    # Linear (0.5, 0.125, 0.03125) encoded once to sRGB. The wall is
+    # 1/16 at the meter limit, then Reinhard mapped and sRGB encoded.
+    var gray := 27 if bright else 231
+    for x: int in [actor, wall]:
+        var offset := (row * SIZE.x + x) * 4
+        var expected := Vector3i(188, 99, 49) if x == actor else Vector3i(gray, gray, gray)
+        for channel in 3:
+            if absi(color[offset + channel] - expected[channel]) > 1:
+                return "color_%d_%d_%d" % [x, channel, color[offset + channel]]
+        if (color[offset + 3] != 255 or distance_map.decode_float(offset) != (4.0 if x == actor else 2.0)
+                or device.decode_float(offset) != (0.75 if x == actor else 0.5)):
+            return "depth_%d" % x
+    return ""
 
 func _present_sample(frame: int) -> void:
     var step := frame - PHASES.size()
@@ -951,7 +1077,11 @@ func _start_sun(scrolling := false) -> bool:
     var actor := white.duplicate()
     white.append_array(aperture)
     white.append_array(mask)
-    for flags: int in ACTOR_MASKS:
+    for flags: int in ACTOR_CASES:
+        if flags & 0x4000:
+            actor.encode_float(0, 0.125)
+            actor.encode_float(4, 0.5)
+            actor.encode_float(8, 0.0)
         actor.encode_u32(32, flags)
         white.append_array(actor)
     # Receiver in front of the camera, marked sky behind it. The sun travels
@@ -967,7 +1097,7 @@ func _start_sun(scrolling := false) -> bool:
         white.encode_u32(2 * Scene.MATERIAL_BYTES + 36, 0x40000000)
         white.encode_u32(2 * Scene.MATERIAL_BYTES + 40, 2)
         var uv := PackedByteArray()
-        uv.resize((3 + ACTOR_MASKS.size()) * Scene.UV_BYTES)
+        uv.resize((3 + ACTOR_CASES.size()) * Scene.UV_BYTES)
         uv.fill(0)
         uv.encode_float(2 * Scene.UV_BYTES, 0.25)
         uv.encode_float(2 * Scene.UV_BYTES + 8, 1.0)
@@ -1059,8 +1189,9 @@ func _next_visibility(index: int) -> void:
 
 func _visibility_sample(index: int) -> void:
     # Keep generation 8 and its white receiver. Remove the actor after all
-    # four masks to catch a stale moving instance in any of the ray queries.
-    var present := index < ACTOR_MASKS.size()
+    # masks for both lit and unlit surfaces to catch stale moving instances.
+    var present := index < ACTOR_CASES.size()
+    var flags: int = ACTOR_CASES[index] if present else 0
     var moving := PackedByteArray()
     if present:
         moving = _quad(4, 1.5, 0.5)
@@ -1084,7 +1215,7 @@ func _visibility_sample(index: int) -> void:
         _finish("visibility_readback")
         return
     # Column 20 sees the actor center or the receiver directly behind it.
-    var visible := index in [0, 2]
+    var visible := present and not (flags & 0x40000000)
     var pixel := 32 * SIZE.x + 20
     var depth := z.decode_float(pixel * 4)
     var id := ids.decode_u32(pixel * 16)
@@ -1093,6 +1224,17 @@ func _visibility_sample(index: int) -> void:
             or id < first_id or id > first_id + 1):
         _finish("visibility_primary_%d" % index)
         return
+    var unlit := visible and (flags & 0x4000) != 0
+    if (ids.decode_u32(pixel * 16 + 12) & 1) != int(unlit):
+        _finish("unlit_marker_%d" % index)
+        return
+    if unlit:
+        var guide := rd.texture_get_data(scene.diffuse, 0)
+        if (guide.size() != count * 8 or guide.decode_half(pixel * 8 + 6) != 0.0
+                or pixels.decode_half(pixel * 8) != 0.125 or pixels.decode_half(pixel * 8 + 2) != 0.5
+                or pixels.decode_half(pixel * 8 + 4) != 0.0):
+            _finish("unlit_primary_%d" % index)
+            return
     # Column 28 reaches the receiver at y=1, then reflects toward the actor
     # with dy/dx = -1/8. Neither visibility bit may remove this secondary hit.
     var distance_units := reflected.decode_float((32 * SIZE.x + 28) * 4)
@@ -1102,7 +1244,7 @@ func _visibility_sample(index: int) -> void:
         return
     # Column 26 misses the actor but lands within its projected shadow.
     # Take minima over three rays to allow occasional positive indirect light.
-    var lit := index in [2, 3, 4]
+    var lit := not present or (flags & 0x80000000) != 0
     for channel in 2:
         var minimum := INF
         for row in range(31, 34):
@@ -1118,8 +1260,43 @@ func _visibility_sample(index: int) -> void:
     if present:
         _next_visibility.call_deferred(index + 1)
     else:
+        print("QR_PATH_UNLIT masks=", ACTOR_CASES.size() - ACTOR_MASKS.size())
         print("QR_PATH_VISIBILITY masks=", ACTOR_MASKS.size(), " removed=1")
-        _next_eye.call_deferred(false)
+        _next_unlit_wall.call_deferred()
+
+func _next_unlit_wall() -> void:
+    await process_frame
+    RenderingServer.call_on_render_thread(_unlit_wall)
+
+func _unlit_wall() -> void:
+    # A camera-hidden identity panel covers almost the entire reflected
+    # hemisphere. With no lights it must not illuminate the white receiver.
+    var moving := _quad(-1, 0, 512)
+    for p in range(0, moving.size(), Scene.VERTEX_BYTES):
+        moving.encode_u32(p + 20, 3 + ACTOR_CASES.find(0x40004000))
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
+    var frame := SUN_CASES.size() + ACTOR_CASES.size() + 2
+    if not scene.cast_frame(8, frame, camera, moving, PackedByteArray(), Vector3.ZERO,
+            Vector2(0.5, 0.5), Vector2(1, 32)):
+        _finish("unlit_wall_" + scene.last_error)
+        return
+    var colors := rd.texture_get_data(scene.radiance, 0)
+    var reflected := rd.texture_get_data(scene.hit_distance, 0)
+    var count := SIZE.x * SIZE.y
+    if colors.size() != count * 8 or reflected.size() != count * 4:
+        _finish("unlit_wall_size")
+        return
+    for i in count:
+        var hit := reflected.decode_float(i * 4)
+        if not is_finite(hit) or hit < 8.0:
+            _finish("unlit_wall_missed")
+            return
+        for c in 3:
+            if colors.decode_half(i * 8 + c * 2) != 0.0:
+                _finish("unlit_wall_radiance")
+                return
+    print("QR_PATH_UNLIT_WALL dark=", count)
+    _next_eye.call_deferred(false)
 
 func _next_eye(eye_light: bool) -> void:
     await process_frame
@@ -1133,7 +1310,7 @@ func _eye_sample(eye_light: bool) -> void:
         moving.encode_u32(p + 20, 4)
     var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
     var lights := PackedFloat32Array([0,0,0,0, 64,0,0,0]).to_byte_array()
-    var frame := SUN_CASES.size() + ACTOR_MASKS.size() + 2 + int(eye_light)
+    var frame := SUN_CASES.size() + ACTOR_CASES.size() + 3 + int(eye_light)
     if not scene.cast_frame(8, frame, camera, moving, lights, Vector3.ZERO,
             Vector2(0.5, 0.5), Vector2(1, 32), 0, eye_light):
         _finish("eye_" + scene.last_error)
@@ -1198,7 +1375,7 @@ func _spot_sample(index: int) -> void:
         lights.encode_float(4, -distance_x * 0.5)
         lights.encode_float(8, distance_x * 0.5)
         lights.encode_float(12, 0.001)
-    var frame := SUN_CASES.size() + ACTOR_MASKS.size() + 4 + index
+    var frame := SUN_CASES.size() + ACTOR_CASES.size() + 5 + index
     if not scene.cast_frame(8, frame, camera, moving, lights, Vector3.ZERO,
             Vector2(0.5, 0.5), Vector2(1, 32)):
         _finish("spot_" + test + "_" + scene.last_error)
@@ -1663,7 +1840,7 @@ func _scrolling_mask(camera: PackedByteArray) -> void:
 
 # Only the producers are synthetic. Drive the actual resolve banks, jitter
 # correction and spatial passes with repeatable, noise-free primary guides.
-const CONTRAST_SIZE := Vector2i(96, 64)
+const CONTRAST_SIZE := Vector2i(128, 64)
 
 class ContrastScene extends "res://path_scene.gd":
     var sample_frame := 0
@@ -1704,12 +1881,27 @@ func _contrast_probe() -> String:
     guide.fill_rect(Rect2i(64, 0, 32, 64), Color(0.001, 0.001, 0.001))
     light.set_pixel(80, 32, Color(2.8, 2.8, 2.8))
     guide.set_pixel(80, 32, Color(0.07, 0.07, 0.07))
+    var distance := Image.create_empty(size.x, size.y, false, Image.FORMAT_RF)
+    distance.fill(Color(8, 0, 0))
+    # Forward depth on a receding plane. Row-to-row changes exceed 0.5%.
+    # The four strips exercise row noise, actual texture, a bright glossy
+    # reflection and a one-pixel depth break with matching material.
+    for y in 64:
+        var row := Rect2i(96, y, 32, 1)
+        var stripe := 0.10 if (y & 1) == 0 else 0.12
+        var diffuse := stripe if y >= 16 and y < 32 else 0.11
+        var value := stripe if y < 32 else 0.11
+        if y == 40 or y == 56: value = 8.0
+        var z := 800.0 / (100.0 + y)
+        if y == 56: z *= 1.03
+        light.fill_rect(row, Color(value, value, value))
+        guide.fill_rect(row, Color(diffuse, diffuse, diffuse))
+        distance.fill_rect(row, Color(z, 0, 0))
     source.radiance = _contrast_input(light, Scene.HDR)
     source.diffuse = _contrast_input(guide, Scene.HDR)
     guide.fill(Color(0, 0, 1, 0.49))
+    guide.fill_rect(Rect2i(96, 32, 32, 16), Color(0, 0, 1, 0.04))
     source.normals = _contrast_input(guide, Scene.HDR)
-    var distance := Image.create_empty(size.x, size.y, false, Image.FORMAT_RF)
-    distance.fill(Color(8, 0, 0))
     source.depth = _contrast_input(distance, Scene.SCALAR)
     vectors.previous_depth = source.depth
     var motion := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGH)
@@ -1748,10 +1940,39 @@ func _contrast_frames(source: ContrastScene, target: Resolve) -> String:
         print("QR_PATH_CONTRAST_BRIGHT frame=%d temporal=%.6f error=%.6f" % [frame, bright, bright - 2.8])
         if not is_finite(bright) or absf(bright - 2.8) > 0.01:
             failures.append("frame%d_temporal_bright_%.6f" % [frame, bright])
+        var plane := _contrast_plane(history, resolved, frame)
+        if not plane.is_empty(): failures.append(plane)
         for width: int in [1, 4]:
             var failure := _contrast_tile(history, resolved, frame, width)
             if not failure.is_empty(): failures.append(failure)
     return ",".join(failures)
+
+func _contrast_plane(history: PackedByteArray, resolved: PackedByteArray, frame: int) -> String:
+    # Horizontal jitter cannot attenuate this pattern. Verify it reaches
+    # the spatial pass intact, then distinguish lighting from reflectance.
+    var samples := PackedFloat32Array()
+    for y: int in [8, 9, 24, 25, 40, 56]:
+        var offset := (y * CONTRAST_SIZE.x + 112) * 8
+        var input := history.decode_half(offset)
+        var expected := 0.10 if (y & 1) == 0 else 0.12
+        if y >= 32: expected = 8.0
+        var value := resolved.decode_half(offset)
+        # HDR history is RGBA16F. A weighted mix can round to the
+        # immediately preceding half value below 8 on the third frame.
+        var tolerance := 1.0 / 256.0 if expected == 8.0 else 0.001
+        if not is_finite(input) or absf(input - expected) > tolerance or not is_finite(value):
+            print("QR_PATH_PLANE_INPUT frame=", frame, " y=", y, " history=", input, " resolved=", value)
+            return "plane_input_%d_%d" % [frame, y]
+        samples.append(value)
+    var noise := absf(samples[1] - samples[0])
+    var texture := samples[3] - samples[2]
+    print("QR_PATH_PLANE frame=%d noise=%.6f texture=%.6f glossy=%.6f step=%.6f" % [
+            frame, noise, texture, samples[4], samples[5]])
+    if (noise > 0.005 or absf(samples[0] + samples[1] - 0.22) > 0.002
+            or texture < 0.016 or absf(samples[2] + samples[3] - 0.22) > 0.002
+            or absf(samples[4] - 8.0) > 0.01 or absf(samples[5] - 8.0) > 0.01):
+        return "plane_%d" % frame
+    return ""
 
 func _contrast_tile(history: PackedByteArray, resolved: PackedByteArray, frame: int, width: int) -> String:
     # A seven-pixel spatial radius plus the half-pixel lookup fits inside

@@ -54,7 +54,7 @@ typedef struct {
     struct { float base, amplitude, phase, frequency; } wave;
 } texModInfo_t;
 typedef struct {
-    image_t *image[1];
+    image_t *image[3];
     int isLightmap, isVideoMap, numTexMods, tcGen, numImageAnimations;
     texModInfo_t *texMods;
 } textureBundle_t;
@@ -64,7 +64,7 @@ enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, CGEN_WAVEFORM = 2, CGEN_IDENTITY_LIGH
 typedef struct {
     unsigned stateBits;
     textureBundle_t bundle[NUM_TEXTURE_BUNDLES];
-    int rgbGen, alphaGen;
+    int rgbGen, alphaGen, active, isDetail;
     waveForm_t rgbWave;
 } shaderStage_t;
 typedef struct shader {
@@ -74,7 +74,7 @@ typedef struct shader {
     unsigned qr_surface_light;
     float qr_sun_direction[3], qr_sun_irradiance[3];
     int qr_sun_state;
-    int isSky, numUnfoggedPasses, numDeforms, defaultShader;
+    int isSky, numUnfoggedPasses, numDeforms, defaultShader, polygonOffset;
     int multitextureEnv;
     double timeOffset, clampTime;
 } shader_t;
@@ -294,6 +294,108 @@ static void materials(void) {
     shaders[1].numDeforms = 1;
     assert(append() && world.surfaces == 2 && world.omitted == 2 && !world.triangles);
     shaders[1].numDeforms = 0;
+}
+
+static void unlit_identity(void) {
+    shaderStage_t identity = stages[1];
+    identity.active = 1;
+    identity.stateBits = GLS_DEPTHMASK_TRUE;
+    shader_t active = {.sort = SS_OPAQUE, .numUnfoggedPasses = 1, .stages = {&identity}};
+    shaders[3].remappedShader = &active;
+    reset();
+    entity.customSkin = 1;
+    qr_continuous = 0;
+    assert(append() && world.table[0].texture == 11 && !world.table[0].flags);
+    qr_continuous = 1;
+    assert(append() && world.materials == 2 && world.triangles == 2 && !world.omitted);
+    assert(world.table[1].texture == 11 && world.table[1].flags == QR_ACTOR_UNLIT);
+    assert(world.vertices[3].material == 1 && !world.table[1].cutoff && world.approximate == 1);
+    identity.alphaGen = AGEN_SKIP;
+    assert(append() && world.materials == 2 && world.vertices[6].material == 1);
+
+    // Both surfaces share a texture. Only the matching skin surface gets
+    // the unlit flag, independently of the order at either detail level.
+    typedef struct { md3Header_t header; Part parts[2]; } Pair;
+    Pair levels[2] = {0};
+    for (int i = 0; i < 2; ++i) {
+        levels[i].header = fixture.header;
+        levels[i].header.ofsEnd = sizeof(Pair);
+        levels[i].header.numSurfaces = 2;
+        levels[i].parts[0] = levels[i].parts[1] = fixture.part;
+        memcpy(levels[i].parts[1 - i].surface.name, "other", sizeof("other"));
+    }
+    shaderStage_t lit = identity;
+    lit.rgbGen = CGEN_IDENTITY_LIGHTING;
+    shader_t other = active;
+    other.stages[0] = &lit;
+    shaders[2].remappedShader = &other;
+    const unsigned masks[] = {0, QR_ACTOR_INDIRECT, QR_ACTOR_NO_SHADOW,
+                              QR_ACTOR_INDIRECT | QR_ACTOR_NO_SHADOW};
+    for (int i = 0; i < 2; ++i) for (int m = 0; m < 4; ++m) {
+        reset();
+        entity.customSkin = 1;
+        model.numLods = 2;
+        model.dataSize = sizeof(levels);
+        model.md3[0] = &levels[i].header;
+        model.md3[1] = &levels[1 - i].header;
+        lookup.actor_flags = masks[m];
+        assert(append() && world.materials == 2 && world.surfaces == 2);
+        assert(world.triangles == 2 && !world.omitted && world.approximate == 1);
+        assert(world.table[i].flags == (QR_ACTOR_UNLIT | masks[m]));
+        assert(world.table[1 - i].flags == masks[m] && lookup.actor_flags == masks[m]);
+        assert(world.table[i].texture == 11 && world.table[1 - i].texture == 11);
+        for (int j = 0; j < 6; ++j) assert(world.vertices[j].material == (unsigned)j / 3);
+    }
+    shaders[2].remappedShader = NULL;
+    shaders[3].remappedShader = NULL;
+
+    // Unsupported inputs must decline the new class. The existing source
+    // validator still decides whether to approximate, omit or reject them.
+    #define DECLINE(field, value) do { \
+        shaderStage_t stage = identity; \
+        shader_t test = active; \
+        test.stages[0] = &stage; \
+        field = value; \
+        assert(!qr_md3_unlit(&test, texture_ids)); \
+    } while (0)
+    assert(qr_md3_unlit(&active, texture_ids));
+    DECLINE(test.isSky, 1);
+    DECLINE(test.defaultShader, 1);
+    DECLINE(test.numDeforms, 1);
+    DECLINE(test.polygonOffset, 1);
+    DECLINE(test.sort, SS_SEE_THROUGH);
+    DECLINE(test.qr_surface_light, 1);
+    DECLINE(test.qr_sun_state, 1);
+    DECLINE(test.multitextureEnv, GL_ADD);
+    DECLINE(test.numUnfoggedPasses, 2);
+    DECLINE(test.stages[0], NULL);
+    DECLINE(test.stages[MAX_SHADER_STAGES - 1], &stages[2]);
+    DECLINE(stage.active, 0);
+    DECLINE(stage.isDetail, 1);
+    DECLINE(stage.stateBits, 0);
+    DECLINE(stage.stateBits, GLS_DEPTHMASK_TRUE | GLS_ATEST_GE_80);
+    DECLINE(stage.stateBits, GLS_DEPTHMASK_TRUE | GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE);
+    DECLINE(stage.rgbGen, CGEN_IDENTITY_LIGHTING);
+    DECLINE(stage.rgbGen, CGEN_VERTEX);
+    DECLINE(stage.alphaGen, AGEN_VERTEX);
+    DECLINE(stage.bundle[0].tcGen, TCGEN_ENVIRONMENT_MAPPED);
+    DECLINE(stage.bundle[0].image[0], NULL);
+    for (int i = 0; i < 2; ++i) {
+        DECLINE(stage.bundle[i].isLightmap, 1);
+        DECLINE(stage.bundle[i].isVideoMap, 1);
+        DECLINE(stage.bundle[i].numTexMods, 1);
+        DECLINE(stage.bundle[i].numImageAnimations, 1);
+        DECLINE(stage.bundle[i].image[2], &images[2]);
+    }
+    DECLINE(stage.bundle[1].image[0], &images[2]);
+    #undef DECLINE
+    unsigned saved = texture_ids[images[1].texnum];
+    texture_ids[images[1].texnum] = 0;
+    assert(!qr_md3_unlit(&active, texture_ids));
+    texture_ids[images[1].texnum] = QR_TEXTURES;
+    assert(!qr_md3_unlit(&active, texture_ids));
+    texture_ids[images[1].texnum] = saved;
+    qr_continuous = 0;
 }
 
 static void native_environment(void) {
@@ -891,6 +993,7 @@ int main(void) {
     tr.defaultShader->defaultShader = 1;
     motion();
     materials();
+    unlit_identity();
     native_environment();
     malformed();
 #ifdef _WIN32

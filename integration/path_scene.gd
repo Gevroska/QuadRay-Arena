@@ -10,6 +10,7 @@ extends RefCounted
 const VERTEX_BYTES := 40
 const TRIANGLE_BYTES := 3 * VERTEX_BYTES
 const MATERIAL_BYTES := 48
+const ACTOR_UNLIT := 0x4000
 const ACTOR_VISIBILITY := 0xc0000000
 const LIGHT_ONLY := 0x4000 # Y bit 14. Static additive area source.
 const UV_BYTES := 32
@@ -33,7 +34,8 @@ const IDS := RenderingDevice.DATA_FORMAT_R32G32B32A32_UINT
 # signed world normal and linear GGX roughness, linear albedos, mirror-ray
 # distance in Quake units (miss 0), and temporal geometry correspondence.
 # primary = triangle ID (world followed by moving, sky UINT32_MAX), two
-# float32 barycentric weights for corners 1 and 2 as raw bits, reserved 0.
+# float32 barycentric weights for corners 1 and 2 as raw bits. Bit 0 of
+# the fourth word selects identity color on a primary hit. Other bits are zero.
 var radiance: RID
 var depth: RID
 var normals: RID
@@ -186,7 +188,7 @@ static func _valid_mesh(data: PackedByteArray, material_count: int,
     for start in range(0, data.size(), TRIANGLE_BYTES):
         var material := data.decode_u32(start + 20)
         if material >= material_count: return false
-        if not static_table.is_empty() and (static_table.decode_u32(material * MATERIAL_BYTES + 32) & ACTOR_VISIBILITY):
+        if not static_table.is_empty() and (static_table.decode_u32(material * MATERIAL_BYTES + 32) & (ACTOR_VISIBILITY | ACTOR_UNLIT)):
             return false
         var kind := 0 if mask.is_empty() else mask[material]
         if kind == SKY_APERTURE or kind == STATIC_ONLY: return false
@@ -228,12 +230,15 @@ static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> boo
         var y := data.decode_u32(p+36)
         var width := data.decode_u32(p+40)
         var height := data.decode_u32(p+44)
-        if ((x | width | height) & 0xc000) or (y & 0x8000): return false
+        if ((width | height) & 0xc000) or ((x | y) & 0x8000): return false
         var light_only := (y & LIGHT_ONLY) != 0
         var composited := (y & 0x80000000) != 0
         var sky := (height & 0x80000000) != 0
         var cover := (width & 0x40000000) != 0
         var standalone := (y & 0x40000000) != 0
+        if (x & ACTOR_UNLIT) and (light_only or composited or cover or sky or standalone
+                or data.decode_float(p+12) != 0.0 or _vector(data,p+16) != Vector3.ZERO):
+            return false
         if light_only and composited: return false
         if (composited or light_only) and (cover or sky or standalone or (x & ACTOR_VISIBILITY)
                 or data.decode_float(p+12) != 0.0 or _vector(data,p+16) == Vector3.ZERO):

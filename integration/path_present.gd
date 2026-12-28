@@ -57,7 +57,8 @@ func _extent(image: RID, format_id: RenderingDevice.DataFormat) -> Vector2i:
         return Vector2i.ZERO
     return Vector2i(fmt.width, fmt.height)
 
-func start(rd: RenderingDevice, framebuffer: RID, color: RID, depth: RID, device_depth: RID) -> bool:
+func start(rd: RenderingDevice, framebuffer: RID, color: RID, depth: RID, device_depth: RID,
+        primary: RID, radiance: RID) -> bool:
     if _rd and (_rd != rd or _framebuffer != framebuffer or _bindings.is_valid()):
         last_error = "already_started"
         return false
@@ -68,13 +69,15 @@ func start(rd: RenderingDevice, framebuffer: RID, color: RID, depth: RID, device
     var size := _extent(depth, RenderingDevice.DATA_FORMAT_R32_SFLOAT)
     if (size == Vector2i.ZERO or depth == device_depth
             or size != _extent(device_depth, RenderingDevice.DATA_FORMAT_R32_SFLOAT)
+            or size != _extent(primary, RenderingDevice.DATA_FORMAT_R32G32B32A32_UINT)
+            or size != _extent(radiance, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
             or _extent(color, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT) == Vector2i.ZERO):
         return _fail("inputs")
 
     if not _pipeline.is_valid():
         _framebuffer = framebuffer
         if not _create_pipelines(rd, framebuffer): return false
-    return _bind(rd, color, depth, device_depth)
+    return _bind(rd, color, depth, device_depth, primary, radiance)
 
 func _create_pipelines(rd: RenderingDevice, framebuffer: RID) -> bool:
     var source := RDShaderSource.new()
@@ -125,7 +128,8 @@ func _create_pipelines(rd: RenderingDevice, framebuffer: RID) -> bool:
     if not _exposure.is_valid(): return _fail("meter_storage")
     return true
 
-func _bind(rd: RenderingDevice, color: RID, depth: RID, device_depth: RID) -> bool:
+func _bind(rd: RenderingDevice, color: RID, depth: RID, device_depth: RID,
+        primary: RID, radiance: RID) -> bool:
     var entries: Array[RDUniform] = []
     for image: RID in [color, depth, device_depth]:
         var item := RDUniform.new()
@@ -136,7 +140,6 @@ func _bind(rd: RenderingDevice, color: RID, depth: RID, device_depth: RID) -> bo
         entries.append(item)
     var storage := RDUniform.new()
     storage.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
-    storage.binding = 1
     storage.add_id(_exposure)
     # Meter binding 2 takes linear distance. Draw binding 2 takes device depth.
     var guide := RDUniform.new()
@@ -144,10 +147,23 @@ func _bind(rd: RenderingDevice, color: RID, depth: RID, device_depth: RID) -> bo
     guide.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
     guide.add_id(_nearest)
     guide.add_id(depth)
-    _meter_set = rd.uniform_set_create([entries[0], storage, guide], _meter_shader, 0)
-    if not _meter_set.is_valid(): return _fail("meter_set")
     storage.binding = 3
     entries.append(storage)
+    # Both guides belong to the same trace as the depth inputs. Keep the
+    # original material color available at the input grid after upscaling.
+    for image: RID in [primary, radiance]:
+        var item := RDUniform.new()
+        item.binding = entries.size()
+        item.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+        item.add_id(_nearest)
+        item.add_id(image)
+        entries.append(item)
+    var meter_storage := RDUniform.new()
+    meter_storage.binding = 1
+    meter_storage.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+    meter_storage.add_id(_exposure)
+    _meter_set = rd.uniform_set_create([entries[0], meter_storage, guide, entries[4]], _meter_shader, 0)
+    if not _meter_set.is_valid(): return _fail("meter_set")
     _bindings = rd.uniform_set_create(entries, _shader, 0)
     if not _bindings.is_valid(): return _fail("bindings")
     last_error = ""

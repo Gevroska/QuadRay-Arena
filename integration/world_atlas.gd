@@ -7,6 +7,7 @@ extends RefCounted
 const VERSION := 0x51525701
 const STATIC_VERSION := 0x51525702
 const ACTOR_VERSION := 0x51525703
+const ACTOR_UNLIT := 7
 const ACTOR_MASK := 0xc000 # Actor v3 only. Bit 14 is a cover ID bit in static snapshots.
 const UV_BYTES := 32
 const MAX_TRIANGLES := 1048576
@@ -60,6 +61,7 @@ static func _valid_material(packet: PackedByteArray, pos: int, moving := false) 
         return false
     if moving and packet.decode_u32(4) == ACTOR_VERSION:
         flags &= ~ACTOR_MASK
+        if flags == ACTOR_UNLIT: return id > 0 and cutoff == 0.0
     if flags == 3:
         return not moving and id == 0 and cutoff == 0.0 and roughness == 1.0
     if flags & 2:
@@ -276,8 +278,9 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
         var w := tile.size.x | (0x80000000 if tile.edge_clamp else 0)
         var h := tile.size.y | (0x80000000 if flags == 3 else 0)
         if i >= base:
-            # Actor flags affect visibility only. Preserve the actual tile origin.
+            # Pack visibility and primary lighting outside the 14-bit tile origin.
             x |= (flags & ACTOR_MASK) << 16
+            if (flags & ~ACTOR_MASK) == ACTOR_UNLIT: x |= 0x4000
         elif _light_only(flags):
             y |= 0x4000
         elif flags & BASE_UV:

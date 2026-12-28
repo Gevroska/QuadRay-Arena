@@ -423,7 +423,8 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary) -
         return _fallback("resolve_" + _resolve.last_error, epoch)
     if not _timing_key.is_empty(): rd.capture_timestamp(_timing_key + "/resolve")
     if not _bound:
-        if not _present.start(rd, fb, _resolve.color, _scene.depth, _motion.device_depth):
+        if not _present.start(rd, fb, _resolve.color, _scene.depth, _motion.device_depth,
+                _scene.primary, _scene.radiance):
             return _fallback("present_" + _present.last_error, epoch)
         _bound = true
     if not _present.meter(_camera.jitter): return _fallback("meter", epoch)
