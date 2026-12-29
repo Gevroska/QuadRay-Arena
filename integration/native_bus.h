@@ -205,6 +205,26 @@ static inline void qr_cpu_read(QRFrameReader *reader, QRLatencyFrames *f, QRBus 
     if (t.input_id) reader->last_input = t.input_id;
 }
 
+// The sole reader owns index (state 3). If a newer scene arrived first
+// in slot order, leave it ready and take the requested scene instead.
+// Only the subsequent read after copying may advance the real reader.
+static inline unsigned qr_cpu_prefer_target(const QRFrameReader *reader, QRLatencyFrames *f, QRBus *bus,
+                                            unsigned index, uint32_t last, uint64_t epoch, uint64_t id) {
+    if (!reader || !f || !bus || index >= 2 || !epoch || !id) return index;
+    QRFrameReader probe = *reader;
+    qr_cpu_read(&probe, f, bus, index);
+    if (!probe.cached.version || probe.cached.epoch != epoch || probe.cached.id <= id) return index;
+    const uint32_t newer = probe.cached.number;
+    const unsigned other = index ^ 1u;
+    if (InterlockedCompareExchange(&bus->slots[other].state, 3, 2) != 2) return index;
+    probe = *reader;
+    qr_cpu_read(&probe, f, bus, other);
+    const int exact = probe.cached.version && probe.cached.epoch == epoch && probe.cached.id == id &&
+        probe.cached.number > last && probe.cached.number < newer;
+    InterlockedExchange(&bus->slots[exact ? index : other].state, 2);
+    return exact ? other : index;
+}
+
 // Return the detached copy once for the exact scene, never a borrowed
 // pointer into the mapping. The caller must reset the reader on detach.
 static inline int qr_cpu_take(QRFrameReader *reader, QRBus *bus, int64_t number, int64_t epoch,

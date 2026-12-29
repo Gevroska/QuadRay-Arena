@@ -168,6 +168,45 @@ static void desktop_receipts(void) {
     client->active_view = 1;
     qr_cpu_publish(renderer, 0, 4, 5);
     assert(!f->slots[0].version && f->desktop_input.measured == 3);
+    // Both packets are ready, but the newer one occupies slot zero.
+    for (unsigned i = 4; i <= 5; ++i) {
+        unsigned j = 5 - i;
+        qr_cpu_begin(client);
+        qr_cpu_sample(client, 5, 0);
+        client->pending.end_us = qr_input_stamp_us();
+        client->active_view = 1;
+        qr_cpu_publish(renderer, j, i, 5);
+        bus->slots[j].length = 64;
+        bus->slots[j].number = header[13] = i;
+        memcpy(bus->slots[j].data, header, sizeof(header));
+        bus->slots[j].state = 2;
+    }
+    const uint64_t target = f->slots[1].id;
+    assert(target > reader.last_id && f->slots[0].id > target);
+    assert(InterlockedCompareExchange(&slot->state, 3, 2) == 2);
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 3, 5, 0) == 0);
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 3, 6, target) == 0);
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 3, 5, target - 1) == 0);
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 4, 5, target) == 0);
+    bus->slots[1].state = 1;
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 3, 5, target) == 0);
+    assert(bus->slots[1].state == 1);
+    bus->slots[1].state = 2;
+    bus->slots[1].data[0] ^= 1;
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 3, 5, target) == 0);
+    assert(slot->state == 3 && bus->slots[1].state == 2);
+    bus->slots[1].data[0] ^= 1;
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 3, 5, target) == 1);
+    assert(slot->state == 2 && bus->slots[1].state == 3);
+    assert(reader.last_number == 3 && !reader.cached.version);
+    qr_cpu_read(&reader, f, bus, 1);
+    assert(qr_cpu_take(&reader, bus, 4, 5, &out) && out.id == target);
+    assert(!qr_cpu_take(&reader, bus, 4, 5, &out));
+    InterlockedExchange(&bus->slots[1].state, 0);
+    assert(InterlockedCompareExchange(&slot->state, 3, 2) == 2);
+    qr_cpu_read(&reader, f, bus, 0);
+    assert(qr_cpu_take(&reader, bus, 5, 5, &out) && out.id > target);
+    assert(!qr_cpu_take(&reader, bus, 5, 5, &out));
     assert(VirtualFree(bus, 0, MEM_RELEASE));
     assert(UnmapViewOfFile(client) && UnmapViewOfFile(renderer));
     assert(UnmapViewOfFile(f) && CloseHandle(owner));

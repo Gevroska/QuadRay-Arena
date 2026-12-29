@@ -370,6 +370,34 @@ func _scene(draws: Array, i: int) -> PackedByteArray:
             data.encode_u32(pos+28,spec[3])
     return data
 
+func _cutout_threshold(renderer: Renderer) -> String:
+    # Linear filtering gives alpha 180/255 at the midpoint. With tint
+    # 181/255 the product lies strictly between 0.5 and 128/255.
+    var tile := PackedInt32Array([2,1,1,0,0xb2ffffff,0xb6ffffff]).to_byte_array()
+    if not renderer.register_image(2,tile): return "cutout image"
+    var wall := [0x100,64.0,0.5,0xff0000ff,1]
+    var size := renderer.extent
+    for ge: bool in [false,true]:
+        var state := 0x40000100 if ge else 0x20000100
+        var data := _scene([wall,[state,32.0,0.0,0xb500ff00,1]],int(ge))
+        data.encode_u32(64+2*96+144+96,2)
+        for k in 3:
+            var u := 2.0 if k == 1 else 0.0
+            data.encode_float(64+96+32*k+12,u-0.5/size.x)
+        renderer.draw(data,{},"enhanced")
+        if renderer.failed: return "cutout draw"
+        var pixels := renderer.rd.texture_get_data(renderer.target,0)
+        var depth := renderer.rd.texture_get_data(renderer.zbuffer,0)
+        if pixels.size() != size.x*size.y*4 or depth.size() != pixels.size(): return "cutout readback"
+        # Sample left texel, filtered midpoint and right texel.
+        for i in range(1,4):
+            var p := 4*((size.y/2)*size.x+i*size.x/4)
+            var visible := ge == (i >= 2)
+            if (pixels.decode_u32(p) != (0xff00ff00 if visible else wall[3])
+                    or depth.decode_float(p) != (0.5 if visible else 0.75)):
+                return "cutout ge=%s tap=%d" % [ge,i]
+    return ""
+
 func _depth_isolation(renderer: Renderer, route: Planner, frame: int) -> String:
     # All three opaque draws reuse the same pipeline. The main triangles
     # overlap on the left and leave the secondary color exposed on the right.
@@ -416,6 +444,8 @@ func _depth_isolation(renderer: Renderer, route: Planner, frame: int) -> String:
 func _exercise(renderer: Renderer, route: Planner) -> String:
     var rd := renderer.rd
     if not renderer.register_image(1, PackedInt32Array([1,1,1,0,-1]).to_byte_array()): return "image"
+    var cutout_issue := _cutout_threshold(renderer)
+    if not cutout_issue.is_empty(): return cutout_issue
     if not route._allocate(rd, renderer.fb): return "grid"
     # Wall, moving effect, hidden effect, static additive layer, opaque overwrite.
     # Each entry specifies blend, W, clip Z/W, tint and motion ownership.

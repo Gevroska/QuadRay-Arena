@@ -59,7 +59,9 @@ void main() {
     if(any(lessThan(clip_margin,vec2(0))))discard;
     if(pc.flags.z==2u && any(lessThan(subview_margin,vec4(0))))discard;
     uint test=pc.flags.x&0x70000000u;
-    if((test==0x10000000u && s.a<=0.0)||(test==0x20000000u && s.a>=128.0/255.0)||(test==0x40000000u && s.a<128.0/255.0))discard;
+    // Filtering and vertex tint can put alpha between 0.5 and 128/255.
+    // Keep the reference half threshold shared with traced cutouts.
+    if((test==0x10000000u && s.a<=0.0)||(test==0x20000000u && s.a>=0.5)||(test==0x40000000u && s.a<0.5))discard;
     fragment_color=s;
     float forward_z=1.0/gl_FragCoord.w;
     distance_out.r=(pc.flags.w==2u||pc.depth.y<0.99||forward_z<7.0||forward_z>20000.0)?0.0:forward_z;
