@@ -45,6 +45,15 @@ The [camera decoder](../integration/view_packet.hpp) reads the first 56 bytes of
 3. Render the scene with the supplied jitter. Send the hit triangle IDs and barycentrics, matrices and previous positions to the motion pass. Its outputs are RG16F motion, R8 correspondence and R32F device depth. Correspondence only identifies an available previous projection. Depth rejection and disocclusion checks still belong to reconstruction.
 4. Bind the exact frame and generation for each evaluation. The provider borrows resources through GPU completion. Use a single denoising route. Call `resolve` only for matching image inputs. Call `discard` on cancellation or pipeline failure. Neither success nor failure may advance an engine tick.
 
+## Reflection and shadow settings
+
+With Path Tracing selected, expand **Ray Tracing effects** in Video. Apply graphics saves the choices for the next scene. Disabling an effect retains its quality setting. Restore reflection and shadow defaults changes only this group. Old profiles keep the original rendering behavior.
+
+- Reflection depth limits mirror and glossy reflections to one through four per path. The default is four. A visible mirror redirects the primary ray before shading, even with Direct only. Later reflections share the indirect bounce budget. Off shows an opaque gray panel in place of a mirror and keeps direct highlights and diffuse lighting.
+- Shadow samples multiply direct light draws per path by one, two or four. The default is one. The directional sun needs only one visibility test. Off skips direct visibility rays and can let light pass through walls. Emitter cutouts still apply.
+
+The renderer creates these pipeline specializations with the scene. The same choices apply before native denoising, Super Resolution or Ray Reconstruction and in the raw view. The GPU check exercises direct visibility, sample counts, mirror depth, reflection guides and diffuse return.
+
 ## Independent denoising
 
 For an independent resolve, start [the denoiser](../integration/path_resolve.gd) after the scene and motion pass. Supply the same jitter as the current camera and reset on cuts, content changes and discontinuities. The temporal shader reprojects previous radiance using motion and the jitter difference. Both filters bypass primary emitters, absorbers and identity-colored actor images and exclude them from neighboring taps. The temporal shader checks all contributing taps against projected depth, material and orientation, limits outliers and rejects old illumination outside the current neighborhood. Three spatial passes use spacings of one, two and four pixels. Separate compute lists let the rendering graph track storage writes and sampled reads.

@@ -816,6 +816,139 @@ static func check_planar(probe, camera: PackedByteArray) -> String:
             return "moving_word_%d_%d" % [frame, word]
     print("QR_PLANAR_MOVING_OK frames=4")
     print("QR_PLANAR_OK frames=6")
+    return _check_effects(probe, size, mirror, lamp)
+
+# Put the direct-light receiver and mirror staircase in the same scene.
+# Reuse the two white materials and the caller's atlas on the render thread.
+static func _check_effects(probe, size: Vector2i, mirror: PackedByteArray, wall: PackedByteArray) -> String:
+    var scene = probe.scene
+    var sky := wall.duplicate()
+    sky.encode_u32(44, 0x80000001)
+    var blue := wall.duplicate()
+    blue.encode_u32(36, LIGHT_ONLY)
+    blue.encode_float(24, 8.0)
+    var glossy := wall.duplicate()
+    for channel in 3: glossy.encode_float(channel * 4, 0.0)
+    glossy.encode_float(28, 0.3)
+    var table := wall.duplicate()
+    table.append_array(sky)
+    table.append_array(blue)
+    table.append_array(mirror)
+    table.append_array(glossy)
+    var world: PackedByteArray = probe._quad(8, 0, 2)
+    world.append_array(probe._quad(8, 23.375, 0.5))
+    for face: Vector4 in [Vector4(-8,0,3,1), Vector4(-4,0,2,2), Vector4(8,21.5,1.25,4),
+            Vector4(8,26,2,3), Vector4(-8,30,2,3), Vector4(8,34,2,3), Vector4(-8,38,2,3)]:
+        var mesh: PackedByteArray = probe._quad(face.x, face.y, face.z)
+        for p in range(0, mesh.size(), VERTEX_BYTES): mesh.encode_u32(p + 20, int(face.w))
+        world.append_array(mesh)
+    # One vertex isolates direct lighting. Test both switches together and
+    # separately, then raise the global cap to expose longer specular paths.
+    const CASES := [Vector3i(1,0,0), Vector3i(1,0,1), Vector3i(1,1,0), Vector3i(1,1,1),
+            Vector3i(1,1,2), Vector3i(1,4,4), Vector3i(4,0,1), Vector3i(4,2,0),
+            Vector3i(4,3,2), Vector3i(4,4,1)]
+    for config: Vector3i in CASES:
+        scene.close()
+        if scene.last_error == "release_hit_range": return scene.last_error
+        if not scene.start(17, size, world, 2, table, probe.atlas, PackedByteArray(),
+                config.x, 1, config.y, config.z):
+            return "effects_start_%s_%s" % [config, scene.last_error]
+        var issue := _reflection_steps(probe, size, config.x, config.y)
+        if issue.is_empty() and config.x == 1: issue = _shadow_steps(probe, size, config.z)
+        if not issue.is_empty(): return "effects_%s_%s" % [config, issue]
+        print("QR_PATH_EFFECTS vertices=", config.x, " reflections=", config.y, " shadows=", config.z)
+    print("QR_PATH_EFFECTS_OK cases=", CASES.size())
+    return ""
+
+static func _reflection_steps(probe, size: Vector2i, vertices: int, reflections: int) -> String:
+    var scene = probe.scene
+    var rd: RenderingDevice = probe.rd
+    var camera := PackedFloat32Array([0,24,0, 1,0,0, 0,1,0, 0,0,1, 0.5,0.125]).to_byte_array()
+    if not scene.cast_frame(17, 1, camera, PackedByteArray(), PackedByteArray(),
+            Vector3(2,0,0), Vector2(0.5,0.5), Vector2(1,32)):
+        return "reflection_cast_" + scene.last_error
+    var hdr := rd.texture_get_data(scene.radiance, 0)
+    var z := rd.texture_get_data(scene.depth, 0)
+    var ids := rd.texture_get_data(scene.primary, 0)
+    var guide := rd.texture_get_data(scene.hit_distance, 0)
+    var count := size.x * size.y
+    if (hdr.size() != count * 8 or z.size() != count * 4 or ids.size() != count * 16
+            or guide.size() != count * 4):
+        return "reflection_readback"
+    # Column 16 advances four lateral units between panels. Varying the
+    # upward slope makes the ray clear their top after 1, 2, 3 or 4 hits.
+    const ROWS := [8, 16, 21, 32]
+    for i in ROWS.size():
+        var pixel: int = ROWS[i] * size.x + 16
+        var red := hdr.decode_half(pixel * 8)
+        var distance := guide.decode_float(pixel * 4)
+        var dz: float = (32 - ROWS[i]) / 256.0
+        var length := (16.0 - 1.0 / 64.0) * sqrt(1.0 + 0.25 * 0.25 + dz * dz)
+        var expected := 2.0 if i < mini(vertices, reflections) else 0.0
+        if reflections == 0: expected = 0.18
+        if (not is_finite(red) or absf(red - expected) > 0.001
+                or not is_finite(distance) or absf(distance - (length if i > 0 and reflections > 0 else 0.0)) > 0.001
+                or not is_equal_approx(z.decode_float(pixel * 4), 8.0)
+                or ids.decode_u32(pixel * 16 + 12) != int(reflections == 0)):
+            return "reflection_step_%d_%f_%f" % [i + 1, red, distance]
+    if vertices == 1: return ""
+    # Only the red sky can illuminate these strips in red. A black glossy
+    # strip isolates specular transport, the white strip must retain diffuse.
+    var hits := 0
+    var diffuse_hits := 0
+    for y in range(24, 40):
+        for x in range(48, 56):
+            var value := hdr.decode_half((y * size.x + x) * 8)
+            if not is_finite(value) or value < 0: return "glossy_value"
+            if value > 0: hits += 1
+        var white := hdr.decode_half((y * size.x + 37) * 8)
+        if not is_finite(white): return "diffuse_value"
+        if white > 0.1: diffuse_hits += 1
+    if diffuse_hits < 8 or (hits != 0 if reflections == 0 else hits < 16):
+        return "indirect_%d_%d" % [hits, diffuse_hits]
+    return ""
+
+static func _shadow_steps(probe, size: Vector2i, samples: int) -> String:
+    var scene = probe.scene
+    var rd: RenderingDevice = probe.rd
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 0.001,0.001]).to_byte_array()
+    # Red point, green sun through a sky aperture, blue additive emitter.
+    # Then give the point a small radius and cover half its apparent disk.
+    var lights := PackedFloat32Array([-4,0,0,0, 144,0,0,0, -1,0,0,0, 0,1,0,0]).to_byte_array()
+    lights.encode_u32(60, 1)
+    var full_red: float = probe.SUN_RED * 144.0 / pow(12.0 - 1.0 / 64.0, 2)
+    var levels := 0
+    for frame in range(2, 5):
+        var moving := PackedByteArray()
+        if frame == 3: moving = probe._quad(-1, 0, 3)
+        if frame == 4:
+            moving = probe._quad(-1, 3, 3)
+            lights.encode_float(12, 0.125)
+        if not scene.cast_frame(17, frame, camera, moving, lights, Vector3.ZERO,
+                Vector2.ZERO, Vector2(1,32)):
+            return "shadow_cast_" + scene.last_error
+        var hdr := rd.texture_get_data(scene.radiance, 0)
+        if hdr.size() != size.x * size.y * 8: return "shadow_readback"
+        for pixel in size.x * size.y:
+            var p := pixel * 8
+            var rgb := Vector3(hdr.decode_half(p), hdr.decode_half(p + 2), hdr.decode_half(p + 4))
+            if not rgb.is_finite(): return "shadow_value"
+            if frame == 3 and samples > 0:
+                if rgb != Vector3.ZERO: return "shadow_blocked_%s" % rgb
+            elif frame != 4 or samples == 0:
+                if (absf(rgb.x - full_red) > 0.001 or absf(rgb.y - probe.SUN_RED) > 0.001
+                        or rgb.z < 0.20 or rgb.z > 0.30):
+                    return "shadow_lit_%d_%s" % [frame, rgb]
+            else:
+                # The narrow cone keeps angular falloff below the half-float
+                # tolerance. Each visible draw adds one equal red increment.
+                var draws := rgb.x * samples / full_red
+                var k := roundi(draws)
+                if k < 0 or k > samples or absf(draws - k) > 0.01:
+                    return "shadow_level_%f" % draws
+                levels |= 1 << k
+    if samples > 0 and levels != (1 << (samples + 1)) - 1:
+        return "shadow_levels_%d" % levels
     return ""
 
 # Use the scrolling probe's red/white tile without a transform. The same

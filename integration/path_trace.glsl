@@ -52,6 +52,8 @@ const float MAX_DISTANCE = 524288.0;
 // Diagnostics use the same limit for continuation and emitter MIS.
 layout(constant_id = 0) const int MAX_BOUNCES = 4;
 layout(constant_id = 1) const int PATH_SAMPLES = 1;
+layout(constant_id = 2) const int REFLECTION_DEPTH = 4;
+layout(constant_id = 3) const int SHADOW_SAMPLES = 1;
 const uint SKY = 0xffffffffu;
 // Dynamic material rect.x reserves these bits above both atlas coordinates.
 const uint CAMERA_HIDDEN = 0x40000000u;
@@ -287,8 +289,13 @@ Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf, bool camera_hit) {
     if (dot(n,g) < 0.0) n = -n;
     if (dot(n,outgoing) <= 0.0) n = g;
     // Ideal planar reflection uses the face plane, never the interpolated normal.
-    if ((m.rect.z & 0x4000u) != 0u)
+    if ((m.rect.z & 0x4000u) != 0u) {
+        // Planar mirrors have no base texture. Keep an opaque neutral panel
+        // on camera with reflections off, without making it an indirect light.
+        if (camera_hit && REFLECTION_DEPTH == 0)
+            return Surface(g, g, vec3(0.18), vec3(0.0), 1.0, true, false, false);
         return Surface(g, g, vec3(0.0), vec3(0.0), 0.0, false, false, true);
+    }
     if ((m.rect.x & ABSORBER) != 0u)
         return Surface(g, n, vec3(0.0), vec3(0.0), m.emission_roughness.a, true, true, false);
     vec3 color = surface_color(a,b,c,w,m).rgb;
@@ -297,7 +304,7 @@ Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf, bool camera_hit) {
     // for other surfaces, including indirect paths and reflections.
     bool composited = (m.rect.y & 0x80000000u) != 0u;
     vec3 emission = camera_hit && composited ? vec3(0.0) : color*m.emission_roughness.rgb;
-    // Only camera hits have no competing light sample.
+    // Camera and perfect mirror hits have no competing light sample.
     if (previous_pdf > 0.0 && any(greaterThan(emission,vec3(0.0)))) {
         float projected = projected_area(edge_cross,outgoing);
         if (projected > 0.0) {
@@ -332,8 +339,14 @@ float specular_visibility(Surface s) {
     return mix(1.0,smoothstep(0.0,0.18,luminance),s.roughness);
 }
 
-vec3 scatter(Surface s, vec3 wo, vec3 wi, out float pdf) {
+const int MIXED = 0;
+const int DIFFUSE_ONLY = 1;
+const int DRAW_DIFFUSE = 2;
+const int DRAW_GGX = 3;
+
+vec3 scatter(Surface s, vec3 wo, vec3 wi, int lobe, out float pdf, out float mixture_pdf) {
     pdf = 0.0;
+    mixture_pdf = 0.0;
     float nv = max(dot(s.normal, wo), 0.00001);
     float nl = dot(s.normal, wi);
     if (nl <= 0.0 || dot(s.geometric, wi) <= 0.0) return vec3(0.0);
@@ -342,18 +355,43 @@ vec3 scatter(Surface s, vec3 wo, vec3 wi, out float pdf) {
     h = normalize(h);
     float nh = clamp(dot(s.normal,h), 0.0, 1.0);
     float vh = clamp(dot(wo,h), 0.00001, 1.0);
+    vec3 f = F0 + (1.0-F0)*pow(1.0-vh,5.0);
+    if (lobe == DIFFUSE_ONLY) {
+        pdf = nl/PI;
+        mixture_pdf = pdf;
+        return (1.0-f)*s.color*pdf;
+    }
     float a2 = alpha_squared(s.roughness);
     float den = (a2-1.0)*nh*nh + 1.0;
     float d = a2 / (PI*den*den);
     float g = smith(nv,a2) * smith(nl,a2);
-    vec3 f = F0 + (1.0-F0)*pow(1.0-vh,5.0);
-    pdf = mix(nl/PI, d*nh/(4.0*vh), SPECULAR_CHANCE);
+    // When future paths depend on the sampled lobe, divide only its
+    // contribution by its joint probability. Emitter MIS still balances
+    // the two proposals together against the light sampling density.
+    float ggx_pdf = d*nh/(4.0*vh);
+    mixture_pdf = mix(nl/PI, ggx_pdf, SPECULAR_CHANCE);
+    if (lobe == DRAW_DIFFUSE) {
+        pdf = (1.0-SPECULAR_CHANCE)*(nl/PI);
+        return (1.0-f)*s.color*(nl/PI);
+    }
+    if (lobe == DRAW_GGX) {
+        pdf = SPECULAR_CHANCE*ggx_pdf;
+        return specular_visibility(s)*f*d*g/(4.0*nv);
+    }
+    pdf = mixture_pdf;
     return (1.0-f)*s.color*(nl/PI) + specular_visibility(s)*f*d*g/(4.0*nv);
 }
 
-vec3 sample_direction(Surface s, vec3 wo) {
+// Direct lighting retains the full highlight even at zero reflection depth.
+vec3 scatter(Surface s, vec3 wo, vec3 wi, out float pdf) {
+    float mixture_pdf;
+    return scatter(s,wo,wi,MIXED,pdf,mixture_pdf);
+}
+
+vec3 sample_direction(Surface s, vec3 wo, bool glossy, out bool specular_draw) {
     float u = random01();
-    if (random01() >= SPECULAR_CHANCE) return around(s.normal, sqrt(u));
+    specular_draw = random01() < SPECULAR_CHANCE && glossy;
+    if (!specular_draw) return around(s.normal, sqrt(u));
     float cosine = sqrt((1.0-u) / (1.0+(alpha_squared(s.roughness)-1.0)*u));
     return reflect(-wo, around(s.normal, cosine));
 }
@@ -496,7 +534,7 @@ vec3 light_group(Surface s, vec3 origin, vec3 wo, uint base, uint count, uint ke
     if (pdf <= 0.0) return vec3(0.0);
     uint skip_mask = NO_SHADOW;
     if (selected_index + 1u == uint(view.sky.w)) skip_mask |= CAMERA_HIDDEN;
-    if (distance_to_light > 2.0*BIAS &&
+    if (SHADOW_SAMPLES > 0 && distance_to_light > 2.0*BIAS &&
         trace_scene(origin, wi, 0.001, distance_to_light-BIAS, skip_mask, SKY, true).id != SKY) return vec3(0.0);
     return bsdf * source.intensity.rgb * (correction*falloff);
 }
@@ -554,7 +592,8 @@ vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool conti
     vec3 ab = b.position-a.position;
     vec3 ac = c.position-a.position;
     float radius = sqrt(random01());
-    vec3 offset = (a.position-origin) + radius*mix(ab,ac,random01());
+    float edge = random01();
+    vec3 offset = (a.position-origin) + radius*mix(ab,ac,edge);
     float d2 = dot(offset,offset);
     if (d2 < 0.001*0.001 || d2 > MAX_DISTANCE*MAX_DISTANCE) return vec3(0.0);
     vec3 wi = offset * inversesqrt(d2);
@@ -563,17 +602,25 @@ vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool conti
     float pdf;
     vec3 bsdf = scatter(s,wo,wi,pdf);
     if (pdf <= 0.0) return vec3(0.0);
-    // Require the sampled face to be the first accepted surface. This shares
-    // cutouts with continuation rays and catches blockers right at the light.
-    Hit visible = trace_scene(origin, wi, 0.001, MAX_DISTANCE, NO_SHADOW, id, false);
-    if (visible.id != id) return vec3(0.0);
     Material m = materials[a.material];
-    vec3 emission = surface_color(a,b,c,visible.weights,m).rgb * m.emission_roughness.rgb;
-    // The light sample has no competitor at the final vertex or when the
-    // continuation would hit a nearer no-shadow face instead of this light.
-    // An additive emitter is invisible to BSDF continuation at every bounce.
-    bool competing = continuation && (m.rect.y & LIGHT_ONLY) == 0u &&
-                     visible.first_skipped >= visible.distance;
+    bool competing = false;
+    vec3 emission;
+    if (SHADOW_SAMPLES > 0) {
+        // Require the sampled face to be the first accepted surface.
+        Hit visible = trace_scene(origin, wi, 0.001, MAX_DISTANCE, NO_SHADOW, id, false);
+        if (visible.id != id) return vec3(0.0);
+        emission = surface_color(a,b,c,visible.weights,m).rgb * m.emission_roughness.rgb;
+        // No competition for additive emitters or if the continuation
+        // would hit a nearer no-shadow face instead of this light.
+        competing = continuation && (m.rect.y & LIGHT_ONLY) == 0u &&
+                    visible.first_skipped >= visible.distance;
+    } else {
+        // Skip blockers, not the sampled emitter's own alpha cutout.
+        vec3 w = vec3(1.0-radius,radius*(1.0-edge),radius*edge);
+        vec4 color = surface_color(a,b,c,w,m);
+        if (m.tint_cutoff.a < 0.0 ? color.a >= 0.5 : color.a < m.tint_cutoff.a) return vec3(0.0);
+        emission = color.rgb * m.emission_roughness.rgb;
+    }
     float bsdf_term = competing ? pdf * projected : 0.0;
     float scale = projected / (d2 + bsdf_term);
     vec3 weighted = throughput * (bsdf * emission);
@@ -592,8 +639,10 @@ vec3 direct_sun(Surface s, vec3 origin, vec3 wo) {
     vec3 bsdf = scatter(s,wo,wi,pdf);
     if (pdf <= 0.0) return vec3(0.0);
     // Require the closest accepted triangle, independent of traversal order.
-    Hit visible = trace_scene(origin, wi, 0.001, MAX_DISTANCE, NO_SHADOW, SKY, false);
-    if (!sky_aperture(visible.id)) return vec3(0.0);
+    if (SHADOW_SAMPLES > 0) {
+        Hit visible = trace_scene(origin, wi, 0.001, MAX_DISTANCE, NO_SHADOW, SKY, false);
+        if (!sky_aperture(visible.id)) return vec3(0.0);
+    }
     return bsdf * sun.intensity.rgb;
 }
 
@@ -605,7 +654,8 @@ void write_guides(ivec2 p, Hit hit, vec3 ray, vec3 origin, Surface s, out Hit re
     // Reuse the primary reflection query for all samples. Disabling the
     // distance guide must not remove radiance from native or SR frames.
     reflected = Hit(SKY, vec3(0.0), 0.0, 0.0);
-    if ((s.mirror || view.groups.w == 0u) && !s.absorber && dot(reflection,s.geometric) > 0.0) {
+    if (REFLECTION_DEPTH > 0 && (s.mirror || view.groups.w == 0u) &&
+        !s.absorber && dot(reflection,s.geometric) > 0.0) {
         reflected = trace_scene(origin, reflection, 0.001, MAX_DISTANCE, 0u, SKY, false);
         if (view.groups.w == 0u && !sky_aperture(reflected.id)) length_spec = reflected.distance;
     }
@@ -643,17 +693,20 @@ void sky_guides(ivec2 p) {
 }
 
 // Each path starts from a copy of the same jittered primary surface.
-vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary) {
+vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool primary_mirror) {
     vec3 result = vec3(0.0);
     vec3 throughput = vec3(1.0);
+    int reflections = primary_mirror ? 1 : 0;
     for (int bounce = 0; bounce < MAX_BOUNCES; ++bounce) {
         // Stop at the opaque boundary without erasing earlier bounces.
         if (s.absorber) break;
         bool continuation = bounce + 1 < MAX_BOUNCES;
+        bool glossy = reflections < REFLECTION_DEPTH;
         if (s.mirror) {
             // Secondary mirrors consume a vertex and have no competing
             // direct-light PDF. Bound parallel facing mirrors by the same cap.
-            if (!continuation) break;
+            if (!continuation || !glossy) break;
+            ++reflections;
             ray = reflect(ray,s.geometric);
             Hit next_hit = trace_scene(origin, ray, 0.001, MAX_DISTANCE, 0u, SKY, false);
             if (next_hit.id == SKY || sky_aperture(next_hit.id)) {
@@ -665,19 +718,23 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary) {
             continue;
         }
         vec3 wo = -ray;
-        // A rotating pickup often has no reusable history. Spend up to four
-        // direct draws per moving primary pixel across all its paths. Each
-        // draw keeps the same MIS partition against the one continuation.
+        // Use light sampling alone when visibility is disabled or diffuse
+        // continuation cannot estimate the full direct highlight. Suppress
+        // the corresponding BSDF-hit emission below, but keep indirect light.
+        bool emitter_mis = continuation && glossy && SHADOW_SAMPLES > 0;
+        // Multiply the moving primary's existing four draws across paths.
+        // Each draw keeps the same MIS partition against one continuation.
         int draws = moving_primary && bounce == 0 ? 4 / PATH_SAMPLES : 1;
+        draws *= max(1, SHADOW_SAMPLES);
         uint start = seed;
         uint resume = seed;
         vec3 direct = vec3(0.0);
         for (int i = 0; i < draws; ++i) {
             if (i != 0) seed = scramble(start ^ (uint(i)*0xd1b54a35u));
             direct += throughput * (s.emission + direct_light(s,origin,wo));
-            direct += direct_emitter(s,origin,wo,throughput,continuation,false);
+            direct += direct_emitter(s,origin,wo,throughput,emitter_mis,false);
             if (emitter_words[1] != 0u)
-                direct += direct_emitter(s,origin,wo,throughput,continuation,true);
+                direct += direct_emitter(s,origin,wo,throughput,emitter_mis,true);
             if (i == 0) resume = seed;
         }
         // Keep the original continuation stream, including secondary hits.
@@ -685,9 +742,17 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary) {
         result += direct / float(draws);
         if (view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);
         if (!continuation) break;
-        ray = sample_direction(s,wo);
-        float pdf;
-        vec3 weighted = scatter(s,wo,ray,pdf);
+        bool specular_draw;
+        ray = sample_direction(s,wo,glossy,specular_draw);
+        // Keep the low-variance mixture whenever every remaining interaction
+        // could reflect. Otherwise a diffuse draw must carry no GGX energy.
+        int lobe = MIXED;
+        if (!glossy) lobe = DIFFUSE_ONLY;
+        else if (REFLECTION_DEPTH - reflections < MAX_BOUNCES - bounce - 1)
+            lobe = specular_draw ? DRAW_GGX : DRAW_DIFFUSE;
+        if (specular_draw) ++reflections;
+        float pdf, mixture_pdf;
+        vec3 weighted = scatter(s,wo,ray,lobe,pdf,mixture_pdf);
         if (pdf <= 0.0) break;
         throughput *= weighted / pdf;
         Hit hit = trace_scene(origin, ray, 0.001, MAX_DISTANCE, 0u, SKY, false);
@@ -695,7 +760,8 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary) {
             result += throughput * view.sky.rgb;
             break;
         }
-        s = evaluate(hit,-ray,pdf,false);
+        s = evaluate(hit,-ray,mixture_pdf,false);
+        if (!emitter_mis) s.emission = vec3(0.0);
         origin += ray*hit.distance + s.geometric*BIAS;
     }
     return result;
@@ -728,7 +794,8 @@ void main() {
         // shading so even the one-vertex mode lights the reflected surface.
         uvec4 record = uvec4(hit.id,floatBitsToUint(hit.weights.yz),s.unlit ? 1u : 0u);
         bool environment = false;
-        if (s.mirror) {
+        bool primary_mirror = s.mirror;
+        if (primary_mirror) {
             hit = reflected;
             environment = hit.id == SKY || sky_aperture(hit.id);
             if (!environment) {
@@ -751,7 +818,7 @@ void main() {
             uint key = uint(p.y * size.x + p.x) ^ scramble(view.counts.z) ^ scramble(view.counts.w + 17u);
             for (int path = 0; path < PATH_SAMPLES; ++path) {
                 seed = scramble(key ^ (uint(path) << 30));
-                result += trace_path(s,origin,ray,hit.id >= view.counts.x);
+                result += trace_path(s,origin,ray,hit.id >= view.counts.x,primary_mirror);
             }
             result /= float(PATH_SAMPLES);
         }

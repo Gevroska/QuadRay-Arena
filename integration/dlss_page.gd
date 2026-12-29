@@ -16,6 +16,7 @@ const TITLES := {"mode": "DLSS", "target": "Scaling target", "model": "DLSS Mode
         "letter": "Preset", "back": "Cancel", "apply": "Apply"}
 
 const FPS_TARGETS := preload("res://profile.gd").FPS_TARGETS
+const RT_DEFAULTS := preload("res://profile.gd").RT_DEFAULTS
 const SCALES := ["dlaa", "ultra_quality", "quality", "balanced", "performance", "ultra_performance", "custom"]
 const LABELS := ["DLAA", "Ultra Quality", "Quality", "Balanced", "Performance", "Ultra Performance", "Custom"]
 const OUTPUT_KEYS := ["auto", "720p", "1080p", "1440p", "4k"]
@@ -36,6 +37,10 @@ static func upgrade(values: Dictionary) -> Dictionary:
     if not v.has("target_fps"): v.target_fps = 0
     if not v.has("samples"): v.samples = 1
     if not v.has("trace"): v.trace = "720p"
+    # Upgrade legacy snapshots only. Never fill gaps in a damaged effects group.
+    for key in RT_DEFAULTS:
+        if v.has(key): return v
+    v.merge(RT_DEFAULTS)
     return v
 
 # Provider routes have their own negotiated input. Keep their safe fallback.
@@ -209,7 +214,10 @@ func adjust(row: String, step: int) -> void:
             _draft.target_fps = FPS_TARGETS[posmod(FPS_TARGETS.find(_draft.target_fps) + step, FPS_TARGETS.size())]
         "quality": _draft.quality = SCALES[posmod(SCALES.find(_draft.quality) + step, SCALES.size())]
         "trace": _draft.trace = TRACE_KEYS[posmod(TRACE_KEYS.find(_draft.trace) + step, TRACE_KEYS.size())]
-        "samples": _draft.samples = [1, 2, 4][posmod([1, 2, 4].find(_draft.samples) + step, 3)]
+        "samples", "shadow_samples": _draft[row] = [1, 2, 4][posmod([1, 2, 4].find(_draft[row]) + step, 3)]
+        "reflection_rt", "shadow_rt": _draft[row] = not _draft[row]
+        "reflection_depth": _draft.reflection_depth = 1 + posmod(_draft.reflection_depth - 1 + step, 4)
+        "rt_defaults": _draft.merge(RT_DEFAULTS, true)
         "bounces": _draft.bounces = posmod(_draft.bounces + step, 4)
         "percent": _draft.percent = clampi(_draft.percent + step, custom_minimum(), 100)
         "output_scale":
@@ -392,6 +400,9 @@ func option_text(row: String) -> String:
         "quality": return LABELS[SCALES.find(_draft.quality)]
         "trace": return TRACE_LABELS[TRACE_KEYS.find(_draft.trace)]
         "samples": return str(_draft.samples)
+        "reflection_rt", "shadow_rt": return "On" if _draft[row] else "Off"
+        "reflection_depth": return str(_draft.reflection_depth)
+        "shadow_samples": return "%d×" % _draft.shadow_samples
         "bounces": return "Direct only" if _draft.bounces == 0 else str(_draft.bounces)
         "percent": return "%d%%" % _draft.percent
         "reconstruction": return "On" if _draft.mode == "rr" else "Off"

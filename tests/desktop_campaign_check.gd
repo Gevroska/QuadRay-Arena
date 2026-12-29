@@ -110,6 +110,10 @@ func _check_handoff() -> void:
         saved.trace = "1080p"
         saved.bounces = 1
         saved.samples = 4
+        saved.reflection_rt = false
+        saved.reflection_depth = 2
+        saved.shadow_rt = true
+        saved.shadow_samples = 4
         graphics.settings = saved
         if graphics.save() != OK:
             quit(46)
@@ -276,7 +280,9 @@ func _check_handoff() -> void:
         var plan := host.graphics_plan()
         if (plan.is_empty() or not plan.raw_path or plan.requested != "off" or not plan.supported.is_empty()
                 or plan.output != Vector2i(3840, 2160) or plan.trace_limit != Vector2i(1920, 1080)
-                or plan.settings.mode != "rr" or plan.settings.bounces != 1 or plan.settings.samples != 4):
+                or plan.settings.mode != "rr" or plan.settings.bounces != 1 or plan.settings.samples != 4
+                or plan.settings.reflection_rt or plan.settings.reflection_depth != 2
+                or not plan.settings.shadow_rt or plan.settings.shadow_samples != 4):
             quit(47)
             return
         if visit == "path":

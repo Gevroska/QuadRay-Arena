@@ -340,7 +340,8 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("sources.size(), sun_count]).to_byte_array())\n"
                       "    pc.append_array(PackedInt32Array([dynamic_count, int(range_lights), int(raster_sky),\n"
                       "            int(skip_mirror_guide)]).to_byte_array())", SCENE)
-        self.assertIn("if ((s.mirror || view.groups.w == 0u) && !s.absorber && dot(reflection,s.geometric) > 0.0)", SHADER)
+        self.assertRegex(SHADER, r"if \(REFLECTION_DEPTH > 0 && \(s.mirror \|\| view.groups.w == 0u\) &&\s+"
+                                 r"!s.absorber && dot\(reflection,s.geometric\) > 0.0\)")
         self.assertEqual(unpack_from("<2f", view, 96), (1, 32))
         self.assertEqual(unpack_from("<4I", view, 80), (2, 1, 99, 1 << 30))
         self.assertIn("pc.encode_u64(88,frame_id)", SCENE)
@@ -690,11 +691,20 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("path_samples not in [1, 2, 4]", SCENE)
         self.assertIn("samples.constant_id = 1", SCENE)
         self.assertIn("samples.value = path_samples", SCENE)
-        self.assertIn("compute_pipeline_create(shader, [limit, samples])", SCENE)
+        self.assertIn("compute_pipeline_create(shader, [limit, samples, reflections, shadows])", SCENE)
+
+    def test_effects_specializations(self):
+        for slot, name, setting, default in [(2, "reflections", "reflection_depth", 4),
+                                            (3, "shadows", "shadow_samples", 1)]:
+            self.assertIn(f"layout(constant_id = {slot}) const int {setting.upper()} = {default};", SHADER)
+            self.assertIn(f"{name}.constant_id = {slot}", SCENE)
+            self.assertIn(f"{name}.value = {setting}", SCENE)
+        self.assertIn("reflection_depth < 0 or reflection_depth > 4", SCENE)
+        self.assertIn("shadow_samples not in [0, 1, 2, 4]", SCENE)
 
     def test_extra_draws_leave_continuation_stream_intact(self):
         path, main = SHADER.split("vec3 trace_path(")[1].split("void main()")
-        self.assertIn("trace_path(s,origin,ray,hit.id >= view.counts.x)", main)
+        self.assertIn("trace_path(s,origin,ray,hit.id >= view.counts.x,primary_mirror)", main)
         self.assertIn("moving_primary && bounce == 0 ? 4 / PATH_SAMPLES : 1", path)
         self.assertIn("if (i != 0) seed = scramble(start ^", path)
         self.assertLess(path.index("direct_emitter("), path.index("if (i == 0) resume = seed"))

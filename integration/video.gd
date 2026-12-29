@@ -22,6 +22,7 @@ var renderer_choice := "faithful"
 # The desktop enables this only when it can provide raster camera packets.
 var raster_supported := false
 var remember_rr := false
+var _effects_open := false
 var _rows: Array[String] = []
 var _offset := 0
 var _rates: Array[int] = []
@@ -34,6 +35,9 @@ const TITLES := {
     "quality": "Scaling quality", "percent": "Render scale", "reconstruction": "Ray Reconstruction",
     "model": "DLSS Model", "letter": "Model preset", "hz": "Refresh rate",
     "trace": "Trace limit", "samples": "Paths per pixel",
+    "rt_effects": "Ray Tracing effects", "rt_defaults": "Restore reflection and shadow defaults",
+    "reflection_rt": "RT reflections", "reflection_depth": "Reflection depth",
+    "shadow_rt": "RT shadows", "shadow_samples": "Shadow samples",
     "renderer": "Renderer", "bounces": "Indirect bounces", "jump": "Graphics",
     "monitor": "Monitor", "mode": "Display mode", "resolution": "Window size",
     "fps": "Frame limit", "sync": "Vertical sync", "reflex": "NVIDIA Reflex", "defaults": "Display defaults",
@@ -63,6 +67,7 @@ func _init() -> void:
 
 func show_video(values: Dictionary, screens: Array, message: String = "", welcome := false) -> void:
     _repeat_hit = ""
+    _effects_open = false
     _editing_cap = false
     _pending = false
     _offset = 0
@@ -128,6 +133,14 @@ func _layout(focus: String = "") -> void:
             if _raster_enabled() and option in ["reconstruction", "trace"]: continue
             _rows.append(option)
         if not _raster_enabled(): _rows.append_array(["bounces", "samples"])
+        if _path_enabled():
+            _rows.append("rt_effects")
+            if _effects_open:
+                _rows.append("reflection_rt")
+                if graphics._draft.reflection_rt: _rows.append("reflection_depth")
+                _rows.append("shadow_rt")
+                if graphics._draft.shadow_rt: _rows.append("shadow_samples")
+                _rows.append("rt_defaults")
     _offset = clampi(_offset, 0, _rows.size() - 5)
     var selected := _rows.find(focus)
     if selected >= 0: _offset = clampi(_offset, selected - 4, selected)
@@ -200,6 +213,9 @@ func _change(field: String, step: int) -> void:
         "renderer":
             var choices := PRESETS if path_supported else PRESETS.slice(0, 3)
             renderer_choice = choices[posmod(choices.find(renderer_choice) + step, choices.size())]
+        "rt_effects":
+            _effects_open = not _effects_open
+            if _effects_open: _offset = _rows.find(field)
         "resolution":
             if _draft.mode == 1:
                 var pos := _sizes.find(_window_size()) + 1 if _draft.get("hz", 0) else 0
@@ -344,6 +360,11 @@ func _activate(action: String) -> void:
         "keep": keep.emit()
         "revert": revert.emit()
 
+# Reset is an action in the scrolling list. Only a click or explicit
+# activation should reset the draft, never an arrow key or Shift + wheel.
+func _adjustable(row: String) -> bool:
+    return row in _rows and row != "rt_defaults"
+
 func _input(event: InputEvent) -> void:
     if not is_visible_in_tree() or not event is InputEventKey or not event.pressed:
         return
@@ -368,7 +389,7 @@ func _input(event: InputEvent) -> void:
         _activate(_focus)
     elif key in [KEY_PAGEUP, KEY_PAGEDOWN]:
         if not is_confirming(): _scroll_rows(5 if key == KEY_PAGEDOWN else -5)
-    elif key in [KEY_LEFT, KEY_RIGHT] and _focus in _rows:
+    elif key in [KEY_LEFT, KEY_RIGHT] and _adjustable(_focus):
         _change(_focus, -1 if key == KEY_LEFT else 1)
     else:
         var reverse: bool = key in [KEY_UP, KEY_LEFT] or (key == KEY_TAB and event.shift_pressed)
@@ -444,7 +465,7 @@ func _gui_input(event: InputEvent) -> void:
             elif SET_CAP.has_point(point) and _valid_cap(): hit = "set_cap"
         elif row == "fps" and CUSTOM.has_point(point):
             hit = "custom"
-        elif row in _rows:
+        elif _adjustable(row):
             if point.x >= box.end.x - 264 and point.x < box.end.x - 220:
                 step = -1
             hit += "-" if step < 0 else "+"
@@ -471,12 +492,12 @@ func _gui_input(event: InputEvent) -> void:
                 _finish_cap(hit == "set_cap")
             elif hit == "custom":
                 _start_cap()
-            elif row in _rows:
+            elif _adjustable(row):
                 _repeat_hit = hit
                 _change(row, step)
             else:
                 _activate(row)
-    elif not _editing_cap and event.pressed and row in _rows and event.button_index in [
+    elif not _editing_cap and event.pressed and _adjustable(row) and event.button_index in [
             MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN]:
         _change(row, 1 if event.button_index == MOUSE_BUTTON_WHEEL_UP else -1)
 
@@ -497,11 +518,15 @@ func _value(field: String) -> String:
         "reflex": return "On" if reflex_requested else "Off"
         "hz": return "%d Hz" % _draft.hz if _draft.get("hz", 0) else "Desktop"
         "renderer": return ["Faithful", "Enhanced", "RT Shadows", "Path Tracing"][PRESETS.find(renderer_choice)]
+        "rt_effects": return "Collapse" if _effects_open else "Expand"
         _:
             if graphics: return graphics.option_text(field)
     return ""
 
 func _draw_row(field: String, box: Rect2) -> void:
+    if field == "rt_defaults":
+        _button(field, box)
+        return
     var enabled := field in _actions and not _editing_cap
     var focused := field == _focus
     var at := box.position + Vector2(14, 28)
@@ -687,6 +712,21 @@ func _draw_details() -> void:
                     else "Path Tracing is unavailable on this device. DLSS and indirect bounces are inactive.")
         elif raw_path:
             help = "Fixed grid for this session. No denoising, Super Resolution or Ray Reconstruction."
+        match _focus:
+            "rt_effects":
+                help = "Adjust reflections and shadows independently. Each effect remembers its quality when off."
+            "reflection_rt":
+                help = "Off skips traced reflections. Direct highlights and diffuse light remain."
+                if graphics._draft.reflection_rt and graphics._draft.bounces == 0:
+                    help = "Direct only keeps the first visible mirror. Increase Indirect bounces for glossy reflections."
+            "reflection_depth":
+                help = "Limits reflections per path. A visible mirror can reflect once before indirect bounces begin."
+            "shadow_rt":
+                help = "Off skips shadow rays for direct light. Light can leak through walls and other objects."
+            "shadow_samples":
+                help = "Multiplies direct light samples per path, including glowing surfaces. More samples reduce noise at a higher GPU cost."
+            "rt_defaults":
+                help = "Reset only reflections and shadows. Choose Apply graphics to save or Cancel to discard changes."
         if _focus in ["output", "output_scale"]:
             help = "100% matches the display. Drag to change both axes. Choose Match display to reset. DLSS quality adjusts input separately."
             if graphics._draft.has("output_percent") and graphics.output_pixels().x in [960, 7680]:

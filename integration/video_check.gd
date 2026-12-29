@@ -277,6 +277,45 @@ func _render_options() -> void:
     menu._change("upscale", 1)
     menu._change("quality", 1)
     menu._change("percent", 1)
+    var prior := page._draft.duplicate()
+    var profile := preload("res://profile.gd")
+    var legacy := prior.duplicate()
+    for field in profile.RT_DEFAULTS:
+        legacy.erase(field)
+    _check(profile.valid_dlss(legacy) and page.upgrade(legacy) == prior, "legacy effect defaults")
+    legacy.shadow_rt = false
+    _check(not profile.valid_dlss(legacy) and not profile.valid_dlss(page.upgrade(legacy)),
+            "incomplete effects are not upgraded")
+    for pair in [["reflection_rt", 0], ["shadow_rt", "true"], ["reflection_depth", 0],
+            ["reflection_depth", 5], ["shadow_samples", 3]]:
+        var malformed := prior.duplicate()
+        malformed[pair[0]] = pair[1]
+        _check(not profile.valid_dlss(malformed), "invalid " + str(pair[0]))
+    menu._layout("rt_effects")
+    _check("shadow_rt" not in menu._rows, "effects initially collapsed")
+    _key(KEY_ENTER)
+    _key(KEY_DOWN)
+    _key(KEY_DOWN)
+    _key(KEY_RIGHT)
+    _check(menu._focus == "reflection_depth" and page._draft.reflection_depth == 1, "reflection wrap")
+    _key(KEY_UP)
+    _key(KEY_ENTER)
+    _check("reflection_depth" not in menu._rows and "shadow_samples" in menu._rows,
+            "reflection toggle is independent")
+    menu._change("shadow_samples", -1)
+    menu._change("shadow_rt", 1)
+    var mixed := menu.graphics_to_save()
+    _check("shadow_samples" not in menu._rows and not mixed.shadow_rt and mixed.shadow_samples == 4
+            and not mixed.reflection_rt and mixed.reflection_depth == 1 and profile.valid_dlss(mixed),
+            "disabled effects retain quality")
+    menu._change("shadow_rt", 1)
+    menu._change("reflection_rt", 1)
+    _check(menu._value("shadow_samples") == "4×" and menu._value("reflection_depth") == "1",
+            "re-enable restores both values")
+    menu._layout("rt_defaults")
+    _key(KEY_ENTER)
+    _check(page._draft == prior, "reset effects only")
+    menu._change("rt_effects", 1)
     menu._change("bounces", 1)
     for count in [2, 4, 1]:
         menu._change("samples", 1)
@@ -324,7 +363,7 @@ func _render_options() -> void:
     page._draft.mode = "rr"
     menu._layout("renderer")
     _check(page._draft.mode == "sr" and menu.graphics_to_save().mode == "rr"
-            and "reconstruction" not in menu._rows and "bounces" not in menu._rows
+            and "reconstruction" not in menu._rows and "bounces" not in menu._rows and "rt_effects" not in menu._rows
             and "target_fps" in menu._rows, "raster exposes target FPS and preserves path preferences")
     _check("native rendering" in menu._status(), "unsupported raster profile")
     menu._layout("fps")

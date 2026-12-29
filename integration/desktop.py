@@ -85,6 +85,8 @@ def match_adapter(text):
             candidate.raw_path = raw_path
             candidate.path_vertices = 1 + bounces
             candidate.path_samples = path_samples
+            candidate.reflection_depth = reflection_depth
+            candidate.shadow_samples = shadow_samples
             candidate.trace_limit = trace_limit
             candidate.desktop = true
             candidate.bind_launch(reconstruction_plan, path_provider_factory)
@@ -108,6 +110,8 @@ var raster_provider_factory: Callable
 var raw_path := false
 var bounces := 3
 var path_samples := 1
+var reflection_depth := 4
+var shadow_samples := 1
 var trace_limit := Vector2i(1280, 720)
 var output_size := Vector2i.ZERO
 var world_attached := false
