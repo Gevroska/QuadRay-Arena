@@ -257,12 +257,16 @@ func _stage_brushes(actors: PackedByteArray, brushes: PackedByteArray,
     if continuity <= 0:
         _pending_ranges.clear()
         return true
-    if not reset and time_delta > 0 and _continuity > 0 and serial == _brush_serial + 1:
+    var steps := serial - _brush_serial
+    if not reset and time_delta > 0 and _continuity > 0 and steps >= 1 and steps <= 9:
         for key in _pending_ranges:
-            # Only the pickup producer can prove a rigid pair across snapshots.
-            var adjacent := (key > 255 and snapshot == _brush_snapshot + 1
-                    and time_delta <= 100)
-            if (snapshot == _brush_snapshot or adjacent) and _brush_meshes.has(key):
+            # A pickup token survives only if the producer matched every
+            # intervening view. Inline model numbers carry no such proof.
+            var paired := steps == 1 and snapshot == _brush_snapshot
+            if key > 255:
+                paired = (time_delta <= 100 and snapshot >= _brush_snapshot
+                        and snapshot - _brush_snapshot <= steps)
+            if paired and _brush_meshes.has(key):
                 _match_brush(_brush_meshes[key], actors, _pending_ranges[key])
     _pending_actors = actors
     _brush_serial = serial

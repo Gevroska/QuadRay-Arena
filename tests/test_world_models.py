@@ -155,6 +155,7 @@ typedef struct {
     md3XyzNormal_t poses[2][3];
 } Part;
 typedef struct { md3Header_t header; Part part; } Actor;
+typedef struct { md3Header_t header; Part parts[2]; } Pair;
 static const Actor fixture = {
     .header = {.ident = MD3_IDENT, .version = MD3_VERSION, .numFrames = 2, .numSurfaces = 1,
                .ofsSurfaces = offsetof(Actor, part), .ofsEnd = sizeof(Actor)},
@@ -181,6 +182,7 @@ static model_t model;
 static refEntity_t entity;
 static QRWorld world;
 static QRWorldLookup lookup;
+static uint32_t surface_mask;
 static unsigned texture_ids[65536];
 static image_t images[5];
 static shaderStage_t stages[5];
@@ -201,7 +203,8 @@ static void reset(void) {
 }
 
 static int append(void) {
-    int ok = qr_world_md3(&world, &lookup, &model, &entity, texture_ids);
+    surface_mask = UINT32_MAX;
+    int ok = qr_world_md3(&world, &lookup, &model, &entity, texture_ids, &surface_mask);
     assert(world.state == 1 && world.generation == 17);
     assert(world.vertices[9].tint == 123 && world.table[2].texture == 456);
     return ok;
@@ -214,6 +217,7 @@ static void vector(const float *v, float x, float y, float z) {
 static void motion(void) {
     reset();
     assert(append() && world.triangles == 1 && world.surfaces == 1 && !world.omitted);
+    assert(surface_mask == 1u);
     QRWorldVertex *v = world.vertices;
     // The first index selects vertex 2. Blend 3/4 of +X with 1/4 of +Z, then rotate.
     vector(v[0].xyz, 9, 24, 30);
@@ -293,6 +297,7 @@ static void materials(void) {
     reset();
     stages[1].stateBits = GLS_SRCBLEND_BITS;
     assert(append() && world.surfaces == 1 && world.omitted == 1 && !world.triangles);
+    assert(!surface_mask);
     stages[1].stateBits = 0;
     shaders[1].numDeforms = 1;
     assert(append() && world.surfaces == 2 && world.omitted == 2 && !world.triangles);
@@ -360,7 +365,6 @@ static void unlit_identity(void) {
 
     // Both surfaces share a texture. Only the matching skin surface gets
     // the unlit flag, independently of the order at either detail level.
-    typedef struct { md3Header_t header; Part parts[2]; } Pair;
     Pair levels[2] = {0};
     for (int i = 0; i < 2; ++i) {
         levels[i].header = fixture.header;
@@ -385,6 +389,7 @@ static void unlit_identity(void) {
         model.md3[1] = &levels[1 - i].header;
         lookup.actor_flags = masks[m];
         assert(append() && world.materials == 2 && world.surfaces == 2);
+        assert(surface_mask == 3u);
         assert(world.triangles == 2 && !world.omitted && world.approximate == 1);
         assert(world.table[i].flags == (QR_ACTOR_UNLIT | masks[m]));
         assert(world.table[1 - i].flags == masks[m] && lookup.actor_flags == masks[m]);
@@ -668,9 +673,18 @@ static void pickup_ranges(void) {
     trRefdef_t *view = &backEnd.refdef;
     trRefdef_t saved = *view;
     wrapped_t items[2] = {{entity}, {entity}};
+    Pair mixed = {fixture.header, {fixture.part, fixture.part}};
+    mixed.header.numSurfaces = 2;
+    mixed.header.ofsEnd = sizeof(mixed);
+    mixed.parts[1].shaders[0].shaderIndex = 2;
+    model_t pickup = {.type = MOD_MESH, .numLods = 1, .dataSize = sizeof(mixed), .md3 = {&mixed.header}};
+    model_t *saved_model = tr.models[2];
+    shaderStage_t blend = stages[1];
+    blend.stateBits = GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
     *view = (trRefdef_t){.time = 2048, .num_entities = 1, .entities = items,
                          .qr_serial = 1, .qr_snapshot = 40};
-    for (unsigned frame = 0; frame < 9; ++frame) {
+    const unsigned keys[] = {256,256,257,258,260,0,261,0,262,263,263,264};
+    for (unsigned frame = 0; frame < sizeof(keys) / sizeof(keys[0]); ++frame) {
         double yaw = (view->time & 2047) * (6.283185307179586 / 2048.0);
         float x = 1.5 * cos(yaw), y = 1.5 * sin(yaw);
         items[0].e = (refEntity_t){.renderfx = RF_MINLIGHT, .hModel = 1, .reType = RT_MODEL,
@@ -681,11 +695,22 @@ static void pickup_ranges(void) {
         if (frame == 5) items[0].e.axis[2][2] = 1.4f;
         if (frame == 7) items[0].e.renderfx = 0;
         if (frame == 2) view->qr_serial++;
+        if (frame >= 9) {
+            // Keep the opaque triangle and texture identical. Only its surface index changes.
+            tr.models[2] = &pickup;
+            items[0].e.hModel = 2;
+            shaders[1].stages[0] = frame == 11 ? &blend : &stages[1];
+            shaders[2].stages[0] = frame == 11 ? &stages[1] : &blend;
+        }
         QR_CaptureActors(4, 2048);
         assert(!qr_frame.failed && qr_actors->triangles == (unsigned)view->num_entities);
+        if (frame >= 9) {
+            assert(qr_actors->surfaces == 2 && qr_frame.omitted == 1 && qr_actors->table[0].texture == 11);
+            assert(qr_current_pickups.count == 1 && qr_current_pickups.entries[0].surface_mask ==
+                   (frame == 11 ? 2u : 1u));
+        }
         if (frame == 5 || frame == 7) assert(!qr_ranges.count);
         else {
-            const unsigned keys[] = {256,256,257,258,260,0,261,0,262};
             assert(qr_ranges.count == (unsigned)view->num_entities && qr_ranges.magic == 0x51525002u);
             assert(qr_ranges.ranges[0][0] == keys[frame] && qr_ranges.ranges[0][1] == 0 &&
                    qr_ranges.ranges[0][2] == 1);
@@ -705,6 +730,9 @@ static void pickup_ranges(void) {
         view->qr_snapshot++;
         view->time += 16;
     }
+    shaders[1].stages[0] = &stages[1];
+    shaders[2].stages[0] = &stages[2];
+    tr.models[2] = saved_model;
     *view = saved;
 }
 

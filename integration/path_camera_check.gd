@@ -440,6 +440,17 @@ func _pickup_motion() -> void:
     moved.encode_u32(8, 20)
     _check(_stage(pair, 3, turned + triangle, moved) and pair.poses.count(0) == 96,
             "pickup rejects a skipped snapshot")
+    for interval: Array in [[3, 2, 256, 48, true], [3, 0, 256, 100, true],
+            [3, 0, 256, 101, false], [3, 0, 257, 48, false], [3, -1, 256, 48, false],
+            [3, 4, 256, 48, false], [0, 0, 256, 16, false], [10, 0, 256, 80, false]]:
+        var paced := Camera.new()
+        var ranges := _ranges(40 + interval[0], 17 + interval[1], [interval[2],0,1, 1,1,1])
+        ranges.encode_u32(0, 0x51525002)
+        var expected := _poses(triangle) if interval[4] else invalid
+        _check(_stage(paced, 1, triangle + triangle, seed) and paced.commit(1)
+                and paced.prepare(1, 2, 16 + interval[3], _camera(), PLANES, 10, 2,
+                        INPUT_SIZE, PERFORMANCE, 11, turned + triangle, ranges)
+                and paced.poses == expected + invalid, "paced pickup and inline brush " + str(interval))
 
 func _invalid_brushes() -> void:
     var view := Camera.new()

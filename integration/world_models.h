@@ -231,9 +231,12 @@ static int qr_md3_native_base(const shader_t *active, const unsigned *texture_id
 
 // Append LOD zero for both visible and off-camera submissions. The caller
 // owns this frame's lookup and packet and must discard both on failure.
+// The mask identifies the exact subset emitted in immutable surface order.
 static int qr_world_md3(QRWorld *out, QRWorldLookup *lookup, const model_t *model,
-                        const refEntity_t *entity, const unsigned *texture_ids) {
+                        const refEntity_t *entity, const unsigned *texture_ids, uint32_t *surface_mask) {
     qr_scene_issue = QR_SCENE_MESH;
+    if (!surface_mask) return 0;
+    *surface_mask = 0;
     if (!out || !lookup || !model || !entity || !texture_ids || model->type != MOD_MESH ||
         model->numLods < 1 || model->numLods > MD3_MAX_LODS ||
         model->dataSize < (int)sizeof(md3Header_t) || out->triangles > QR_WORLD_TRIANGLES ||
@@ -244,7 +247,7 @@ static int qr_world_md3(QRWorld *out, QRWorldLookup *lookup, const model_t *mode
     const md3Header_t *header = model->md3[0];
     if (!header || header->ident != MD3_IDENT || header->version != MD3_VERSION ||
         header->numFrames < 1 || header->numFrames > MD3_MAX_FRAMES ||
-        header->numSurfaces < 0 || header->numSurfaces > MD3_MAX_SURFACES ||
+        header->numSurfaces < 0 || header->numSurfaces > MD3_MAX_SURFACES || header->numSurfaces > 32 ||
         (unsigned)header->numSurfaces > UINT32_MAX - out->surfaces ||
         header->ofsSurfaces < (int)sizeof(*header) || (header->ofsSurfaces & 3) ||
         header->ofsSurfaces > header->ofsEnd || header->ofsEnd > model->dataSize) return 0;
@@ -301,6 +304,7 @@ static int qr_world_md3(QRWorld *out, QRWorldLookup *lookup, const model_t *mode
         qr_scene_issue = QR_SCENE_POSE;
         if (index < 0 || !qr_md3_pose(out, s, entity, frame, old, back, (unsigned)index))
             return 0;
+        *surface_mask |= 1u << i;
         if (material.flags & 1u) ++out->approximate;
     }
     return 1;

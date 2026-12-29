@@ -123,13 +123,14 @@ static int qr_collapsed_mesh(const refEntity_t *entity) {
     return forward ? (entity->renderfx & RF_NOSHADOW) != 0 : entity->nonNormalizedAxes != 0;
 }
 
-// Only complete, full-size, rotating weapon submissions qualify. Track
+// Only full-size rotating weapons with the same traced surfaces qualify. Track
 // geometric correspondence, never a game entity, a handle or a score.
 // Tokens are local to adjacent main views. No pointers leave this owner.
 typedef struct {
     int model, skin, shader, variant;
     float origin[3];
     unsigned key, range;
+    uint32_t surface_mask;
 } QRPickup;
 typedef struct {
     unsigned epoch, serial, snapshot, count;
@@ -189,8 +190,12 @@ static void qr_match_pickups(const trRefdef_t *view) {
     for (unsigned i = 0; i < cur->count; ++i) {
         QRPickup *item = &cur->entries[i];
         // Require one-to-one pairing even when the draw order changes.
-        if (links[i] == 1 && uses[from[i]] == 1) item->key = old->entries[from[i]].key;
-        else {
+        // Check the mask after counting aliases. An omitted blended layer
+        // cannot disambiguate two nearby copies of the same pickup.
+        if (links[i] == 1 && uses[from[i]] == 1 &&
+            item->surface_mask == old->entries[from[i]].surface_mask) {
+            item->key = old->entries[from[i]].key;
+        } else {
             if (qr_pickup_key == 0x7fffffffu) {
                 qr_clear_ranges();
                 old->count = 0;
@@ -236,10 +241,11 @@ static int qr_collect_actors(QRWorld *out, const trRefdef_t *view) {
                 ++qr_frame.skipped;
                 continue;
             }
-            unsigned first = out->triangles, omitted = out->omitted;
-            if (!qr_world_md3(out, &lookup, model, entity, ids)) return 0;
+            unsigned first = out->triangles;
+            uint32_t surface_mask;
+            if (!qr_world_md3(out, &lookup, model, entity, ids, &surface_mask)) return 0;
             if (qr_continuous && view->qr_serial && view->qr_snapshot &&
-                omitted == out->omitted && first < out->triangles &&
+                first < out->triangles &&
                 qr_pickup_pose(entity, view->time)) {
                 if (qr_ranges.count == 255) { overflow = 1; continue; }
                 unsigned index = qr_current_pickups.count++;
@@ -249,6 +255,7 @@ static int qr_collect_actors(QRWorld *out, const trRefdef_t *view) {
                 item->skin = entity->customSkin;
                 item->shader = entity->customShader;
                 item->variant = entity->skinNum;
+                item->surface_mask = surface_mask;
                 memcpy(item->origin, entity->origin, sizeof(item->origin));
                 qr_ranges.ranges[item->range][1] = first;
                 qr_ranges.ranges[item->range][2] = out->triangles - first;
