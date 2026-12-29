@@ -475,11 +475,27 @@ func _check_replay_restore() -> void:
         _check(career.record(4, 4, 2, awards) == OK and career.backup.is_empty()
                 and career.last_rank == 2 and FileAccess.get_file_as_string(folder.path_join(hint)) == restored,
                 "preserve a late retry restore without rejecting the saved loss")
+        var loss := {"index": 4, "skill": 4, "rank": 2, "score": 3, "awards": awards, "board": []}
+        const NOTICE := "You may need to select this arena again on return."
+        menu.show_result(loss, career, true)
+        await process_frame
+        _check(NOTICE in menu.fitted and "Progress saved" in menu.fitted
+                and menu._focus == "play" and "retry" not in menu._actions and career.medal_totals() == awards,
+                "a failed retry hint warns without offering to save the same awards twice")
         menu.resume_catalog(records, career)
         _selection(4, 4, "keep the immediate replay on the selected arena")
-        _check(career.open_profile(folder, "classic", slot, key) == OK and not career.last_rank
-                and career.best_rank(4, 4) == 1 and career.medal_totals() == awards,
+        var reopened := Profile.new()
+        _check(reopened.open_profile(folder, "classic", slot, key) == OK and not reopened.last_rank
+                and reopened.best_rank(4, 4) == 1 and reopened.medal_totals() == awards,
                 "restored metadata cannot supply a stale rank or duplicate awards")
+        menu.resume_catalog(records, reopened)
+        _selection(1, 4, "without the retry hint, reopen on the first unwon arena")
+        _check(career.record(4, 4, 2, awards) == OK, "save a new replay on the other bank")
+        menu.show_result(loss, career, true)
+        await process_frame
+        _check(NOTICE not in menu.fitted and "Progress saved" in menu.fitted
+                and career.open_profile(folder, "classic", slot, key) == OK and career.last_rank == 2
+                and career.medal_totals()[4] == 6, "a saved retry clears the warning and restores the latest loss")
 
 func _check_recovery() -> void:
     # A separate synthetic content version keeps this damaged bank out of other careers.
@@ -896,7 +912,7 @@ func _run() -> void:
     await _check_same_skill_retry()
     _check_recovered_win()
     _check_restored_attempt()
-    _check_replay_restore()
+    await _check_replay_restore()
     await _check_recovery()
     _check_recovery_retry()
     _check_recovery_publication()

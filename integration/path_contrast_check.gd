@@ -149,6 +149,20 @@ func check_reveal(rd: RenderingDevice, vectors: Motion, target: Resolve) -> Stri
         for x in range(81, 104, 2):
             color.fill_rect(Rect2i(x, 0, 1, size.y), high)
             color.fill_rect(Rect2i(x + 40, 0, 1, size.y), high)
+        # In each quadrant, a bright wall texel touches the center only
+        # diagonally. Flush actor pixels block X, Y, both or neither side.
+        # The center dims on frame two. Only the open control may blend.
+        for quadrant: int in 4:
+            var y := 8 + 16 * quadrant
+            var dx := -1 if (quadrant & 1) == 0 else 1
+            var dy := -1 if (quadrant & 2) == 0 else 1
+            for mask: int in 4:
+                var x := 146 + 4 * mask
+                velocity.set_pixel(x, y, Color.BLACK)
+                if i == 0: color.set_pixel(x, y, Color(0.5, 0.5, 0.5))
+                color.set_pixel(x + dx, y + dy, Color.WHITE)
+                if (mask & 1) != 0: ids.encode_u32((y * size.x + x + dx) * 16, 1)
+                if (mask & 2) != 0: ids.encode_u32(((y + dy) * size.x + x) * 16, 1)
         if (rd.texture_update(primary, 0, ids) != OK
                 or rd.texture_update(depth, 0, distance.get_data()) != OK
                 or rd.texture_update(vectors.previous_depth, 0, projected) != OK
@@ -162,6 +176,14 @@ func check_reveal(rd: RenderingDevice, vectors: Motion, target: Resolve) -> Stri
         var output := rd.texture_get_data(target.color, 0)
         if history.size() != size.x * size.y * 8 or output.size() != history.size():
             return "reveal_readback_%d" % i
+        for quadrant: int in 4:
+            for mask: int in 4:
+                var offset := ((8 + 16 * quadrant) * size.x + 146 + 4 * mask) * 8
+                var age := i + 1 if mask == 0 else maxi(1, i)
+                var expected := 0.125 + 0.375 / age if mask == 0 or i == 0 else 0.125
+                var value := history.decode_half(offset)
+                if history.decode_half(offset + 6) != age or not is_finite(value) or absf(value - expected) > 0.0002:
+                    return "corner_history_%d_%d_%d" % [i, quadrant, mask]
         # The pivot reprojects one pixel left. The wall just beyond the
         # opposite edge has zero motion. Both must re-accumulate on frame 3.
         for channel in 2:
@@ -194,6 +216,7 @@ func check_reveal(rd: RenderingDevice, vectors: Motion, target: Resolve) -> Stri
             var value := output.decode_half((32 * size.x + x) * 8)
             if not is_finite(value) or absf(value - 0.140625) > 0.001:
                 return "reveal_control_%d_%d_%f" % [i, x, value]
+    print("QR_PATH_CORNER_HISTORY frames=3 blocked=12 controls=4")
     print("QR_PATH_ROTATING_EDGE frames=3 sides=2")
     print("QR_PATH_ACTOR_SEAMS frames=3 motion=4 projection=2 shear=1")
     print("QR_PATH_SPATIAL_REVEAL frames=3 controls=2")

@@ -331,7 +331,7 @@ void main() {
     float tag = a.a == 1.0 && id >= pc.world_count && id != 0xffffffffu ? 2.0 : a.a;
     if (sane && tag == 2.0 && z > 0.0) {
         vec3 flow = actor_flow(p,z);
-        // The variance box includes all eight neighbors. A moving highlight
+        // The variance box can include diagonal neighbors. A moving highlight
         // touching only a corner can also keep stale history inside that box.
         if (actor_axis(p,size,ivec2(1,0),z,id,flow)
             || actor_axis(p,size,ivec2(0,1),z,id,flow)
@@ -351,9 +351,19 @@ void main() {
     // The path scene has constant sky radiance. Only surface hits need a
     // neighborhood estimate. Never mix shadow or radiance into the guides.
     if (z > 0.0) {
-        for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x) {
-            ivec2 q = p + ivec2(x,y);
-            if (q == p || any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size))) continue;
+        // Visit the four sides before the diagonals. As in the spatial pass,
+        // a corner across a cutout cannot support a highlight or widen the
+        // variance box. Reuse the side tests without fetching guides twice.
+        const ivec2 offsets[8] = ivec2[8](
+            ivec2(-1,0), ivec2(1,0), ivec2(0,-1), ivec2(0,1),
+            ivec2(-1,-1), ivec2(1,-1), ivec2(-1,1), ivec2(1,1));
+        bvec4 sides = bvec4(false);
+        for (int i=0; i<8; ++i) {
+            ivec2 dir = offsets[i];
+            if (i >= 4 && (!(dir.x < 0 ? sides.x : sides.y)
+                        || !(dir.y < 0 ? sides.z : sides.w))) continue;
+            ivec2 q = p + dir;
+            if (any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size))) continue;
             vec4 other_n = texelFetch(normals,q,0);
             vec4 other_a = texelFetch(diffuse,q,0);
             if (!matches(z,n,a,texelFetch(depth,q,0).r,other_n,other_a)) continue;
@@ -363,6 +373,7 @@ void main() {
             if ((texelFetch(primary,q,0).x >= pc.world_count) != (id >= pc.world_count)) continue;
             vec3 c = texelFetch(radiance,q,0).rgb;
             if (!finite4(vec4(c,0.0))) continue;
+            if (i < 4) sides[i] = true;
             c = at_center(max(c,vec3(0.0)),a.rgb,other_a.rgb,min(n.w,other_n.w));
             brightest = max(brightest,peak(c));
             sum += c;

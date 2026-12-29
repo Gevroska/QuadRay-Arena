@@ -25,6 +25,10 @@ var last_skill: int:
 var _last_rank := 0
 var last_rank: int:
     get: return _last_rank
+# Only the advisory retry selection can fail after a successful career commit.
+var _retry_unconfirmed := false
+var retry_unconfirmed: bool:
+    get: return _retry_unconfirmed
 var recovered: bool:
     get: return _damaged != ""
 
@@ -429,6 +433,7 @@ func _open(folder: String, mode: String, slot: int, version_key: String, bank: B
     _career_slot = -1
     _career_backup = {}
     _last_rank = 0
+    _retry_unconfirmed = false
     _dir = null
     _progress = {}
     match _bank:
@@ -696,7 +701,8 @@ func _commit(next: Dictionary, attempt := 0) -> Error:
             # The award is already committed. Retrying it would double-count.
             # Best rank already selects the right stage except after a
             # repeat loss on a previously won difficulty.
-            if attempt > 1 and best_rank(last_stage, last_skill) == 1 and not _write_attempt():
+            _retry_unconfirmed = attempt > 1 and best_rank(last_stage, last_skill) == 1 and not _write_attempt()
+            if _retry_unconfirmed:
                 push_warning("Progress saved. Retry selection may not survive reopening.")
         if _bank == Bank.CONFIGS:
             settings = _progress.settings.duplicate(true)

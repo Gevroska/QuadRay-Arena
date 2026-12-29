@@ -464,6 +464,8 @@ func _draw_result() -> void:
                     hint = "Check for missing or damaged saves before retrying."
             _text(Vector2(458, 410), hint, 16, BONE, 450)
     else:
+        if _progress.retry_unconfirmed:
+            _text(Vector2(458, 351), "You may need to select this arena again on return.", 16, FIRE, 450)
         if "exit_game" in _actions:
             _text(Vector2(458, 380), "Could not confirm the match closed.", 17, FIRE, 450)
             _text(Vector2(458, 405), "Restart the game before playing again.", 16, BONE, 450)
