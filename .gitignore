@@ -87,6 +87,7 @@
 !/integration/latency.hpp
 !/integration/latency_input.h
 !/integration/reconstruction_device.hpp
+!/integration/reconstruction_startup.hpp
 !/integration/path_targets.gd
 !/integration/path_targets_check.gd
 !/integration/provider_gpu_check.gd

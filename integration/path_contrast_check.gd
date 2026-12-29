@@ -296,16 +296,18 @@ static func check_pickup(probe: SceneTree) -> String:
         if not issue.is_empty(): return "identity_pickup_%d_%s" % [frame, issue]
     print("QR_PATH_IDENTITY_PICKUP frames=8")
     print("QR_PATH_NATIVE_PICKUP frames=8")
-    print("QR_PATH_PICKUP_CORNERS cases=6 directions=2 shading=2")
+    print("QR_PATH_PICKUP_CORNERS cases=7 directions=2 shading=2")
+    print("QR_PATH_PICKUP_STEP frames=8 shading=2")
     print("QR_PATH_PICKUP moving=4 controls=3")
     return ""
 
 # Put a red diagonal next to green moving faces. Block the horizontal
 # side by class, the vertical side by shading, then both by depth or
 # class. Keep a single thin triangle and an open corner as controls.
+# Finally block just one side with a step inside the normal depth band.
 static func _pickup_corners(hdr: Image, z: Image, device: Image, ids: PackedByteArray,
         dx: int, identity: bool) -> void:
-    for k in 6:
+    for k in 7:
         var center := Vector2i(16, 4 + 4 * k)
         for i in 4:
             var q := center + Vector2i(dx * (i & 1), i >> 1)
@@ -313,14 +315,16 @@ static func _pickup_corners(hdr: Image, z: Image, device: Image, ids: PackedByte
             var world := (k == 0 and i == 1) or (k in [3, 4] and side)
             var other := k == 1 and i == 2
             var far := k == 2 and side
-            var blocked := world or other or far
+            var step_side := k == 6 and i == 1
+            var blocked := world or other or far or step_side
             var p := (q.y * 64 + q.x) * 16
             var face := 8 if i == 0 or (i == 3 and k == 4) else 8 + i
             ids.encode_u32(p, 0 if world else face)
             ids.encode_u32(p + 12, int(identity != other))
             hdr.set_pixelv(q, Color.BLUE if blocked else (Color.RED if i == 3 else Color.GREEN))
-            z.set_pixelv(q, Color(8 if far else 4, 0, 0))
-            device.set_pixelv(q, Color(0.875 if far else 0.75, 0, 0))
+            var d := 4.015 if step_side else (8.0 if far else 4.0)
+            z.set_pixelv(q, Color(d, 0, 0))
+            device.set_pixelv(q, Color(1.0 - 1.0 / d, 0, 0))
 
 # Put a one-pixel moving column against a blue wall. Two adjacent triangles
 # within the column must still interpolate, even when flush with the wall.
@@ -355,6 +359,17 @@ static func _native_pickup(probe, frame: int, identity := false) -> String:
             z.set_pixel(x, y, Color(4, 0, 0))
             device.set_pixel(x, y, Color(0.75, 0, 0))
     if frame < 2: _pickup_corners(hdr, z, device, ids, -1 if frame == 0 else 1, identity)
+    # Two moving faces at 8 and 8.03. A bright blue sample leaking onto
+    # green would retain the green face's depth. Check both directions.
+    var row := (3 * side) >> 2
+    for y in range(row - 1, row + 2):
+        for col in side:
+            var left := col < (side >> 1)
+            var d := 8.0 if left else 8.03
+            ids.encode_u32((y * side + col) * 16, 8 if left else 9)
+            hdr.set_pixel(col, y, Color.GREEN if left else Color.BLUE)
+            z.set_pixel(col, y, Color(d, 0, 0))
+            device.set_pixel(col, y, Color(1.0 - 1.0 / d, 0, 0))
     var inputs: Array[RID] = probe._present_images(hdr, z, device, ids, hdr if identity else null)
     var issue: String = probe._present_draw(inputs, jitter, 5) if RID() not in inputs else "inputs"
     if issue.is_empty():
@@ -372,10 +387,17 @@ static func _native_pickup(probe, frame: int, identity := false) -> String:
                         or depth_map.decode_float(p) != (4.0 if pickup and (identity or frame < 2) else 8.0)):
                     issue = "column_%d" % col
                     break
+                var left := (col + 0.5) * scale + jitter.x < (side >> 1)
+                var step_pixel := (48 * 64 + col) * 4
+                var channel := 1 if left else 2
+                if (rgb[step_pixel + channel] == 0 or rgb[step_pixel + 3 - channel] != 0
+                        or absf(depth_map.decode_float(step_pixel) - (8.0 if left else 8.03)) > 0.00001):
+                    issue = "step_%d" % col
+                    break
             if frame < 2 and issue.is_empty():
-                for k in 6:
+                for k in 7:
                     var p := ((4 + 4 * k) * 64 + 16) * 4
-                    if ((rgb[p] > 0) != (k >= 4) or rgb[p+1] <= rgb[p] or rgb[p+2] != 0
+                    if ((rgb[p] > 0) != (k in [4, 5]) or rgb[p+1] <= rgb[p] or rgb[p+2] != 0
                             or rgb[p+3] != 255 or depth_map.decode_float(p) != 4.0):
                         issue = "corner_%d" % k
                         break

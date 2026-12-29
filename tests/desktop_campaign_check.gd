@@ -23,6 +23,7 @@ class Host extends "res://desktop.gd":
     var catalog := []
 
     func initialize_storage() -> String:
+        if loaded: return "READY"
         set_process(false)
         loaded = true
         profile = bank
@@ -410,11 +411,49 @@ func _run() -> void:
         host.free()
     var status := await _check_careers()
     if status == 0: status = await _check_stale_selection(folder)
+    if status == 0: status = await _check_renderer_save(folder)
     if status != 0:
         quit(status)
         return
     print("QR_FINAL_OK")
     quit(0)
+
+# Apply graphics before starting any match. The next desktop must distinguish
+# an explicit Home choice from an unsupported path tracing fallback.
+func _check_renderer_save(folder: String) -> int:
+    var screens := [{"size": Vector2i(1920, 1080), "usable": Vector2i(1920, 1040), "hz": 60, "primary": true}]
+    for action in ["enhanced", "", "faithful"]:
+        var saved := "rt" if action == "enhanced" else "path"
+        if preload("res://slots.gd").choose(folder, "classic", 3, "Pilot", saved) != OK: return 68
+        var host := Host.new()
+        root.add_child(host)
+        await process_frame
+        host.menu.path_supported = false
+        if not host.restore_selection() or host.player_slots.classic != 3: return 69
+        if not action.is_empty(): host.menu._activate(action)
+        host.menu._activate("setup")
+        host.setup._activate("video")
+        if not host.video.visible or not host.dlss_writable: return 70
+        host.video.show_video(preload("res://display.gd").DEFAULTS, screens)
+        host.video._activate("dlss")
+        if (not host.video._message.begins_with("Graphics saved") or not host.launches.is_empty()
+                or host.preset != ("enhanced" if action == "enhanced" else "faithful")):
+            return 71
+        host.free()
+        var reopened := Host.new()
+        root.add_child(reopened)
+        await process_frame
+        reopened.menu.path_supported = true
+        if (not reopened.restore_selection() or reopened.player_slots.classic != 3
+                or reopened.menu._preset != ("path" if action.is_empty() else action)):
+            return 72
+        reopened.menu._activate("campaign")
+        reopened.poll_catalog()
+        if (not reopened.campaign.visible or not reopened.profile.is_complete()
+                or reopened.profile.best_rank(25, 5) != 1 or reopened.profile.medal_totals()[4] != 8):
+            return 73
+        reopened.free()
+    return 0
 
 # A restored reset can relock Tier 1 while the menu still offers Play.
 func _check_stale_selection(folder: String) -> int:

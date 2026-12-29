@@ -1550,23 +1550,26 @@ func save_graphics() -> void:
         dlss_bank.settings = values.duplicate()
         if dlss_bank.save() == OK:
             dlss_page._saved = values.duplicate()
-            if preset != video.renderer_choice:
-                # Save only the active player's renderer. The graphics bank
-                # above is independent of the selected campaign and slot.
-                var player := Profile.new()
-                var session_only := (player.open_profile(save_folder, selected, player_slots[selected]) != OK
-                        or player.recovered or player._current.is_empty())
-                if not session_only:
-                    player.settings.preset = video.renderer_choice
+            # Home can change the session preset before Video opens. Compare
+            # with the player's saved choice, preserving automatic fallback.
+            var changed_in_video := preset != video.renderer_choice
+            var player := Profile.new()
+            var session_only := (player.open_profile(save_folder, selected, player_slots[selected]) != OK
+                    or player.recovered or player._current.is_empty())
+            if not session_only:
+                var choice := video.renderer_choice if changed_in_video else preference_for_match(player.settings.preset)
+                if choice != player.settings.preset:
+                    player.settings.preset = choice
                     if player.save() != OK:
                         video.resume_display("Graphics saved. Could not save the renderer in this profile.")
                         return
+            if changed_in_video:
                 preset = video.renderer_choice
                 menu._preset = preset
                 preserve_path = false
-                if session_only:
-                    video.resume_display("Graphics saved. Renderer selection applies to this session.")
-                    return
+            if session_only and (changed_in_video or preset != player.settings.preset):
+                video.resume_display("Graphics saved. Renderer selection applies to this session.")
+                return
             video.resume_display("Graphics saved. DLSS unavailable for this selection." if
                     dlss_page._draft.mode != "off" and not dlss_page._available() else "Graphics saved for the next match.")
             return

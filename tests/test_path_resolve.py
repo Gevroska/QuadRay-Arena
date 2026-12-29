@@ -532,8 +532,9 @@ class PathResolveTests(unittest.TestCase):
         source = (SOURCE / "path_present.frag").read_text(encoding="utf-8")
         compact = "".join(re.sub(r"//[^\n]*", "", source).split())
         foreground = compact.split("vec3foreground_rgb(", 1)[1].split("returnsum/weight", 1)[0]
-        self.assertIn("if(abs(d-distance_out)>depth_tolerance(distance_out)"
-                      "&&!follows_plane(center,tap,size,distance_out,d,moving,identity))continue;", foreground)
+        self.assertIn("if(!compatible_depth(center,tap,size,d,hit.x,moving,identity))continue;", foreground)
+        self.assertIn("returnabs(d-distance_out)<=tolerance"
+                      "||follows_plane(center,tap,size,distance_out,d,moving,identity);", compact)
         self.assertIn("moving_hit(hit.x)==moving&&((hit.w&1u)!=0u)==identity;", compact)
         self.assertIn("continues_at(a,z,d,moving,identity)", compact)
         self.assertIn("continues_at(b,d,z,moving,identity)", compact)
@@ -551,6 +552,44 @@ class PathResolveTests(unittest.TestCase):
                                    .0002 * other * center)
             near = [weights[32, y] for y in (32, 33)]
             self.assertEqual([w / sum(near) for w in near], [.75, .25])
+
+    def test_moving_faces_inside_depth_band(self):
+        source = (SOURCE / "path_present.frag").read_text(encoding="utf-8")
+        code = "".join(re.sub(r"//[^\n]*", "", source).split())
+        self.assertIn("boolseam=moving&&texelFetch(primary,center,0).x!=triangle;", code)
+        self.assertIn("seam?PLANE_ERROR*distance_out:depth_tolerance(distance_out)", code)
+        self.assertIn("returnd>0.0&&compatible_depth(center,tap,size,d,hit.x,moving,identity);", code)
+        self.assertIn("if(!compatible_depth(center,q,size,d,hit.x,moving,false))continue;", code)
+        self.assertIn("if(moving&&any(notEqual(ids,uvec4(hit.x))))"
+                      "mixed=mixed||any(greaterThan(abs(depths-distance_out),vec4(PLANE_ERROR*distance_out)));", code)
+        error = constants(source)["PLANE_ERROR"]
+
+        def blends(z, d, before, after, seam=True):
+            if abs(d - z) <= (error if seam else .005) * z:
+                return True
+            # Reciprocal depths must form an arithmetic progression on both sides.
+            return (abs(z / before + z / d - 2) <= error
+                    and abs(d / z + d / after - 2) <= error)
+
+        for z, d in ((8., 8.03), (8.03, 8.)):
+            self.assertTrue(blends(z, d, z, d, seam=False))
+            self.assertFalse(blends(z, d, z, d))
+            before, after = 1 / (2 / z - 1 / d), 1 / (2 / d - 1 / z)
+            self.assertTrue(blends(z, d, before, after))
+            self.assertFalse(blends(z, d, before, d))
+            self.assertFalse(blends(z, d, z, after))
+            self.assertTrue(blends(z, z, d, d))
+
+        # A horizontal step should drop the other face while preserving
+        # the quarter-texel vertical interpolation on the selected face.
+        for scale in (1, 2, 3):
+            shift = .375 if scale == 1 else .5 - .5 / scale
+            for dx in (-shift, shift):
+                weights = taps((32, 32), (dx, .25), (0., 0.), (0., 0.))
+                kept = [w for (x, y), w in weights.items()
+                        if blends(8., 8. if x == 32 else 8.03, 8., 8.03)]
+                self.assertAlmostEqual(sum(kept), 1 - shift)
+                self.assertAlmostEqual(kept[1] / sum(kept), .25)
 
     def test_sr_reveal_does_not_mix_adjacent_invalid_faces(self):
         source = (SOURCE / "path_present.frag").read_text(encoding="utf-8")

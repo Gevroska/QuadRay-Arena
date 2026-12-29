@@ -46,11 +46,13 @@ float depth_tolerance(float z) {
     return max(0.001, 0.005 * z);
 }
 
+const float PLANE_ERROR = 0.0002;
+
 // A steep plane can cross the depth threshold inside one footprint.
 // Check the midpoint in reciprocal forward depth, as in the spatial pass.
 bool continues_at(ivec2 q, float z, float d, bool moving, bool identity) {
     float back = texelFetch(linear_depth, q, 0).r;
-    if (back <= 0.0 || abs(z * (d + back) - 2.0 * d * back) > 0.0002 * d * back) return false;
+    if (back <= 0.0 || abs(z * (d + back) - 2.0 * d * back) > PLANE_ERROR * d * back) return false;
     uvec4 hit = texelFetch(primary, q, 0);
     return moving_hit(hit.x) == moving && ((hit.w & 1u) != 0u) == identity;
 }
@@ -66,12 +68,20 @@ bool follows_plane(ivec2 center, ivec2 tap, ivec2 size, float z, float d, bool m
         && (!after || continues_at(b, d, z, moving, identity));
 }
 
+// A rotating face can pass just in front of another within the ordinary
+// depth band. Across moving triangles allow only roundoff or a shared plane.
+bool compatible_depth(ivec2 center, ivec2 tap, ivec2 size, float d, uint triangle, bool moving, bool identity) {
+    bool seam = moving && texelFetch(primary, center, 0).x != triangle;
+    float tolerance = seam ? PLANE_ERROR * distance_out : depth_tolerance(distance_out);
+    return abs(d - distance_out) <= tolerance
+        || follows_plane(center, tap, size, distance_out, d, moving, identity);
+}
+
 bool compatible_side(ivec2 center, ivec2 tap, ivec2 size, bool moving, bool identity) {
     uvec4 hit = texelFetch(primary, tap, 0);
     if (moving_hit(hit.x) != moving || ((hit.w & 1u) != 0u) != identity) return false;
     float d = texelFetch(linear_depth, tap, 0).r;
-    return d > 0.0 && (abs(d - distance_out) <= depth_tolerance(distance_out)
-        || follows_plane(center, tap, size, distance_out, d, moving, identity));
+    return d > 0.0 && compatible_depth(center, tap, size, d, hit.x, moving, identity);
 }
 
 // Require both side taps before blending across a corner between faces.
@@ -94,10 +104,7 @@ vec3 foreground_rgb(vec2 guide_px, ivec2 size, ivec2 center, bool identity, bool
         if (d == 0.0) continue;
         uvec4 hit = texelFetch(primary, tap, 0);
         if (((hit.w & 1u) != 0u) != identity || moving_hit(hit.x) != moving) continue;
-        // Identity shading bypasses exposure, but its surface is still opaque.
-        // Another unlit model can be far behind the nearest rotating face.
-        if (abs(d - distance_out) > depth_tolerance(distance_out)
-                && !follows_plane(center, tap, size, distance_out, d, moving, identity)) continue;
+        if (!compatible_depth(center, tap, size, d, hit.x, moving, identity)) continue;
         if (!connected_corner(center, tap, size, hit.x, moving, identity)) continue;
         float w = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y);
         sum += w * (identity ? texelFetch(radiance, tap, 0).rgb : native_tap(tap));
@@ -148,8 +155,7 @@ vec3 limit_sky_bleed(vec3 hdr, vec2 guide_px, ivec2 size, ivec2 center, bool mov
         // authorize sky color on the nearest surface.
         float d = texelFetch(linear_depth, q, 0).r;
         if (d <= 0.0 || (hit.w & 1u) != 0u || moving_hit(hit.x) != moving) continue;
-        if (abs(d - distance_out) > depth_tolerance(distance_out)
-                && !follows_plane(center, q, size, distance_out, d, moving, false)) continue;
+        if (!compatible_depth(center, q, size, d, hit.x, moving, false)) continue;
         if (!connected_corner(center, q, size, hit.x, moving, false)) continue;
         surface = true;
         ceiling = max(ceiling, texelFetch(resolved_input, q, 0).rgb);
@@ -250,6 +256,10 @@ void main() {
         if (!mixed && frame.world_count != 0u) {
             uvec4 ids = textureGather(primary, guide_uv, 0);
             mixed = any(notEqual(greaterThanEqual(ids, uvec4(frame.world_count)), bvec4(moving)));
+            // Reuse the two gathers. Only a moving seam with a depth
+            // change needs the per-tap plane check inside the usual band.
+            if (moving && any(notEqual(ids, uvec4(hit.x))))
+                mixed = mixed || any(greaterThan(abs(depths - distance_out), vec4(PLANE_ERROR * distance_out)));
         }
         if (mixed) hdr = foreground_rgb(guide_px, size, center, false, moving);
     }
