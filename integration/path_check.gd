@@ -2113,7 +2113,11 @@ func _scrolling_mask(camera: PackedByteArray) -> void:
             _finish("mirror_frame_%d" % frame)
             return
     print("QR_PATH_MIRROR_GUIDE enabled=2 skipped=1")
-    var issue := _absorber(camera)
+    var issue := ContrastScene.check_inverse_cutout(self, camera, reverse)
+    if not issue.is_empty():
+        _finish("inverse_cutout_" + issue)
+        return
+    issue = _absorber(camera)
     if not issue.is_empty():
         _finish("absorber_" + issue)
         return

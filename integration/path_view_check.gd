@@ -283,7 +283,7 @@ func _check_adaptive() -> String:
     _sr_pair(view, 59, 19000000)
     view.set_provider(null)
     if (view.agreed_input != HD or view.adaptive_status().target_fps or view._gpu_ns or view._raise_delay
-            or view._raise_watch or view._recovery_hold != 60
+            or view._raise_watch or view._unsettled_raises or not view._reversals.is_empty() or view._recovery_hold != 60
             or not view._pending_times.is_empty()): return "adaptive_retire"
     return ""
 
@@ -352,35 +352,68 @@ func _check_sr_reversals() -> String:
     var low := Vector2i(1408, 792)
     var middle := Vector2i(1536, 864)
     var high := Vector2i(1664, 936)
-    var view := View.new()
-    view._generation = 7
-    view._target_fps = 60
-    view._launch_levels = [low, middle, high]
-    view.agreed_input = high
-    var frame := 0
-    # Each step specifies valid draws until the next accepted resize.
     # Short excursions extend only the return climb, up to 240 + 18.
-    for step: Array in [[6, middle], [78, high], [23, middle], [138, high],
+    var error := _check_sr_steps([low, middle, high], high, [
+            [6, middle], [78, high], [23, middle], [138, high],
             [38, middle], [258, high], [21, middle], [258, high],
             # A stable raise restores ordinary recovery. A further drop
             # can still proceed after 15 + 6 despite a new reversal.
             [66, middle], [78, high], [21, middle], [21, low], [78, middle],
             # Returning via a lower grid spends 21 + 78 samples of the
-            # high grid's hold. The next short excursion doubles it.
-            [39, high], [21, middle], [21, low], [78, middle], [159, high]]:
+            # high grid's hold. Next time both raises reverse, spending
+            # 21 + 138 of the high grid's doubled hold before retrying.
+            [39, high], [21, middle], [21, low], [138, middle], [99, high]], false)
+    if not error.is_empty(): return error
+
+    var top := Vector2i(1792, 1008)
+    # A stable top first permits normal recovery. Then two quick round
+    # trips must increase the delay at 1664 even after stepping to 1792.
+    # Settling at the top again forgives both grids for the next trial.
+    return _check_sr_steps([middle, high, top], middle, [
+            [18, high], [35, top, 17], [62, high], [30, middle],
+            [78, high], [35, top, 17], [23, high], [23, middle],
+            [138, high], [41, top, 23], [24, high], [23, middle],
+            [258, high], [33, top], [66, high], [21, middle],
+            [78, high], [33, top], [21, high], [21, middle], [138, high]], true)
+
+# Each step specifies valid draws to the next accepted resize, the target
+# grid and optionally the number of neutral draws before headroom starts.
+func _check_sr_steps(levels: Array[Vector2i], start: Vector2i, steps: Array, traced: bool) -> String:
+    var view := View.new()
+    view._generation = 7
+    view._target_fps = 60
+    view._launch_levels = levels
+    view.agreed_input = start
+    var frame := 0
+    for step: Array in steps:
         var draws: int = step[0]
         var target: Vector2i = step[1]
         var lowering := target.x < view.agreed_input.x
+        if traced and view._unsettled_raises >= 2:
+            var watch := view._raise_watch
+            var samples := view._sample_count
+            frame += 1
+            var incomplete := _sr_pair(view, frame, 10000000)
+            incomplete.pop_back()
+            if (view._sr_step(incomplete, frame + 3) != Vector2i.ZERO
+                    or view._raise_watch != watch or view._sample_count != samples):
+                return "adaptive_partial_reversal"
         for draw in range(1, draws + 1):
             frame += 1
             var elapsed := 10000000
             if lowering: elapsed = 20000000 if draw > draws - 6 else 16000000
+            elif step.size() > 2 and draw <= step[2]: elapsed = 16000000
             var next := view._sr_step(_sr_pair(view, frame, elapsed), frame + 3)
             if next != (target if draw == draws else Vector2i.ZERO):
-                return "adaptive_reversal_%d" % frame
+                return "adaptive_reversal_%s_%d" % [traced, frame]
+        # Tracing updates the agreement during the resize callback.
+        if traced:
+            view._reset_adaptive()
+            view.agreed_input = target
         view._resize_result(true, lowering)
-        view.agreed_input = target
-        view._reset_adaptive()
+        if not traced:
+            view.agreed_input = target
+            view._reset_adaptive()
     return ""
 
 func _check_failed_grid() -> String:

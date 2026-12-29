@@ -38,6 +38,8 @@ typedef struct {
     // Flags: bit 0 approximate, bit 1 special static class, bits 2..14 static
     // source-alpha cover texture (zero for none), bits 16..31 surface light.
     uint32_t texture, flags;
+    // Inverse cutout v1 on static v2 and actor v3 reserves exactly -0.5
+    // for alpha < 0.5. Zero disables testing, positive values mean >=.
     float cutoff, roughness;
 } QRWorldMaterial;
 // Static base UVs with or without a cover. All zero disables the transform.

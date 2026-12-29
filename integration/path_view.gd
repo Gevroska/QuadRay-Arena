@@ -428,6 +428,7 @@ func _retire_provider(failed := true) -> void:
     if _target_fps: agreed_input = _launch_input
     _clear_resize_delays()
     _raise_watch = 0
+    _unsettled_raises = 0
     _recovery_hold = RECOVERY_HOLD
     _sample_count = 0
     _reversals.clear()
@@ -669,6 +670,8 @@ var _cooldown := 0
 var _raise_delay := 0
 var _lower_delay := 0
 var _raise_watch := 0
+# Each accepted step up remains provisional until a grid settles.
+var _unsettled_raises := 0
 var _sample_count := 0
 var _sample_grid := Vector2i.ZERO
 # Per approved input size, store the hold and its last blocked sample.
@@ -732,12 +735,15 @@ func _sr_step(report: Array[Dictionary], current: int) -> Vector2i:
     _sample_count += 1
     _sample_grid = agreed_input
     _gpu_ns = elapsed
-    # A raised grid that lasts a full recovery window is sustainable.
+    # Settling at a raised grid also clears debt on the way up to it.
+    # Higher grids still need their own successful trial.
     # Only valid GPU samples count, including those in the shared guard.
     if _raise_watch > 0:
         _raise_watch -= 1
         if not _raise_watch:
-            _reversals.erase(agreed_input)
+            _unsettled_raises = 0
+            for grid: Vector2i in _reversals.keys():
+                if grid.x <= agreed_input.x: _reversals.erase(grid)
             _recovery_hold = RECOVERY_HOLD
     # Count valid draws once, including the shared lease guard. A refused
     # allocation only delays retries toward that same adjacent grid.
@@ -842,14 +848,16 @@ func _resize_result(accepted: bool, lowering: bool) -> void:
         _recovery_hold = RECOVERY_HOLD
         if lowering:
             if _raise_watch:
+                _unsettled_raises -= 1
                 var prior: Vector2i = _reversals.get(_sample_grid, Vector2i.ZERO)
                 _recovery_hold = mini(MAX_RECOVERY_HOLD, maxi(RECOVERY_HOLD, prior.x) * 2)
                 _reversals[_sample_grid] = Vector2i(_recovery_hold, _sample_count + _recovery_hold)
             _raise_delay = _recovery_hold
-            _raise_watch = 0
         else:
-            _reversals.erase(_sample_grid)
-            _raise_watch = RECOVERY_HOLD
+            _unsettled_raises += 1
+        # A quick return from a higher grid still leaves the intermediate
+        # raise unproven. Watch it again without delaying further drops.
+        _raise_watch = RECOVERY_HOLD if _unsettled_raises else 0
     else:
         _reset_adaptive()
         _refusals += 1

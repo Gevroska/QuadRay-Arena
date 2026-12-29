@@ -643,6 +643,80 @@ static func _wall_edge(probe, side: int, shift: float, moving: bool) -> String:
         if rid.is_valid(): rd.free_rid(rid)
     return issue
 
+# Use the scrolling probe's red/white tile without a transform. The same
+# center ray tests a point shadow looking forward and depth looking back.
+static func check_inverse_cutout(probe, camera: PackedByteArray, reverse: PackedByteArray) -> String:
+    var scene = probe.scene
+    var rd: RenderingDevice = probe.rd
+    var atlas: RID = probe.atlas
+    var size: Vector2i = scene.extent()
+    scene.close()
+    if scene.last_error == "release_hit_range": return scene.last_error
+    var table := PackedFloat32Array([1,1,1,0, 0,0,0,0.7, 0,0,0,0]).to_byte_array()
+    table.encode_u32(40, 1)
+    table.encode_u32(44, 1)
+    var mask := table.duplicate()
+    mask.encode_u32(32, 1)
+    mask.encode_u32(40, 2)
+    for cutoff: float in [-0.5, 0.5]:
+        mask.encode_float(12, cutoff)
+        table.append_array(mask)
+    var fmt := rd.texture_get_format(atlas)
+    for pair in [[12,0xbf000001], [12,0xbeffffff], [12,0x7fc00000], [16,0x3f800000],
+            [32,0x4001], [32,0x8001], [36,0x40000000], [44,0x80000001]]:
+        var bad := table.slice(MATERIAL_BYTES, 2 * MATERIAL_BYTES)
+        bad.encode_u32(pair[0], pair[1])
+        if _valid_materials(bad, fmt): return "invalid_record"
+    if not scene.start(20, size, probe._quad(8, 0, 10), 2, table, atlas, PackedByteArray(), 1):
+        return "start_" + scene.last_error
+    var point := PackedFloat32Array([-2,0,0,0, 100,0,0,0]).to_byte_array()
+    var center := (size.y >> 1) * size.x + (size.x >> 1)
+    # Filtered alpha, vertex alpha on the left and right, expected LT.
+    # The third product lies between half and 128/255. The fourth falls
+    # below half only after interpolating and applying the vertex tint.
+    var cases := [[0.0,255,255,true], [0.5,255,255,false],
+            [180.0/255,181,181,false], [0.75,128,192,true]]
+    var frame := 0
+    for slot in [1, 2]:
+        for sample: Array in cases:
+            var alpha: float = sample[0]
+            var blocked: bool = sample[3] if slot == 1 else not sample[3]
+            var panel: PackedByteArray = probe._quad(-1, 0, 16)
+            for p in range(0, panel.size(), VERTEX_BYTES):
+                var tint: int = sample[1] if panel.decode_float(p + 4) < 0.0 else sample[2]
+                panel.encode_float(p + 12, 0.75 - 0.5 * alpha)
+                panel.encode_u32(p + 20, slot)
+                panel.encode_u32(p + 24, (tint << 24) | 0xffffff)
+            for backward: bool in [false, true]:
+                frame += 1
+                if not scene.cast_frame(20, frame, reverse if backward else camera, panel,
+                        point, Vector3.ZERO, Vector2(0.5,0.5), Vector2(0.5,32)):
+                    return "cast_" + scene.last_error
+                var z := rd.texture_get_data(scene.depth, 0)
+                var image := rd.texture_get_data(scene.diffuse if backward else scene.radiance, 0)
+                if z.size() != size.x * size.y * 4 or image.size() != z.size() * 2:
+                    return "readback"
+                var expected := (1.0 if blocked else 0.0) if backward else 8.0
+                if not is_equal_approx(z.decode_float(center * 4), expected):
+                    return "depth_%d" % frame
+                var red := image.decode_half(center * 8)
+                if not is_finite(red): return "nonfinite_%d" % frame
+                if not backward:
+                    if (red != 0.0 if blocked else red < 0.3): return "shadow_%d" % frame
+                    var hit := rd.texture_get_data(scene.hit_distance, 0)
+                    if hit.size() != z.size(): return "mirror_readback"
+                    var distance := hit.decode_float(center * 4)
+                    var expected_hit := 9.0 - 1.0 / 64.0 if blocked else 0.0
+                    if not is_finite(distance) or absf(distance - expected_hit) > 0.001:
+                        return "mirror_%d" % frame
+                elif blocked:
+                    var green := image.decode_half(center * 8 + 2)
+                    var target := 0.96 * (1.0 - alpha) if slot == 1 else 0.0
+                    if not is_finite(green) or absf(red - 0.96) > 0.001 or absf(green - target) > 0.001:
+                        return "color_%d" % frame
+    print("QR_PATH_INVERSE_CUTOUT frames=", frame)
+    return ""
+
 # Test depth-one collision and mixed sky coverage independently of sky art.
 static func check_edge(probe) -> String:
     var rd: RenderingDevice = probe.rd

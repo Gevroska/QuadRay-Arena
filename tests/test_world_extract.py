@@ -1627,7 +1627,47 @@ int main(void) {
     assert(world.table[1].flags == 3 && v[3].material == 1);
     surfaces[1].shader = &cutout;
     mask.stateBits = GLS_ATEST_LT_80;
+    mask.active = 1;
     assert(extract(&model) && world.omitted == 1 && world.triangles == 1);
+    mask.stateBits |= GLS_DEPTHMASK_TRUE;
+    assert(extract(&model) && !world.omitted && world.triangles == 2 && world.materials == 2);
+    assert(world.table[1].texture == 31 && !world.table[1].flags && world.table[1].cutoff == -0.5f);
+    assert(qr_world_source(&cutout, texture_ids, &material) == 1);
+    assert(!memcmp(&material, &world.table[1], sizeof(material)));
+    mask.alphaGen = AGEN_SKIP;
+    assert(qr_world_source(&cutout, texture_ids, &material) == 1 && material.cutoff == -0.5f);
+    // Both the native draw decision and the world must decline together.
+    cutout.stages[MAX_SHADER_STAGES - 1] = &mask;
+    assert(!qr_world_source(&cutout, texture_ids, &material));
+    assert(extract(&model) && world.omitted == 1 && world.triangles == 1);
+    cutout.stages[MAX_SHADER_STAGES - 1] = NULL;
+    for (int i = 0; i < 2; ++i) {
+        mask.bundle[i].image[1] = &light;
+        assert(!qr_world_source(&cutout, texture_ids, &material));
+        assert(extract(&model) && world.omitted == 1 && world.triangles == 1);
+        mask.bundle[i].image[1] = NULL;
+    }
+    mask.alphaGen = AGEN_VERTEX;
+    assert(!qr_world_source(&cutout, texture_ids, &material));
+    assert(extract(&model) && world.omitted == 1 && world.triangles == 1);
+    mask.alphaGen = AGEN_IDENTITY;
+    mask.rgbGen = CGEN_VERTEX;
+    assert(!qr_world_source(&cutout, texture_ids, &material));
+    mask.rgbGen = CGEN_IDENTITY;
+    cutout.numDeforms = 1;
+    assert(!qr_world_source(&cutout, texture_ids, &material));
+    cutout.numDeforms = 0;
+    cutout.qr_surface_light = 1;
+    assert(!qr_world_source(&cutout, texture_ids, &material));
+    cutout.qr_surface_light = 0;
+    mask.bundle[1].image[0] = &light;
+    assert(!qr_world_source(&cutout, texture_ids, &material));
+    mask.bundle[1].image[0] = NULL;
+    mask.bundle[0].numTexMods = 1;
+    assert(!qr_world_source(&cutout, texture_ids, &material));
+    mask.bundle[0].numTexMods = 0;
+    mask.stateBits |= GLS_SRCBLEND_ONE;
+    assert(!qr_world_source(&cutout, texture_ids, &material));
     mask.stateBits = GLS_ATEST_GT_0;
     assert(extract(&model) && world.table[1].cutoff == FLT_MIN);
     texture_ids[65535] = texture_ids[7];

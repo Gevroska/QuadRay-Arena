@@ -278,25 +278,29 @@ static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> boo
         var sky := (height & 0x80000000) != 0
         var cover := (width & 0x40000000) != 0
         var standalone := (y & 0x40000000) != 0
+        var cutoff := data.decode_float(p+12)
+        if cutoff == -0.5:
+            if standalone or _vector(data,p+16) != Vector3.ZERO: return false
+        elif not _in_range(cutoff,1.0): return false
         if (x & ABSORBER) and (x & (ACTOR_UNLIT | ACTOR_VISIBILITY)): return false
         if (x & (ACTOR_UNLIT | ABSORBER)) and (light_only or composited or cover or sky or standalone
-                or data.decode_float(p+12) != 0.0 or _vector(data,p+16) != Vector3.ZERO):
+                or cutoff != 0.0 or _vector(data,p+16) != Vector3.ZERO):
             return false
         if light_only and composited: return false
         if (composited or light_only) and (cover or sky or standalone or (x & ACTOR_VISIBILITY)
-                or data.decode_float(p+12) != 0.0 or _vector(data,p+16) == Vector3.ZERO):
+                or cutoff != 0.0 or _vector(data,p+16) == Vector3.ZERO):
             return false
         if (y & SPIN_PAIR) and (not cover or _vector(data,p+16) != Vector3.ZERO
                 or ((x >> 16) == (x & 0x3fff) and (y >> 16) == (y & 0x3fff))):
             return false
         if standalone and (cover or sky): return false
         if (x & ACTOR_VISIBILITY) and (cover or sky or standalone): return false
-        if sky and (cover or data.decode_float(p+12) != 0.0 or _vector(data,p+16) != Vector3.ZERO):
+        if sky and (cover or cutoff != 0.0 or _vector(data,p+16) != Vector3.ZERO):
             return false
         if cover:
             var w := (width >> 16) & 0x3fff
             var h := (height >> 16) & 0x3fff
-            if (data.decode_float(p+12) != 0.0 or w == 0 or h == 0
+            if (cutoff != 0.0 or w == 0 or h == 0
                     or (x >> 16) + w > fmt.width or (y >> 16) + h > fmt.height):
                 return false
         elif ((x | y | width | height) & 0x3fff0000) or (height & 0x40000000):
@@ -305,7 +309,7 @@ static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> boo
         height &= 0x3fff
         if (width == 0 or height == 0 or (x & 0x3fff)+width > fmt.width
                 or (y & 0x3fff)+height > fmt.height
-                or not _rgb(_vector(data,p),1.0) or not _in_range(data.decode_float(p+12),1.0)
+                or not _rgb(_vector(data,p),1.0)
                 or not _rgb(_vector(data,p+16),65504.0) or not _in_range(data.decode_float(p+28),1.0)):
             return false
     return true

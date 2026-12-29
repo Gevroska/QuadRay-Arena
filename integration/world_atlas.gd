@@ -77,6 +77,11 @@ static func _valid_material(packet: PackedByteArray, pos: int, moving := false) 
     if moving and packet.decode_u32(4) == ACTOR_VERSION:
         flags &= ~ACTOR_MASK
         if flags == ACTOR_UNLIT: return id > 0 and cutoff == 0.0
+    # Inverse cutout v1 keeps the original texture alpha. Actor visibility
+    # is independent. Legacy packets and all special materials reject it.
+    if cutoff == -0.5:
+        return (packet.decode_u32(4) == (ACTOR_VERSION if moving else STATIC_VERSION)
+                and id > 0 and flags == 0)
     if flags == 3:
         return not moving and id == 0 and cutoff == 0.0 and roughness == 1.0
     if flags & 2:

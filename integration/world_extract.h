@@ -424,9 +424,29 @@ static unsigned qr_world_cover(const shader_t *shader, const unsigned *texture_i
     return outer;
 }
 
+// The producer writes white vertex tint. Retain the native draw whenever
+// inverse coverage could depend on generated alpha or a second image.
+static unsigned qr_world_inverse_cutout(const shader_t *shader, const unsigned *texture_ids) {
+    const shaderStage_t *stage = shader->stages[0];
+    if (shader->numUnfoggedPasses != 1 || shader->multitextureEnv || shader->polygonOffset ||
+        shader->numDeforms || shader->defaultShader || shader->qr_surface_light ||
+        !stage->active || stage->isDetail || stage->stateBits != (GLS_DEPTHMASK_TRUE | GLS_ATEST_LT_80) ||
+        stage->rgbGen != CGEN_IDENTITY ||
+        (stage->alphaGen != AGEN_IDENTITY && stage->alphaGen != AGEN_SKIP)) return 0;
+    for (int i = 1; i < MAX_SHADER_STAGES; ++i)
+        if (shader->stages[i]) return 0;
+    const textureBundle_t *base = stage->bundle, *extra = base + 1;
+    if (base->tcGen != TCGEN_TEXTURE || base->isLightmap || base->isVideoMap ||
+        base->numTexMods || base->numImageAnimations || extra->image[0] || extra->isLightmap ||
+        extra->isVideoMap || extra->numTexMods || extra->numImageAnimations) return 0;
+    for (size_t i = 1; i < sizeof(base->image) / sizeof(base->image[0]); ++i)
+        if (base->image[i] || extra->image[i]) return 0;
+    unsigned id = qr_world_texture_id(base->image[0], texture_ids);
+    return id < QR_TEXTURES ? id : 0;
+}
+
 // Return 1 for a usable approximation, 0 to omit, -1 to reject the packet.
-// The first pass controls coverage. The v1 cutoff cannot express inverse
-// masks, portals or blended transmission. Only static geometry supplies a
+// The first pass controls coverage. Only static geometry supplies a
 // UV record and admits sky, light-only effects and covers. Actors pass NULL.
 static int qr_world_material(const shader_t *shader, const unsigned *texture_ids,
                              QRWorldMaterial *material, QRWorldUV *static_uv) {
@@ -450,7 +470,12 @@ static int qr_world_material(const shader_t *shader, const unsigned *texture_ids
     unsigned mask = state & GLS_ATEST_BITS;
     unsigned blend = state & (GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS);
     if (!mask && (blend || shader->sort == SS_SEE_THROUGH)) return 0;
-    if (mask == GLS_ATEST_LT_80) return 0;
+    if (mask == GLS_ATEST_LT_80) {
+        unsigned id = qr_world_inverse_cutout(shader, texture_ids);
+        if (!id) return 0;
+        *material = (QRWorldMaterial){id, 0, -0.5f, 0.7f};
+        return 1;
+    }
     if (mask && mask != GLS_ATEST_GE_80 && mask != GLS_ATEST_GT_0) return -1;
     // GT_0 compares filtered alpha. A partly covered tap can be positive
     // but below one byte step. The ray test is inclusive and zero disables

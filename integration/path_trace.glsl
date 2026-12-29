@@ -175,6 +175,8 @@ vec4 surface_color(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
                  + w.z * background_uv(c,uv,scroll,phase);
         }
     }
+    // LT keeps low-alpha texels, including alpha zero. Filter their RGB
+    // straight as in raster. Positive cutoffs keep coverage weighting.
     vec4 color = atlas_layer(base,m.rect,(m.rect.z & 0x80000000u) != 0u,m.tint_cutoff.a > 0.0);
     if (layered) {
         // Blend straight coverage in linear space before any lighting, for
@@ -223,11 +225,12 @@ Hit trace_scene(vec3 origin, vec3 direction, float minimum, float limit,
         // tests even when it casts no shadow. SKY names no target triangle.
         bool skipped = id >= view.counts.x && id != target && (m.rect.x & skip_mask) != 0u;
         if (skipped && target == SKY) continue;
-        if (m.tint_cutoff.a > 0.0) {
+        if (m.tint_cutoff.a != 0.0) {
             vec2 uv = rayQueryGetIntersectionBarycentricsEXT(query, false);
             vec3 w = vec3(1.0-uv.x-uv.y, uv);
             vec4 color = surface_color(a, vertex(id, 1u), vertex(id, 2u), w, m);
-            if (color.a < m.tint_cutoff.a) continue;
+            // Test filtered alpha after vertex tint for every ray type.
+            if (m.tint_cutoff.a < 0.0 ? color.a >= 0.5 : color.a < m.tint_cutoff.a) continue;
         }
         // A no-shadow face can still intercept a BSDF ray. Track only solid
         // texels and compare against the final hit after unordered traversal.

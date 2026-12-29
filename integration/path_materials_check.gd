@@ -198,6 +198,43 @@ func _actor_masks() -> String:
             return "actor_mask_packing"
     return ""
 
+func _inverse_cutout() -> String:
+    cache = Cache.new()
+    var legacy := _packet(12, [1])
+    legacy.encode_float(40, -0.5)
+    if not _reject(12, legacy, empty): return "legacy_inverse_world"
+    var world := legacy.slice(0, PREFIX)
+    world.resize(Cache.Atlas.STATIC_PREFIX)
+    world.fill(0)
+    for i in 48: world[i] = legacy[i]
+    world.encode_u32(4, Cache.Atlas.STATIC_VERSION)
+    world.append_array(legacy.slice(PREFIX))
+    var slots := _packet(12, [1,1,1])
+    slots.encode_u32(4, Cache.Atlas.ACTOR_VERSION)
+    slots.encode_float(40, -0.5)
+    slots.encode_float(56, 0.5)
+    slots.encode_float(72, -0.5)
+    slots.encode_u32(68, 0xc000)
+    if not _frame(12, world, slots, 1, [1], [1,2,3]): return "inverse_slots"
+    if not _reject(12, empty, legacy): return "legacy_inverse_actor"
+    for bits in [0xbf000001, 0xbeffffff, 0xbf800000, 0xff800000, 0x7fc00000]:
+        var bad := slots.duplicate()
+        bad.encode_u32(40, bits)
+        if not _reject(12, empty, bad): return "invalid_inverse_cutoff"
+    for flags in [1, 3, 7, 0x10001]:
+        var bad := slots.duplicate()
+        bad.encode_u32(36, flags)
+        if not _reject(12, empty, bad): return "invalid_inverse_flags"
+    if (not _frame(12, empty, _packet(12, [2]), 2, [2], [4])
+            or not _frame(12, empty, slots, 2, [], [1,2,3])):
+        return "inverse_rebuild"
+    var table := cache.pack.materials
+    for i in 4:
+        if table.decode_float(i * 48 + 12) != (0.5 if i == 2 else -0.5):
+            return "inverse_packing"
+    if table.decode_u32(3 * 48 + 32) >> 30 != 3: return "inverse_visibility"
+    return ""
+
 func _pixels(id: int) -> Variant:
     calls.append(id)
     if id == missing: return null
@@ -251,6 +288,7 @@ func _repack() -> String:
 func _initialize() -> void:
     var failure := _run()
     if failure.is_empty(): failure = _actor_masks()
+    if failure.is_empty(): failure = _inverse_cutout()
     if failure.is_empty(): failure = _repack()
     if failure.is_empty():
         print("QR_PATH_MATERIALS_OK")

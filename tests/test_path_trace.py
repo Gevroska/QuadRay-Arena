@@ -471,6 +471,22 @@ class PathTraceTests(unittest.TestCase):
         self.assertLess(SHADER.index("color.a < m.tint_cutoff.a"), SHADER.index("rayQueryConfirmIntersectionEXT"))
         self.assertIn("distance_to_light-BIAS, skip_mask, SKY, true", SHADER)
 
+    def test_inverse_cutout_complements_ge_after_filtered_vertex_tint(self):
+        query = SHADER.split("Hit trace_scene(")[1].split("struct Surface")[0]
+        compare = "m.tint_cutoff.a < 0.0 ? color.a >= 0.5 : color.a < m.tint_cutoff.a"
+        self.assertLess(query.index("vec4 color = surface_color("), query.index(compare))
+        self.assertLess(query.index(compare), query.index("rayQueryConfirmIntersectionEXT"))
+        self.assertIn("return color * (a.tint*w.x + b.tint*w.y + c.tint*w.z)", SHADER)
+        self.assertIn("atlas_layer(base,m.rect,(m.rect.z & 0x80000000u) != 0u,m.tint_cutoff.a > 0.0)", SHADER)
+        # Match the GPU fixture's straight red/white gradient and central ray.
+        # The raster probe uses the same product on the third sample.
+        for alpha, left, right, lt in ((0, 255, 255, True), (.5, 255, 255, False),
+                                      (180/255, 181, 181, False), (.75, 128, 192, True)):
+            filtered = alpha * (left + right) / (2 * 255)
+            self.assertEqual(filtered < .5, lt)
+            self.assertEqual(filtered >= .5, not lt)
+        self.assertLess(180/255 * 181/255, 128/255)
+
     def test_only_selected_eye_light_ignores_camera_hidden_blockers(self):
         selection = SHADER.split("float choose_light(")[1].split("vec3 light_group(")[0]
         group = SHADER.split("vec3 light_group(")[1].split("vec3 direct_light(")[0]
@@ -507,7 +523,7 @@ class PathTraceTests(unittest.TestCase):
         query = SHADER.split("Hit trace_scene(")[1].split("struct Surface")[0]
         self.assertIn("any_hit ? gl_RayFlagsTerminateOnFirstHitEXT : gl_RayFlagsNoneEXT", query)
         self.assertLess(query.index("id >= view.counts.x && id != target && (m.rect.x & skip_mask) != 0u"),
-                        query.index("if (m.tint_cutoff.a > 0.0)"))
+                        query.index("if (m.tint_cutoff.a != 0.0)"))
         self.assertIn("bounds.x, bounds.y, CAMERA_HIDDEN, SKY, false", SHADER)
         self.assertIn("trace_scene(origin, ray, 0.001, MAX_DISTANCE, 0u, SKY, false)", SHADER)
         self.assertIn("trace_scene(origin, reflection, 0.001, MAX_DISTANCE, 0u, SKY, false)", SHADER)
