@@ -14,6 +14,12 @@ var _shader: RID
 var _sampler: RID
 var _set: RID
 var _word: RID
+# Owned for the entire route. Resize invalidates the descriptor, never
+# the monotonically increasing ticket or its borrowed GPU allocation.
+var _completion: RID
+var _ticket := 0
+var _checked := 0
+var _recorded := false
 var _history := 0
 var _epoch := 0
 var _seq := 0
@@ -26,6 +32,21 @@ func install(inputs: Inputs, provider: Variant) -> void:
     inputs.present = draw
     inputs.retire = close
     inputs.accept_resize = _resize_sr
+
+func _can_continue() -> bool:
+    if _ticket == 0:
+        return not _provider.has_method(&"previous_failed") or not _provider.previous_failed()
+    if _ticket >= 0xffffffff: return false
+    if _checked != _ticket:
+        _checked = _ticket
+        _recorded = _provider.recorded_deferred(_completion, _ticket)
+    return _recorded
+
+func previous_frame(previous: int) -> int:
+    if _ticket and _can_continue() and _provider.has_method(&"accepted_prior"):
+        var granted: Variant = _provider.call(&"accepted_prior", previous if previous == _seq else 0)
+        if previous == _seq and granted is int and granted == previous: return previous
+    return 0
 
 func _own(handle: RID) -> RID:
     if handle.is_valid(): _owned.append(handle)
@@ -43,26 +64,31 @@ func _unbind() -> void:
 # but its old uniform set still samples the previous guides.
 func _resize_sr(inputs: Inputs, size: Vector2i) -> bool:
     if (inputs.presenter != self or _epoch != inputs.epoch or _seq != inputs.seq
-            or not _provider or not _provider.has_method("resize_sr") or _provider.previous_failed()
+            or not _provider or not _provider.has_method("resize_sr") or not _can_continue()
             or not _targets.resize_sr(_rd, inputs.input_size, size, inputs.output_size, _provider.resize_sr)):
         return false
     _unbind()
     return true
 
 func close() -> void:
+    if _provider: _provider.retire()
+    _provider = null
+    _completion = RID()
     _unbind()
     if is_instance_valid(_rd) and _rd == RenderingServer.get_rendering_device():
         _owned.reverse()
         for handle: RID in _owned: _rd.free_rid(handle)
     _owned.clear()
-    if _provider: _provider.retire()
-    _provider = null
     _targets.close()
     _rd = null
 
 func _start(inputs: Inputs) -> bool:
     _rd = RenderingServer.get_rendering_device()
     if not _rd or not _provider or not inputs.destination.is_valid(): return false
+    if not _provider.has_method(&"deferred_contract") or _provider.deferred_contract() != 1:
+        return false
+    _completion = _own(_rd.storage_buffer_create(4, PackedInt32Array([0]).to_byte_array()))
+    if not _completion.is_valid(): return false
     var source := RDShaderSource.new()
     source.source_vertex = FileAccess.get_file_as_string("res://path_present.vert")
     source.source_fragment = FileAccess.get_file_as_string("res://raster_present.frag")
@@ -110,7 +136,7 @@ func _bind(inputs: Inputs, word: RID) -> bool:
 func evaluate(inputs: Inputs) -> bool:
     if not inputs.is_current(inputs.epoch, inputs.seq): return false
     if not _rd and not _start(inputs): return false
-    if _rd != RenderingServer.get_rendering_device() or _provider.previous_failed(): return false
+    if _rd != RenderingServer.get_rendering_device() or not _can_continue(): return false
     var textures: Array[RID] = [inputs.clean, inputs.device_depth, inputs.motion,
             inputs.validity, _targets._exposure, _targets._output]
     var ids := PackedInt64Array()
@@ -126,12 +152,16 @@ func evaluate(inputs: Inputs) -> bool:
     if manifest.is_empty() or params.size() != 160 or params.decode_u64(152) != inputs.seq:
         return false
     if inputs.camera.reset: _history += 1
-    var result: Variant = _provider.evaluate(manifest, textures, params.duplicate(),
-            inputs.view.duplicate(), inputs.planes, _history)
+    var expected := _ticket + 1
+    if _provider.has_method(&"sources"): _provider.call(&"sources", textures.duplicate())
+    var result: Variant = _provider.enqueue_deferred(manifest, textures, params.duplicate(),
+            inputs.view.duplicate(), inputs.planes, _history, _completion, expected)
     if (not result or result.color != _targets._output or result.history != _history
             or result.seq != inputs.seq or result.epoch != inputs.epoch
-            or not _bind(inputs, result.completion)):
+            or result.completion_word != _completion or result.completion_ticket != expected
+            or not _bind(inputs, _completion)):
         return false
+    _ticket = expected
     _seq = inputs.seq
     _epoch = inputs.epoch
     return true
@@ -141,6 +171,7 @@ func draw(list: int, inputs: Inputs) -> bool:
             or not _rd.uniform_set_is_valid(_set)): return false
     var j: Vector2 = inputs.camera.jitter
     var pc := PackedFloat32Array([j.x, j.y, 0.0, 0.0]).to_byte_array()
+    pc.encode_u32(8, _ticket)
     _rd.draw_list_bind_render_pipeline(list, _pipeline)
     _rd.draw_list_bind_uniform_set(list, _set, 0)
     _rd.draw_list_set_push_constant(list, pc, pc.size())

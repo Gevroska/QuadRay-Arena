@@ -121,6 +121,7 @@ func _check_handoff() -> void:
     var args := PackedStringArray()
     if visit in ["restart", "path", "again"]: args.append("--safe-video")
     if visit in ["path", "again"]: host.menu.path_supported = true
+    if visit == "fallback": host.menu.path_supported = false
     host.open_startup(args)
     var panel := host.campaign
     var manual := visit in ["win", "reopen"]
@@ -192,6 +193,18 @@ func _check_handoff() -> void:
                 or host.stops != (2 if reject else 1) or host.profile.career_slot != -1
                 or host.connecting or host.host_spent or not host.launches.is_empty()):
             quit(35)
+            return
+    elif visit == "fallback":
+        if (host.preset != "faithful" or not panel.visible or not panel.faithful_fallback
+                or panel._stage != 3 or panel._skill != 4 or panel._focus != "play"
+                or not host.video.reflex_requested or host.pending_career != -1
+                or host.profile.best_rank(1, 4) != 2 or host.profile.best_rank(3, 4) != 0
+                or host.connecting or host.host_spent or not host.launches.is_empty()):
+            quit(59)
+            return
+        _key(KEY_ENTER)
+        if not host.now_closing or not host.launches.is_empty():
+            quit(60)
             return
     elif visit in ["path", "again"]:
         if (host.preset != "path" or host.launches != ["PATH 1", "STAGE 1 4"]
@@ -280,7 +293,7 @@ func _check_handoff() -> void:
             quit(43)
             return
     print("QR_HANDOFF_OK ", visit)
-    if visit not in ["win", "restart", "path"]: quit(0)
+    if visit not in ["win", "restart", "fallback", "path"]: quit(0)
 
 func _run() -> void:
     var folder := OS.get_environment("QUADRAY_STATE")

@@ -386,7 +386,7 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
     if traced and not glow.is_empty() and path_view.has_method("detail_coverage"):
         coverage = path_view.detail_coverage(shader)
         jitter = path_view.detail_jitter()
-    raster_active = path_view == null and raster_sr != null and raster_sr.begin(self, data, mode)
+    raster_active = path_view == null and raster_sr != null and raster_sr.begin(self, data, mode, snapshot)
     var dl := rd.draw_list_begin(fb,RenderingDevice.DRAW_CLEAR_ALL,PackedColorArray([Color(0.015,0.024,0.033,1),Color(0,0,0,0)]),1.0,0)
     if dl == RenderingDevice.INVALID_ID:
         fail("draw list")
@@ -478,6 +478,8 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
         p += 144
     rd.draw_list_end()
     if traced: path_view.end_timing(snapshot)
+    if raster_active and raster_sr.controller:
+        raster_sr.controller.call(&"raster_end", raster_sr.epoch, raster_sr.camera.reset)
     if mode=="rt" and not raster_active and data.decode_u32(48)>=64:
         if not rt:
             rt = preload("res://native_trace.gd").new()
@@ -495,7 +497,7 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
     frame_sizes = Vector4i.ZERO
     var actual_input := Vector2i.ZERO
     if raster_active:
-        frame_route = "DLSS SR"
+        frame_route = "SR requested"
         actual_input = raster_sr.input_size
     elif traced and path_view.has_method("presented_route"):
         frame_route = path_view.presented_route()

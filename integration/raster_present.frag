@@ -8,7 +8,7 @@ layout(set=0,binding=1) uniform sampler2D current_frame;
 layout(set=0,binding=2) uniform sampler2D device_depth;
 layout(set=0,binding=3) uniform sampler2D fallback_mask;
 layout(set=0,binding=4,std430) readonly buffer Reconstruction { uint complete; };
-layout(push_constant,std430) uniform Frame { vec2 jitter; vec2 reserved; } frame;
+layout(push_constant,std430) uniform Frame { vec2 jitter; uint expected; uint reserved; } frame;
 
 // Use only current-frame neighbors on the same side of an actor edge.
 // For forward depth the distance from the far plane in device space
@@ -39,7 +39,7 @@ void main() {
     // Coverage includes untracked effects over stationary surfaces. Use
     // current color and retain the actual depth writer for the HUD.
     vec3 rgb;
-    if (complete != 1u || actor)
+    if (frame.expected == 0u || complete != frame.expected || actor)
         rgb = recover(pixel, size, center, z, actor);
     else
         rgb = texelFetch(reconstructed, ivec2(gl_FragCoord.xy), 0).rgb;

@@ -34,6 +34,7 @@ var dlss_root := ""
 # The factory creates a CPU-side adapter only. Device work starts in configure().
 var reconstruction_snapshot: Callable
 var path_provider_factory: Callable
+var raster_provider_factory: Callable
 var display_changed := false
 var display_session := preload("res://video_session.gd").new(preload("res://video_platform.gd").new())
 var video_focus_lost := false
@@ -102,6 +103,7 @@ var skill := 1
 # One retry can restore a validated campaign selection. Never carry it to
 # another slot or content generation, or use it to start a match implicitly.
 var retry_stage := -1
+var retry_faithful := false
 var retry_skill := 1
 var retry_slot := -1
 var retry_key := ""
@@ -490,6 +492,7 @@ func poll_catalog() -> void:
         campaign.show_catalog(records, profile, next_stage, level)
     else:
         campaign.resume_catalog(records, profile)
+    campaign.faithful_fallback = retry_faithful
     clear_stage_retry()
     campaign.show()
     if pending_career >= 0:
@@ -508,6 +511,7 @@ func poll_catalog() -> void:
             play_stage.call_deferred(0, 1 if quick_campaign else 5)
 
 func clear_stage_retry() -> void:
+    retry_faithful = false
     retry_stage = -1
     retry_skill = 1
     retry_slot = -1
@@ -950,12 +954,18 @@ func open_startup(args: PackedStringArray) -> void:
         if not encoded.is_valid_int() or encoded.to_int() < 0 or encoded.to_int() >= 2 * CAREER_RAW: return
         var transition := encoded.to_int() % CAREER_RAW
         var renderer := floori(transition / 2080.0)
-        if renderer == 3 and not menu.path_supported: return
         player_slots.classic = floori(transition / 130.0) % Slots.COUNT
         video.reflex_requested = (floori(transition / 1040.0) % 2) != 0
         video.raw_path = encoded.to_int() >= CAREER_RAW
         pending_career = transition
-        request_catalog(menu.PRESETS[renderer])
+        if renderer == 3 and not menu.path_supported:
+            # Seed the protected retry selection, but never start a match
+            # on a different renderer without the player's confirmation.
+            request_catalog("faithful")
+            pending_career = -1
+            if reading_catalog: retry_faithful = true
+        else:
+            request_catalog(menu.PRESETS[renderer])
         return
     if Slots.is_fresh(state, supported):
         show_content(selected, preset, true)
@@ -1525,7 +1535,7 @@ func load_graphics() -> void:
     dlss_page.show_dlss(dlss_page.upgrade(values), dlss_context(), ModelPolicy.evaluate, "", dlss_writable)
     video.graphics = dlss_page
     video.remember_rr = false
-    video.raster_supported = selected == "classic" and ClassDB.class_exists(&"QRRenderSession")
+    video.raster_supported = selected == "classic" and raster_provider_factory.is_valid()
     video.reflex_available = selected == "classic" and ProjectSettings.get_setting("quadray/latency_session", false)
     video.renderer_choice = preset
     video.path_supported = menu.path_supported
@@ -2058,7 +2068,7 @@ func graphics_plan() -> Dictionary:
     var bank := Profile.new()
     if save_folder.is_empty() or bank.open_dlss(save_folder) != OK: return {}
     var pixels := preload("res://native_render.gd").scene_extent(get_window().size)
-    var raster := selected == "classic" and ClassDB.class_exists(&"QRRenderSession")
+    var raster := selected == "classic" and raster_provider_factory.is_valid()
     return dlss_page.launch_plan(bank.settings, pixels, preset, video.raw_path, dlss_context(), raster)
 
 # Send the one-shot selection immediately before each launch on the owner thread.
@@ -2068,7 +2078,8 @@ func launch_match(request: String) -> String:
     var want_path: bool = preset == "path" and menu.path_supported
     var route := "PATH 1" if want_path else "PATH 0"
     if (not want_path and selected == "classic" and preset in ["faithful", "enhanced", "rt"]
-            and ClassDB.class_exists(&"QRRenderSession") and not save_folder.is_empty()):
+            and raster_provider_factory.is_valid() and not save_folder.is_empty()
+            and OS.get_environment("QR_RASTER_SR") != "1"):
         if graphics_plan().get("requested", "off") == "sr":
             route = "RASTER_SR 1"
     if control(route) != "READY": return "VIEW_ROUTE"
@@ -2088,6 +2099,7 @@ func open_match() -> void:
     if not plan.is_empty():
         active.reconstruction_plan = plan
         active.path_provider_factory = path_provider_factory
+        active.raster_provider_factory = raster_provider_factory
         active.output_size = plan.output
         active.bounces = plan.settings.bounces
         active.path_samples = plan.settings.samples

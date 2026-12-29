@@ -317,6 +317,37 @@ var _target_fps := 0
 func bind_launch(plan: Dictionary, factory: Callable) -> bool:
     if (not desktop or raw_path or _provider or _generation or not factory.is_valid()
             or plan.get("renderer") != "path" or plan.get("raw_path") != false): return false
+    if not _read_profile(plan): return false
+    var provider: Variant = factory.call(plan.duplicate(true))
+    if not provider is ReconstructionProvider:
+        _launch_mode = 0
+        agreed_input = Vector2i.ZERO
+        agreed_output = Vector2i.ZERO
+        _target_fps = 0
+        _launch_levels.clear()
+        _launch_input = Vector2i.ZERO
+        return false
+    set_provider(provider)
+    return true
+
+# Raster uses the same profile validation and delayed GPU controller on
+# a fresh instance. Only the presenter acquires and retires the provider.
+func bind_raster(plan: Dictionary, renderer: String, factory: Callable,
+        inputs: RefCounted, presenter: RefCounted) -> Variant:
+    if (renderer not in ["faithful", "enhanced", "rt"] or renderer != plan.get("renderer")
+            or plan.get("raw_path") != false or plan.get("requested") != "sr"
+            or not factory.is_valid() or _generation or _provider or _launch_mode
+            or not _read_profile(plan)): return null
+    var provider: Variant = factory.call(plan.duplicate(true))
+    if not provider is ReconstructionProvider or provider.deferred_contract() != 1: return null
+    desktop = true
+    inputs.input_size = agreed_input
+    inputs.output_size = agreed_output
+    if _target_fps: inputs.controller = self
+    presenter.call(&"install", inputs, provider)
+    return inputs
+
+func _read_profile(plan: Dictionary) -> bool:
     var request: Variant = plan.get("supported")
     if not request is Dictionary or request.is_empty(): return false
     var feature: Variant = request.get("feature")
@@ -339,15 +370,12 @@ func bind_launch(plan: Dictionary, factory: Callable) -> bool:
                 or (not approved.is_empty() and size.x <= approved.back().x)
                 or not Images.valid_extents(size, dst, true)): return false
         approved.append(size)
-    var provider: Variant = factory.call(plan.duplicate(true))
-    if not provider is ReconstructionProvider: return false
     agreed_input = src
     _launch_input = src
     agreed_output = dst
     _launch_mode = Images.SR if feature == "sr" else Images.RR
     _launch_levels = approved
     _target_fps = fps
-    set_provider(provider)
     return true
 
 var _targets := Targets.new()
@@ -702,6 +730,31 @@ func _sr_step(report: Array[Dictionary], current: int) -> Vector2i:
     else:
         _pressure = 0
     return Vector2i.ZERO
+
+# Raster uses successful draws as the sample clock, just like tracing.
+# Read and resize before preparing a new camera. Keep old input bindings
+# and history intact if the runtime rejects a proposed grid.
+func raster_start(rd: RenderingDevice, inputs: Variant, steady: bool) -> void:
+    if not steady or not rd or rd != RenderingServer.get_rendering_device():
+        _reset_adaptive()
+        return
+    _generation = inputs.epoch
+    _device = rd
+    var size := _sr_step(_read_times(rd), _frames + 1)
+    if size != Vector2i.ZERO:
+        var accepted: bool = inputs.resize_sr(rd, _generation, size, agreed_output)
+        _resize_result(accepted)
+        if accepted:
+            agreed_input = size
+            _reset_adaptive()
+            return
+    _timing_key = _time_key(_generation, _frames + 1)
+    rd.capture_timestamp(_timing_key + "/start")
+
+func raster_end(epoch: int, reset: bool) -> void:
+    _frames += 1
+    if reset: _reset_adaptive()
+    elif not _timing_key.is_empty(): end_timing({"epoch": epoch})
 
 func _steady_sr(output: Vector2i, packet: Dictionary) -> bool:
     var previous := _scene.frame_id()

@@ -25,6 +25,8 @@ static func world_draw_count(packet: PackedByteArray) -> int:
         return -1
     var split := count
     var vertex := 0
+    var prefix := false
+    var main := false
     for i in count:
         var p := start + i * 144
         var kind := packet.decode_u32(p + 92)
@@ -35,17 +37,24 @@ static func world_draw_count(packet: PackedByteArray) -> int:
             return -1
         vertex += vertices
         if vertex * 32 > length: return -1
+        var source := packet.decode_u32(p + 140)
+        var full := (packet.decode_s32(p + 116) == 0 and packet.decode_s32(p + 120) == 0
+                and packet.decode_s32(p + 124) == 960 and packet.decode_s32(p + 128) == 540)
+        # Full-screen background models before a camera are not small HUD
+        # views. Keep their order, including secondary geometry. world_push
+        # marks both sources as untracked for the current-frame resolve.
+        if not main and full and kind != 2 and overlay == 2 and source == 0:
+            prefix = true
+            continue
+        if prefix and not main and full and kind != 2 and overlay != 2 and source == 3:
+            continue
         if kind == 2 or overlay == 2:
+            if not main: return -1
             if split == count: split = i
         else:
-            # +132 and overlay 1 are path replay policy, never HUD markers.
-            # Keep compressed weapon depth, sky and effects in submission order.
-            if (split != count or packet.decode_u32(p + 140) not in [1, 2]
-                    or packet.decode_s32(p + 116) != 0
-                    or packet.decode_s32(p + 120) != 0
-                    or packet.decode_s32(p + 124) != 960 or packet.decode_s32(p + 128) != 540):
-                return -1
-    return split if split > 0 and vertex * 32 == length else -1
+            if split != count or not full or source not in [1, 2]: return -1
+            main = true
+    return split if main and vertex * 32 == length else -1
 
 # Apply only to the per-draw copy of viewport.xy (push bytes 96, 100).
 # scene.vert transforms the legacy viewport and then flips clip-space Y.
@@ -68,6 +77,8 @@ var input_size := Vector2i.ZERO
 var output_size := Vector2i.ZERO
 # Method callables are weak. Retain the presenter until its render-thread teardown.
 var presenter: RefCounted
+var controller: RefCounted
+var previous_presented := 0
 var evaluate: Callable
 var present: Callable
 var retire: Callable
@@ -113,6 +124,7 @@ func close() -> void:
     discard()
     if not _disabled and retire.is_valid(): retire.call()
     presenter = null
+    controller = null
     _disabled = true
     if is_instance_valid(_rd) and _rd == RenderingServer.get_rendering_device():
         _pipelines.close()
@@ -133,27 +145,40 @@ func discard() -> void:
 func is_current(generation: int, frame: int) -> bool:
     return _ready and generation == epoch and frame == seq and not _disabled
 
-func prepare(data: PackedByteArray, mode: String) -> bool:
+func prepare(data: PackedByteArray, mode: String, paused := false) -> bool:
     _ready = false
-    _committed = false
-    split = world_draw_count(data)
-    if (split < 1 or mode not in ["faithful", "enhanced", "rt"]
+    var boundary := world_draw_count(data)
+    if (boundary < 1 or mode not in ["faithful", "enhanced", "rt"]
             or not Images.valid_extents(input_size, output_size, true)):
         discard()
         return false
     var end := data.size() - 16
     var offset := data.size() - data.decode_u32(48)
-    view = data.slice(offset, offset + 56)
-    planes = Vector2(data.decode_float(end), data.decode_float(end + 4))
-    epoch = data.decode_u32(56)
-    seq = data.decode_u32(52)
+    var next_view := data.slice(offset, offset + 56)
+    var next_planes := Vector2(data.decode_float(end), data.decode_float(end + 4))
+    var next_epoch := data.decode_u32(56)
+    var next_seq := data.decode_u32(52)
+    # A resize discards history. Validate against the old grid before
+    # consuming delayed timings, then install this packet on the new grid.
+    if controller:
+        var steady := (not paused and _committed and _mode == mode
+                and camera.continues_sr(next_epoch, next_seq, data.decode_u32(end + 8),
+                        next_view, next_planes, data.decode_u32(end + 12),
+                        input_size, output_size, previous_presented))
+        controller.call(&"raster_start", _rd, self, steady)
+    _committed = false
+    split = boundary
+    view = next_view
+    planes = next_planes
+    epoch = next_epoch
+    seq = next_seq
     var last := 64 + data.decode_u32(8) + (split - 1) * 144
     var triangles := (int(data.decode_float(last + 72)) + data.decode_u32(last + 112)) / 3
     if mode != _mode: camera.discard()
     _mode = mode
     if not camera.prepare(epoch, seq, data.decode_u32(end + 8), view, planes, triangles,
             0, input_size, output_size, data.decode_u32(end + 12), PackedByteArray(),
-            PackedByteArray(), false, true):
+            PackedByteArray(), false, true, previous_presented):
         discard()
         return false
     return true
@@ -307,7 +332,7 @@ func _world(renderer: Variant, data: PackedByteArray) -> bool:
         var state := data.decode_u32(p + 80)
         var overlay := (state & 0x10100) != 0x100
         var pipeline: RID = _pipelines.pipeline(state, data.decode_u32(p+104),
-                data.decode_u32(p+108) != 0, 1, overlay, overlay and data.decode_u32(p+140) == 2)
+                data.decode_u32(p+108) != 0, 1, overlay, overlay and data.decode_u32(p+140) != 1)
         if not pipeline.is_valid(): return false
         states.append(pipeline)
     var dl := _rd.draw_list_begin(_grid._fb, RenderingDevice.DRAW_CLEAR_ALL,
@@ -369,12 +394,15 @@ func _guides(data: PackedByteArray) -> bool:
     _rd.compute_list_end()
     return true
 
-func begin(renderer: Variant, data: PackedByteArray, mode: String) -> bool:
+func begin(renderer: Variant, data: PackedByteArray, mode: String, snapshot: Dictionary = {}) -> bool:
     if (_disabled or not evaluate.is_valid() or not present.is_valid() or not retire.is_valid()
             or renderer.extent != output_size):
         discard()
         return false
-    if not prepare(data, mode): return false
+    previous_presented = 0
+    if presenter and presenter.has_method(&"previous_frame"):
+        previous_presented = presenter.call(&"previous_frame", snapshot.get("previous_presented", 0))
+    if not prepare(data, mode, snapshot.get("adaptive_paused", false)): return false
     if ((not _rd and not _allocate(renderer.rd, renderer.fb)) or _rd != renderer.rd
             or input_size != _grid._size or not _world(renderer, data) or not _guides(data)):
         close()

@@ -26,6 +26,10 @@ def editor_env(tmp, **overrides):
                 TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp, **overrides)
 
 
+needs_editor = unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
+                         "Needs the external Godot editor and lab")
+
+
 class DesktopTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -286,8 +290,7 @@ int main() {
         project = (self.work/"project.godot").read_text(encoding="utf-8")
         self.assertIn("free_only=true", project)
 
-    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
-                         "Needs the external Godot editor and lab")
+    @needs_editor
     def test_desktop_menus_and_saves(self):
         lab = desktop.external("QUADRAY_LAB")
         with tempfile.TemporaryDirectory(dir=lab, prefix="slots-") as tmp:
@@ -307,8 +310,7 @@ int main() {
                 self.assertEqual(result.returncode, 0, check)
                 self.assertTrue("ERROR:" not in log and "QR_" + check.upper() + "_OK" in log, check)
 
-    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
-                         "Needs the external Godot editor and lab")
+    @needs_editor
     def test_desktop_storage_recovery(self):
         lab = desktop.external("QUADRAY_LAB")
         with tempfile.TemporaryDirectory(dir=lab, prefix="startup-") as tmp:
@@ -462,8 +464,7 @@ func _exercise() -> void:
             self.assertIn("QR_DESKTOP_FAIL ROOT_UNSAFE stage=storage", log)
             self.assertFalse(any(denied.iterdir()))
 
-    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
-                         "Needs the external Godot editor and lab")
+    @needs_editor
     def test_campaign_final_replay(self):
         lab = desktop.external("QUADRAY_LAB")
         with tempfile.TemporaryDirectory(dir=lab, prefix="final-") as tmp:
@@ -499,13 +500,15 @@ func _exercise() -> void:
             expected = 8320 + 1 + 26 * (3 + 5 * (7 + 8 * (1 + 2 * 2)))
             resume = None
             for visit in ("win", "timeout", "retry_slot", "retry_catalog", "restart", "loss", "reopen",
-                          "locked", "foreign", "path", "again"):
+                          "locked", "foreign", "fallback", "path", "again"):
                 with self.subTest(visit=visit):
                     env["QR_FIXTURE_VISIT"] = visit
                     env["QR_CAREER_KEY"] = ("b" if visit == "foreign" else "a") * 64
                     env.pop("QR_CAREER_NEXT", None)
                     if visit in ("restart", "loss", "retry_slot", "retry_catalog"):
                         env["QR_CAREER_NEXT"] = str(resume)
+                    elif visit == "fallback":
+                        env.update(QR_CAREER_NEXT=str(expected + 2080 + 2), QR_PATH_VIEW="1", QR_DESKTOP_WORLD="1")
                     elif visit in ("path", "again"):
                         code = expected + 2080 if visit == "path" else resume
                         env.update(QR_CAREER_NEXT=str(code), QR_PATH_VIEW="1", QR_DESKTOP_WORLD="1")
@@ -517,7 +520,9 @@ func _exercise() -> void:
                                           "--", "--synthetic-career"], cwd=work, env=env,
                                          capture_output=True, timeout=30)
                     log = (work / logfile).read_text(encoding="utf-8")
-                    if visit in ("win", "restart", "path"):
+                    if visit == "fallback":
+                        self.assertEqual(run.returncode, base + expected - 4160 + 2)
+                    elif visit in ("win", "restart", "path"):
                         self.assertEqual(run.returncode, base + expected + (2080 if visit == "path" else 0))
                         resume = run.returncode - base
                     else:
@@ -526,8 +531,7 @@ func _exercise() -> void:
                     self.assertIn("QR_HANDOFF_OK " + visit, log)
             self.assertFalse(any(("b" * 64) in item.name for item in saves.iterdir()))
 
-    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
-                         "Needs the external Godot editor and lab")
+    @needs_editor
     def test_desktop_latency(self):
         lab = desktop.external("QUADRAY_LAB")
         with tempfile.TemporaryDirectory(dir=lab, prefix="cadence-") as tmp:
@@ -598,8 +602,7 @@ func check(s, packet: PackedByteArray) -> int:
             self.assertEqual(result.returncode, 0)
             self.assertTrue("ERROR:" not in log and "QR_CADENCE_OK" in log)
 
-    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
-                         "Needs the external Godot editor and lab")
+    @needs_editor
     def test_completed_campaign_transitions(self):
         lab = desktop.external("QUADRAY_LAB")
         with tempfile.TemporaryDirectory(dir=lab, prefix="transitions-") as tmp:
@@ -2486,8 +2489,7 @@ func run() -> void:
             self.assertEqual(result.returncode, 0, "transition check")
             self.assertTrue("ERROR:" not in log and "QR_TRANSITIONS_OK" in log, "transition check")
 
-    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
-                         "Needs the external Godot editor and lab")
+    @needs_editor
     def test_training_camera_packets(self):
         lab = desktop.external("QUADRAY_LAB")
         with tempfile.TemporaryDirectory(dir=lab, prefix="training-") as tmp:
@@ -2670,8 +2672,7 @@ func _initialize() -> void:
             self.assertEqual(log.splitlines().count("QR_TRAINING_CUE_SEEN"), 1)
             self.assertEqual(log.splitlines().count("QR_TRAINING_CUE_BURST"), 1)
 
-    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
-                         "Needs the external Godot editor and lab")
+    @needs_editor
     def test_native_scene_extents(self):
         lab = desktop.external("QUADRAY_LAB")
         with tempfile.TemporaryDirectory(dir=lab, prefix="extents-") as tmp:

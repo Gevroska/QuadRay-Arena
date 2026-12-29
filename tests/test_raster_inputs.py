@@ -192,6 +192,21 @@ func check() -> String:
     if Planner.world_draw_count(b) != 5 or b != original: return "world suffix"
     if Planner.world_draw_count(packet([world, model, flare])) != 3: return "no HUD"
     if Planner.world_draw_count(packet([world, head])) != 1: return "3D status"
+    var background := packet([head, world, world, flat, head])
+    var start := 64 + 96 * 5
+    background.encode_u32(start + 124, 960)
+    background.encode_u32(start + 128, 540)
+    background.encode_u32(start + 140, 0)
+    background.encode_u32(start + 144 + 140, 3)
+    if Planner.world_draw_count(background) != 3: return "3D background"
+    for j in [0,1]:
+        if Planner.world_push(background, start + 144*j, Vector2.ZERO, false).decode_u32(88) != 4:
+            return "background reprojection"
+    var no_main := background.duplicate()
+    no_main.encode_u32(start + 288 + 140, 3)
+    if Planner.world_draw_count(no_main) != -1: return "no primary view"
+    background.encode_u32(start + 124, 96)
+    if Planner.world_draw_count(background) != -1: return "small status before world"
     if Planner.world_draw_count(packet([world, flat, model])) != -1: return "interleaved"
     if Planner.world_draw_count(packet([world, head, flare])) != -1: return "late effect"
     if Planner.world_draw_count(packet([flat, head])) != -1: return "menu"
@@ -268,7 +283,10 @@ func _initialize() -> void:
     quit()
 '''
 
-GPU = r'''# Read back the real SR inputs on the render thread without an SDK or a provider.
+GPU = r'''# Exercise the real render-thread inputs and presenter without a vendor SDK.
+const View := preload("res://path_view.gd")
+const RasterPresenter := preload("res://raster_present.gd")
+
 class ReadGrid extends Planner.Grid:
     func _texture(format: int, usage: int) -> RID:
         return super._texture(format, usage | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT)
@@ -296,6 +314,28 @@ func _finish(issue: String) -> void:
         printerr("QR_EFFECT_COVERAGE_FAIL ",issue)
         quit(1)
 
+func _scene(draws: Array, i: int) -> PackedByteArray:
+    var kinds := []
+    for draw in draws: kinds.append([draw[4] - 1,0])
+    var data := packet(kinds)
+    data.encode_u32(52, 5 + i)
+    data.encode_u32(data.size()-8, 100 + 16*i)
+    for j in draws.size():
+        var p := 64 + 96 * draws.size() + 144*j
+        var spec: Array = draws[j]
+        data.encode_float(p,spec[1])
+        data.encode_float(p+20,spec[1])
+        data.encode_float(p+56,spec[1]*spec[2])
+        data.encode_float(p+60,spec[1])
+        data.encode_u32(p+80,spec[0])
+        data.encode_u32(p+96,1)
+        for k in 3:
+            var pos := 64 + 96*j + 32*k
+            data.encode_float(pos, 3.0 if k == 1 else -1.0)
+            data.encode_float(pos+4, 3.0 if k == 2 else -1.0)
+            data.encode_u32(pos+28,spec[3])
+    return data
+
 func _exercise(renderer: Renderer, route: Planner) -> String:
     var rd := renderer.rd
     if not renderer.register_image(1, PackedInt32Array([1,1,1,0,-1]).to_byte_array()): return "image"
@@ -316,25 +356,7 @@ func _exercise(renderer: Renderer, route: Planner) -> String:
             [wall,alpha],[wall,cutout],[wall,glow,glow]]
     for i in cases.size():
         var draws: Array = cases[i]
-        var kinds := []
-        for draw in draws: kinds.append([draw[4] - 1,0])
-        var data := packet(kinds)
-        data.encode_u32(52, 5 + i)
-        data.encode_u32(data.size()-8, 100 + 16*i)
-        for j in draws.size():
-            var p := 64 + 96 * draws.size() + 144*j
-            var spec: Array = draws[j]
-            data.encode_float(p,spec[1])
-            data.encode_float(p+20,spec[1])
-            data.encode_float(p+56,spec[1]*spec[2])
-            data.encode_float(p+60,spec[1])
-            data.encode_u32(p+80,spec[0])
-            data.encode_u32(p+96,1)
-            for k in 3:
-                var pos := 64 + 96*j + 32*k
-                data.encode_float(pos, 3.0 if k == 1 else -1.0)
-                data.encode_float(pos+4, 3.0 if k == 2 else -1.0)
-                data.encode_u32(pos+28,spec[3])
+        var data := _scene(draws,i)
         if rd.buffer_update(renderer.mesh, 0, 64 + 96*draws.size(), data) != OK: return "mesh"
         if not route.prepare(data,"faithful") or not route._world(renderer,data) or not route._guides(data):
             return "dispatch"
@@ -353,6 +375,125 @@ func _exercise(renderer: Renderer, route: Planner) -> String:
         if mask != (255 if moving else 0): return "coverage %d" % i
         if valid != (0 if moving or i == 0 else 255): return "validity %d" % i
         if not route.camera.commit(5+i): return "commit"
+    # Untracked full-screen passes must preserve the current background
+    # even without their own depth write. The primary layer is additive.
+    for j in 2:
+        var data := _scene([glow if j == 0 else black,black if j == 0 else glow,layer],cases.size()+j)
+        var p := 64+96*3
+        data.encode_u32(p+136,2)
+        data.encode_u32(p+140,0)
+        data.encode_u32(p+144+140,3)
+        if rd.buffer_update(renderer.mesh,0,p,data) != OK: return "background mesh"
+        if not route.prepare(data,"faithful") or not route._world(renderer,data) or not route._guides(data):
+            return "background dispatch"
+        if rd.texture_get_data(route.fallback_mask,0)[180*640+320] != 255: return "background mask %d" % j
+        if not route.camera.commit(5+cases.size()+j): return "background commit"
+    return _presentation(renderer, route, cases.size()+2)
+
+# Allow a synthetic SR writer to clear slot 5 without an additional shader.
+class ClearTargets extends "res://path_targets.gd":
+    func _create(fmt: RDTextureFormat, data: Array[PackedByteArray]) -> RID:
+        if fmt.usage_bits & WRITE: fmt.usage_bits |= RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
+        return super._create(fmt, data)
+
+class Deferred extends View.ReconstructionProvider:
+    var rd: RenderingDevice
+    var word: RID
+    var output: RID
+    var ticket := 0
+    var checked := 0
+    var prior := 0
+    var calls := 0
+    var retired := false
+
+    func configure(device: RenderingDevice, _input: Vector2i, _output: Vector2i) -> int:
+        rd = device
+        return View.Images.SR
+
+    func deferred_contract() -> int:
+        return 1
+
+    func recorded_deferred(buffer: RID, expected: int) -> bool:
+        # Registration succeeds even when the GPU word is stale.
+        if expected == checked: return false
+        checked = expected
+        return buffer == word and expected == ticket
+
+    func accepted_prior(previous: int) -> int:
+        # A stale provider confirmation must not authorize a missing presentation.
+        return previous if previous else prior
+
+    func enqueue_deferred(manifest: PackedByteArray, textures: Array[RID], _params: PackedByteArray,
+            _camera: PackedByteArray, _planes: Vector2, history: int, buffer: RID, expected: int) -> View.Submission:
+        if textures.size() != 6 or not buffer.is_valid() or expected <= ticket: return null
+        if calls == 0:
+            word = buffer
+            output = textures[5]
+        if buffer != word or textures[5] != output: return null
+        calls += 1
+        prior = manifest.decode_u64(8)
+        ticket = expected
+        # The second draw reuses both allocations untouched. The third publishes
+        # a new color and ticket. The last receipt echoes a wrong ticket.
+        if calls in [1,3]:
+            var color := Color.RED if calls == 1 else Color.MAGENTA
+            if rd.texture_clear(output, color, 0, 1, 0, 1) != OK: return null
+            var value := PackedByteArray()
+            value.resize(4)
+            value.encode_u32(0, ticket)
+            if rd.buffer_update(word, 0, 4, value) != OK: return null
+        var receipt := View.Submission.new(output, manifest.decode_u64(8), manifest.decode_u64(16), history)
+        receipt.completion_word = word
+        receipt.completion_ticket = ticket - 1 if calls == 4 else ticket
+        return receipt
+
+    func retire() -> void:
+        retired = true
+
+func _presentation(renderer: Renderer, route: Planner, first: int) -> String:
+    var provider := Deferred.new()
+    var presenter := RasterPresenter.new()
+    presenter._targets = ClearTargets.new()
+    presenter.install(route, provider)
+    var rd := renderer.rd
+    var size := renderer.extent
+    var actor_colors := [0xffffff00, 0xffff0000, 0xff00ffff, 0xffff0000]
+    var expected := [0xff0000ff, 0xff00ff00, 0xffff00ff]
+    var published := 0
+    for i in 4:
+        var wall := [0x100,64.0,0.5,0xffff0000 if i == 0 else 0xff00ff00,1]
+        var actor := [0x100,32.0,0.0,actor_colors[i],2]
+        var data := _scene([wall,actor],first+i)
+        # Shrink the actor triangle to the lower left. At mid-height the
+        # quarter-width pixel sees the actor and three-quarter sees the wall.
+        data.encode_float(64+96+32,1.0)
+        data.encode_float(64+96+64+4,1.0)
+        if rd.buffer_update(renderer.mesh, 0, 64+2*96, data) != OK: return "present mesh"
+        if i > 0:
+            if presenter.previous_frame(0) != 0: return "missing presentation"
+            if presenter.previous_frame(provider.prior) != provider.prior: return "previous frame"
+        var ready := route.begin(renderer,data,"faithful", {"previous_presented": first+i+4})
+        if i == 3:
+            if ready or provider.calls != 4 or not provider.retired: return "bad receipt accepted"
+            break
+        if not ready: return "present begin %d" % i
+        var list := rd.draw_list_begin(renderer.fb, RenderingDevice.DRAW_CLEAR_ALL,
+                PackedColorArray([Color.BLACK, Color.BLACK]), 1.0, 0)
+        if list == RenderingDevice.INVALID_ID: return "present list"
+        var drawn := route.draw(list)
+        rd.draw_list_end()
+        if not drawn: return "present draw %d" % i
+        var pixels := rd.texture_get_data(renderer.target,0)
+        if pixels.size() != size.x * size.y * 4: return "present readback"
+        var row := (size.y / 2) * size.x
+        var left := pixels.decode_u32(4 * (row + size.x / 4))
+        var right := pixels.decode_u32(4 * (row + 3 * size.x / 4))
+        if i != 1: published = provider.ticket
+        var value := rd.buffer_get_data(provider.word,0,4)
+        if value.size() != 4 or value.decode_u32(0) != published: return "completion word %d" % i
+        print("QR_RASTER_PRESENT ticket=%d word=%d actor=%08x wall=%08x" % [provider.ticket,published,left,right])
+        if left != actor_colors[i] or right != expected[i]:
+            return "present %d actor=%08x wall=%08x" % [i,left,right]
     return ""
 '''
 
@@ -535,7 +676,9 @@ int main(void) {
                          "Opt-in Vulkan raster coverage check")
     def test_effect_coverage(self):
         self.stage_scripts()
-        for name in ("scene.vert", "scene.frag", "raster_guides.glsl"):
+        for name in ("scene.vert", "scene.frag", "raster_guides.glsl", "path_present.vert", "raster_present.frag",
+                     "path_view.gd", "path_materials.gd", "world_trace.gd", "world_atlas.gd",
+                     "path_resolve.gd", "path_present.gd"):
             shutil.copyfile(INTEGRATION / name, self.work / name)
         script = CHECK[:CHECK.index("# Only allocation")] + GPU
         (self.work / "effects.gd").write_text(script, encoding="ascii")
@@ -544,6 +687,7 @@ int main(void) {
                                  "--disable-crash-handler", "--path", self.work, "--script", "res://effects.gd",
                                  "--log-file", self.work / "effects.log"], cwd=self.work, env=self.env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=120)
+        self.assertEqual(result.stdout.count(b"QR_RASTER_PRESENT ticket="), 3)
         self.assertIn(b"QR_EFFECT_COVERAGE_OK", result.stdout)
         self.assertNotIn(b"ERROR:", result.stdout)
 

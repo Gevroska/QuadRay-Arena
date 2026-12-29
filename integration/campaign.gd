@@ -51,9 +51,12 @@ func resume_catalog(records: Array, progress: RefCounted) -> void:
             stage = upcoming
     show_catalog(records, career, stage, career.last_skill)
 
+var faithful_fallback := false
+
 func show_catalog(records: Array, progress: RefCounted, stage: int, skill: int) -> void:
     if _pending or _reset_pending:
         return
+    faithful_fallback = false
     clear_preview()
     _records = records
     _progress = progress as Profile
@@ -515,6 +518,7 @@ func _draw() -> void:
     elif "confirm_reset" in _actions: hint = "ESC    Keep progress      TAB    Navigate"
     elif "keep" in _actions: hint = "ESC    Keep result      TAB    Navigate"
     elif _pending: hint = "ENTER    Retry save      Alt+F4    Quit options"
+    elif faithful_fallback and _result.is_empty(): hint = "Path tracing unavailable. Play uses Faithful."
     _text(Vector2(52, 516), hint, 15, STEEL, 405)
     if _count() > _capacity():
         var span := "%d–%d of %d" % [_scroll + 1, _scroll + _capacity(), _count()]

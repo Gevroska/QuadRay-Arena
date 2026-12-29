@@ -89,6 +89,10 @@ def match_adapter(text):
             candidate.desktop = true
             candidate.bind_launch(reconstruction_plan, path_provider_factory)
             renderer.path_view = candidate
+    elif selected in ["faithful", "enhanced", "rt"] and not world_attached:
+        renderer.raster_sr = preload("res://path_view.gd").new().bind_raster(
+                reconstruction_plan, selected, raster_provider_factory,
+                preload("res://raster_inputs.gd").new(), preload("res://raster_present.gd").new())
 """)
     edit("    if world_probe != null and has_camera:\n        world_probe.submit(b, end)\n", '')
     edit("extends SceneTree", """extends Node
@@ -100,6 +104,7 @@ var automated := false
 var selected := "faithful"
 var reconstruction_plan: Dictionary = {}
 var path_provider_factory: Callable
+var raster_provider_factory: Callable
 var raw_path := false
 var bounces := 3
 var path_samples := 1
@@ -274,7 +279,10 @@ func step() -> bool:''')
         if (suspended or (latency and frames < 100)) and not snapshot.is_empty(): snapshot.adaptive_paused = true
         if latency and not snapshot.is_empty():
             var previous := latency.previous_scene()
-            if previous > 0: snapshot.previous_presented = previous""")
+            if previous > 0: snapshot.previous_presented = previous
+    elif renderer.raster_sr != null and has_camera:
+        snapshot.adaptive_paused = suspended or (latency != null and frames < 100)
+        if latency: snapshot.previous_presented = latency.previous_scene()""")
     draw = "    RenderingServer.call_on_render_thread(renderer.draw.bind(b,new_images,mode,snapshot))"
     edit(draw, """    if latency: latency.before_draw()
     var before: int = renderer.rendered if latency else 0

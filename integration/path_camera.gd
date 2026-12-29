@@ -291,7 +291,7 @@ func prepare(generation: int, frame: int, time_ms: int, camera: PackedByteArray,
     # matrix instead of rebuilding it with the current clipping range.
     var projection := Vector3(tangents.x, tangents.y, planes.x)
     history_reason = _history_gate(generation, frame, continuity, input_extent, output_extent,
-            0 if fixed_grid or negotiated else previous_presented)
+            0 if fixed_grid else previous_presented)
     # DLAA loss changes the sampling route without changing either extent.
     if history_reason == &"" and (negotiated != _negotiated or fixed_grid != _fixed_grid):
         history_reason = &"route"

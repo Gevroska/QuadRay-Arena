@@ -166,6 +166,9 @@ int launch(const fs::path &app, const fs::path &root, const std::wstring &test, 
             values[L"QR_DESKTOP_WORLD"] = L"1";
         }
     }
+    // Embedded simulation inherits the camera protocol at process start.
+    // Extra camera metadata alone never selects a reconstruction route.
+    if (!values.count(L"QR_PATH_VIEW")) values[L"QR_RASTER_SR"] = L"1";
 #endif
     std::wstring env;
     for (const auto &item : values) {
