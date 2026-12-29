@@ -709,7 +709,16 @@ func _launch_plans() -> void:
             and plan.settings.target_fps == 90, "RR retains dormant SR settings without enabling resizing")
     plan = Menu.launch_plan(v, dst, "path", true, c)
     _check(plan.requested == "off" and plan.raw_path and plan.supported.is_empty()
-            and plan.settings == v, "raw path bypass preserves the bank")
+            and plan.settings == v and plan.trace_limit == Menu.OUTPUTS["4k"],
+            "raw bypass keeps the native limit and preserves the RR bank")
+    var sr := v.duplicate()
+    sr.mode = "sr"
+    sr.output_percent = 200
+    var raw := Menu.launch_plan(sr, dst, "path", true, c)
+    _check(raw.output == Vector2i(5120, 2880) and raw.trace_limit == Menu.OUTPUTS["4k"]
+            and raw.supported.is_empty() and raw.requested == "off" and raw.settings == sr
+            and Menu.launch_plan(sr, dst, "path", false, c).trace_limit == Menu.INPUT,
+            "raw respects the scene limit above 4K while SR keeps its safe fallback")
     plan = Menu.launch_plan(v, dst, "faithful", false, c)
     _check(plan.requested == "sr" and plan.supported.is_empty(), "raster needs camera transport")
     plan = Menu.launch_plan(v, dst, "faithful", false, c, true)

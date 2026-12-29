@@ -498,15 +498,16 @@ func _exercise() -> void:
             # Stage one, skill four, slot seven, Reflex On, RT renderer, raw requested.
             expected = 8320 + 1 + 26 * (3 + 5 * (7 + 8 * (1 + 2 * 2)))
             resume = None
-            for visit in ("win", "restart", "loss", "reopen", "locked", "foreign", "path"):
+            for visit in ("win", "restart", "loss", "reopen", "locked", "foreign", "path", "again"):
                 with self.subTest(visit=visit):
                     env["QR_FIXTURE_VISIT"] = visit
                     env["QR_CAREER_KEY"] = ("b" if visit == "foreign" else "a") * 64
                     env.pop("QR_CAREER_NEXT", None)
                     if visit in ("restart", "loss"):
                         env["QR_CAREER_NEXT"] = str(resume)
-                    elif visit == "path":
-                        env.update(QR_CAREER_NEXT=str(expected + 2080), QR_PATH_VIEW="1", QR_DESKTOP_WORLD="1")
+                    elif visit in ("path", "again"):
+                        code = expected + 2080 if visit == "path" else resume
+                        env.update(QR_CAREER_NEXT=str(code), QR_PATH_VIEW="1", QR_DESKTOP_WORLD="1")
                     elif visit in ("locked", "foreign"):
                         env["QR_CAREER_NEXT"] = str(expected + (4 if visit == "locked" else 0))
                     logfile = visit + ".log"
@@ -515,8 +516,8 @@ func _exercise() -> void:
                                           "--", "--synthetic-career"], cwd=work, env=env,
                                          capture_output=True, timeout=30)
                     log = (work / logfile).read_text(encoding="utf-8")
-                    if visit in ("win", "restart"):
-                        self.assertEqual(run.returncode, base + expected)
+                    if visit in ("win", "restart", "path"):
+                        self.assertEqual(run.returncode, base + expected + (2080 if visit == "path" else 0))
                         resume = run.returncode - base
                     else:
                         self.assertEqual(run.returncode, 0)

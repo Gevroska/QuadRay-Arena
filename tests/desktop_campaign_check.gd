@@ -89,6 +89,22 @@ func _check_handoff() -> void:
         if preload("res://slots.gd").choose(folder, "classic", 7, "Pilot", "rt", ["classic"]) != OK:
             quit(31)
             return
+    if visit == "path":
+        var graphics := preload("res://profile.gd").new()
+        if graphics.open_dlss(folder) != OK:
+            quit(45)
+            return
+        var saved := preload("res://dlss_page.gd").upgrade(graphics.settings)
+        saved.mode = "rr"
+        saved.upscale = true
+        saved.target = "4k"
+        saved.trace = "1080p"
+        saved.bounces = 1
+        saved.samples = 4
+        graphics.settings = saved
+        if graphics.save() != OK:
+            quit(46)
+            return
     ProjectSettings.set_setting("quadray/embedded_career", true)
     var host := Host.new()
     root.add_child(host)
@@ -96,8 +112,8 @@ func _check_handoff() -> void:
     # The synthetic argument skipped hardware configuration. Exercise the
     # real resume decoder, including safe display recovery.
     var args := PackedStringArray()
-    if visit in ["restart", "path"]: args.append("--safe-video")
-    if visit == "path": host.menu.path_supported = true
+    if visit in ["restart", "path", "again"]: args.append("--safe-video")
+    if visit in ["path", "again"]: host.menu.path_supported = true
     host.open_startup(args)
     var panel := host.campaign
     var manual := visit in ["win", "reopen"]
@@ -119,12 +135,26 @@ func _check_handoff() -> void:
                 or host.connecting or host.host_spent or not host.launches.is_empty()):
             quit(35)
             return
-    elif visit == "path":
+    elif visit in ["path", "again"]:
         if (host.preset != "path" or host.launches != ["PATH 1", "STAGE 1 4"]
                 or not host.video.raw_path or not host.video.reflex_requested
                 or not host.connecting or host.pending_career != -1):
             quit(44)
             return
+        # Both processes must read the same saved launch choices. The raw
+        # override only lives in the exit code and cannot activate a provider.
+        var plan := host.graphics_plan()
+        if (plan.is_empty() or not plan.raw_path or plan.requested != "off" or not plan.supported.is_empty()
+                or plan.output != Vector2i(3840, 2160) or plan.trace_limit != Vector2i(1920, 1080)
+                or plan.settings.mode != "rr" or plan.settings.bounces != 1 or plan.settings.samples != 4):
+            quit(47)
+            return
+        if visit == "path":
+            host.ready_for_play = true
+            host.restart()
+            if not host.now_closing or host.finalizes != 1 or host.stops != 1:
+                quit(48)
+                return
     elif (host.preset != "rt" or host.player_name != "Pilot" or host.profile.recovered
             or not host.profile.matches_career(folder, 7, "a".repeat(64))
             or host.pending_career != -1):
@@ -175,7 +205,7 @@ func _check_handoff() -> void:
             quit(43)
             return
     print("QR_HANDOFF_OK ", visit)
-    if visit not in ["win", "restart"]: quit(0)
+    if visit not in ["win", "restart", "path"]: quit(0)
 
 func _run() -> void:
     var folder := OS.get_environment("QUADRAY_STATE")

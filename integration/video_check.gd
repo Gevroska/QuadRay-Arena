@@ -310,9 +310,13 @@ func _render_options() -> void:
     menu._activate("raw_path")
     _check(menu._render_label() == "Raw samples" and "bypassed" in menu._render_status(),
             "raw takes precedence over unavailable requests")
+    _check(menu._render_sizes() == "3840 × 2160 → 3840 × 2160" and page._draft.mode == "rr",
+            "raw preview uses the saved native trace limit without changing RR")
+    _check("Raw trace limit 3840 × 2160" in menu._status(), "show the native limit while RR is dormant")
     _click(747, 36)
     _check(menu.raw_path and menu._focus == "raw_path", "shortcut preserves debug bypass")
     menu._activate("raw_path")
+    _check(menu._render_sizes() == "1280 × 720 → 3840 × 2160", "restore the provider fallback after raw")
     menu._change("renderer", 1)
     _check(menu._render_label() == "Faithful" and "inactive" in menu._render_status()
             and "→" not in menu._render_sizes(), "no trace settings on raster")

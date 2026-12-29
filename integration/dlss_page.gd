@@ -39,8 +39,9 @@ static func upgrade(values: Dictionary) -> Dictionary:
     return v
 
 # Provider routes have their own negotiated input. Keep their safe fallback.
-static func trace_limit(v: Dictionary) -> Vector2i:
-    if v.mode != "off": return INPUT
+# Raw bypasses the provider without replacing the saved SR or RR preference.
+static func trace_limit(v: Dictionary, raw_path := false) -> Vector2i:
+    if not raw_path and v.mode != "off": return INPUT
     match v.get("trace", "720p"):
         "1080p": return Vector2i(1920, 1080)
         "1440p": return OUTPUTS["1440p"]
@@ -114,8 +115,9 @@ static func launch_plan(values: Dictionary, display_size: Vector2i, renderer: St
     elif raw_path:
         request.mode = "off"
     var feature: String = request.mode
-    var plan := {"settings": settings, "renderer": renderer, "raw_path": renderer == "path" and raw_path,
-            "trace_limit": trace_limit(settings), "output": dst, "requested": feature,
+    var raw := renderer == "path" and raw_path
+    var plan := {"settings": settings, "renderer": renderer, "raw_path": raw,
+            "trace_limit": trace_limit(settings, raw), "output": dst, "requested": feature,
             "quality": "", "requested_input": Vector2i.ZERO, "supported": {}}
     if feature == "off": return plan
     var quality := request_quality(request)

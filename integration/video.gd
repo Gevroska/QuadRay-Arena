@@ -612,7 +612,7 @@ func _render_sizes() -> String:
     if not _path_enabled(): return "Output    " + _scene_size()
     # Mirror the desktop trace cap until the provider accepts a different pair.
     var output := graphics.output_pixels()
-    var limit := Graphics.trace_limit(graphics._draft)
+    var limit := Graphics.trace_limit(graphics._draft, raw_path)
     var source := limit if output.x > limit.x else output
     if _request_available(): source = graphics.input_pixels()
     return _dimensions(source) + " → " + _dimensions(output)
@@ -715,6 +715,9 @@ func _status() -> String:
     if _focus == "reflex":
         return "Session only. The next Classic campaign match shows the actual Reflex status."
     if _focus == "raw_path":
+        if raw_path and graphics and _path_enabled():
+            return "Raw trace limit %s. Denoising, DLSS and RR are off for this session." % [
+                    _dimensions(Graphics.trace_limit(graphics._draft, true))]
         return "Debug for this session. Next Path Tracing match skips denoising, DLSS and RR when On."
     if _focus == "target_jump":
         return "Go to automatic DLSS scaling or see why the input is fixed. Frame limit is separate."
