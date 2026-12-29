@@ -104,7 +104,8 @@ func close() -> void:
     _jitter = Vector2.ZERO
     _write = 0
 
-# Read-only diagnostic view. Alpha is the sample count before spatial filtering.
+# Read-only diagnostic view. Alpha is the effective history length before
+# spatial filtering. Jittered static wall samples can have fractional ages.
 func history_for_check() -> RID:
     if _valid and _current(_generation, _last):
         return _accumulated[1 - _write]
@@ -209,7 +210,7 @@ func _setup(warm: Programs) -> bool:
     var temporal := programs.temporal_shader
     var spatial := programs.spatial_shader
 
-    # Each temporal bank holds linear HDR with sample count in alpha, then
+    # Each temporal bank holds linear HDR with effective age in alpha, then
     # depth, normal with roughness, and diffuse with the history class in
     # alpha. Spatial writes never feed back.
     var a := _bank()

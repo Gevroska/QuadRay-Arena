@@ -166,6 +166,15 @@ func _reset_input() -> void:
         _focus = "keep"
     super._reset_input()
 
+func _gui_input(event: InputEvent) -> void:
+    # Hover and canceled clicks must not arm Enter to erase a career or result.
+    # A matching release still activates the button in the base menu.
+    var keep_default: bool = _focus == "keep" or (event is InputEventMouseButton
+            and event.pressed and event.button_index == MOUSE_BUTTON_LEFT)
+    super._gui_input(event)
+    if keep_default and "keep" in _actions:
+        _focus = "keep"
+
 func _activate(action: String) -> void:
     if _expanded or action not in _actions:
         return

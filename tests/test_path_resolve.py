@@ -67,6 +67,8 @@ class Guide:
 
 WALL = Guide(8)
 SKY = Guide(0, (0, 0, 0), 0, (0, 0, 0))
+PHASES = [(x / 16, y / 18) for x, y in ((0, -3), (-4, 3), (4, -7), (-6, -1),
+                                         (2, 5), (-2, -5), (6, 1), (-7, 7))]
 
 
 def ratio(center: float, neighbor: float) -> float:
@@ -120,10 +122,10 @@ def history_age(current: Guide, expected_depth: float, history: list[tuple[Guide
     return min(int(LIMITS["MAX_HISTORY"]), 1 + min(count for _, count in history))
 
 
-def texture_history(center: Guide, samples: list[tuple[float, Guide, float, int]],
+def texture_history(center: Guide, samples: list[tuple[float, Guide, float, float]],
                     *, partial: bool = True, motion: tuple[float, float] = (0., 0.),
                     support: list[tuple[Guide, float, float, float]] | None = None,
-                    current: float = 0.) -> tuple[float, int] | None:
+                    current: float = 0., center_age: float | None = None) -> tuple[float, float] | None:
     """Flat-wall fixture. Each tap carries weight, guides, red radiance and age."""
     if any(g.moving != center.moving or not isfinite(v) or v < 0 or not 1 <= age <= 16
            for _, g, v, age in samples):
@@ -169,21 +171,24 @@ def texture_history(center: Guide, samples: list[tuple[float, Guide, float, int]
         value *= correction
         if abs(value - current) > .125 * (value + current) + .01:
             return None
-    return value, min(limit, 1 + min(age for _, _, _, age in kept))
+    age = min(age for _, _, _, age in kept)
+    if (limit == 16 and center_age is not None and not hypot(*motion) and center.depth > 0 and not center.moving
+            and center.roughness >= .4 and all(g.normal == center.normal and g.roughness == center.roughness
+                and abs(g.depth - center.depth) <= .0001 * center.depth for _, g, _, _ in kept)):
+        age = min(center_age, coverage / sum(w / count for w, _, _, count in kept))
+    return value, min(limit, 1 + age)
 
 
 def tiled_wall(partial: bool, noise: float,
                motion: tuple[float, float] = (0., 0.)) -> tuple[float, float, float]:
     """Return reset rate, relative lighting RMS and frame-to-frame lighting RMS."""
-    phases = [(x / 16, y / 18) for x, y in ((0, -3), (-4, 3), (4, -7), (-6, -1),
-                                            (2, 5), (-2, -5), (6, 1), (-7, 7))]
     pixels = [(x, y) for x in range(8) for y in range(8)]
     rng = Random(23)
     last = {}
     resets = error = change = 0.
     for frame in range(40):
-        jitter = phases[frame % 8]
-        previous = phases[(frame - 1) % 8]
+        jitter = PHASES[frame % 8]
+        previous = PHASES[(frame - 1) % 8]
         # Bilinear sampling in linear light. The seam between repeating
         # tiles crosses the dark grout. Wrap the screen patch as well.
         offset = (motion[0] * frame, motion[1] * frame)
@@ -203,7 +208,7 @@ def tiled_wall(partial: bool, noise: float,
                 samples = [(w, *last[x % 8, y % 8]) for (x, y), w in weights.items()]
                 support = [(guides[x % 8, y % 8], *motion, WALL.depth) for x, y in weights]
                 projected = texture_history(guide, samples, partial=partial and p in weights,
-                                            motion=motion, support=support, current=value)
+                                            motion=motion, support=support, current=value, center_age=last[p][2])
                 if projected:
                     old, count = projected
                     patch = [((p[0] + x) % 8, (p[1] + y) % 8) for x in (-1, 0, 1) for y in (-1, 0, 1)]
@@ -787,6 +792,56 @@ class PathResolveTests(unittest.TestCase):
         history = [(WALL if p != (10, 10) else Guide(4), 6) for p in weights]
         self.assertEqual(history_age(WALL, 8, history), 1)
 
+    def test_jittered_wall_history_weights_only_valid_stationary_taps(self):
+        code = "".join(TEMPORAL.split())
+        self.assertIn("age=min(age,tap.a);inverse_age+=weight/tap.a;", code)
+        self.assertIn("if(q==p)center_age=tap.a;", code)
+        self.assertIn("age=1.0;}}elseif(flat_world&&delta==vec2(0.0)){"
+                      "age=min(center_age,max(age,coverage/inverse_age));}", code)
+        weights = taps((0, 0), (0, 0), (-.25, -.25), (0, 0))
+        samples = [(w, WALL, .125, 1 if p == (1, 1) else 8) for p, w in weights.items()]
+        self.assertAlmostEqual(texture_history(WALL, samples, center_age=8)[1], 1 + 128 / 23)
+        self.assertEqual(texture_history(WALL, samples, motion=(.25, 0), center_age=8)[1], 2)
+        for guide in (replace(WALL, depth=8.01), replace(WALL, roughness=.49)):
+            changed = samples[:-1] + [(1/16, guide, .125, 1)]
+            self.assertEqual(texture_history(WALL, changed, center_age=8)[1], 2)
+        for guide in (Guide(7), replace(WALL, moving=True)):
+            self.assertIsNone(texture_history(WALL, samples[:-1] + [(1/16, guide, .125, 1)]))
+
+    def test_local_reset_does_not_spread_noise_across_a_static_wall(self):
+        # Wrap a uniform patch. One pixel loses correspondence every fourth
+        # frame. +/-5% lighting stays inside even the narrowest variance box.
+        def measure(weighted):
+            rng = Random(23)
+            n = 12
+            last = {(x, y): (1., 16.) for x in range(n) for y in range(n)}
+            error = change = 0.
+            count = 0
+            for frame in range(80):
+                weights = taps((0, 0), (0, 0), PHASES[frame % 8], PHASES[(frame - 1) % 8])
+                current = {}
+                for (x, y), (before, center_age) in last.items():
+                    samples = [(w, WALL, *last[(x+dx) % n, (y+dy) % n]) for (dx, dy), w in weights.items()]
+                    old, age = texture_history(WALL, samples, center_age=center_age)
+                    if not weighted:
+                        age = min(16, 1 + min(a for *_, a in samples))
+                    if x == y == 0 and frame % 4 == 0:
+                        age = 1
+                    value = old + (rng.uniform(.95, 1.05) - old) / age
+                    current[x, y] = value, age
+                    # Measure outside the reset pixel and its immediate neighbors.
+                    if frame >= 16 and max(min(x, n-x), min(y, n-y)) >= 2:
+                        error += (value - 1)**2
+                        change += (value - before)**2
+                        count += 1
+                last = current
+            return sqrt(error/count), sqrt(change/count)
+
+        baseline = measure(False)
+        filtered = measure(True)
+        for new, old in zip(filtered, baseline):
+            self.assertLess(new, .7 * old)
+
     def test_jittered_texture_keeps_matching_light_only(self):
         code = "".join(TEMPORAL.split())
         self.assertEqual([LIMITS[k] for k in ("MIN_TEXTURE_WEIGHT", "MAX_TEXTURE_BIAS")], [.5, .02])
@@ -1149,6 +1204,14 @@ class PathResolveTests(unittest.TestCase):
                 total += weight * covered
             self.assertAlmostEqual(total, coverage)
             self.assertEqual(history_age(WALL, 8, samples), 1 if coverage else 2)
+        # Frame three at x=18. The adjacent wall kept the dim first
+        # frame. Its longer history must not accelerate the reveal.
+        weights = taps((18, 32), (0, 0), PHASES[2], PHASES[1])
+        samples = [(w, WALL, .95, 2) if x == 17 else (w, WALL, 1., 1)
+                   for (x, _), w in weights.items()]
+        old, age = texture_history(WALL, samples, center_age=1)
+        self.assertEqual(age, 2)
+        self.assertAlmostEqual(old + (1 - old) / age, .9875)
 
     def test_actor_class_precedes_slope_recovery(self):
         for moving in (False, True):

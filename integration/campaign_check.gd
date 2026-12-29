@@ -223,6 +223,21 @@ func _click(x: int, y: int) -> void:
     _mouse(x, y, true)
     _mouse(x, y, false)
 
+func _check_keep_default(action: String) -> void:
+    var hover := InputEventMouseMotion.new()
+    hover.position = menu._origin() + menu._bounds[action].get_center() * menu._zoom()
+    hover.global_position = hover.position
+    viewport.push_input(hover, true)
+    _check(menu._focus == "keep" and events.is_empty(), "hover cannot select " + action)
+    _key(KEY_TAB)
+    _check(menu._focus == action, "keyboard can still select " + action)
+    _mouse(roundi(hover.position.x), roundi(hover.position.y), true)
+    _check(menu._held == action and menu._focus == "keep", "press waits for release on " + action)
+    _mouse(480, 380, false)
+    _check(menu._focus == "keep" and menu._held.is_empty() and events.is_empty(),
+            "canceled click restores Keep after selecting " + action)
+    _key(KEY_ENTER)
+
 func _check_difficulties() -> void:
     # Start on a full tier so all four stage rows compete for space.
     for level in range(1, 6):
@@ -794,6 +809,9 @@ func _check_reset() -> void:
     await process_frame
     _check(menu._actions == ["keep", "confirm_reset"] and menu._focus == "keep"
             and events.is_empty(), "keep career by default")
+    _check_keep_default("confirm_reset")
+    _check(menu._focus == "reset" and events.is_empty(), "keep career after canceling a reset click")
+    _key(KEY_ENTER)
     _key(KEY_ENTER)
     _check(menu._focus == "reset" and menu._stage == 1 and menu._skill == 4
             and events.is_empty(), "second Enter keeps career")
@@ -1019,6 +1037,10 @@ func _run() -> void:
     _key(KEY_SPACE, true)
     _check(events.is_empty() and menu._actions == ["retry"], "unsaved result cannot be discarded")
     menu.confirm_unsaved_exit()
+    _check_keep_default("discard")
+    _check(menu._actions == ["retry"] and menu._result == result and events.is_empty(),
+            "keep unsaved result after canceling a discard click")
+    menu.confirm_unsaved_exit()
     _key(KEY_TAB, true)
     _check(menu._focus == "keep", "held navigation cannot select discard")
     _key(KEY_TAB)
@@ -1045,6 +1067,10 @@ func _run() -> void:
     _key(KEY_TAB)
     _key(KEY_ENTER)
     _key(KEY_ENTER)
+    _expect("discard")
+    menu.show_result(result, progress, false)
+    menu.confirm_unsaved_exit()
+    _click(800, 445)
     _expect("discard")
     menu.show_result(result, progress, false)
     _key(KEY_PAGEDOWN)

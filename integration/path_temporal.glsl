@@ -230,6 +230,8 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag,
     vec3 rgb = vec3(0.0);
     vec3 prior_normal = vec3(0.0);
     float age = MAX_HISTORY;
+    float center_age = 1.0;
+    float inverse_age = 0.0;
     bool check_plane = false;
     bool texture_edge = false;
     bool flat_world = tag == 1.0 && z > 0.0 && length(delta) <= PLANE_MAX_MOTION && n.w >= PLANE_ROUGHNESS
@@ -271,6 +273,8 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag,
         projected_diffuse += weight*at_center(old_a.rgb,a.rgb,old_a.rgb,min(n.w,old_n.w));
         rgb += weight*at_center(tap.rgb,a.rgb,old_a.rgb,min(n.w,old_n.w));
         age = min(age,tap.a);
+        inverse_age += weight/tap.a;
+        if (q == p) center_age = tap.a;
     }
     if (texture_edge) {
         if (!flat_world || check_plane || coverage < MIN_TEXTURE_WEIGHT) return false;
@@ -291,6 +295,13 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag,
             if (any(greaterThan(abs(rgb-current),0.125*(rgb+current)+vec3(0.01)))) return false;
             age = 1.0;
         }
+    } else if (flat_world && delta == vec2(0.0)) {
+        // A tiny jitter tap must not spread a reset across a stationary
+        // wall. Treat reciprocal age as relative noise variance. Its
+        // weighted mean bounds the variance of the blend even for
+        // correlated taps. A newly revealed center must still rebuild
+        // its own history one frame at a time, even beside older taps.
+        age = min(center_age,max(age,coverage/inverse_age));
     }
     if (check_plane && (roughness < PLANE_ROUGHNESS
         || !jitter_plane(p,size,old,z,target,n,a,delta,tag == 2.0))) return false;

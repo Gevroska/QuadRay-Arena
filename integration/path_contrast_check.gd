@@ -68,6 +68,52 @@ func check_pan(rd: RenderingDevice, vectors: Motion, target: Resolve) -> String:
                 if not is_finite(value) or absf(value - expected[channel]) > 0.0002:
                     return "pan_rgb_%d_%d_%d_%f" % [i, x, channel, value]
     print("QR_PATH_TEMPORAL_PAN frames=3 accepted=1 rejected=3")
+    return _check_wall_history(rd, vectors, target)
+
+# Reuse the flat, rough world guides left by check_pan. A single fresh
+# diagonal sample contributes 1/16 after the final quarter-pixel jitter.
+func _check_wall_history(rd: RenderingDevice, vectors: Motion, target: Resolve) -> String:
+    var size := extent()
+    var distance := Image.create_empty(size.x, size.y, false, Image.FORMAT_RF)
+    var color := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGBAH)
+    var velocity := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGH)
+    var valid := Image.create_empty(size.x, size.y, false, Image.FORMAT_R8)
+    velocity.fill(Color.BLACK)
+    for i in 9:
+        distance.fill(Color(8, 0, 0))
+        valid.fill(Color.WHITE)
+        color.fill(Color(0.125, 0.125, 0.125))
+        if i == 7:
+            for x: int in [16, 80, 112, 144]:
+                valid.set_pixel(x + 1, 33, Color.BLACK)
+            distance.set_pixel(81, 33, Color(7, 0, 0))
+        elif i == 8:
+            color.fill(Color(0.140625, 0.140625, 0.140625))
+            velocity.set_pixel(112, 32, Color(0.25, 0, 0))
+            color.fill_rect(Rect2i(143, 31, 3, 3), Color.WHITE)
+        if (rd.texture_update(depth, 0, distance.get_data()) != OK
+                or rd.texture_update(vectors.motion, 0, velocity.get_data()) != OK
+                or rd.texture_update(vectors.validity, 0, valid.get_data()) != OK
+                or rd.texture_update(radiance, 0, color.get_data()) != OK):
+            return "wall_history_upload_%d" % i
+        sample_frame += 1
+        var jitter := Vector2(-0.25, -0.25) if i == 8 else Vector2.ZERO
+        if not target.resolve(generation(), sample_frame, jitter, i == 0):
+            return "wall_history_dispatch_%d_%s" % [i, target.last_error]
+    var history := rd.texture_get_data(target.history_for_check(), 0)
+    if history.size() != size.x * size.y * 8: return "wall_history_readback"
+    # Mixed ages, uniform control, depth break, camera motion, light change.
+    var ages := [1.0 + 128.0 / 23.0, 9.0, 1.0, 2.0, 1.0]
+    for k in ages.size():
+        var p := (32 * size.x + 16 + 32 * k) * 8
+        var expected: float = ages[k]
+        var age := history.decode_half(p + 6)
+        var value := history.decode_half(p)
+        var wanted := 1.0 if k == 4 else 0.125 + 0.015625 / expected
+        if (not is_finite(age) or absf(age - expected) > 0.004
+                or not is_finite(value) or absf(value - wanted) > 0.0002):
+            return "wall_history_%d_age%f_value%f" % [k, age, value]
+    print("QR_PATH_WALL_HISTORY frames=9 controls=4")
     return ""
 
 # Rotate a narrow moving surface at the edge of a matching wall. Both
