@@ -704,7 +704,11 @@ class ReplayFilter extends TraceFilter:
 
     func draw(list: int, _packet: Dictionary) -> bool:
         present.draw(list, SHIFT)
-        return present.last_error.is_empty()
+        drew = present.last_error.is_empty()
+        return drew and not reject_after_draw
+
+    var drew := false
+    var reject_after_draw := false
 
     func end_timing(_packet: Dictionary) -> void:
         # Read the actual attachment after overlay replay, before canvas filtering.
@@ -717,11 +721,50 @@ class ReplayFilter extends TraceFilter:
             if image.is_valid(): device.free_rid(image)
         images.clear()
 
+# Draw identical geometry through plain raster, a failed presenter and a
+# successful presenter. Only success may suppress world or projected passes.
+func _replay_fallback() -> String:
+    var packet := _packet(38, 32, false)
+    packet.encode_u32(4, 3)
+    packet = packet.slice(0, DRAWS + 3 * 144) + packet.slice(CAMERA)
+    for i in 3:
+        var p := DRAWS + i * 144
+        for word in range(p, p + 144, 4): packet.encode_u32(word, 0)
+        _quad(packet, i, Rect2(200 * i, 0, 200, 480), 0xff0000ff)
+        _draw(packet, i, i * 6, 6, 0)
+        packet.encode_u32(p + 92, 0)
+        packet.encode_u32(p + 132, int(i == 1))
+        packet.encode_u32(p + 136, int(i != 0))
+    var trace := ReplayFilter.new()
+    trace.target = renderer.target
+    trace.reject_after_draw = true
+    var reference := PackedByteArray()
+    for i in 3:
+        packet.encode_u32(52, 38 + i)
+        if i == 2:
+            RenderingServer.call_on_render_thread(trace.close)
+        renderer.path_view = [null, trace, TraceFilter.new()][i]
+        RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "faithful"))
+        var drawn: int = await completed
+        if drawn != 38 + i: return "fallback draw"
+        canvas.render_target_update_mode = SubViewport.UPDATE_ONCE
+        await process_frame
+        await RenderingServer.frame_post_draw
+        var image := canvas.get_texture().get_image()
+        if image == null or image.get_size() != renderer.extent: return "fallback readback"
+        if i == 0: reference = image.get_data()
+        if i == 1 and (not trace.drew or image.get_data() != reference): return "raster fallback changed"
+        for k in 3:
+            var red := image.get_pixel(212 + 425 * k, 382).r
+            if (red < 0.9 if i != 2 or k == 2 else red > 0.35): return "overlay filter %d/%d" % [i, k]
+    print("QR_REPLAY_FALLBACK_OK")
+    return ""
+
 func _sky_replay() -> String:
     var probe := ReplayFilter.new()
     probe.target = renderer.target
     renderer.path_view = probe
-    var packet := _packet(38, 32, false)
+    var packet := _packet(41, 32, false)
     packet.encode_u32(4, 1)
     _quad(packet, 0, Rect2(0, 0, 640, 480), 0x800000ff)
     _draw(packet, 0, 0, 6, 0)
@@ -731,7 +774,7 @@ func _sky_replay() -> String:
     for i in 4:
         # Additive cloud, source alpha, opaque sky, depth-disabled control.
         var state: int = [0x22, 0x65, 0x100, 0x10000][i]
-        packet.encode_u32(52, 38 + i)
+        packet.encode_u32(52, 41 + i)
         packet.encode_u32(DRAWS + 80, state)
         packet.encode_u32(DRAWS + 92, 3 if i == 0 else 0)
         if i == 2:
@@ -742,7 +785,7 @@ func _sky_replay() -> String:
         RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "faithful"))
         var drawn: int = await completed
         var rgb := probe.pixels
-        if (drawn != 38 + i or not probe.rendered or probe.has_sky != (i == 2)
+        if (drawn != 41 + i or not probe.rendered or probe.has_sky != (i == 2)
                 or rgb.size() != renderer.extent.x * renderer.extent.y * 4):
             return "sky replay draw %d" % i
         if i == 2:
@@ -802,6 +845,8 @@ func _exercise() -> String:
     issue = await _sky_blends()
     if not issue.is_empty(): return issue
     issue = await _glow_coverage()
+    if not issue.is_empty(): return issue
+    issue = await _replay_fallback()
     if not issue.is_empty(): return issue
     return await _sky_replay()
 

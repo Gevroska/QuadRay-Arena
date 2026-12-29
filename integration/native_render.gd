@@ -22,7 +22,7 @@ var fb: RID
 var shader: RID
 var mesh: RID
 var mesh_set: RID
-var pipelines = Pipelines.new()
+var pipelines := Pipelines.new()
 var images := {}
 var samplers := {}
 var cumulative := PackedInt64Array([0,0,0,0,0,0,0,0])
@@ -327,43 +327,74 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
     var masks: Dictionary[int,int] = {}
     var raster_sky := false
     var sky_ready := true
+    # Keep the raster states intact until the path presenter has succeeded.
+    # A later cover can still promote an earlier draw into the replay list.
+    var replay := PackedByteArray()
+    var footprint := 1
+    var prev_state := -1
+    var prev_cull := -1
+    var prev_bias := false
+    var base := RID()
+    if p + count * 144 > data.size():
+        fail("draw table")
+        return
+    states.resize(count)
     var trace_size := extent
     if path_view != null:
         if path_view.has_method(&"adapt_sr"): path_view.adapt_sr(rd, extent, snapshot)
         trace_size = path_view._trace_extent(extent, snapshot.get("epoch", 0), rd)
+        replay.resize(count)
+        replay.fill(0)
+        # Bound nearest-depth displacement using this frame's adaptive size.
+        footprint = clampi(ceili(maxf(float(extent.x)/trace_size.x, float(extent.y)/trace_size.y)), 1, 3)
     for i in count:
         # Only the renderer can select the cover and depth-guide modes.
         if data.decode_u32(p + 84) > 3:
             fail("texture combination")
             return
-        var rid: RID = pipelines.pipeline(data.decode_u32(p+80),data.decode_u32(p+104),data.decode_u32(p+108)!=0)
-        if not rid.is_valid():
-            fail("pipeline %d %d %d" % [data.decode_u32(p+80),data.decode_u32(p+104),data.size()])
-            return
-        states.append(rid)
-        if path_view != null and not raster_sky: raster_sky = _opaque_sky(data, p)
-        # Honor explicit polygon offset on raster fallback only. Traced
-        # sky must stay at exactly one for every replayed layer.
-        if path_view != null and data.decode_u32(p+108) and _raster_sky(data, p):
-            var unbiased: RID = pipelines.pipeline(data.decode_u32(p+80), data.decode_u32(p+104), false)
-            if unbiased.is_valid(): detail_states[i] = unbiased
-            else: sky_ready = false
-        if path_view != null and data.decode_u32(p+80) == 0x83:
+        var state := data.decode_u32(p+80)
+        var cull := data.decode_u32(p+104)
+        var bias := data.decode_u32(p+108) != 0
+        if state != prev_state or cull != prev_cull or bias != prev_bias:
+            base = pipelines.pipeline(state, cull, bias)
+            if not base.is_valid():
+                fail("pipeline %d %d %d" % [state, cull, data.size()])
+                return
+            prev_state = state
+            prev_cull = cull
+            prev_bias = bias
+        states[i] = base
+        if path_view == null or data.decode_u32(p+132):
+            p += 144
+            continue
+        var kind := data.decode_u32(p+92)
+        var overlay := data.decode_u32(p+136)
+        var far_depth := data.decode_float(p+68)
+        var sky := (kind != 2 and overlay != 2 and far_depth == 1.0 and data.decode_float(p+64) == 1.0)
+        if sky:
+            # Even additive clouds must test depth. Never replay a biased sky.
+            if _raster_sky(data, p):
+                replay[i] = 2
+                if not raster_sky: raster_sky = _opaque_sky(data, p)
+                if bias:
+                    var unbiased := pipelines.pipeline(state, cull, false)
+                    if unbiased.is_valid(): detail_states[i] = unbiased
+                    else: sky_ready = false
+        elif overlay or kind == 2 or kind == 3 or (far_depth > 0.0 and far_depth < 0.99):
+            replay[i] = 1
+        if state == 0x83:
             var cover := _alpha_cover(data,p,length+64)
             if cover >= 0:
-                var scale := clampi(ceili(maxf(float(extent.x)/trace_size.x, float(extent.y)/trace_size.y)), 1, 3)
-                var inner: RID = pipelines.pipeline(0x65, data.decode_u32(p+104), true, scale)
+                var inner := pipelines.pipeline(0x65, cull, true, footprint)
                 if inner.is_valid():
                     for index in range(i - 3, i - 1):
+                        replay[index] = 1
                         masks[index] = cover
                         detail_states[index] = inner
-        if path_view != null and _surface_detail(data,p,length+64):
+        if kind == 3 and not sky and _surface_detail(data,p,length+64):
             if _can_guide_glow(data, p):
                 glow[i] = true
-            # Nearest jittered depth can lie half an input pixel away on
-            # each axis. Bound that displacement in output pixels.
-            var footprint := clampi(ceili(maxf(float(extent.x)/trace_size.x, float(extent.y)/trace_size.y)), 1, 3)
-            var detail: RID = pipelines.pipeline(data.decode_u32(p+80),data.decode_u32(p+104),true,footprint)
+            var detail := pipelines.pipeline(state, cull, true, footprint)
             if detail.is_valid(): detail_states[i] = detail
         p += 144
     var layout := HudLayout.plan(data, hud_scale, extent)
@@ -392,18 +423,18 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
     if dl == RenderingDevice.INVALID_ID:
         fail("draw list")
         return
-    if raster_active and not raster_sr.draw(dl):
+    if (raster_active and not raster_sr.draw(dl)) or (traced and not path_view.draw(dl, snapshot)):
         # A failed presenter may already have drawn. Clear before replaying
         # the original packet once, without re-registering images or sight.
         rd.draw_list_end()
-        raster_sr.close()
+        if raster_active: raster_sr.close()
         raster_active = false
+        traced = false
         dl = rd.draw_list_begin(fb, RenderingDevice.DRAW_CLEAR_ALL,
                 PackedColorArray([Color(0.015,0.024,0.033,1), Color(0,0,0,0)]), 1.0, 0)
         if dl == RenderingDevice.INVALID_ID:
             fail("raster fallback")
             return
-    if traced: traced = path_view.draw(dl, snapshot)
     var last := RID()
     var first_draw: int = raster_sr.split if raster_active else 0
     p = length+64 + 144 * first_draw
@@ -421,22 +452,11 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
         if p == sight:
             p += 144
             continue
-        # Retain HUD, depth-hacked view models and additive effects. Dynamic
-        # light projection is already handled by the scene lighting pass.
         if traced:
-            var kind := data.decode_u32(p+92)
-            var far_depth := data.decode_float(p+68)
-            var weapon := far_depth > 0.0 and far_depth < 0.99
-            var overlay := data.decode_u32(p+136) != 0 or masks.has(i)
-            # Cloud and sun layers occupy depth one. Require depth testing
-            # even on additive layers, so traced foregrounds occlude them.
-            # Ordinary geometry starts at zero. HUD subviews have their own range.
-            var sky := (kind != 2 and data.decode_u32(p+136) != 2
-                    and far_depth == 1.0 and data.decode_float(p+64) == 1.0)
-            if (data.decode_u32(p+132) or (sky and not _raster_sky(data, p))
-                    or (not overlay and kind != 2 and kind != 3 and not weapon and not sky)):
+            if replay[i] == 0:
                 p += 144
                 continue
+            var sky := replay[i] == 2
             if detail_states.has(i):
                 states[i] = detail_states[i]
                 if not sky and not _reported_detail:
@@ -452,10 +472,10 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
         if states[i] != last:
             rd.draw_list_bind_render_pipeline(dl,states[i])
             last = states[i]
+            rd.draw_list_bind_uniform_set(dl,mesh_set,2)
         rd.draw_list_bind_uniform_set(dl,images[first][1],0)
         var guided := traced and coverage.is_valid() and glow.has(i) and not layout.has(p)
         rd.draw_list_bind_uniform_set(dl,coverage if guided else images[second][2],1)
-        rd.draw_list_bind_uniform_set(dl,mesh_set,2)
         var pc := data.slice(p,p+112)
         if traced and masks.has(i):
             # Mode four borrows only the cover UVs, for this draw list.

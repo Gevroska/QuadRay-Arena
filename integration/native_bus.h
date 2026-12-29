@@ -178,21 +178,29 @@ typedef struct {
     uint32_t last_epoch, last_number;
 } QRFrameReader;
 
-// Sole reader on the Godot owner thread. Copy before releasing the slot.
-// Validate the real scene header (seq at 52, epoch at 56) independently
-// of the slot envelope. A new scene always retires the previous receipt.
-static inline void qr_cpu_read(QRFrameReader *reader, QRLatencyFrames *f, QRBus *bus, unsigned index) {
-    reader->cached.version = 0;
-    if (!f || !bus || index >= 2 || f->version != QR_CPU_VERSION || f->bytes != sizeof(*f)) return;
+// Validate the claimed scene header (seq at 52, epoch at 56) independently
+// of the slot envelope. An untimed scene still has a sequence and epoch.
+static inline uint32_t qr_cpu_scene_epoch(QRLatencyFrames *f, QRBus *bus, unsigned index) {
+    if (!f || !bus || index >= 2 || f->version != QR_CPU_VERSION || f->bytes != sizeof(*f)) return 0;
     QRSlot *slot = &bus->slots[index];
-    if (slot->state != 3 || !slot->number || slot->length < 64 || slot->length > QR_BLOCK) return;
+    if (slot->state != 3 || !slot->number || slot->length < 64 || slot->length > QR_BLOCK) return 0;
     uint32_t header[16];
     memcpy(header, slot->data, sizeof(header));
-    const QRFrameTiming t = f->slots[index];
     if (header[0] != QR_MAGIC || header[13] != slot->number ||
         (header[15] != 0x51520402 && header[15] != 0x51520403 && header[15] != 0x51520404) ||
-        t.version != QR_CPU_VERSION || t.slot != index || t.number != slot->number ||
-        t.epoch != header[14] || t.epoch != (uint32_t)InterlockedCompareExchange(&bus->epoch, 0, 0) ||
+        header[14] != (uint32_t)InterlockedCompareExchange(&bus->epoch, 0, 0)) return 0;
+    return header[14];
+}
+
+// Sole reader on the Godot owner thread. Copy before releasing the slot.
+// A new scene always retires the previous receipt.
+static inline void qr_cpu_read(QRFrameReader *reader, QRLatencyFrames *f, QRBus *bus, unsigned index) {
+    reader->cached.version = 0;
+    const uint32_t epoch = qr_cpu_scene_epoch(f, bus, index);
+    if (!epoch) return;
+    const QRFrameTiming t = f->slots[index];
+    if (t.version != QR_CPU_VERSION || t.slot != index || t.number != bus->slots[index].number ||
+        t.epoch != epoch ||
         t.epoch < reader->last_epoch || t.id <= reader->last_id || t.number <= reader->last_number ||
         t.start_us < reader->last_end_us || !qr_cpu_valid(&t) || t.end_us > qr_input_stamp_us() ||
         (int64_t)t.id > InterlockedCompareExchange64(&f->reserved_id, 0, 0) ||
@@ -213,8 +221,16 @@ static inline unsigned qr_cpu_prefer_target(const QRFrameReader *reader, QRLaten
     if (!reader || !f || !bus || index >= 2 || !epoch || !id) return index;
     QRFrameReader probe = *reader;
     qr_cpu_read(&probe, f, bus, index);
-    if (!probe.cached.version || probe.cached.epoch != epoch || probe.cached.id <= id) return index;
-    const uint32_t newer = probe.cached.number;
+    if (probe.cached.version) {
+        if (probe.cached.epoch != epoch || probe.cached.id <= id) return index;
+    } else {
+        // A second flush can publish a later scene without timing. Use its
+        // sequence only for ordering. Never excuse a malformed timed record.
+        static const unsigned char untimed[sizeof(QRFrameTiming)] = {0};
+        if (qr_cpu_scene_epoch(f, bus, index) != epoch ||
+            memcmp(&f->slots[index], untimed, sizeof(untimed))) return index;
+    }
+    const uint32_t newer = bus->slots[index].number;
     const unsigned other = index ^ 1u;
     if (InterlockedCompareExchange(&bus->slots[other].state, 3, 2) != 2) return index;
     probe = *reader;

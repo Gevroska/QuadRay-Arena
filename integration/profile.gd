@@ -633,7 +633,9 @@ func _write_attempt() -> bool:
     var previous := _attempt_line(name)
     if _dir.file_exists(name) and previous.is_empty(): return false
     var scratch := name + ".tmp-" + str(Time.get_ticks_usec())
-    if _write_new(scratch, _attempt_text(_last_rank, _progress)) != OK: return false
+    var expected := _attempt_text(_last_rank, _progress)
+    # A short write would lose this retry and block future hints on this bank.
+    if _write_new(scratch, expected) != OK or _attempt_line(scratch) != expected: return false
     # A backup can arrive while the hint is staged. The match is already
     # committed, so preserve the restored file without retrying its awards.
     if _dir.is_link(name) or _dir.dir_exists(name): return false

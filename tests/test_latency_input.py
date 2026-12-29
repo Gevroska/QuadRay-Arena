@@ -207,6 +207,66 @@ static void desktop_receipts(void) {
     qr_cpu_read(&reader, f, bus, 0);
     assert(qr_cpu_take(&reader, bus, 5, 5, &out) && out.id > target);
     assert(!qr_cpu_take(&reader, bus, 5, 5, &out));
+    InterlockedExchange(&slot->state, 0);
+
+    // The active view publishes in slot one. Its second flush in slot
+    // zero has a newer sequence, but no frame timing of its own.
+    qr_cpu_begin(client);
+    qr_cpu_sample(client, 5, 0);
+    client->pending.end_us = qr_input_stamp_us();
+    client->active_view = 1;
+    for (unsigned i = 6; i <= 7; ++i) {
+        unsigned j = 7 - i;
+        assert(InterlockedCompareExchange(&bus->slots[j].state, 1, 0) == 0);
+        bus->slots[j].number = header[13] = i;
+        memcpy(bus->slots[j].data, header, sizeof(header));
+        qr_cpu_publish(renderer, j, i, 5);
+        InterlockedExchange(&bus->slots[j].state, 2);
+    }
+    const uint64_t wanted = f->slots[1].id;
+    assert(wanted > reader.last_id && !f->slots[0].version);
+    assert(InterlockedCompareExchange(&slot->state, 3, 2) == 2);
+    const QRFrameReader before = reader;
+    const unsigned offsets[] = {0, 52, 56, 60};
+    for (unsigned i = 0; i < 4; ++i) {
+        slot->data[offsets[i]] ^= 1;
+        assert(qr_cpu_prefer_target(&reader, f, bus, 0, 5, 5, wanted) == 0);
+        slot->data[offsets[i]] ^= 1;
+    }
+    slot->length = 63;
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 5, 5, wanted) == 0);
+    slot->length = 64;
+    slot->number = header[13] = 6;
+    memcpy(slot->data, header, sizeof(header));
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 5, 5, wanted) == 0);
+    slot->number = header[13] = 7;
+    memcpy(slot->data, header, sizeof(header));
+    f->slots[0].version = QR_CPU_VERSION;
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 5, 5, wanted) == 0);
+    f->slots[0].version = QR_CPU_VERSION + 1;
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 5, 5, wanted) == 0);
+    f->slots[0].version = 0;
+    f->slots[0].id = wanted + 1;
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 5, 5, wanted) == 0);
+    f->slots[0].id = 0;
+    f->slots[1].version = 0;
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 5, 5, wanted) == 0);
+    f->slots[1].version = QR_CPU_VERSION;
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 5, 5, wanted + 1) == 0);
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 6, 5, wanted) == 0);
+    assert(slot->state == 3 && bus->slots[1].state == 2);
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 5, 5, wanted) == 1);
+    assert(slot->state == 2 && bus->slots[1].state == 3);
+    assert(!memcmp(&before, &reader, sizeof(reader)));
+    qr_cpu_read(&reader, f, bus, 1);
+    assert(qr_cpu_take(&reader, bus, 6, 5, &out) && out.id == wanted);
+    assert(!qr_cpu_take(&reader, bus, 6, 5, &out));
+    InterlockedExchange(&bus->slots[1].state, 0);
+    assert(InterlockedCompareExchange(&slot->state, 3, 2) == 2);
+    qr_cpu_read(&reader, f, bus, 0);
+    assert(!qr_cpu_take(&reader, bus, 7, 5, &out));
+    assert(reader.last_number == 6 && reader.last_id == wanted && !reader.cached.version);
+    InterlockedExchange(&slot->state, 0);
     assert(VirtualFree(bus, 0, MEM_RELEASE));
     assert(UnmapViewOfFile(client) && UnmapViewOfFile(renderer));
     assert(UnmapViewOfFile(f) && CloseHandle(owner));

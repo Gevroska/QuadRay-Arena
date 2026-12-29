@@ -457,10 +457,46 @@ func _check_recovered_win() -> void:
 
 class InterruptedHint extends "res://profile.gd":
     var interrupt := false
+    var truncate := false
 
     func _write_new(file_name: String, text: String) -> Error:
         if interrupt and ".attempt.tmp-" in file_name: return ERR_FILE_CANT_WRITE
+        if truncate and ".attempt.tmp-" in file_name: return super._write_new(file_name, text.left(1))
         return super._write_new(file_name, text)
+
+func _check_short_hint() -> void:
+    var key := "7a".repeat(32)
+    var career := InterruptedHint.new()
+    var awards := [0, 0, 0, 0, 3, 0]
+    career.truncate = true
+    if (career.open_profile(folder, "classic", 0, key) != OK
+            or career.record(0, 1, 1, Profile.EMPTY) != OK
+            or career.record(0, 5, 2, Profile.EMPTY) != OK or career.retry_unconfirmed):
+        _check(false, "a loss on another difficulty needs no retry hint")
+        return
+    var reopened := Profile.new()
+    _check(reopened.open_profile(folder, "classic", 0, key) == OK, "reopen the other difficulty")
+    menu.resume_catalog(records, reopened)
+    _selection(0, 5, "a first loss resumes from its own rank")
+    _check(career.record(0, 1, 2, awards) == OK and career.retry_unconfirmed
+            and career.last_rank == 2 and not career._dir.file_exists(career._current + ".attempt"),
+            "a short hint must warn without publishing a broken file")
+    menu.show_result({"index": 0, "skill": 1, "rank": 2, "score": 3,
+            "awards": awards, "board": []}, career, true)
+    await process_frame
+    _check("You may need to select this arena again on return." in menu.fitted
+            and "Progress saved" in menu.fitted and "retry" not in menu._actions,
+            "warn about the retry selection without offering to save awards twice")
+    _check(reopened.open_profile(folder, "classic", 0, key) == OK and not reopened.last_rank
+            and reopened.best_rank(0, 1) == 1 and reopened.medal_totals() == awards,
+            "fresh profile keeps the win and credits the replay once")
+    menu.resume_catalog(records, reopened)
+    _selection(1, 1, "no verified hint falls back to the next arena")
+    _check(reopened.record(0, 5, 2, Profile.EMPTY) == OK and reopened.record(0, 1, 2, Profile.EMPTY) == OK
+            and not reopened.retry_unconfirmed and reopened.open_profile(folder, "classic", 0, key) == OK
+            and reopened.last_rank == 2, "the same bank accepts a later retry")
+    menu.resume_catalog(records, reopened)
+    _selection(0, 1, "a later successful hint restores the lost replay")
 
 func _check_recovered_rank() -> void:
     # Different defeats after a win can also recreate the same best rank
@@ -1000,6 +1036,7 @@ func _run() -> void:
     _check(menu.size == Vector2(960, 540), "fill host")
     await _check_replay_retry()
     await _check_same_skill_retry()
+    await _check_short_hint()
     _check_recovered_win()
     _check_recovered_rank()
     _check_restored_attempt()
