@@ -754,6 +754,9 @@ int main(void) {
     @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_RASTER_GPU") == "1",
                          "Opt-in Vulkan raster coverage check")
     def test_effect_coverage(self):
+        if os.name == "nt":
+            # Provide the local profile directory before Vulkan startup on a fresh Windows profile.
+            (self.work / "AppData" / "Local").mkdir(parents=True)
         self.stage_scripts()
         for name in ("scene.vert", "scene.frag", "raster_guides.glsl", "path_present.vert", "raster_present.frag",
                      "path_view.gd", "path_materials.gd", "world_trace.gd", "world_atlas.gd",
