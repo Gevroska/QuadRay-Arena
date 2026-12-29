@@ -739,11 +739,19 @@ func _replay_fallback() -> String:
     trace.target = renderer.target
     trace.reject_after_draw = true
     var reference := PackedByteArray()
-    for i in 3:
+    for i in 5:
         packet.encode_u32(52, 38 + i)
         if i == 2:
             RenderingServer.call_on_render_thread(trace.close)
-        renderer.path_view = [null, trace, TraceFilter.new()][i]
+        if i == 3:
+            # Mirror effect, projected light, primary effect. Both effects
+            # are visible without tags, only the primary one with tags.
+            packet.encode_u32(DRAWS + 92, 3)
+            packet.encode_u32(DRAWS + 288 + 92, 3)
+        if i == 4:
+            packet.encode_u32(60, 0x51520403)
+            for k in 3: packet.encode_u32(DRAWS + k * 144 + 140, 6 if k == 0 else 7)
+        renderer.path_view = [null, trace, TraceFilter.new()][i] if i < 3 else TraceFilter.new()
         RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "faithful"))
         var drawn: int = await completed
         if drawn != 38 + i: return "fallback draw"
@@ -756,7 +764,8 @@ func _replay_fallback() -> String:
         if i == 1 and (not trace.drew or image.get_data() != reference): return "raster fallback changed"
         for k in 3:
             var red := image.get_pixel(212 + 425 * k, 382).r
-            if (red < 0.9 if i != 2 or k == 2 else red > 0.35): return "overlay filter %d/%d" % [i, k]
+            var visible := i < 2 or k == 2 or (i == 3 and k == 0)
+            if (red < 0.9 if visible else red > 0.35): return "overlay filter %d/%d" % [i, k]
     print("QR_REPLAY_FALLBACK_OK")
     return ""
 
@@ -764,7 +773,7 @@ func _sky_replay() -> String:
     var probe := ReplayFilter.new()
     probe.target = renderer.target
     renderer.path_view = probe
-    var packet := _packet(41, 32, false)
+    var packet := _packet(43, 32, false)
     packet.encode_u32(4, 1)
     _quad(packet, 0, Rect2(0, 0, 640, 480), 0x800000ff)
     _draw(packet, 0, 0, 6, 0)
@@ -774,7 +783,7 @@ func _sky_replay() -> String:
     for i in 4:
         # Additive cloud, source alpha, opaque sky, depth-disabled control.
         var state: int = [0x22, 0x65, 0x100, 0x10000][i]
-        packet.encode_u32(52, 41 + i)
+        packet.encode_u32(52, 43 + i)
         packet.encode_u32(DRAWS + 80, state)
         packet.encode_u32(DRAWS + 92, 3 if i == 0 else 0)
         if i == 2:
@@ -785,7 +794,7 @@ func _sky_replay() -> String:
         RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "faithful"))
         var drawn: int = await completed
         var rgb := probe.pixels
-        if (drawn != 41 + i or not probe.rendered or probe.has_sky != (i == 2)
+        if (drawn != 43 + i or not probe.rendered or probe.has_sky != (i == 2)
                 or rgb.size() != renderer.extent.x * renderer.extent.y * 4):
             return "sky replay draw %d" % i
         if i == 2:

@@ -185,6 +185,18 @@ func depth_reset_check() -> String:
         data.encode_u32(60,tag)
         if Pipeline.main_depth_reset(data,first,2) != -1: return "legacy depth reset"
 
+    data.encode_u32(first+140,6)
+    if Pipeline.main_depth_reset(data,first,2) != -1: return "mixed view tags"
+    data.encode_u32(first+144+140,7)
+    if Pipeline.main_depth_reset(data,first,2) != 1: return "path view split"
+    for patch in [[0,92,2],[0,124,80],[0,136,2],[1,136,2],[1,140,6],[1,140,0]]:
+        var copy := data.duplicate()
+        copy.encode_u32(first+144*patch[0]+patch[1],patch[2])
+        if Pipeline.main_depth_reset(copy,first,2) != -1: return "invalid path split"
+    for tag in [0x51520402,0x51520404]:
+        data.encode_u32(60,tag)
+        if Pipeline.main_depth_reset(data,first,2) != -1: return "path tags outside path packet"
+
     data = packet([[1,0],[0,0],[0,0],[1,0],[0,0],[2,0]])
     first = 64 + 6 * 96
     data.encode_u32(first+136,2)

@@ -11,9 +11,12 @@ var cache := {}
 # Only recognize a leading group of full secondary views. HUD draws reuse
 # the source field, and a background model alone is not a secondary view.
 static func main_depth_reset(data: PackedByteArray, first: int, count: int) -> int:
-    if (first < 64 or count < 2 or count > 4096 or first > data.size() - count * 144
-            or data.decode_u32(60) != 0x51520404):
+    if first < 64 or count < 2 or count > 4096 or first > data.size() - count * 144:
         return -1
+    var tag := data.decode_u32(60)
+    if tag != 0x51520404 and tag != 0x51520403: return -1
+    # Path packets use dedicated view tags instead of motion categories.
+    var path_packet := tag == 0x51520403
     var secondary := false
     for i in count:
         var p := first + i * 144
@@ -27,7 +30,9 @@ static func main_depth_reset(data: PackedByteArray, first: int, count: int) -> i
         if overlay == 2:
             if secondary or source != 0: return -1
             continue
-        if source != 3:
+        if path_packet:
+            if source != 6: return i if secondary and source == 7 else -1
+        elif source != 3:
             return i if secondary and source in [1, 2] else -1
         secondary = true
     return -1

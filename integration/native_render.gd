@@ -321,6 +321,10 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
         fail("vertex buffer")
         return
     var p := length+64
+    # The traced scene contains only the main eye. Keep the mirror's
+    # effects, sky and coverage out of it, including adjacent-pass lookups.
+    var primary := Pipelines.main_depth_reset(data, p, count)
+    var first_primary := p + 144 * maxi(primary, 0)
     var states: Array[RID] = []
     var detail_states: Dictionary[int,RID] = {}
     var glow: Dictionary[int,bool] = {}
@@ -364,7 +368,7 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
             prev_cull = cull
             prev_bias = bias
         states[i] = base
-        if path_view == null or data.decode_u32(p+132):
+        if path_view == null or i < primary or data.decode_u32(p+132):
             p += 144
             continue
         var kind := data.decode_u32(p+92)
@@ -383,7 +387,7 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
         elif overlay or kind == 2 or kind == 3 or (far_depth > 0.0 and far_depth < 0.99):
             replay[i] = 1
         if state == 0x83:
-            var cover := _alpha_cover(data,p,length+64)
+            var cover := _alpha_cover(data,p,first_primary)
             if cover >= 0:
                 var inner := pipelines.pipeline(0x65, cull, true, footprint)
                 if inner.is_valid():
@@ -391,7 +395,7 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
                         replay[index] = 1
                         masks[index] = cover
                         detail_states[index] = inner
-        if kind == 3 and not sky and _surface_detail(data,p,length+64):
+        if kind == 3 and not sky and _surface_detail(data,p,first_primary):
             if _can_guide_glow(data, p):
                 glow[i] = true
             var detail := pipelines.pipeline(state, cull, true, footprint)
@@ -438,9 +442,7 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
     var last := RID()
     var first_draw: int = raster_sr.split if raster_active else 0
     p = length+64 + 144 * first_draw
-    var reset_draw := -1
-    if not traced and not raster_active:
-        reset_draw = Pipelines.main_depth_reset(data, p, count)
+    var reset_draw := -1 if traced or raster_active else primary
     for i in range(first_draw, count):
         if i == reset_draw:
             rd.draw_list_end()

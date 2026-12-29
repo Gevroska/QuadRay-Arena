@@ -594,6 +594,12 @@
 +        d->spare[2]=!qr_in_scene ? 3 :
 +            (backEnd.currentEntity==&tr.worldEntity && tess.shader &&
 +             !tess.shader->numDeforms && d->depth[1]==1.0f ? 1 : 2);
++    // Path packets have no raster camera. Mark the full view boundary
++    // separately so legacy packets and HUD categories stay unambiguous.
++    else if (qr_continuous && !backEnd.projection2D && d->spare[1]!=2) {
++        if (backEnd.viewParms.isPortal || backEnd.viewParms.isMirror) d->spare[2]=6;
++        else if (qr_in_scene) d->spare[2]=7;
++    }
 +    d->depth[2]=(float)(h.geometry/32);
 +    d->count=n;
 +    QRVertex *v=(QRVertex *)(geometry+h.geometry);
