@@ -18,6 +18,7 @@ class Host extends "res://desktop.gd":
     var outcome := ""
     var stops := 0
     var finalizes := 0
+    var fail_setup := false
     var catalog := []
 
     func initialize_storage() -> String:
@@ -33,6 +34,9 @@ class Host extends "res://desktop.gd":
         return null
 
     func control(request: String) -> String:
+        if fail_setup and request.begins_with("SETUP "):
+            fail_setup = false
+            return "SETUP_INVALID"
         if request in ["WINDOW", "CLEAR_CATALOG", "PLAYER Pilot"] or request.begins_with("SETUP "):
             return "READY"
         if request == "CATALOG ": return "CHECKING"
@@ -129,7 +133,25 @@ func _check_handoff() -> void:
     if not host.reading_catalog:
         quit(34)
         return
+    host.fail_setup = visit == "restart"
     host.poll_catalog()
+    if visit == "restart":
+        # The saved win was on skill three. Retry must restore the requested
+        # skill four without starting a match until the player accepts it.
+        if (host.menu._code != "SETUP_INVALID" or host.pending_career != -1 or host.stops != 1
+                or host.host_spent or not host.launches.is_empty()):
+            quit(49)
+            return
+        _key(KEY_ENTER)
+        if not host.reading_catalog:
+            quit(50)
+            return
+        host.poll_catalog()
+        if (not panel.visible or panel._stage != 1 or panel._skill != 4
+                or host.connecting or host.retry_stage != -1 or not host.launches.is_empty()):
+            quit(51)
+            return
+        _key(KEY_ENTER)
     if visit == "foreign":
         if (host.menu._code != "INPUT_CHANGED" or host.pending_career != -1
                 or host.connecting or host.host_spent or not host.launches.is_empty()):
@@ -163,10 +185,10 @@ func _check_handoff() -> void:
     if visit == "win":
         host.video.reflex_requested = true
         host.video.raw_path = true
-        panel._activate("skill4")
+        panel._activate("skill3")
         panel._activate("play")
         host.bank.fail_next = true
-        if (not host.finish(0, 4, 1) or not host.saving or not host.host_spent
+        if (not host.finish(0, 3, 1) or not host.saving or not host.host_spent
                 or host.profile.is_unlocked(1) or panel._actions != ["retry"]):
             quit(37)
             return
@@ -176,6 +198,7 @@ func _check_handoff() -> void:
             quit(38)
             return
         panel._activate("next")
+        panel._activate("skill4")
         panel._activate("play")
         if not host.now_closing or not host.launches.is_empty():
             quit(39)
@@ -183,14 +206,15 @@ func _check_handoff() -> void:
     elif visit in ["restart", "loss"]:
         if (host.launches != ["PATH 0", "STAGE 1 4"] or not host.connecting
                 or not host.video.reflex_requested or not host.video.raw_path or not host.host_spent
-                or host.profile.best_rank(0, 4) != 1 or host.profile.best_rank(1, 4) != 0
+                or host.profile.best_rank(0, 3) != 1 or host.profile.best_rank(1, 4) != 0
                 or host.profile.medal_totals()[4] != 2):
             quit(40)
             return
         if visit == "restart":
             host.ready_for_play = true
             host.restart()
-            if (not host.now_closing or host.finalizes != 1 or host.stops != 1
+            # One STOP for the failed preflight and one for the played match.
+            if (not host.now_closing or host.finalizes != 1 or host.stops != 2
                     or host.launches != ["PATH 0", "STAGE 1 4"]):
                 quit(41)
                 return
@@ -200,7 +224,7 @@ func _check_handoff() -> void:
     elif visit in ["reopen", "locked"]:
         if (host.host_spent or host.connecting or not host.launches.is_empty()
                 or not panel.visible or panel._stage != 1 or panel._skill != 4
-                or host.profile.best_rank(0, 4) != 1 or host.profile.best_rank(1, 4) != 2
+                or host.profile.best_rank(0, 3) != 1 or host.profile.best_rank(1, 4) != 2
                 or host.profile.medal_totals()[4] != 3 or host.profile.is_unlocked(5)):
             quit(43)
             return

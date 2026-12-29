@@ -460,6 +460,17 @@ func poll_catalog() -> void:
         connecting = true
         deadline = Time.get_ticks_msec() + 180000
         return
+    var next_stage := -1
+    var level := 1
+    if pending_career >= 0:
+        # A player or profile error cancels automatic launch. Keep the requested
+        # selection for Retry, subject to the same slot, catalog and unlock checks.
+        next_stage = pending_career % 26
+        level = floori(pending_career / 26.0) % 5 + 1
+        retry_stage = next_stage
+        retry_skill = level
+        retry_slot = player_slots.classic
+        retry_key = version_key
     if not prepare_player(): return
     if version_key.length() != 64 or profile.open_profile(save_folder, selected, player_slots[selected], version_key) != OK:
         fault("PROFILE_READ")
@@ -483,10 +494,7 @@ func poll_catalog() -> void:
     clear_stage_retry()
     campaign.show()
     if pending_career >= 0:
-        var transition := pending_career
         pending_career = -1
-        var next_stage := transition % 26
-        var level := floori(transition / 26.0) % 5 + 1
         if (not now_closing and not retiring and not saving and profile.is_unlocked(next_stage)
                 and profile.matches_career(save_folder, player_slots.classic, version_key)
                 and control("CATALOG_KEY") == version_key):
