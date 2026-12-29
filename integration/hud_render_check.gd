@@ -370,6 +370,8 @@ func _panel_layers() -> String:
         if i == 1: packet.encode_float(p + 68, 0.99999994)
     var pass_offset := DRAWS + 3 * 144
     if not Renderer._surface_detail(packet, pass_offset, DRAWS): return "paired panel"
+    if Renderer._same_positions(packet, DRAWS + 1, 64 + 12 * 32, 64 + 18 * 32, 6):
+        return "unaligned vertex boundary"
     var different := packet.duplicate()
     different.encode_float(64 + 20 * 32 + 4, 11)
     if Renderer._surface_detail(different, pass_offset, DRAWS): return "unrelated triangles"

@@ -305,7 +305,25 @@ func _check_replay_retry() -> void:
     _check(career.open_profile(folder, "classic", 0, key) == OK, "restore replay slot")
     menu.resume_catalog(records, career)
     _selection(1, 5, "restore the failed difficulty even after an easier victory")
-    menu._activate("play")
+    await process_frame
+    const RETRY := "Won on another difficulty. Play to try again."
+    _check(RETRY in menu.fitted and "DIFFICULTY / NIGHTMARE! / Best rank #2" in menu.fitted,
+            "the easier win does not mask the restored retry")
+    _click(210, 350)
+    await process_frame
+    _check("You won on this difficulty. Replay to improve your bests." in menu.fitted
+            and menu._skill == 2, "select the winning difficulty")
+    _click(350, 350)
+    await process_frame
+    _check("Won on another difficulty. Try this one." in menu.fitted
+            and menu._skill == 3, "an unplayed difficulty is not a retry")
+    _click(330, 390)
+    _mouse(145, 445, true)
+    menu.get_window().focus_exited.emit()
+    _mouse(145, 445, false)
+    await process_frame
+    _check(RETRY in menu.fitted and events.is_empty(), "focus loss cancels the press and keeps the retry")
+    _click(145, 445)
     _expect("1/5")
     _check(career.best_rank(1, 2) == 1 and career.best_rank(1, 5) == 2 and career.is_unlocked(2),
             "retry retains the earlier victory and unlocked arenas")
@@ -908,7 +926,7 @@ func _run() -> void:
     await process_frame
     await process_frame
     _check(menu.size == Vector2(960, 540), "fill host")
-    _check_replay_retry()
+    await _check_replay_retry()
     await _check_same_skill_retry()
     _check_recovered_win()
     _check_restored_attempt()

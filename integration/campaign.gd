@@ -388,8 +388,10 @@ func _draw_details() -> void:
     elif (best == 1 and _progress.last_rank > 1 and _stage == _progress.last_stage
             and _skill == _progress.last_skill):
         tip = "You placed #%d on your last replay. Play to try again." % _progress.last_rank
+    elif best == 1:
+        tip = "You won on this difficulty. Replay to improve your bests."
     elif _won(_progress, _stage):
-        tip = "Arena won. Replay at any difficulty to improve your bests."
+        tip = "Won on another difficulty. " + ("Play to try again." if best else "Try this one.")
     elif _stage == 0:
         tip = "Win training to unlock the first tier."
     elif _stage == 25:

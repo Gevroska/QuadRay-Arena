@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Synthetic camera conversion at the native scene boundary."""
+"""Synthetic camera, actor and raster packets at the native scene boundary."""
 import os
 from pathlib import Path
 import shutil
@@ -27,7 +27,101 @@ static void check(Vec a, Vec b) {
     for (int i = 0; i < 4; ++i)
         assert(std::abs(a[i]-b[i]) < 0.00001f + std::abs(b[i])*std::numeric_limits<float>::epsilon());
 }
+static void put(std::uint8_t *p, std::uint32_t bits) {
+    for (int i = 0; i < 4; ++i) p[i] = std::uint8_t(bits >> (8*i));
+}
+static void check_actors() {
+    // Three triangles, only the first and last emissive. Unaligned packet base.
+    constexpr std::size_t bytes = 360;
+    std::array<std::uint8_t, bytes+1> packet{};
+    auto *data = packet.data()+1;
+    const std::uint8_t kinds[] = {0, 1, 2, 3};
+    for (int i = 0; i < 9; ++i) {
+        put(data+40*i+20, i/3 != 1);
+        put(data+40*i+24, 0xffffffffu); // Packed color has no float constraints.
+    }
+    const auto original = packet;
+    std::int32_t ids[] = {-1,-1,-1};
+    std::size_t used = 42;
+    assert(actor_mesh(data, bytes, kinds, 4, 17, ids, 2, used));
+    assert(used == 2 && ids[0] == 17 && ids[1] == 19 && ids[2] == -1 && packet == original);
+    assert(actor_mesh(data, 120, kinds, 4, INT32_MAX, ids, 1, used));
+    assert(used == 1 && ids[0] == INT32_MAX);
+    assert(actor_mesh(nullptr, 0, kinds, 4, 0, nullptr, 0, used) && used == 0);
+    assert(actor_mesh(data+120, 120, kinds, 4, 0, nullptr, 0, used) && used == 0);
+    assert(!actor_mesh(data, bytes, kinds, 4, 0, nullptr, 0, used));
+    assert(!actor_mesh(data, bytes, kinds, 4, 0, nullptr, 2, used));
+    assert(!actor_mesh(nullptr, bytes, kinds, 4, 0, ids, 2, used));
+    assert(!actor_mesh(data, bytes, nullptr, 4, 0, ids, 2, used));
+    assert(!actor_mesh(data, bytes, kinds, 0, 0, ids, 2, used));
+    auto reject = [&](std::size_t length, std::int32_t offset, std::size_t capacity) {
+        ids[0] = ids[1] = -1;
+        used = 42;
+        assert(!actor_mesh(data, length, kinds, 4, offset, ids, capacity, used));
+        assert(used == 0 && ids[0] == -1 && ids[1] == -1 && ids[2] == -1);
+    };
+    reject(bytes-1, 0, 2);
+    reject(bytes, -1, 2);
+    reject(bytes, INT32_MAX-1, 2);
+    reject(bytes, 0, 1);
+    for (auto material : {2u, 3u, 4u, 0xffffffffu}) {
+        for (int i = 6; i < 9; ++i) put(data+40*i+20, material);
+        reject(bytes, 0, 2);
+    }
+    packet = original;
+    put(data+320+20, 0);
+    reject(bytes, 0, 2); // Valid index, inconsistent within the last triangle.
+    packet = original;
+    for (int i = 6; i < 9; ++i) {
+        for (int field : {0,4,8,12,16,28,32,36}) {
+            const auto limit = field < 12 ? 0x48000000u : field < 20 ? 0x49800000u : 0x3f8147aeu;
+            auto *p = data+40*i+field;
+            for (auto sign : {0u, 0x80000000u}) {
+                put(p, sign | limit);
+                assert(actor_mesh(data, bytes, kinds, 4, 0, ids, 2, used) && used == 2);
+                for (auto invalid : {limit+1, 0x7f800000u, 0x7f800001u, 0x7fc00000u}) {
+                    put(p, sign | invalid);
+                    reject(bytes, 0, 2);
+                }
+            }
+            put(p, 0);
+        }
+    }
+    assert(packet == original);
+}
+static void check_positions() {
+    constexpr std::size_t a = 64, b = 128, end = 192;
+    std::uint8_t packet[end+1]{};
+    auto *data = packet+1;
+    for (int i = 0; i < 2; ++i)
+        std::memset(data+b+32*i+12, 0xff, 20);
+    assert(same_positions(data, end, a, b, 2));
+    assert(same_positions(data, end, b, b, 2));
+    for (int byte = 0; byte < 12; ++byte) {
+        data[b+32+byte] = 1;
+        assert(!same_positions(data, end, a, b, 2));
+        assert(same_positions(data, end, a, b, 1));
+        data[b+32+byte] = 0;
+    }
+    put(data+b, 0x80000000u); // Negative and positive zero have different bits.
+    assert(!same_positions(data, end, a, b, 2));
+    put(data+a, 0x80000000u);
+    assert(same_positions(data, end, a, b, 2));
+    assert(!same_positions(nullptr, end, a, b, 2));
+    assert(!same_positions(data, end, a, b, 0));
+    assert(!same_positions(data, end, a, b, 3));
+    assert(!same_positions(data, end, b, a, 3));
+    assert(!same_positions(data, end-1, a, b, 2));
+    assert(!same_positions(data, end, 32, 32, 1));
+    assert(!same_positions(data, end, a+1, a+1, 1));
+    assert(!same_positions(data, end, end, end, 1));
+    assert(!same_positions(data, end, SIZE_MAX-31, b, 1));
+    assert(!same_positions(data, end, a, SIZE_MAX-31, 1));
+    assert(!same_positions(data, end, a, b, SIZE_MAX/32+1));
+}
 int main() {
+    check_actors();
+    check_positions();
     float data[] = {7,8,9, 1,0,0, 0,1,0, 0,0,1, 1,0.5f};
     unsigned char unaligned[sizeof(data)+1];
     std::memcpy(unaligned+1, data, sizeof(data));
@@ -69,7 +163,7 @@ int main() {
 
 @unittest.skipUnless(os.environ.get("QUADRAY_LAB") and shutil.which("g++"), "External lab and g++ required")
 class ViewPacketTests(unittest.TestCase):
-    def test_projection_and_inverse(self):
+    def test_projection_inverse_and_mesh_packets(self):
         with tempfile.TemporaryDirectory(dir=prep.external("QUADRAY_LAB"), prefix="view-") as tmp:
             work = Path(tmp)
             (work / "check.cpp").write_text(SOURCE, encoding="ascii", newline="\n")

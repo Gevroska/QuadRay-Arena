@@ -215,9 +215,19 @@ static func _surface_detail(data: PackedByteArray, p: int, first: int) -> bool:
     var b := 64 + int(data.decode_float(p+72)) * 32
     if a < 64 or b < 64 or maxi(a,b) + count * 32 > first: return false
     # Positions match, while animation changes UVs, colors and texture handles.
-    for offset in range(0,count*32,32):
-        for axis in [0,4,8]:
-            if data.decode_u32(a+offset+axis) != data.decode_u32(b+offset+axis): return false
+    return _same_positions(data, first, a, b, count)
+
+# Compare position bits only. Animated UVs and colors may differ. The
+# optional native helper borrows the packet until this call returns.
+static func _same_positions(data: PackedByteArray, first: int, a: int, b: int, count: int) -> bool:
+    if (first > data.size() or first % 32 or a < 64 or b < 64 or a % 32 or b % 32
+            or count <= 0 or count > (first - maxi(a, b)) / 32):
+        return false
+    if ClassDB.class_exists(&"QRScenePacketV1"):
+        return ClassDB.class_call_static(&"QRScenePacketV1", &"same_positions", data, first, a, b, count) == true
+    for offset in range(0, count * 32, 32):
+        for axis in [0, 4, 8]:
+            if data.decode_u32(a + offset + axis) != data.decode_u32(b + offset + axis): return false
     return true
 
 # A moving opaque background, two straight-alpha details and a stationary
@@ -260,10 +270,7 @@ static func _static_layers(data: PackedByteArray, base: int, first: int,
     var a := 64 + int(start) * 32
     for i in range(1, layers):
         var b := a + i * count * 32
-        for offset in range(0, count * 32, 32):
-            for axis in [0, 4, 8]:
-                if data.decode_u32(a + offset + axis) != data.decode_u32(b + offset + axis):
-                    return false
+        if not _same_positions(data, first, a, b, count): return false
     return true
 
 # All eligible depth-tested sky layers still replay, including clouds and suns.

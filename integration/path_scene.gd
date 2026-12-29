@@ -208,6 +208,16 @@ static func _valid_mesh(data: PackedByteArray, material_count: int,
         return false
     if not static_table.is_empty() and static_table.size() != material_count * MATERIAL_BYTES:
         return false
+    # Live actor packets have a complete material mask. The optional
+    # native validator returns emitter IDs or null for a malformed packet.
+    # Static table validation and the stock engine use the path below.
+    if (not mask.is_empty() and static_table.is_empty() and sources.is_empty()
+            and offset >= 0 and offset + data.size() / TRIANGLE_BYTES <= MAX_TRIANGLES
+            and ClassDB.class_exists(&"QRScenePacketV1")):
+        var ids: Variant = ClassDB.class_call_static(&"QRScenePacketV1", &"actor_mesh", data, mask, offset)
+        if not ids is PackedInt32Array: return false
+        sources.append_array(ids)
+        return sources.size() == ids.size()
     # Read IEEE 754 binary32 magnitudes in place. Clearing the sign bit
     # preserves magnitude order. Both infinities and all NaNs sort above
     # these finite limits. This avoids vector construction and mesh copies.
