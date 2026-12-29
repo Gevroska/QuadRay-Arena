@@ -641,6 +641,9 @@ func _write_attempt() -> bool:
     if _write_new(scratch, expected) != OK or _attempt_line(scratch) != expected: return false
     # A backup can arrive while the hint is staged. The match is already
     # committed, so preserve the restored file without retrying its awards.
+    # Restoring just the bank can make the previous hint valid again.
+    var published := {}
+    if _read(_current, published) != OK or published != _progress: return false
     if _dir.is_link(name) or _dir.dir_exists(name): return false
     if _dir.file_exists(name):
         if previous.is_empty() or _attempt_line(name) != previous: return false

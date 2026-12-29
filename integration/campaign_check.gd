@@ -55,7 +55,7 @@ class RestoreProfile extends "res://profile.gd":
     func _write_new(file_name: String, text: String) -> Error:
         var status := super._write_new(file_name, text)
         if status == OK and not backup.is_empty():
-            if during_attempt_write and not file_name.begins_with(restore_to + ".tmp-"): return status
+            if during_attempt_write and ".attempt.tmp-" not in file_name: return status
             staged = true
             if not during_hint: return _restore()
         return status
@@ -612,6 +612,36 @@ func _check_replay_restore() -> void:
                 and career.open_profile(folder, "classic", slot, key) == OK and career.last_rank == 2
                 and career.medal_totals()[4] == 6, "a saved retry clears the warning and restores the latest loss")
 
+func _check_bank_restore_during_hint() -> void:
+    # The old loss hint stays in place. Its bank returns only after a
+    # different replay was committed and its replacement hint staged.
+    var key := "6".repeat(64)
+    var career := RestoreProfile.new()
+    var awards := [0, 0, 0, 0, 3, 0]
+    if (career.open_profile(folder, "classic", 2, key) != OK
+            or career.record(0, 4, 1, Profile.EMPTY) != OK
+            or career.record(0, 4, 3, awards) != OK):
+        _check(false, "create a lost replay before restoring its bank")
+        return
+    var target := career._current
+    var hint := folder.path_join(target + ".attempt")
+    var original := FileAccess.get_file_as_bytes(hint)
+    if (original.is_empty() or career._dir.rename(target, target + ".saved") != OK
+            or career.open_profile(folder, "classic", 2, key) != OK):
+        _check(false, "recover the earlier victory with a detached loss hint")
+        return
+    career.backup = target + ".saved"
+    career.restore_to = target
+    career.during_attempt_write = true
+    _check(career.record(0, 4, 2, Profile.EMPTY) == OK and career.backup.is_empty()
+            and career.retry_unconfirmed and FileAccess.get_file_as_bytes(hint) == original,
+            "preserve the restored bank's hint without offering to save twice")
+    _check(career.open_profile(folder, "classic", 2, key) == OK and career.last_rank == 3
+            and career.best_rank(0, 4) == 1 and career.medal_totals() == awards,
+            "reopen the restored replay with its own rank and awards")
+    menu.resume_catalog(records, career)
+    _selection(0, 4, "restored loss keeps the retry instead of advancing")
+
 func _check_recovery() -> void:
     # A separate synthetic content version keeps this damaged bank out of other careers.
     const NOTICE := "Recovered a backup. Recent progress may be missing."
@@ -1048,6 +1078,7 @@ func _run() -> void:
     _check_recovered_rank()
     _check_restored_attempt()
     await _check_replay_restore()
+    _check_bank_restore_during_hint()
     await _check_recovery()
     await _check_recovery_retry()
     _check_recovery_publication()

@@ -39,7 +39,10 @@ const IDS := RenderingDevice.DATA_FORMAT_R32G32B32A32_UINT
 # distance in Quake units (miss 0), and temporal geometry correspondence.
 # primary = triangle ID (world followed by moving, sky UINT32_MAX), two
 # float32 barycentric weights for corners 1 and 2 as raw bits. Bit 0 of
-# the fourth word selects identity color on a primary hit. Other bits are zero.
+# the fourth word selects identity color on a primary hit. For filterable
+# mirrors only, bits 1..21 hold the reflected triangle and 22..29 hold a
+# nonzero encoded luminance. Bits 30..31 mark the dominant channel.
+# These IDs are valid for one frame only.
 var radiance: RID
 var depth: RID
 var normals: RID

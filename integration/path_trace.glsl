@@ -616,7 +616,21 @@ void write_guides(ivec2 p, Hit hit, vec3 ray, vec3 origin, Surface s, out Hit re
     imageStore(diffuse, p, vec4(s.color*(1.0-F0),filterable));
     imageStore(specular, p, vec4(s.mirror ? vec3(1.0) : s.absorber ? vec3(0.0) : specular_visibility(s)*F0,1.0));
     imageStore(hit_distance, p, vec4(length_spec));
-    imageStore(primary, p, uvec4(hit.id,floatBitsToUint(hit.weights.yz),s.unlit ? 1u : 0u));
+}
+
+// Up to 2^20 triangles each for the world and moving geometry. Reserve
+// luminance code zero for unfiltered hits. Do not tag reflected emitters,
+// other mirrors, absorbers or sharp specular lobes as diffuse lighting.
+uint mirror_tap(uint id, Surface s) {
+    if (s.unlit || s.mirror || any(greaterThan(s.emission,vec3(0.0)))
+        || s.roughness < 0.4 || id >= (1u << 21)) return 0u;
+    float y = clamp(dot(s.color,vec3(0.2126,0.7152,0.0722)),0.0,1.0);
+    uint code = 1u + uint(round(254.0*sqrt(y)));
+    // Keep strongly colored texels separate at equal luminance.
+    float hi = max(max(s.color.r,s.color.g),s.color.b);
+    float lo = min(min(s.color.r,s.color.g),s.color.b);
+    uint hue = hi-lo <= 0.5*hi ? 0u : (hi == s.color.r ? 1u : hi == s.color.g ? 2u : 3u);
+    return (hue << 30) | (code << 22) | (id << 1);
 }
 
 void sky_guides(ivec2 p) {
@@ -712,6 +726,7 @@ void main() {
         write_guides(p,hit,ray,origin,s,reflected);
         // Keep depth and motion on the mirror. Redirect the camera before
         // shading so even the one-vertex mode lights the reflected surface.
+        uvec4 record = uvec4(hit.id,floatBitsToUint(hit.weights.yz),s.unlit ? 1u : 0u);
         bool environment = false;
         if (s.mirror) {
             hit = reflected;
@@ -719,9 +734,11 @@ void main() {
             if (!environment) {
                 ray = reflect(ray,s.geometric);
                 s = evaluate(hit,-ray,0.0,false);
+                record.w = mirror_tap(hit.id,s);
                 origin += ray*hit.distance + s.geometric*BIAS;
             }
         }
+        imageStore(primary,p,record);
         if (environment) {
             // Reflection misses see the environment even under raster sky.
             result = view.sky.rgb;

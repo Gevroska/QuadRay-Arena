@@ -2543,6 +2543,7 @@ func _contrast_probe() -> String:
             if issue.is_empty(): issue = source.check_halton(rd, PHASES, vectors, target)
             if issue.is_empty(): issue = source.check_pan(rd, vectors, target)
             if issue.is_empty(): issue = source.check_reveal(rd, vectors, target)
+            if issue.is_empty(): issue = source.check_mirror(rd, vectors, target)
         else:
             issue = "start_" + target.last_error
     target.close()

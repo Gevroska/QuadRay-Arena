@@ -14,6 +14,73 @@ func generation() -> int: return 1
 func frame_id() -> int: return sample_frame
 func extent() -> Vector2i: return CONTRAST_SIZE
 
+# A stationary panel reflects a moving stripe. Perfect primary reprojection
+# must not preserve the stripe after it leaves. The high triangle bit is
+# significant even when two reflected surfaces have the same luminance.
+func check_mirror(rd: RenderingDevice, vectors: Motion, target: Resolve) -> String:
+    var size := extent()
+    var ids := PackedByteArray()
+    ids.resize(size.x * size.y * 16)
+    var z := Image.create_empty(size.x, size.y, false, Image.FORMAT_RF)
+    var pixels := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGBAH)
+    var velocity := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGH)
+    var valid := Image.create_empty(size.x, size.y, false, Image.FORMAT_R8)
+    z.fill(Color(8, 0, 0))
+    pixels.fill(Color(-1, 0, 0, 0))
+    valid.fill(Color.WHITE)
+    velocity.fill(Color.BLACK)
+    if (rd.texture_update(depth, 0, z.get_data()) != OK
+            or rd.texture_update(vectors.previous_depth, 0, z.get_data()) != OK
+            or rd.texture_update(vectors.motion, 0, velocity.get_data()) != OK
+            or rd.texture_update(vectors.validity, 0, valid.get_data()) != OK
+            or rd.texture_update(normals, 0, pixels.get_data()) != OK):
+        return "mirror_guides"
+    pixels.fill(Color(0, 0, 0, 0))
+    if rd.texture_update(diffuse, 0, pixels.get_data()) != OK: return "mirror_diffuse"
+    const WALL := (128 << 22) | (1 << 30)
+    const ACTOR := WALL | (1 << 21)
+    for i in 4:
+        var left := 64 + 2 * i
+        pixels.fill(Color(0.125, 0, 0))
+        for x in range(1, 40, 2):
+            pixels.fill_rect(Rect2i(x, 0, 1, size.y), Color(0.375, 0, 0))
+        pixels.fill_rect(Rect2i(left, 0, 4, size.y), Color(0, 0.15625, 0))
+        pixels.set_pixel(90, 32, Color(0, 0.03716, 0))
+        pixels.set_pixel(100, 32, Color(4, 2, 1))
+        pixels.set_pixel(110, 32, Color(1, 0, 0))
+        pixels.set_pixel(121, 33, Color(2, 0, 0))
+        for y in size.y:
+            for x in size.x:
+                var word := ACTOR if x >= left and x < left + 4 else WALL
+                if x == 90 and y == 32: word = (128 << 22) | (2 << 30)
+                if x == 100 and y == 32: word = 0 # Untagged emitter
+                if x == 110 and y == 32: word = (255 << 22) | (1 << 30) # Texture edge
+                if x == 121 and y == 32: word = ACTOR # Block diagonal
+                ids.encode_u32((y * size.x + x) * 16 + 12, word)
+        if (rd.texture_update(primary, 0, ids) != OK
+                or rd.texture_update(radiance, 0, pixels.get_data()) != OK):
+            return "mirror_upload"
+        sample_frame += 1
+        if not target.resolve(generation(), sample_frame, Vector2.ZERO, i == 0 or i == 3):
+            return "mirror_dispatch_" + target.last_error
+        var history := rd.texture_get_data(target.history_for_check(), 0)
+        var output := rd.texture_get_data(target.color, 0)
+        if output.size() != size.x * size.y * 8 or history.size() != output.size():
+            return "mirror_readback"
+        for x in range(1, 123):
+            var offset := (32 * size.x + x) * 8
+            if history.decode_half(offset + 6) != 1.0: return "mirror_history"
+            var expected := pixels.get_pixel(x, 32)
+            if x < 39: expected.r = 0.25
+            elif x < 42 or x > 120: continue
+            for channel in 3:
+                var value := output.decode_half(offset + 2 * channel)
+                var tolerance := 0.035 if x < 39 else 0.001
+                if not is_finite(value) or absf(value - expected[channel]) > tolerance:
+                    return "mirror_filter_%d_%d_%d_%f" % [i, x, channel, value]
+    print("QR_MIRROR_FILTER_OK frames=4")
+    return ""
+
 func check_pan(rd: RenderingDevice, vectors: Motion, target: Resolve) -> String:
     var size := extent()
     var distance := Image.create_empty(size.x, size.y, false, Image.FORMAT_RF)
@@ -679,6 +746,9 @@ static func check_planar(probe, camera: PackedByteArray) -> String:
             if not scene.cast_frame(16, frame, camera, PackedByteArray(), PackedByteArray(),
                     Vector3(2,0,0), Vector2(0.5,0.5), Vector2(1,32), 0, false, 0, false, true, skip):
                 return "cast_" + scene.last_error
+            var ids := rd.texture_get_data(scene.primary, 0)
+            if ids.size() != size.x * size.y * 16 or ids.decode_u32(center * 16 + 12) != 0:
+                return "nonfilterable"
             var expected := [0,4,0] if target else [2,0,0]
             var images := [scene.radiance, scene.diffuse, scene.specular, scene.normals]
             var values := [expected, [0,0,0,0], [1,1,1,1], [-1,0,0,0]]
@@ -696,6 +766,31 @@ static func check_planar(probe, camera: PackedByteArray) -> String:
             if (not is_equal_approx(depth.decode_float(center * 4), 8.0)
                     or not is_equal_approx(spec.decode_float(center * 4), length)):
                 return "depth_%d" % frame
+    # Move a rough object behind the camera. The reflected triangle
+    # changes independently of the mirror and of the RR distance option.
+    scene.close()
+    if scene.last_error == "release_hit_range": return scene.last_error
+    lamp.encode_float(20, 0.0)
+    var table := mirror.duplicate()
+    table.append_array(lamp)
+    if not scene.start(16, size, panel, 2, table, atlas, PackedByteArray(), 1):
+        return "moving_start_" + scene.last_error
+    for frame in range(1, 5):
+        var away := frame == 3
+        var moving: PackedByteArray = probe._quad(-1, 5 if away else 0, 2)
+        for p in range(0, moving.size(), VERTEX_BYTES): moving.encode_u32(p + 20, 1)
+        if not scene.cast_frame(16, frame, camera, moving, PackedByteArray(),
+                Vector3(2,0,0), Vector2(0.5,0.5), Vector2(1,32), 0, false, 0, false, true, frame == 2):
+            return "moving_cast_" + scene.last_error
+        var ids := rd.texture_get_data(scene.primary, 0)
+        if ids.size() != size.x * size.y * 16: return "moving_ids"
+        var word := ids.decode_u32(center * 16 + 12)
+        if ids.decode_u32(center * 16) >= 2 or (word & 1) != 0: return "moving_panel"
+        if away:
+            if word != 0: return "moving_trail"
+        elif (word >> 22) != 255 or ((word >> 1) & 0x1fffff) not in [2, 3]:
+            return "moving_word_%d_%d" % [frame, word]
+    print("QR_PLANAR_MOVING_OK frames=4")
     print("QR_PLANAR_OK frames=6")
     return ""
 

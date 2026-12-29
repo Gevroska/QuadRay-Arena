@@ -1184,7 +1184,7 @@ class PathResolveTests(unittest.TestCase):
 
     def test_actor_reveal_within_ordinary_depth_band(self):
         code = "".join(TEMPORAL.split())
-        self.assertIn("uintid=texelFetch(primary,p,0).x;", code)
+        self.assertIn("uvec4hit=texelFetch(primary,p,0);uintid=hit.x;", code)
         self.assertIn("floattag=a.a==1.0&&id>=pc.world_count&&id!=0xffffffffu?2.0:a.a;", code)
         self.assertIn("imageStore(saved_diffuse,p,sane?vec4(a.rgb,tag):vec4(0.0));", code)
         self.assertIn("old_a=texelFetch(previous_diffuse,q,0);if(old_a.a!=tag)returnfalse;old_a.a=a.a;", code)

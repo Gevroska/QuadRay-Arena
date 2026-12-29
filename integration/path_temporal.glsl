@@ -328,6 +328,46 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag,
     return true;
 }
 
+float mirror_albedo(uint word) {
+    float root = (float((word >> 22) & 255u)-1.0)/254.0;
+    return root*root;
+}
+
+// Reflected objects can move behind a stationary primary guide. Use only
+// current radiance on the same reflected triangle. A diagonal must have
+// both supporting sides so a one-pixel obstruction cannot leak across it.
+vec3 mirror_resolve(ivec2 p, ivec2 size, float z, vec3 normal, uint word, vec3 center) {
+    float a = mirror_albedo(word);
+    vec3 sum = center;
+    float weight = 1.0;
+    bvec4 sides = bvec4(false);
+    const ivec2 offsets[8] = ivec2[8](
+        ivec2(-1,0), ivec2(1,0), ivec2(0,-1), ivec2(0,1),
+        ivec2(-1,-1), ivec2(1,-1), ivec2(-1,1), ivec2(1,1));
+    for (int i=0; i<8; ++i) {
+        ivec2 dir = offsets[i];
+        if (i >= 4 && (!sides[dir.x < 0 ? 0 : 1] || !sides[dir.y < 0 ? 2 : 3])) continue;
+        ivec2 q = p+dir;
+        if (any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size))) continue;
+        uint other = texelFetch(primary,q,0).w;
+        if ((other & 0x3fc00000u) == 0u || ((word ^ other) & 0xc03fffffu) != 0u) continue;
+        float d = texelFetch(depth,q,0).r;
+        vec4 n = texelFetch(normals,q,0);
+        if (!(d > 0.0 && abs(d-z) <= max(DEPTH_FLOOR,DEPTH_SCALE*z)
+                && dot(n.xyz,normal) > 0.999 && n.w == 0.0)) continue;
+        float b = mirror_albedo(other);
+        float ratio = (a+DIFFUSE_FLOOR)/(b+DIFFUSE_FLOOR);
+        if (ratio < 0.5 || ratio > 2.0) continue;
+        vec3 c = texelFetch(radiance,q,0).rgb;
+        if (!finite4(vec4(c,0.0))) continue;
+        if (i < 4) sides[i] = true;
+        float w = i < 4 ? 1.0 : 0.75;
+        sum += w*ratio*max(c,vec3(0.0));
+        weight += w;
+    }
+    return min(sum/weight,vec3(MAX_HDR));
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(accumulated);
@@ -343,7 +383,8 @@ void main() {
     // Private diffuse tags 1 and 2 allow filtering inside the world and
     // moving geometry respectively. Tag 3 excludes both sides of a motion
     // discontinuity from spatial taps and current and next-frame reuse.
-    uint id = texelFetch(primary,p,0).x;
+    uvec4 hit = texelFetch(primary,p,0);
+    uint id = hit.x;
     float tag = a.a == 1.0 && id >= pc.world_count && id != 0xffffffffu ? 2.0 : a.a;
     if (sane && tag == 2.0 && z > 0.0) {
         vec3 flow = actor_flow(p,z);
@@ -360,6 +401,11 @@ void main() {
         return;
     }
     current = max(current,vec3(0.0));
+    if ((hit.w & 0x3fc00000u) != 0u && z > 0.0 && n.w == 0.0 && tag == 0.0) {
+        vec3 resolved = mirror_resolve(p,size,z,n.xyz,hit.w,current);
+        imageStore(accumulated,p,vec4(resolved,1.0));
+        return;
+    }
     vec3 sum = vec3(0.0);
     vec3 squares = vec3(0.0);
     float count = 0.0;

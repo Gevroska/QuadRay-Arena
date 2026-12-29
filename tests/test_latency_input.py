@@ -267,6 +267,53 @@ static void desktop_receipts(void) {
     assert(!qr_cpu_take(&reader, bus, 7, 5, &out));
     assert(reader.last_number == 6 && reader.last_id == wanted && !reader.cached.version);
     InterlockedExchange(&slot->state, 0);
+
+    // Fill both slots, miss one simulation, then reuse slot zero while
+    // scene 9 is still ready. Only published scenes advance the sequence.
+    // Input 5 is abandoned. Input 6 is consumed by the missing simulation.
+    const uint64_t missing = wanted + 3;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (i == 2) qr_input_publish(&f->desktop_input, 5, qr_input_stamp_us());
+        if (i != 1) qr_input_publish(&f->desktop_input, 4 + i, qr_input_stamp_us());
+        qr_cpu_begin(client);
+        qr_cpu_sample(client, 5, 0);
+        if (i != 1) qr_cpu_dequeue(client, &client->desktop_input, 4 + i);
+        client->pending.end_us = qr_input_stamp_us();
+        client->active_view = 1;
+        assert(client->pending.id == wanted + 1 + i && qr_cpu_valid(&client->pending));
+        unsigned j = 0;
+        while (j < 2 && InterlockedCompareExchange(&bus->slots[j].state, 1, 0) != 0) ++j;
+        if (i == 2) {
+            assert(j == 2 && client->pending.id == missing && client->pending.input_id == 6);
+            assert(InterlockedCompareExchange(&slot->state, 3, 2) == 2);
+            assert(qr_cpu_prefer_target(&reader, f, bus, 0, 7, 5, missing) == 0);
+            qr_cpu_read(&reader, f, bus, 0);
+            assert(qr_cpu_take(&reader, bus, 8, 5, &out) && out.id == wanted + 1 && out.input_id == 4);
+            assert(!qr_cpu_take(&reader, bus, 10, 5, &out));
+            InterlockedExchange(&slot->state, 0);
+            continue;
+        }
+        assert(j == (i == 1 ? 1u : 0u));
+        QRSlot *published = &bus->slots[j];
+        published->number = header[13] = i == 3 ? 10 : 8 + i;
+        memcpy(published->data, header, sizeof(header));
+        qr_cpu_publish(renderer, j, published->number, 5);
+        InterlockedExchange(&published->state, 2);
+    }
+    assert(InterlockedCompareExchange(&slot->state, 3, 2) == 2);
+    assert(qr_cpu_prefer_target(&reader, f, bus, 0, 8, 5, missing) == 0);
+    assert(slot->state == 3 && bus->slots[1].state == 2 && !reader.cached.version);
+    qr_cpu_read(&reader, f, bus, 0);
+    assert(qr_cpu_take(&reader, bus, 10, 5, &out) && out.id == missing + 1 && out.input_id == 7);
+    assert(!qr_cpu_take(&reader, bus, 10, 5, &out));
+    assert(f->desktop_input.measured == 6 && !f->desktop_input.invalid && !f->desktop_input.producer_invalid);
+    InterlockedExchange(&slot->state, 0);
+    assert(InterlockedCompareExchange(&bus->slots[1].state, 3, 2) == 2);
+    assert(qr_cpu_valid(&f->slots[1]) && f->slots[1].number == 9 && f->slots[1].id == missing - 1);
+    qr_cpu_read(&reader, f, bus, 1);
+    assert(!qr_cpu_take(&reader, bus, 9, 5, &out) && !reader.cached.version);
+    assert(reader.last_number == 10 && reader.last_id == missing + 1 && reader.last_input == 7);
+    InterlockedExchange(&bus->slots[1].state, 0);
     assert(VirtualFree(bus, 0, MEM_RELEASE));
     assert(UnmapViewOfFile(client) && UnmapViewOfFile(renderer));
     assert(UnmapViewOfFile(f) && CloseHandle(owner));
