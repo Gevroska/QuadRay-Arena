@@ -210,6 +210,8 @@ var _resolve := preload("res://path_resolve.gd").new()
 var _camera := preload("res://path_camera.gd").new()
 var _present := preload("res://path_present.gd").new()
 var _image := RID()
+# Keep the immutable source alive for exactly the uploaded texture's lifetime.
+var _atlas_source: Image
 var _device: RenderingDevice
 var _capacity := 0
 var _revision := 0
@@ -427,6 +429,8 @@ func _retire_provider(failed := true) -> void:
     _clear_resize_delays()
     _raise_watch = 0
     _recovery_hold = RECOVERY_HOLD
+    _sample_count = 0
+    _reversals.clear()
     if failed: _failed_output = _route_output
     if _bound_color.is_valid():
         _present.release_inputs()
@@ -665,6 +669,10 @@ var _cooldown := 0
 var _raise_delay := 0
 var _lower_delay := 0
 var _raise_watch := 0
+var _sample_count := 0
+var _sample_grid := Vector2i.ZERO
+# Per approved input size, store the hold and its last blocked sample.
+var _reversals: Dictionary[Vector2i, Vector2i] = {}
 var _recovery_hold := RECOVERY_HOLD
 var _raise_retry := FIRST_RETRY
 var _lower_retry := FIRST_RETRY
@@ -721,12 +729,16 @@ func _sr_step(report: Array[Dictionary], current: int) -> Vector2i:
     if elapsed > 250000000: return Vector2i.ZERO
     if seq != _last_sample + 1: _pressure = 0
     _last_sample = seq
+    _sample_count += 1
+    _sample_grid = agreed_input
     _gpu_ns = elapsed
     # A raised grid that lasts a full recovery window is sustainable.
     # Only valid GPU samples count, including those in the shared guard.
     if _raise_watch > 0:
         _raise_watch -= 1
-        if not _raise_watch: _recovery_hold = RECOVERY_HOLD
+        if not _raise_watch:
+            _reversals.erase(agreed_input)
+            _recovery_hold = RECOVERY_HOLD
     # Count valid draws once, including the shared lease guard. A refused
     # allocation only delays retries toward that same adjacent grid.
     var hold_raise := _raise_delay > 0
@@ -745,6 +757,7 @@ func _sr_step(report: Array[Dictionary], current: int) -> Vector2i:
         _pressure = mini(0, _pressure) - 1
         if _pressure <= -6: return _launch_levels[index - 1]
     elif (not hold_raise and index + 1 < _launch_levels.size() and load_ratio < 0.8
+            and _sample_count > _reversals.get(_launch_levels[index + 1], Vector2i.ZERO).y
             and load_ratio * _launch_levels[index + 1].x * _launch_levels[index + 1].y
                     < 0.94 * agreed_input.x * agreed_input.y):
         _pressure = maxi(0, _pressure) + 1
@@ -824,14 +837,18 @@ func _resize_result(accepted: bool, lowering: bool) -> void:
     if accepted:
         _resizes += 1
         _clear_resize_delays()
-        # Back off only when a successful raise quickly reverses. A second
-        # step in either direction leaves that pair of grids behind.
+        # Remember a costly grid through a second drop. Both paths sample
+        # before resizing, but they commit agreed_input at different times.
+        _recovery_hold = RECOVERY_HOLD
         if lowering:
-            _recovery_hold = mini(MAX_RECOVERY_HOLD, _recovery_hold * 2) if _raise_watch else RECOVERY_HOLD
+            if _raise_watch:
+                var prior: Vector2i = _reversals.get(_sample_grid, Vector2i.ZERO)
+                _recovery_hold = mini(MAX_RECOVERY_HOLD, maxi(RECOVERY_HOLD, prior.x) * 2)
+                _reversals[_sample_grid] = Vector2i(_recovery_hold, _sample_count + _recovery_hold)
             _raise_delay = _recovery_hold
             _raise_watch = 0
         else:
-            if _raise_watch: _recovery_hold = RECOVERY_HOLD
+            _reversals.erase(_sample_grid)
             _raise_watch = RECOVERY_HOLD
     else:
         _reset_adaptive()
@@ -871,6 +888,7 @@ func _release(keep_meter := false) -> void:
     _camera.discard()
     if _image.is_valid(): _device.free_rid(_image)
     _image = RID()
+    _atlas_source = null
     _revision = 0
 
 func _report() -> void:
@@ -920,15 +938,20 @@ func _start(rd: RenderingDevice, extent: Vector2i, packet: Dictionary, moving: i
     var reserve := mini(Scene.MAX_TRIANGLES, moving + 2048) if moving > 0 else 0
     var needed := maxi(reserve, nearest_po2(maxi(1024, moving)))
     if same_map and packet.revision > _revision and _scene.frame_id() > 0:
-        var staged := _upload_atlas(rd, pack)
+        # A new material can use the exact same immutable tiles. Size or
+        # texture IDs alone cannot prove this after a repack.
+        var reuse := is_same(pack.atlas, _atlas_source)
+        var staged := _image if reuse else _upload_atlas(rd, pack)
         if staged.is_valid():
             if _scene.extend_materials(packet.epoch, pack.world, pack.materials, staged, pack.uv):
-                rd.free_rid(_image)
-                _image = staged
+                if not reuse:
+                    rd.free_rid(_image)
+                    _image = staged
+                    _atlas_source = pack.atlas
                 _revision = packet.revision
                 _camera.discard()
                 if moving <= _capacity: return true
-            else:
+            elif not reuse:
                 rd.free_rid(staged)
     if (same_map and packet.revision == _revision and moving > _capacity
             and _scene.grow_actors(packet.epoch, needed, _motion.grow_actors)):
@@ -941,6 +964,7 @@ func _start(rd: RenderingDevice, extent: Vector2i, packet: Dictionary, moving: i
     _device = rd
     _image = _upload_atlas(rd, pack)
     if not _image.is_valid(): return _fallback("atlas", packet.epoch)
+    _atlas_source = pack.atlas
     _capacity = maxi(_capacity, needed)
     if not _scene.start(packet.epoch, extent, pack.world, _capacity, pack.materials, _image, pack.uv, path_vertices, path_samples):
         return _fallback("scene_" + _scene.last_error, packet.epoch)

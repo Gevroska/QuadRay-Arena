@@ -93,8 +93,9 @@ func _key(code: Key) -> void:
 func _check_handoff() -> void:
     var visit := OS.get_environment("QR_FIXTURE_VISIT")
     var folder := OS.get_environment("QUADRAY_STATE")
-    if visit == "win":
-        if preload("res://slots.gd").choose(folder, "classic", 7, "Pilot", "rt", ["classic"]) != OK:
+    if visit in ["win", "fallback_saved"]:
+        var renderer := "path" if visit == "fallback_saved" else "rt"
+        if preload("res://slots.gd").choose(folder, "classic", 7, "Pilot", renderer, ["classic"]) != OK:
             quit(31)
             return
     if visit == "path":
@@ -121,10 +122,19 @@ func _check_handoff() -> void:
     # real resume decoder, including safe display recovery.
     var args := PackedStringArray()
     if visit in ["restart", "path", "again"]: args.append("--safe-video")
-    if visit in ["path", "again"]: host.menu.path_supported = true
-    if visit == "fallback": host.menu.path_supported = false
+    if visit in ["path", "again", "fallback_received", "invalid_fallback"]: host.menu.path_supported = true
+    if visit in ["fallback", "fallback_saved", "fallback_unsupported", "fallback_explicit", "recovery"]:
+        host.menu.path_supported = false
     host.open_startup(args)
     var panel := host.campaign
+    if visit == "invalid_fallback":
+        if (host.reading_catalog or host.pending_career != -1 or host.preserve_path
+                or host.video.raw_path or host.video.reflex_requested or not host.launches.is_empty()):
+            quit(63)
+            return
+        print("QR_HANDOFF_OK ", visit)
+        quit(0)
+        return
     var manual := visit in ["win", "reopen"]
     if (not host.menu.career_only or host.testing or host.host_spent
             or host.reading_catalog == manual or host.player_slots.classic != 7):
@@ -198,7 +208,7 @@ func _check_handoff() -> void:
     elif visit == "recovery":
         # The older Training win still unlocks stage three. Confirm the
         # requested arena and difficulty only after seeing the backup warning.
-        if (not host.profile.recovered or host.profile.best_rank(0, 3) != 1
+        if (host.stored_graphics != "rt" or not host.profile.recovered or host.profile.best_rank(0, 3) != 1
                 or host.profile.best_rank(1, 4) != 0 or host.profile.medal_totals()[4] != 2
                 or not panel.visible or panel._stage != 3 or panel._skill != 4 or panel._focus != "play"
                 or host.pending_career != -1 or host.retry_stage != -1 or host.connecting
@@ -209,7 +219,7 @@ func _check_handoff() -> void:
         if not host.connecting or host.launches != ["PATH 0", "STAGE 3 4"]:
             quit(62)
             return
-    elif visit == "fallback":
+    elif visit in ["fallback", "fallback_saved"]:
         if (host.preset != "faithful" or not panel.visible or not panel.faithful_fallback
                 or panel._stage != 3 or panel._skill != 4 or panel._focus != "play"
                 or not host.video.reflex_requested or host.pending_career != -1
@@ -220,6 +230,40 @@ func _check_handoff() -> void:
         _key(KEY_ENTER)
         if not host.now_closing or not host.launches.is_empty():
             quit(60)
+            return
+    elif visit == "fallback_explicit":
+        # The previous window explicitly selected Faithful. This window's
+        # missing Path support must not undo the decision made at Home.
+        if (host.preserve_path or host.preset != "faithful" or host.stored_graphics != "faithful"
+                or host.profile.settings.preset != "faithful" or not host.video.reflex_requested
+                or host.video.raw_path or host.launches != ["PATH 0", "STAGE 1 4"] or not host.connecting):
+            quit(67)
+            return
+    elif visit in ["fallback_unsupported", "fallback_received"]:
+        # Keep the temporary Faithful route without replacing the saved
+        # renderer, whether or not the new device supports Path.
+        if (host.preset != "faithful" or host.stored_graphics != "path" or host.profile.settings.preset != "path"
+                or not host.video.reflex_requested or host.video.raw_path
+                or host.launches != ["PATH 0", "STAGE 3 4"] or not host.connecting):
+            quit(64)
+            return
+        if visit == "fallback_unsupported":
+            print("QR_HANDOFF_OK ", visit)
+            quit(0)
+            return
+        host.ready_for_play = true
+        await host.leave()
+        _key(KEY_ESCAPE)
+        host.menu._activate("faithful")
+        host.menu._activate("campaign")
+        host.poll_catalog()
+        if (host.preserve_path or host.stored_graphics != "faithful" or not panel.visible
+                or panel._stage != 1 or panel._skill != 4):
+            quit(65)
+            return
+        _key(KEY_ENTER)
+        if not host.now_closing:
+            quit(66)
             return
     elif visit in ["path", "again"]:
         if (host.preset != "path" or host.launches != ["PATH 1", "STAGE 1 4"]
@@ -308,7 +352,7 @@ func _check_handoff() -> void:
             quit(43)
             return
     print("QR_HANDOFF_OK ", visit)
-    if visit not in ["win", "restart", "fallback", "path"]: quit(0)
+    if visit not in ["win", "restart", "fallback", "fallback_saved", "fallback_received", "path"]: quit(0)
 
 func _run() -> void:
     var folder := OS.get_environment("QUADRAY_STATE")

@@ -119,6 +119,8 @@ int launch(const fs::path &app, const fs::path &root, const std::wstring &test, 
     // The high bank carries the debug view for this launch chain only.
     constexpr DWORD presets = 26 * 5 * 8 * 2 * 4;
     constexpr DWORD combinations = presets * 2;
+    constexpr DWORD keep_path = 0x8000;
+    static_assert(combinations < keep_path);
     DWORD next = combinations;
     if (!test.empty() && test != L"--safe-video") throw Fault("ARGUMENT");
     // The local launcher supplies a pinned Classic installation. Bind the
@@ -159,9 +161,9 @@ int launch(const fs::path &app, const fs::path &root, const std::wstring &test, 
     values[L"QR_FRAME_TIMING"] = L"1";
     values[L"QR_REFLEX_DESKTOP"] = L"1";
     values[L"QR_CAREER_KEY"] = std::wstring(career_key.begin(), career_key.end());
-    if (next < combinations) {
+    if (next != combinations) {
         values[L"QR_CAREER_NEXT"] = std::to_wstring(next);
-        if ((next % presets) / (presets / 4) == 3) {
+        if (((next & ~keep_path) % presets) / (presets / 4) == 3) {
             values[L"QR_PATH_VIEW"] = L"1";
             values[L"QR_DESKTOP_WORLD"] = L"1";
         }
@@ -224,9 +226,14 @@ int launch(const fs::path &app, const fs::path &root, const std::wstring &test, 
         DWORD status = 1;
         if (!GetExitCodeProcess(process.value, &status)) throw Fault("WINDOW_STATUS");
 #ifdef QR_EMBEDDED_CAREER
-        if (status >= career_exit && status - career_exit < combinations) {
+        // The extra bit preserves a preference only on the Faithful route.
+        // Never reinterpret another renderer or failure as a fallback.
+        const DWORD transition = status - career_exit;
+        const DWORD request = transition & ~keep_path;
+        if (status >= career_exit && request < combinations &&
+            (!(transition & keep_path) || request % presets < presets / 4)) {
             diagnostic(log, "CAREER_HANDOFF");
-            next = status - career_exit;
+            next = transition;
             break;
         }
 #endif

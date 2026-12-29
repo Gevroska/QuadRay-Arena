@@ -77,6 +77,9 @@ var supported := MODES
 # process-lifetime state. Never start a second simulation in that process.
 const CAREER_EXIT := 0x51520000
 const CAREER_RAW := 26 * 5 * 8 * 2 * 4
+# Both existing banks fit below this bit. Only a temporary Faithful
+# fallback may keep a saved Path choice across a fresh device probe.
+const CAREER_KEEP_PATH := 0x8000
 var host_spent := false
 var pending_career := -1
 var epoch := 0
@@ -593,6 +596,8 @@ func play_stage(index: int, difficulty: int) -> void:
             var transition := index + 26 * (difficulty - 1 + 5 * (slot + 8 * (
                     int(video.reflex_requested) + 2 * renderer)))
             if video.raw_path: transition += CAREER_RAW
+            if preset == "faithful" and preserve_path and stored_graphics == "path":
+                transition |= CAREER_KEEP_PATH
             if not display_session.prepare_handoff():
                 fault("DISPLAY_RESTORE")
                 return
@@ -954,14 +959,22 @@ func open_startup(args: PackedStringArray) -> void:
         # Never resume from disk, including after a crash or a manual launch.
         var encoded := OS.get_environment("QR_CAREER_NEXT")
         if encoded.is_empty(): return
-        if not encoded.is_valid_int() or encoded.to_int() < 0 or encoded.to_int() >= 2 * CAREER_RAW: return
-        var transition := encoded.to_int() % CAREER_RAW
+        if not encoded.is_valid_int(): return
+        var request := encoded.to_int() & ~CAREER_KEEP_PATH
+        if request < 0 or request >= 2 * CAREER_RAW: return
+        var transition := request % CAREER_RAW
         var renderer := floori(transition / 2080.0)
+        var keep_path := (encoded.to_int() & CAREER_KEEP_PATH) != 0
+        if keep_path and renderer != 0: return
+        # A validated handoff supersedes the initial Home fallback. Explicit
+        # renderer choices still apply when this device cannot trace paths.
+        var unavailable := renderer == 3 and not menu.path_supported
+        preserve_path = keep_path or unavailable
         player_slots.classic = floori(transition / 130.0) % Slots.COUNT
         video.reflex_requested = (floori(transition / 1040.0) % 2) != 0
-        video.raw_path = encoded.to_int() >= CAREER_RAW
+        video.raw_path = request >= CAREER_RAW
         pending_career = transition
-        if renderer == 3 and not menu.path_supported:
+        if unavailable:
             # Seed the protected retry selection, but never start a match
             # on a different renderer without the player's confirmation.
             request_catalog("faithful")
@@ -1792,7 +1805,7 @@ func apply_controls(values: Array) -> void:
 # Unsupported hardware may force a temporary fallback. Keep a saved path
 # choice until the player explicitly chooses another lighting preset.
 func preference_for_match(saved: String) -> String:
-    if preserve_path and not menu.path_supported and saved == "path": return saved
+    if preserve_path and saved == "path": return saved
     return preset
 
 func prepare_player() -> bool:

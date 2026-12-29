@@ -493,45 +493,57 @@ func _exercise() -> void:
             saves.mkdir()
             shutil.copyfile(Path(__file__).with_name("desktop_campaign_check.gd"), work / "career.gd")
             env = editor_env(tmp, QUADRAY_STATE=str(saves))
-            for key in ("QR_CAREER_NEXT", "QR_PATH_VIEW", "QR_DESKTOP_WORLD"):
-                env.pop(key, None)
             base = 0x51520000
             # Stage one, skill four, slot seven, Reflex On, RT renderer, raw requested.
             expected = 8320 + 1 + 26 * (3 + 5 * (7 + 8 * (1 + 2 * 2)))
+            faithful = expected - 8320 - 4160
+            fallback = 0x8000 | (faithful + 2)
+            path = expected + 2080
+            previous = object()
             resume = None
-            for visit in ("win", "timeout", "retry_slot", "retry_catalog", "restart", "loss", "reopen",
-                          "locked", "foreign", "fallback", "path", "again", "recovery"):
+            for visit, request, result in (
+                ("win", None, expected),
+                ("timeout", expected + 2, None),
+                ("retry_slot", previous, None),
+                ("retry_catalog", previous, None),
+                ("restart", previous, expected),
+                ("loss", previous, None),
+                ("reopen", None, None),
+                ("locked", expected + 4, None),
+                ("foreign", expected, None),
+                ("fallback", path + 2, expected - 4160 + 2),
+                ("path", path, path),
+                ("again", previous, None),
+                ("fallback_saved", faithful + 6240 + 2, fallback),
+                ("fallback_unsupported", previous, None),
+                ("fallback_received", previous, faithful),
+                ("fallback_explicit", previous, None),
+                ("invalid_fallback", 0x8000 | expected, None),
+                ("recovery", expected + 2, None),
+            ):
                 with self.subTest(visit=visit):
                     env["QR_FIXTURE_VISIT"] = visit
                     env["QR_CAREER_KEY"] = ("b" if visit == "foreign" else "a") * 64
-                    env.pop("QR_CAREER_NEXT", None)
-                    if visit in ("restart", "loss", "retry_slot", "retry_catalog"):
-                        env["QR_CAREER_NEXT"] = str(resume)
-                    elif visit == "fallback":
-                        env.update(QR_CAREER_NEXT=str(expected + 2080 + 2), QR_PATH_VIEW="1", QR_DESKTOP_WORLD="1")
-                    elif visit in ("path", "again"):
-                        code = expected + 2080 if visit == "path" else resume
-                        env.update(QR_CAREER_NEXT=str(code), QR_PATH_VIEW="1", QR_DESKTOP_WORLD="1")
-                    elif visit in ("locked", "foreign", "timeout"):
-                        env["QR_CAREER_NEXT"] = str(expected + {"locked": 4, "timeout": 2}.get(visit, 0))
-                    elif visit == "recovery":
+                    for key in ("QR_CAREER_NEXT", "QR_PATH_VIEW", "QR_DESKTOP_WORLD"):
+                        env.pop(key, None)
+                    code = resume if request is previous else request
+                    if code is not None:
+                        env["QR_CAREER_NEXT"] = str(code)
+                        if (code & ~0x8000) % 8320 >= 6240:
+                            env["QR_PATH_VIEW"] = env["QR_DESKTOP_WORLD"] = "1"
+                    if visit == "recovery":
                         latest = saves / f"profile-classic-7-{'a' * 64}.b.json"
                         self.assertTrue(latest.is_file())
                         latest.write_bytes(b"{}")
-                        env.update(QR_CAREER_NEXT=str(expected + 2), QR_PATH_VIEW="0", QR_DESKTOP_WORLD="0")
                     logfile = visit + ".log"
                     run = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
                                           "--path", ".", "--script", "career.gd", "--log-file", logfile,
                                           "--", "--synthetic-career"], cwd=work, env=env,
                                          capture_output=True, timeout=30)
                     log = (work / logfile).read_text(encoding="utf-8")
-                    if visit == "fallback":
-                        self.assertEqual(run.returncode, base + expected - 4160 + 2)
-                    elif visit in ("win", "restart", "path"):
-                        self.assertEqual(run.returncode, base + expected + (2080 if visit == "path" else 0))
+                    self.assertEqual(run.returncode, 0 if result is None else base + result)
+                    if result is not None:
                         resume = run.returncode - base
-                    else:
-                        self.assertEqual(run.returncode, 0)
                     self.assertNotIn("ERROR:", log)
                     self.assertIn("QR_HANDOFF_OK " + visit, log)
             self.assertFalse(any(("b" * 64) in item.name for item in saves.iterdir()))

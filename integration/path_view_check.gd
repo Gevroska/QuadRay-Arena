@@ -364,7 +364,10 @@ func _check_sr_reversals() -> String:
             [38, middle], [258, high], [21, middle], [258, high],
             # A stable raise restores ordinary recovery. A further drop
             # can still proceed after 15 + 6 despite a new reversal.
-            [66, middle], [78, high], [21, middle], [21, low], [78, middle]]:
+            [66, middle], [78, high], [21, middle], [21, low], [78, middle],
+            # Returning via a lower grid spends 21 + 78 samples of the
+            # high grid's hold. The next short excursion doubles it.
+            [39, high], [21, middle], [21, low], [78, middle], [159, high]]:
         var draws: int = step[0]
         var target: Vector2i = step[1]
         var lowering := target.x < view.agreed_input.x
@@ -1202,7 +1205,72 @@ func _run() -> String:
     view.close()
     return ""
 
+# Optional Vulkan probe. Keep the normal headless run free of device calls.
+# Use a white tile and an unused black tile, then exchange their positions
+# and tint the new tile green. A stale layout sees black and stale guides stay white.
+func _atlas_revisions(view: View, rd: RenderingDevice) -> String:
+    if not View.Scene.supported(rd): return "unsupported"
+    const SIZE := Vector2i(16, 16)
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
+    var world := PackedByteArray()
+    for corner: Vector2 in [Vector2(-8, -8), Vector2(0, 8), Vector2(8, -8)]:
+        var vertex := PackedFloat32Array([4, corner.x, corner.y, 0, 0, 0, 0, -1, 0, 0]).to_byte_array()
+        vertex.encode_u32(24, 0xffffffff)
+        world.append_array(vertex)
+    var original := Image.create_from_data(2, 1, false, Image.FORMAT_RGBA8,
+            PackedByteArray([255,255,255,255, 0,0,0,255]))
+    var swapped := Image.create_from_data(2, 1, false, Image.FORMAT_RGBA8,
+            PackedByteArray([0,0,0,255, 0,255,0,255]))
+    for seq in range(1, 6):
+        var pack := Atlas.new()
+        pack.world = world
+        pack.atlas = original if seq < 3 else swapped
+        pack.uv.resize(seq * View.Scene.UV_BYTES)
+        pack.uv.fill(0)
+        for i in seq:
+            var surface := PackedFloat32Array([1,1,1,0, 0,0,0,0.7, 0,0,0,0]).to_byte_array()
+            surface.encode_float(28, 0.1 * (i + 1))
+            surface.encode_u32(32, int(seq >= 3))
+            surface.encode_u32(40, 1)
+            surface.encode_u32(44, 1)
+            pack.materials.append_array(surface)
+        # Changing a published surface rejects the extension. The ordinary
+        # rebuild must retire the borrowed image exactly once and cast again.
+        if seq == 5: pack.materials.encode_float(28, 0.9)
+        var packet := {"epoch": 1, "seq": seq, "revision": seq, "pack": pack}
+        var previous := view._image
+        var blas := view._scene._world_blas
+        if not view._start(rd, SIZE, packet, 0): return "start_%d" % seq
+        if previous.is_valid() and rd.texture_is_valid(previous) != (seq in [2, 4]):
+            return "lifetime_%d" % seq
+        if ((view._image == previous) != (seq in [2, 4])
+                or (view._scene._world_blas == blas) != (seq in [2, 3, 4])
+                or view._scene._atlas != view._image or view._revision != seq
+                or not rd.uniform_set_is_valid(view._scene._bindings)): return "binding_%d" % seq
+        if not view._scene.cast_frame(1, seq, camera, PackedByteArray(), PackedByteArray(),
+                Vector3.ZERO, Vector2.ZERO, Vector2(1, 32)): return "cast_%d" % seq
+        var data := rd.texture_get_data(view._scene.diffuse, 0)
+        const CENTER := (8 * SIZE.x + 8) * 8
+        if (data.size() != SIZE.x * SIZE.y * 8 or not (data.decode_half(CENTER + 2) > 0.9)
+                or not (absf(data.decode_half(CENTER) - (0.96 if seq < 3 else 0.0)) < 0.05)):
+            return "tile_%d" % seq
+    return ""
+
+func _atlas_gpu() -> void:
+    var view := View.new()
+    var rd := RenderingServer.get_rendering_device()
+    var reason := _atlas_revisions(view, rd)
+    var last := view._image
+    view.close()
+    if (view._atlas_source != null or view._image.is_valid()
+            or (last.is_valid() and rd.texture_is_valid(last))): reason = "release"
+    print("QR_PATH_ATLAS_GPU ", "ok" if reason.is_empty() else reason)
+    quit.call_deferred(0 if reason.is_empty() else 2)
+
 func _initialize() -> void:
+    if "--atlas-gpu" in OS.get_cmdline_user_args():
+        RenderingServer.call_on_render_thread(_atlas_gpu)
+        return
     var reason := _run()
     if not reason.is_empty():
         print("QR_PATH_VIEW_FAILED ", reason)
