@@ -577,7 +577,7 @@ func play_stage(index: int, difficulty: int) -> void:
             var transition := index + 26 * (difficulty - 1 + 5 * (slot + 8 * (
                     int(video.reflex_requested) + 2 * renderer)))
             if video.raw_path: transition += CAREER_RAW
-            if not display_session.shutdown():
+            if not display_session.prepare_handoff():
                 fault("DISPLAY_RESTORE")
                 return
             now_closing = true
@@ -2774,6 +2774,8 @@ func fault(code: String, already_stopped := false) -> void:
         message = "Check your save directory, free space and write permissions. Preserve any damaged profiles for recovery."
     elif code in ["APPEARANCE_INVALID", "APPEARANCE_MISSING"]:
         message = "This model or skin is unavailable. Open Players, choose Model and skin and select the mode default."
+    elif code == "DISPLAY_RESTORE":
+        message = "Could not restore the desktop mode. Check the monitor connection and retry the campaign."
     elif code == "SOUND_DEVICE":
         message = "Reconnect your audio output or choose System default in Setup / Audio before playing."
     elif code == "TIMEOUT" and (reading_catalog or not active):

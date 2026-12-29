@@ -3,16 +3,19 @@
 layout(set=0, binding=0) uniform sampler2D lighting;
 layout(set=0, binding=1) uniform sampler2D linear_depth;
 layout(set=0, binding=2) uniform sampler2D device_depth;
-layout(set=0, binding=3, std430) readonly buffer Exposure { float stops; };
+layout(set=0, binding=3, std430) readonly buffer Exposure { float stops; uint initialized; uint selected; };
 layout(set=0, binding=4) uniform usampler2D primary;
 layout(set=0, binding=5) uniform sampler2D radiance;
 layout(set=0, binding=6) uniform sampler2D resolved_input;
 layout(set=0, binding=7) uniform sampler2D motion_valid;
+layout(set=0, binding=8) uniform sampler2D native_clean;
 layout(push_constant, std430) uniform Frame {
     vec2 jitter;
     uint world_count;
     uint raw_path;
     vec2 framebuffer_extent;
+    uint expected;
+    uint reserved;
 } frame;
 layout(location=0) in vec2 uv;
 layout(location=0) out vec4 fragment_color;
@@ -29,7 +32,13 @@ bool moving_hit(uint id) {
     return frame.world_count != 0u && id >= frame.world_count && id != 0xffffffffu;
 }
 
+// The meter publishes its selected ticket even on zero-coverage frames.
+bool use_fallback() {
+    return frame.expected != 0u && selected != frame.expected;
+}
+
 vec3 native_tap(ivec2 tap) {
+    if (use_fallback()) return texelFetch(native_clean, tap, 0).rgb;
     return texelFetch(lighting, tap, 0).rgb;
 }
 
@@ -182,9 +191,10 @@ void main() {
     // Rays subtract the input jitter. Sample back on the unjittered grid
     // before compositing HUD and weapons. Upscaled color is already aligned.
     ivec2 size = textureSize(linear_depth, 0);
-    bool native_color = (frame.raw_path & 2u) == 0u;
+    bool fallback = use_fallback();
+    bool native_color = fallback || (frame.raw_path & 2u) == 0u;
     bool raw_path = (frame.raw_path & 1u) != 0u;
-    bool sr = (frame.raw_path & 4u) != 0u;
+    bool sr = !fallback && (frame.raw_path & 4u) != 0u;
     // At exact jitter ties, use one integer hit for depth, identity and
     // motion. A native fallback can have fewer texels than the framebuffer.
     vec2 extent = frame.framebuffer_extent.x > 0.0 && frame.framebuffer_extent.y > 0.0
@@ -203,8 +213,10 @@ void main() {
         fragment_color = vec4(encode_srgb(clamp(raw, 0.0, 1.0)), 1.0);
         return;
     }
-    vec3 hdr = raw_path ? texelFetch(radiance, center, 0).rgb
-                        : texture(lighting, native_color ? guide_uv : uv).rgb;
+    vec3 hdr;
+    if (fallback) hdr = textureLod(native_clean, guide_uv, 0.0).rgb;
+    else if (raw_path) hdr = texelFetch(radiance, center, 0).rgb;
+    else hdr = texture(lighting, native_color ? guide_uv : uv).rgb;
     vec4 depths = textureGather(linear_depth, guide_uv);
     bool has_sky = any(equal(depths, vec4(0.0)));
     if (!raw_path && distance_out == 0.0 && hit.x == 0xffffffffu) {

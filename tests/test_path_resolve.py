@@ -346,10 +346,11 @@ class PathExposureTests(unittest.TestCase):
     def test_meter_bindings_and_dispatch(self):
         self.assertEqual(descriptors(METER), [(0, "sampler2D", "lighting"),
                                               (2, "sampler2D", "linear_depth"),
-                                              (4, "usampler2D", "primary")])
+                                              (4, "usampler2D", "primary"),
+                                              (8, "sampler2D", "native_clean")])
         self.assert_source(METER,
-            "layout(set=0, binding=1, std430) buffer Exposure { float stops; uint initialized; };",
-            "layout(push_constant, std430) uniform Frame { float seconds; uint first; vec2 jitter; } frame;")
+            "layout(set=0, binding=1, std430) buffer Exposure { float stops; uint initialized; uint selected; };",
+            "layout(push_constant, std430) uniform Frame { float seconds; uint first; vec2 jitter; uint expected; uint reserved; } frame;")
         self.assert_source(VIEW, "_present.meter(_camera.jitter)")
         self.assert_source(PRESENTER,
             "for image: RID in [color, depth, device_depth]",
@@ -362,15 +363,74 @@ class PathExposureTests(unittest.TestCase):
             "meter_storage.add_id(_exposure)",
             "guide.binding = 2 guide.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE "
             "guide.add_id(_nearest) guide.add_id(depth)",
-            "_meter_set = rd.uniform_set_create([entries[0], meter_storage, guide, entries[4]], _meter_shader, 0)",
+            "_meter_set = rd.uniform_set_create([entries[0], meter_storage, guide, entries[4], fallback, completion], _meter_shader, 0)",
             "func meter(jitter: Vector2) -> bool:",
             "if not jitter.is_finite(): return _fail(\"meter_jitter\")",
-            "params.resize(16)",
+            "params.resize(24)",
             "params.encode_float(0, clampf(float(now - _last_us) * 0.000001, 0.0, 0.1))",
             "params.encode_u32(4, int(_last_us == 0))",
             "params.encode_float(8, jitter.x)",
             "params.encode_float(12, jitter.y)",
             "_rd.compute_list_dispatch(list, 1, 1, 1)")
+
+    def test_deferred_ticket_drives_both_consumers(self):
+        fragment = (SOURCE / "path_present.frag").read_text(encoding="utf-8")
+        self.assert_source(VIEW,
+            "func deferred_contract() -> int: return 0",
+            "if version == 0: return true",
+            "_completion = _route_device.storage_buffer_create(4, PackedInt32Array([0]).to_byte_array())",
+            "_ticket < 0xffffffff and _provider.recorded_deferred(_completion, _ticket)",
+            "_ticket += 1 result = _provider.enqueue_deferred(",
+            "else: result = _provider.evaluate(",
+            "result.completion_word == _completion and result.completion_ticket == _ticket",
+            "and (deferred or _provider.order_for_sampling(",
+            "if (_completion.is_valid() or not desktop or raw_path")
+        self.assert_source(PRESENTER,
+            "fallback.binding = 8", "fallback.add_id(_linear)",
+            "fallback.add_id(_clean if _ticket else color)",
+            "completion.binding = 9", "completion.add_id(_completion if _ticket else _inactive)",
+            "params.encode_u32(16, _ticket)", "offset.encode_u32(24, _ticket)")
+        self.assert_source(METER,
+            "layout(set=0, binding=9, std430) readonly buffer Completion { uint written; };",
+            "bool fallback = frame.expected != 0u && written != frame.expected;",
+            "if (fallback) rgb = texelFetch(native_clean,pixel,0).rgb; "
+            "else rgb = texelFetch(lighting,pixel,0).rgb;")
+        self.assertLess(METER.index("selected = fallback ? 0u : frame.expected;"),
+                        METER.index("if (values[0].y < MIN_SURFACES) return;"))
+        self.assert_source(fragment,
+            "readonly buffer Exposure { float stops; uint initialized; uint selected; };",
+            "return frame.expected != 0u && selected != frame.expected;",
+            "if (use_fallback()) return texelFetch(native_clean, tap, 0).rgb;",
+            "bool native_color = fallback || (frame.raw_path & 2u) == 0u;",
+            "bool sr = !fallback && (frame.raw_path & 4u) != 0u;",
+            "if (fallback) hdr = textureLod(native_clean, guide_uv, 0.0).rgb;")
+
+    def test_deferred_output_reuse_and_sparse_meter(self):
+        # Reuse a bright reconstructed image after a failed write. A pending
+        # or old ticket must produce the exact clean meter and native grid.
+        for size in ((1280, 720), (2560, 1440), (3840, 2160)):
+            for mode in ("sr", "rr"):
+                with self.subTest(size=size, mode=mode):
+                    native = (1280, 720)
+                    grid = list(meter_grid(*native))
+                    self.assertEqual(len(grid), 2048)
+                    prior = Exposure()
+                    for ticket, word, hits in ((1, 1, 2048), (2, 1, 2048),
+                                               (3, 0, 127), (4, 4, 127), (5, 0, 2048)):
+                        use_output = word == ticket
+                        selected = word if use_output else 0
+                        pixels = list(meter_grid(*(size if use_output else native)))
+                        brightness = .084 if selected == ticket else .00525
+                        actual = prior.update([(8, brightness)] * hits, .1)
+                        if hits < 128:
+                            self.assertEqual(actual, prior)
+                        if ticket in (2, 3, 5):
+                            self.assertEqual(pixels, grid)
+                            self.assertEqual(actual, prior.update([(8, .00525)] * hits, .1))
+                            self.assertNotEqual(selected, ticket)
+                        else:
+                            self.assertEqual(selected, ticket)
+                        prior = actual
 
     def test_meter_sampling_and_reduction(self):
         self.assert_source(METER,
@@ -380,7 +440,7 @@ class PathExposureTests(unittest.TestCase):
             "uv = (cell+0.5)/vec2(64,32);")
         self.assert_source(METER,
             "guide_size = textureSize(linear_depth, 0);",
-            "color_size = textureSize(lighting, 0);",
+            "color_size = fallback ? guide_size : textureSize(lighting, 0);",
             "pixel = ivec2(uv * vec2(color_size));",
             "guide = pixel; if (color_size != guide_size) { "
             "vec2 center = (vec2(pixel)+0.5)*vec2(guide_size)/vec2(color_size); "

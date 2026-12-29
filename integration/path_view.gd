@@ -41,7 +41,8 @@ func desktop_status() -> String:
 # Render thread only, after draw succeeds. A negotiated provider can still
 # fall back to the clean image on this frame.
 func presented_route() -> String:
-    if (not desktop or raw_path or not _bound_color.is_valid()
+    # Registration cannot prove which branch the GPU used.
+    if (_completion.is_valid() or not desktop or raw_path or not _bound_color.is_valid()
             or _bound_color != _targets._output or not _present.reconstructed): return ""
     if _route_mode == Images.SR: return "DLSS SR"
     if _route_mode == Images.RR: return "DLSS RR"
@@ -230,6 +231,10 @@ class Submission extends RefCounted:
     var seq: int
     var epoch: int
     var history: int
+    # Deferred providers must echo the borrowed pair on registration.
+    # This validates routing only. The GPU still selects the visible color.
+    var completion_word: RID
+    var completion_ticket := 0
 
     func _init(image: RID, frame: int, generation: int, reset_id: int) -> void:
         color = image
@@ -256,6 +261,28 @@ class ReconstructionProvider extends RefCounted:
     # a later render-thread callback. Refusal goes directly to retire().
     func order_for_sampling(_rd: RenderingDevice, _output: RID, _seq: int,
             _epoch: int, _history: int) -> bool:
+        return false
+
+    # Optional deferred contract v1. Select it once per route. A queued
+    # callback must never pass the synchronous order_for_sampling gate.
+    func deferred_contract() -> int:
+        return 0
+
+    # Render owner, outside lists. Success means this exact submission
+    # registered all input reads, the slot-5 write and the completion write
+    # in the same graph. Publish ticket only after a successful output write.
+    # A refused recording leaves zero. Preserve tracked layouts, order both
+    # writes before shader reads and retain native leases through the fence.
+    # Never free the borrowed completion buffer or its captured allocation.
+    func enqueue_deferred(_manifest: PackedByteArray, _textures: Array[RID],
+            _params: PackedByteArray, _camera: PackedByteArray, _planes: Vector2,
+            _history_epoch: int, _completion: RID, _ticket: int) -> Submission:
+        return null
+
+    # Check the prior recording before permitting history reuse. Never wait
+    # on the graph owner. Unknown, cancelled and failed recordings retire
+    # the route. An affirmative answer is not proof of GPU completion.
+    func recorded_deferred(_completion: RID, _ticket: int) -> bool:
         return false
 
     # Same-map scene growth can replace every input at once. Return true
@@ -324,6 +351,21 @@ var _route_input := Vector2i.ZERO
 var _route_mode := 0
 var _failed_output := Vector2i.ZERO
 var _history_epoch := 0
+# A separate zeroed storage word per route. Never reuse a ticket with
+# this word, including retries, history resets, scene growth and resize.
+var _completion: RID
+var _ticket := 0
+
+func _open_completion() -> bool:
+    var version := _provider.deferred_contract()
+    if version == 0: return true
+    if version != 1 or not _route_device: return false
+    _completion = _route_device.storage_buffer_create(4, PackedInt32Array([0]).to_byte_array())
+    return _completion.is_valid()
+
+func _can_continue() -> bool:
+    return (not _completion.is_valid() or _ticket == 0 or
+            (_ticket < 0xffffffff and _provider.recorded_deferred(_completion, _ticket)))
 
 # Between frames, outside active lists. Reinstalling the same adapter is
 # an explicit retry. The ordinary desktop has no provider by default.
@@ -341,6 +383,11 @@ func _retire_provider(failed := true) -> void:
         _present.release_inputs()
         _bound_color = RID()
     _provider.retire()
+    if (_completion.is_valid() and is_instance_valid(_route_device)
+            and _route_device == RenderingServer.get_rendering_device()):
+        _route_device.free_rid(_completion)
+    _completion = RID()
+    _ticket = 0
     _targets.close()
     _route_mode = 0
 
@@ -359,6 +406,7 @@ func resize_sr(rd: RenderingDevice, generation: int, size: Vector2i, output: Vec
             or _route_input != agreed_input or _route_output != output or agreed_output != output
             or (_launch_mode and size not in _launch_levels)
             or size == output or not Images.valid_extents(size, output, true)): return false
+    if not _can_continue(): return false
     if size == _route_input: return true
     return _scene.resize_outputs(size, _commit_sr_size)
 
@@ -407,8 +455,11 @@ func _camera_output(rd: RenderingDevice, input: Vector2i, framebuffer: Vector2i)
         _route_input = input
         _route_mode = _provider.configure(rd, input, framebuffer)
         if (_route_mode not in [Images.SR, Images.RR] or (_launch_mode and _route_mode != _launch_mode) or not
-                (_targets.start(rd, framebuffer, input, true) if negotiated else _targets.start(rd, framebuffer))):
+                (_targets.start(rd, framebuffer, input, true) if negotiated else _targets.start(rd, framebuffer))
+                or not _open_completion()):
             _retire_provider()
+    elif not _can_continue():
+        _retire_provider()
     return framebuffer if _route_mode else input
 
 # The resolve remains available even on RR. A failed evaluation keeps the
@@ -425,14 +476,26 @@ func _frame_color(packet: Dictionary, clean: RID) -> RID:
         if textures.size() == count and manifest.size() == Images.HEADER + Images.ENTRY * count:
             var expected := textures[5]
             if _camera.reset: _history_epoch += 1
-            var result := _provider.evaluate(manifest, textures, _camera.params.duplicate(),
-                    packet.camera.duplicate(), packet.planes, _history_epoch)
+            var result: Submission
+            var deferred := _completion.is_valid()
+            if deferred:
+                if _ticket >= 0xffffffff:
+                    _retire_provider()
+                    return clean
+                _ticket += 1
+                result = _provider.enqueue_deferred(manifest, textures, _camera.params.duplicate(),
+                        packet.camera.duplicate(), packet.planes, _history_epoch, _completion, _ticket)
+            else:
+                result = _provider.evaluate(manifest, textures, _camera.params.duplicate(),
+                        packet.camera.duplicate(), packet.planes, _history_epoch)
             if (result and result.color.is_valid() and result.color == expected
+                    and (not deferred or (result.completion_word == _completion
+                            and result.completion_ticket == _ticket))
                     and result.epoch == packet.epoch and result.seq == packet.seq
                     and result.history == _history_epoch and textures.size() == count
                     and _targets.textures == textures
-                    and _provider.order_for_sampling(_route_device, expected, packet.seq,
-                            packet.epoch, _history_epoch)
+                    and (deferred or _provider.order_for_sampling(_route_device, expected, packet.seq,
+                            packet.epoch, _history_epoch))
                     and textures.size() == count and _targets.textures == textures):
                 # Use the validated target, never a mutable receipt field
                 # after the adapter has run. The same RID is reused next frame.
@@ -448,10 +511,13 @@ func _bind_color(rd: RenderingDevice, fb: RID, color: RID, clean := RID()) -> bo
         _bound_color = RID()
     # A previous draw may have lost its uniform set. Rebind here, after
     # the caller has ended that draw list, even if the image is unchanged.
-    if _bound_color == color and _present.last_error.is_empty(): return color.is_valid()
+    if _bound_color == color and _present.last_error.is_empty():
+        return color.is_valid() and (not _completion.is_valid()
+                or _present.advance_ticket(_completion, clean, _ticket))
     if _bound_color.is_valid(): _present.release_inputs()
     _bound_color = RID()
     var sr := _route_mode == Images.SR and color != clean and clean.is_valid()
+    if _completion.is_valid() and not _present.stage_ticket(_completion, clean, _ticket): return false
     if not _present.start(rd, fb, color, _scene.depth, _motion.device_depth,
             _scene.primary, _scene.radiance, _scene.world_count if sr else 0,
             clean if sr else RID(), _motion.validity if sr else RID()): return false

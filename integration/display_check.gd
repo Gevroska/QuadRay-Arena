@@ -218,6 +218,7 @@ func _exclusive(dir: String) -> void:
     session.poll(26100)
     check(backend.matches(choice) and session.shutdown() and backend.live == backend.original,
             "release kept lease at shutdown")
+    _failed_handoff(dir, choice)
     var reopened := Session.new(backend)
     reopened.open(dir, false, 27000)
     check(reopened.current == choice and backend.matches(choice), "reopen explicit timing")
@@ -242,6 +243,36 @@ func _exclusive(dir: String) -> void:
     changed.poll(33000)
     check(changed.current == Display.safe(backend.screens()) and backend.commands.back() == "DISPLAY_RELEASE",
             "do not override a changed desktop on focus regain")
+
+func _failed_handoff(dir: String, choice: Dictionary) -> void:
+    var backend := TimingAdapter.new()
+    var session := Session.new(backend)
+    session.open(dir, false, 0)
+    check(backend.matches(choice), "campaign starts with the saved timing")
+    backend.commands.clear()
+    backend.deny_restore = true
+    check(not session.prepare_handoff() and not session.available(), "failed release keeps the window open")
+    session.focus_changed(false, 100)
+    session.poll(100)
+    session.begin(choice, 200)
+    session.poll(1099)
+    check(backend.commands == ["DISPLAY_RELEASE", "DISPLAY_RELEASE"] and session.trial.is_empty(),
+            "limit release retries and block new previews")
+    backend.deny_restore = false
+    session.poll(1100)
+    check(backend.live == backend.original and not session.available() and backend.shown == choice
+            and not session.prepare_handoff(),
+            "release in the background without placing the window")
+    session.focus_changed(true, 1200)
+    session.poll(1200)
+    check(not session.available() and backend.matches(Display.safe(backend.screens()))
+            and not session.prepare_handoff(),
+            "require readback of a safe window after a rejected handoff")
+    check(session.poll(3200) and session.available() and backend.commands.size() == 3,
+            "resume display polling without a new exclusive request")
+    var stored := Profile.new()
+    check(stored.open_display(dir) == OK and stored.settings == choice and session.prepare_handoff(),
+            "a later handoff succeeds without replacing the saved timing")
 
 func _initialize() -> void:
     var dir := OS.get_environment("QR_SLOT_TEST").path_join("display-check")

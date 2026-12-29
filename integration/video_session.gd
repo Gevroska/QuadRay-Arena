@@ -41,6 +41,19 @@ func shutdown() -> bool:
     _trial_screens = []
     return _release()
 
+# A rejected campaign handoff leaves this window alive. Retry the release
+# through poll, even in the background. Return to a checked safe window on
+# focus without imposing the old timing on a possibly different monitor.
+func prepare_handoff() -> bool:
+    if _suspended or _restore_pending: return false
+    if shutdown(): return true
+    _started = true
+    _suspended = true
+    _release_due = true
+    _retry_safe = true
+    _next_scan = 0
+    return false
+
 # Focus callbacks can run inside a mode change. Defer native calls to poll
 # and remember even a loss followed by regain within a single frame.
 func focus_changed(focused: bool, now: int) -> void:

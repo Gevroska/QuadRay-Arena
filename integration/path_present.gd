@@ -18,6 +18,12 @@ var _meter_shader: RID
 var _meter_pipeline: RID
 var _meter_set: RID
 var _exposure: RID
+# The view owns the word and clean input. A zero ticket keeps the
+# existing native and synchronously ordered paths independent of the word.
+var _completion: RID
+var _clean: RID
+var _ticket := 0
+var _inactive: RID
 var _last_us := 0
 var _framebuffer: RID
 var _sr_world_count := 0
@@ -28,7 +34,27 @@ var reconstructed := false
 var framebuffer_extent := Vector2i.ZERO
 var opaque_sky := false
 
+# Render owner before start(), outside active lists.
+func stage_ticket(word: RID, clean: RID, ticket: int) -> bool:
+    if (_bindings.is_valid() or not word.is_valid() or not clean.is_valid()
+            or ticket <= 0 or ticket > 0xffffffff): return false
+    _completion = word
+    _clean = clean
+    _ticket = ticket
+    return true
+
+# A stable descriptor set may serve multiple frames. Both consumers
+# receive this frame's ticket in their own snapshotted push constants.
+func advance_ticket(word: RID, clean: RID, ticket: int) -> bool:
+    if (_ticket <= 0 or ticket <= _ticket or ticket > 0xffffffff
+            or word != _completion or clean != _clean): return false
+    _ticket = ticket
+    return true
+
 func release_inputs() -> void:
+    _completion = RID()
+    _clean = RID()
+    _ticket = 0
     _sr_world_count = 0
     framebuffer_extent = Vector2i.ZERO
     opaque_sky = false
@@ -70,12 +96,13 @@ func detail_set(shader: RID, depth: RID) -> RID:
 func close() -> void:
     if not _rd: return
     release_inputs()
-    for handle: RID in [_meter_pipeline, _meter_shader, _exposure, _nearest, _linear, _pipeline, _shader]:
+    for handle: RID in [_meter_pipeline, _meter_shader, _exposure, _inactive, _nearest, _linear, _pipeline, _shader]:
         if handle.is_valid(): _rd.free_rid(handle)
     _framebuffer = RID()
     _meter_shader = RID()
     _meter_pipeline = RID()
     _exposure = RID()
+    _inactive = RID()
     _last_us = 0
     _nearest = RID()
     _linear = RID()
@@ -114,6 +141,10 @@ func start(rd: RenderingDevice, framebuffer: RID, color: RID, depth: RID, device
             or _extent(color, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT) == Vector2i.ZERO):
         return _fail("inputs")
 
+    if _ticket and (not _completion.is_valid() or _clean == color or _clean == radiance
+            or (sr_world_count and _clean != resolved)
+            or size != _extent(_clean, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)):
+        return _fail("deferred_inputs")
     if sr_world_count < 0 or sr_world_count > 0x7fffffff: return _fail("sr_count")
     if sr_world_count:
         if (size != _extent(resolved, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
@@ -215,7 +246,23 @@ func _bind(rd: RenderingDevice, color: RID, depth: RID, device_depth: RID,
     meter_storage.binding = 1
     meter_storage.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
     meter_storage.add_id(_exposure)
-    _meter_set = rd.uniform_set_create([entries[0], meter_storage, guide, entries[4]], _meter_shader, 0)
+    # A deferred RR failure needs the independent native resolve too.
+    # Do not replace the ordinary RR sky or SR recovery inputs.
+    var fallback := RDUniform.new()
+    fallback.binding = 8
+    fallback.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+    fallback.add_id(_linear)
+    fallback.add_id(_clean if _ticket else color)
+    entries.append(fallback)
+    if not _ticket and not _inactive.is_valid():
+        _inactive = rd.storage_buffer_create(4, PackedInt32Array([0]).to_byte_array())
+        if not _inactive.is_valid(): return _fail("meter_inactive")
+    var completion := RDUniform.new()
+    completion.binding = 9
+    completion.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+    completion.add_id(_completion if _ticket else _inactive)
+    _meter_set = rd.uniform_set_create([entries[0], meter_storage, guide, entries[4],
+            fallback, completion], _meter_shader, 0)
     if not _meter_set.is_valid(): return _fail("meter_set")
     _bindings = rd.uniform_set_create(entries, _shader, 0)
     if not _bindings.is_valid(): return _fail("bindings")
@@ -229,11 +276,13 @@ func meter(jitter: Vector2) -> bool:
     if not jitter.is_finite(): return _fail("meter_jitter")
     var now := Time.get_ticks_usec()
     var params := PackedByteArray()
-    params.resize(16)
+    params.resize(24)
     params.encode_float(0, clampf(float(now - _last_us) * 0.000001, 0.0, 0.1))
     params.encode_u32(4, int(_last_us == 0))
     params.encode_float(8, jitter.x)
     params.encode_float(12, jitter.y)
+    params.encode_u32(16, _ticket)
+    params.encode_u32(20, 0)
     var list := _rd.compute_list_begin()
     if list == RenderingDevice.INVALID_ID: return false
     _rd.compute_list_bind_compute_pipeline(list, _meter_pipeline)
@@ -253,7 +302,8 @@ func draw(list: int, jitter: Vector2, world_count := 0) -> void:
     _rd.draw_list_bind_render_pipeline(list, _pipeline)
     _rd.draw_list_bind_uniform_set(list, _bindings, 0)
     var offset := PackedFloat32Array([jitter.x, jitter.y, 0.0, 0.0,
-            framebuffer_extent.x, framebuffer_extent.y]).to_byte_array()
+            framebuffer_extent.x, framebuffer_extent.y, 0.0, 0.0]).to_byte_array()
+    offset.encode_u32(24, _ticket)
     # Native presentation also needs the world/actor split. Only SR has
     # motion validity and an independent clean input bound for recovery.
     offset.encode_u32(8, _sr_world_count if _sr_world_count else world_count)
