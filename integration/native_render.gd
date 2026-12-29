@@ -321,6 +321,7 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
     var sky_ready := true
     var trace_size := extent
     if path_view != null:
+        if path_view.has_method(&"adapt_sr"): path_view.adapt_sr(rd, extent, snapshot)
         trace_size = path_view._trace_extent(extent, snapshot.get("epoch", 0), rd)
     for i in count:
         # Only the renderer can select the cover and depth-guide modes.
@@ -491,6 +492,11 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
         actual_input = raster_sr.input_size
     elif traced and path_view.has_method("presented_route"):
         frame_route = path_view.presented_route()
+        # A deferred provider cannot yet confirm which image the GPU used.
+        # The completed trace size is known independently of that decision.
+        if frame_route.is_empty() and path_view.has_method(&"adaptive_status"):
+            var state: Dictionary = path_view.adaptive_status()
+            if state.target_fps > 0: frame_route = "Trace"
         if not frame_route.is_empty(): actual_input = path_view.presented_input()
     if not frame_route.is_empty():
         frame_sizes = Vector4i(actual_input.x, actual_input.y, extent.x, extent.y)

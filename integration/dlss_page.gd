@@ -125,6 +125,7 @@ static func launch_plan(values: Dictionary, display_size: Vector2i, renderer: St
     plan.requested_input = render_size(request, dst)
     if renderer != "path" and not raster_supported: return plan
 
+    context = _query(context, request, dst)
     # Legacy letter lists and old active readback cannot authorize a launch.
     var runtime: Variant = context.get(feature + "_runtime")
     var available: Variant = context.get(feature + "_available")
@@ -525,7 +526,29 @@ func _scale_detail() -> String:
         return "Preview only. Active %d × %d → %d × %d" % [source.x, source.y, output.x, output.y]
     return "Preview only. Active scale unconfirmed."
 
+# Main thread. A live provider answers for just this feature and quality.
+# Never reuse the previous approval when a query fails or disappears.
+static func _query(context: Dictionary, request: Dictionary, dst: Vector2i) -> Dictionary:
+    var feature: String = request.mode
+    if not context.has("query_profiles") or feature not in ["sr", "rr"]: return context
+    var query: Variant = context.query_profiles
+    var fresh := context.duplicate(true)
+    var keys := [feature + "_available", feature + "_runtime", feature + "_profiles",
+            "adaptive_pair", "adaptive_quality", "adaptive_levels"]
+    for key: String in keys: fresh.erase(key)
+    if not query is Callable or not query.is_valid(): return fresh
+    var response: Variant = query.call(feature, request_quality(request), render_candidates(request, dst),
+            dst, feature == "sr" and request.get("target_fps", 0) > 0)
+    if response is Dictionary and response.has(feature + "_profiles"):
+        if response.get(feature + "_runtime") != context.get(feature + "_runtime"):
+            fresh.erase(feature + "_effective")
+            if fresh.get("active_feature") == feature: fresh.erase("active_feature")
+        for key: String in keys:
+            if response.has(key): fresh[key] = response[key]
+    return fresh
+
 func _layout(focus: String) -> void:
+    _context = _query(_context, _draft, output_pixels())
     _begin(Page.HOME)
     _result = {}
     _choices = PackedStringArray()

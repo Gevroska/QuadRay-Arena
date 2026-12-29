@@ -962,6 +962,9 @@ func _run() -> void:
     menu.set_paused(true, "DLSS RR", Vector4i(1280, 720, 3840, 2160))
     _check(menu._pause_status() == "Paused  /  DLSS RR  1280x720 to 3840x2160",
             "late completion updates the held menu")
+    menu.set_paused(true, "Trace", Vector4i(1792, 1008, 2560, 1440))
+    _check(menu._pause_status() == "Paused  /  Trace  1792x1008 to 2560x1440",
+            "a known trace size does not assert deferred reconstruction success")
     menu.set_paused(true, "DLSS SR", Vector4i.ZERO)
     _check(menu._pause_status() == "Match paused.", "missing input clears the previous result")
     menu.set_paused(false, "DLSS SR", Vector4i(1280, 720, 2560, 1440))

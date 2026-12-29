@@ -136,6 +136,19 @@ func _check_handoff() -> void:
     if not host.reading_catalog:
         quit(34)
         return
+    if visit == "timeout":
+        # The save would resume at stage one, skill three. The handoff
+        # requests stage three, skill four before the catalog is available.
+        host.deadline = -1
+        host.poll_catalog()
+        if (host.menu._code != "TIMEOUT" or host.pending_career != -1 or host.stops != 1
+                or host.host_spent or not host.launches.is_empty()):
+            quit(54)
+            return
+        _key(KEY_ENTER)
+        if not host.reading_catalog:
+            quit(55)
+            return
     var reject := visit in ["restart", "retry_slot", "retry_catalog"]
     host.fail_setup = reject
     host.poll_catalog()
@@ -205,7 +218,22 @@ func _check_handoff() -> void:
             or host.pending_career != -1):
         quit(36)
         return
-    if visit == "win":
+    if visit == "timeout":
+        if (not panel.visible or panel._stage != 3 or panel._skill != 4 or panel._focus != "play"
+                or host.retry_stage != -1 or host.connecting or host.host_spent or not host.launches.is_empty()):
+            quit(56)
+            return
+        _key(KEY_ENTER)
+        if not host.connecting or host.launches != ["PATH 0", "STAGE 3 4"]:
+            quit(57)
+            return
+        host.ready_for_play = true
+        await host.leave()
+        if (host.finalizes != 1 or host.stops != 2 or not panel.visible or host.connecting
+                or panel._stage != 3 or panel._skill != 4 or host.profile.best_rank(3, 4) != 0):
+            quit(58)
+            return
+    elif visit == "win":
         host.video.reflex_requested = true
         host.video.raw_path = true
         panel._activate("skill3")

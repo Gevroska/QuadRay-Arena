@@ -271,6 +271,7 @@ func quit(code: int) -> void:
 func step() -> bool:''')
     prepare = "        snapshot = renderer.path_view.prepare(b, end)"
     edit(prepare, prepare + """
+        if (suspended or (latency and frames < 100)) and not snapshot.is_empty(): snapshot.adaptive_paused = true
         if latency and not snapshot.is_empty():
             var previous := latency.previous_scene()
             if previous > 0: snapshot.previous_presented = previous""")

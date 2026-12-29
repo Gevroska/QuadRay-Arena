@@ -62,9 +62,10 @@ func _trace_extent(framebuffer: Vector2i, epoch := 0, device: RenderingDevice = 
     if _check_targets: return Images.INPUT
     # The coverage prepass runs before begin() retires the previous map.
     var retry := epoch > _generation or (device != null and device != _device)
+    var grid := _launch_input if retry and _target_fps else agreed_input
     if (desktop and not raw_path and _provider and framebuffer == agreed_output
             and (framebuffer != _failed_output or retry)
-            and Images.valid_extents(agreed_input, framebuffer, true)): return agreed_input
+            and Images.valid_extents(grid, framebuffer, true)): return grid
     # Match framebuffers are 16:9. Preserve smaller allocation fallbacks.
     if desktop and framebuffer.x > trace_limit.x: return trace_limit
     return framebuffer
@@ -305,7 +306,9 @@ class ReconstructionProvider extends RefCounted:
 
 var _provider: ReconstructionProvider
 var _launch_mode := 0
+var _launch_input := Vector2i.ZERO
 var _launch_levels: Array[Vector2i] = []
+var _target_fps := 0
 
 # Main thread, once on a fresh desktop view before the first render callback.
 # Only a detached, feature-specific profile can select a grid. The factory
@@ -328,19 +331,22 @@ func bind_launch(plan: Dictionary, factory: Callable) -> bool:
             or not request.get("preset") is String
             or not src is Vector2i or not dst is Vector2i or dst != plan.get("output")
             or not Images.valid_extents(src, dst, true) or not levels is Array or src not in levels
-            or not fps is int or fps < 0 or (fps > 0) != (levels.size() > 1)
+            or not fps is int or fps < 0 or fps > 240 or (fps > 0) != (levels.size() > 1)
             or (fps and (feature != "sr" or src == dst))): return false
     var approved: Array[Vector2i] = []
     for size: Variant in levels:
-        if (not size is Vector2i or size in approved or (fps and size == dst)
+        if (not size is Vector2i or (fps and size == dst)
+                or (not approved.is_empty() and size.x <= approved.back().x)
                 or not Images.valid_extents(size, dst, true)): return false
         approved.append(size)
     var provider: Variant = factory.call(plan.duplicate(true))
     if not provider is ReconstructionProvider: return false
     agreed_input = src
+    _launch_input = src
     agreed_output = dst
     _launch_mode = Images.SR if feature == "sr" else Images.RR
     _launch_levels = approved
+    _target_fps = fps
     set_provider(provider)
     return true
 
@@ -363,9 +369,19 @@ func _open_completion() -> bool:
     _completion = _route_device.storage_buffer_create(4, PackedInt32Array([0]).to_byte_array())
     return _completion.is_valid()
 
+# Poll each recording once across the prepass, resize and camera checks.
+# A negative ticket remembers refusal until retirement. The GPU completion
+# word remains the consumer's authority.
+var _recorded_ticket := 0
+
 func _can_continue() -> bool:
-    return (not _completion.is_valid() or _ticket == 0 or
-            (_ticket < 0xffffffff and _provider.recorded_deferred(_completion, _ticket)))
+    if not _completion.is_valid() or _ticket == 0 or _ticket == _recorded_ticket: return true
+    if _recorded_ticket == -_ticket: return false
+    if _ticket < 0xffffffff and _provider.recorded_deferred(_completion, _ticket):
+        _recorded_ticket = _ticket
+        return true
+    _recorded_ticket = -_ticket
+    return false
 
 # Between frames, outside active lists. Reinstalling the same adapter is
 # an explicit retry. The ordinary desktop has no provider by default.
@@ -378,6 +394,10 @@ func set_provider(next: ReconstructionProvider) -> void:
 # Keep the rejection across a rebuild at the native trace limit. That
 # smaller grid might itself be a valid SR pair, but it was never agreed.
 func _retire_provider(failed := true) -> void:
+    _reset_adaptive()
+    if _target_fps: agreed_input = _launch_input
+    _retry_delay = 90
+    _cooldown = 0
     if failed: _failed_output = _route_output
     if _bound_color.is_valid():
         _present.release_inputs()
@@ -388,6 +408,7 @@ func _retire_provider(failed := true) -> void:
         _route_device.free_rid(_completion)
     _completion = RID()
     _ticket = 0
+    _recorded_ticket = 0
     _targets.close()
     _route_mode = 0
 
@@ -402,6 +423,7 @@ func _end_route() -> void:
 func resize_sr(rd: RenderingDevice, generation: int, size: Vector2i, output: Vector2i) -> bool:
     if (not desktop or raw_path or not _provider or _route_mode != Images.SR
             or not rd or _device != rd or _route_device != rd or generation != _generation
+            or _camera._pending or not _scene.frame_id()
             or _scene.generation() != generation or _scene.extent() != agreed_input
             or _route_input != agreed_input or _route_output != output or agreed_output != output
             or (_launch_mode and size not in _launch_levels)
@@ -428,6 +450,7 @@ func _commit_sr_size(size: Vector2i) -> bool:
     _motion.close()
     _motion = motion
     _resolve = resolve
+    _reset_adaptive()
     _camera.discard()
     _route_input = size
     agreed_input = size
@@ -584,21 +607,151 @@ func _time_lines(report: Array[Dictionary]) -> PackedStringArray:
         _pending_times.erase(key)
     return lines
 
-func _poll_times(rd: RenderingDevice) -> void:
-    if _pending_times.is_empty(): return
+func _read_times(rd: RenderingDevice) -> Array[Dictionary]:
     var report: Array[Dictionary] = []
+    if _pending_times.is_empty(): return report
     for i in rd.get_captured_timestamps_count():
         var name := rd.get_captured_timestamp_name(i)
         if not name.begins_with("QRPath_"): continue
-        report.append({"name": name, "cpu_us": rd.get_captured_timestamp_cpu_time(i),
+        report.append({"name": name, "cpu_us": rd.get_captured_timestamp_cpu_time(i) if _timing else 0,
                 "gpu_ns": rd.get_captured_timestamp_gpu_time(i)})
-    for line in _time_lines(report): print(line)
+    return report
+
+func _poll_times(rd: RenderingDevice) -> void:
+    for line in _time_lines(_read_times(rd)): print(line)
+
+# Render thread only. Adaptive SR uses two GPU stamps, from the trace
+# through reconstruction and overlay. Diagnostic stage logging stays off.
+const MAX_SAMPLE_AGE := 8
+var _adaptive_seq := 0
+var _last_sample := 0
+var _gpu_ns := 0
+var _pressure := 0
+var _cooldown := 0
+var _retry_delay := 90
+var _resizes := 0
+var _refusals := 0
+
+func _active_target() -> int:
+    if (desktop and not raw_path and _provider and _launch_mode == Images.SR
+            and _route_mode == Images.SR and _route_output == agreed_output
+            and _route_input == agreed_input and _scene.extent() == agreed_input):
+        return _target_fps
+    return 0
+
+# Snapshot after draw. A negotiated target is never a measured frame rate.
+func adaptive_status() -> Dictionary:
+    var target := _active_target() if _status == "TRACED" else 0
+    return {"input": _scene.extent(), "target_fps": target, "gpu_ns": _gpu_ns if target else 0,
+            "resizes": _resizes, "refusals": _refusals}
+
+func _reset_adaptive() -> void:
+    if not _target_fps: return
+    _pending_times.clear()
+    _timing_key = ""
+    _adaptive_seq = 0
+    _last_sample = 0
+    _gpu_ns = 0
+    _pressure = 0
+
+# Poll one delayed device report without waiting. Use only its newest
+# submitted pair. A partial pair cannot be completed by a later report.
+func _sr_step(report: Array[Dictionary], current: int) -> Vector2i:
+    if current - _last_sample > MAX_SAMPLE_AGE + 1:
+        _gpu_ns = 0
+        _pressure = 0
+    var seq := _last_sample
+    var key := ""
+    var stamps: Array[Dictionary] = []
+    for sample in report:
+        var id: String = sample.name.get_slice("/", 0)
+        var frame: int = _pending_times.get(id, 0)
+        if frame <= _last_sample or frame >= current or current - frame > MAX_SAMPLE_AGE: continue
+        if frame > seq:
+            seq = frame
+            key = id
+            stamps.clear()
+        if id == key: stamps.append(sample)
+    if key.is_empty(): return Vector2i.ZERO
+    _pending_times.erase(key)
+    if (key != _time_key(_generation, seq) or stamps.size() != 2
+            or stamps[0].name != key + "/start" or stamps[1].name != key + "/overlay"
+            or stamps[0].gpu_ns <= 0 or stamps[1].gpu_ns <= stamps[0].gpu_ns):
+        return Vector2i.ZERO
+    var elapsed: int = stamps[1].gpu_ns - stamps[0].gpu_ns
+    if elapsed > 250000000: return Vector2i.ZERO
+    if seq != _last_sample + 1: _pressure = 0
+    _last_sample = seq
+    _gpu_ns = elapsed
+    if _cooldown > 0:
+        _cooldown -= 1
+        return Vector2i.ZERO
+    # Move one approved step after sustained overload. Raising quality
+    # needs longer headroom, including the next grid's extra pixels.
+    var load_ratio := elapsed * _target_fps / 1.0e9
+    var index := _launch_levels.find(agreed_input)
+    if index < 0: return Vector2i.ZERO
+    if load_ratio > 1.04 and index > 0:
+        _pressure = mini(0, _pressure) - 1
+        if _pressure <= -6: return _launch_levels[index - 1]
+    elif (index + 1 < _launch_levels.size() and load_ratio < 0.8
+            and load_ratio * _launch_levels[index + 1].x * _launch_levels[index + 1].y
+                    < 0.94 * agreed_input.x * agreed_input.y):
+        _pressure = maxi(0, _pressure) + 1
+        if _pressure >= 18: return _launch_levels[index + 1]
+    else:
+        _pressure = 0
+    return Vector2i.ZERO
+
+func _steady_sr(output: Vector2i, packet: Dictionary) -> bool:
+    var previous := _scene.frame_id()
+    return (_active_target() > 0 and _status == "TRACED" and output == agreed_output
+            and not packet.get("adaptive_paused", false) and not packet.has("error")
+            and not packet.has("issue") and packet.get("epoch") == _generation
+            and _scene.generation() == _generation and previous > 0
+            and (packet.get("seq") == previous + 1 or packet.get("previous_presented") == previous)
+            and packet.get("revision") == _revision and packet.actors.size() <= _scene.capacity() * 120
+            and _camera.continues_sr(_generation, packet.seq, packet.time_ms, packet.camera,
+                    packet.planes, packet.continuity, agreed_input, output, packet.get("previous_presented", 0)))
+
+# Before the coverage prepass, outside all lists. Delay retries after a
+# busy lease or a refused allocation without touching the old history.
+func adapt_sr(rd: RenderingDevice, output: Vector2i, packet: Dictionary) -> void:
+    if not _target_fps: return
+    if (not rd or rd != _device or rd != _route_device or not _steady_sr(output, packet)
+            or not _can_continue()):
+        _reset_adaptive()
+        return
+    _adaptive_seq = packet.seq
+    # Simulation may produce several packets between presentations.
+    # Measure age and sustained pressure in draws after checking continuity.
+    var size := _sr_step(_read_times(rd), _frames + 1)
+    if size == Vector2i.ZERO: return
+    _resize_result(resize_sr(rd, _generation, size, output))
+
+# A confirmed predecessor permits timing a paced draw even if the
+# provider requires a temporal reset. This does not authorize history reuse.
+func _time_adaptive(seq: int) -> bool:
+    return (_adaptive_seq == seq and seq > 0 and _active_target() > 0
+            and (not _camera.reset or _camera.history_reason == &"frame_gap"))
+
+func _resize_result(accepted: bool) -> void:
+    if accepted:
+        _resizes += 1
+        _cooldown = 15
+        _retry_delay = 90
+    else:
+        _reset_adaptive()
+        _refusals += 1
+        _cooldown = _retry_delay
+        _retry_delay = mini(720, _retry_delay * 2)
 
 # Render thread, immediately after draw_list_end() for a traced frame.
 func end_timing(packet: Dictionary) -> void:
-    if _timing_key.is_empty() or _timing_key != _time_key(packet.epoch, packet.seq): return
+    var index: int = packet.seq if _timing else _frames
+    if _timing_key.is_empty() or _timing_key != _time_key(packet.epoch, index): return
     _device.capture_timestamp(_timing_key + "/overlay")
-    _queue_time(_timing_key, packet.seq)
+    _queue_time(_timing_key, index)
     _timing_key = ""
 
 func _release(keep_meter := false) -> void:
@@ -640,6 +793,7 @@ func close() -> void:
     print("QR_PATH_SUMMARY frames=", _frames, " resets=", _resets, " fallbacks=", _fallbacks)
 
 func _fallback(reason: String, disable_epoch := 0) -> bool:
+    _reset_adaptive()
     _timing_key = ""
     _camera.discard()
     _fallbacks += 1
@@ -770,7 +924,7 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary,
     var seq: int = packet.seq
     # Keep the actual allocation, including any framebuffer fallback.
     var framebuffer := extent
-    extent = _trace_extent(extent)
+    extent = _trace_extent(extent, epoch, rd)
     var moving: int = packet.actors.size() / 120
     if rd != _device or _revision != packet.revision or moving > _capacity or _scene.extent() != extent:
         if not _start(rd, extent, packet, moving): return false
@@ -786,21 +940,21 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary,
     var lights := scene_lights(packet)
     var sky := skylight(lights)
     if packet.map_lights > 0: lights = map_lighting(lights, packet.dynamic_count)
-    if _timing and _submitted > 0:
-        _timing_key = _time_key(epoch, seq)
+    if (_timing and _submitted > 0) or _time_adaptive(seq):
+        _timing_key = _time_key(epoch, seq if _timing else _frames + 1)
         rd.capture_timestamp(_timing_key + "/start")
     if not _scene.cast_frame(epoch, seq, packet.camera, packet.actors, lights,
             sky, _camera.jitter, packet.planes, packet.time_ms,
             lights.size() > packet.lights.size(), packet.dynamic_count, true, raster_sky,
             _route_mode != Images.RR and not _check_targets):
         return _fallback("trace_" + _scene.last_error, epoch)
-    if not _timing_key.is_empty(): rd.capture_timestamp(_timing_key + "/cast")
+    if _timing and not _timing_key.is_empty(): rd.capture_timestamp(_timing_key + "/cast")
     if not _motion.dispatch(epoch, seq, _camera.params, _camera.poses, previous):
         return _fallback("motion", epoch)
-    if not _timing_key.is_empty(): rd.capture_timestamp(_timing_key + "/motion")
+    if _timing and not _timing_key.is_empty(): rd.capture_timestamp(_timing_key + "/motion")
     if not raw_path and not _resolve.resolve(epoch, seq, _camera.jitter, _camera.reset, previous):
         return _fallback("resolve_" + _resolve.last_error, epoch)
-    if not _timing_key.is_empty(): rd.capture_timestamp(_timing_key + "/resolve")
+    if _timing and not _timing_key.is_empty(): rd.capture_timestamp(_timing_key + "/resolve")
     var clean := _scene.radiance if raw_path else _resolve.color
     var color := clean if raw_path else _frame_color(packet, clean)
     if not _bind_frame(rd, fb, color, clean):

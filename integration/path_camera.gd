@@ -198,9 +198,10 @@ func _history_gate(generation: int, frame: int, continuity: int,
     return &""
 
 func continues_sr(generation: int, frame: int, time_ms: int, camera: PackedByteArray,
-        planes: Vector2, continuity: int, input_extent: Vector2i, output_extent: Vector2i) -> bool:
+        planes: Vector2, continuity: int, input_extent: Vector2i, output_extent: Vector2i,
+        previous_presented := 0) -> bool:
     if (_pending or camera.size() < 56 or continuity <= 0
-            or _history_gate(generation, frame, continuity, input_extent, output_extent) != &""):
+            or _history_gate(generation, frame, continuity, input_extent, output_extent, previous_presented) != &""):
         return false
     var eye := _vector(camera, 0)
     var axes := Basis(_vector(camera, 12), _vector(camera, 24), _vector(camera, 36))

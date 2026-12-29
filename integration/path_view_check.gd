@@ -66,6 +66,11 @@ class MockProvider extends View.ReconstructionProvider:
     var orders := 0
     var cancelled := 0
     var freed_early := false
+    var recordings := 0
+
+    func recorded_deferred(_word: RID, ticket: int) -> bool:
+        recordings += 1
+        return recordings == ticket
 
     func release_inputs() -> bool:
         drains.append(retiring_motion._last)
@@ -158,10 +163,125 @@ func _check_launch() -> String:
                 return "launch_wrong_mode"
             view.set_provider(provider)
             provider.mode = expected
-            if (view._camera_output(null, HD, dst) != dst or view._route_mode != expected
+            if (view._camera_output(null, HD, dst) != dst or view._route_mode != expected or view._active_target()
                     or not view.presented_route().is_empty()): return "launch_configure"
             view.set_provider(null)
             if provider.retired != 2: return "launch_retire"
+    return ""
+
+func _sr_pair(view: View, frame: int, elapsed: int) -> Array[Dictionary]:
+    var key := view._time_key(7, frame)
+    view._queue_time(key, frame)
+    return [{"name": key + "/start", "gpu_ns": 8000000000},
+            {"name": key + "/overlay", "gpu_ns": 8000000000 + elapsed}]
+
+func _check_adaptive() -> String:
+    var large := Vector2i(1408, 792)
+    var request := {"feature": "sr", "quality": "performance", "input": HD, "output": QHD,
+            "runtime": "test", "preset": "K", "target_fps": 60, "levels": [HD, large]}
+    var plan := {"renderer": "path", "raw_path": false, "requested": "sr",
+            "quality": "performance", "output": QHD, "supported": request}
+    var provider := MockProvider.new()
+    provider.mode = View.Images.SR
+    var factory := func(_plan: Dictionary) -> MockProvider: return provider
+    var view := View.new()
+    view.desktop = true
+    view._targets = MockTargets.new()
+    for bad: Dictionary in [{"levels": [large, HD]}, {"levels": [HD, QHD]}, {"target_fps": 0},
+            {"levels": [HD]}, {"target_fps": 241}]:
+        if view.bind_launch(plan.merged({"supported": request.merged(bad, true)}, true), factory):
+            return "adaptive_bounds"
+    if not view.bind_launch(plan, factory) or view._camera_output(null, HD, QHD) != QHD:
+        return "adaptive_launch"
+    view._completion = rid_from_int64(123)
+    view._ticket = 1
+    if not view._can_continue() or not view._can_continue() or view._camera_output(null, HD, QHD) != QHD:
+        return "adaptive_duplicate_record"
+    view._ticket = 2
+    if not view._can_continue() or provider.recordings != 2: return "adaptive_next_record"
+    request.levels.clear()
+    view._generation = 7
+    view._scene._generation = 7
+    view._scene._extent = HD
+    view._scene._last_frame = 1
+    view._status = "TRACED"
+    view._revision = 1
+    var packet := {"epoch": 7, "seq": 2, "revision": 1, "time_ms": 116, "continuity": 9,
+            "actors": PackedByteArray(), "planes": Vector2(1, 32),
+            "camera": PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 2,1]).to_byte_array()}
+    if (not view._camera.prepare(7, 1, 100, packet.camera, packet.planes, 1, 0, HD, QHD, 9,
+                    PackedByteArray(), PackedByteArray(), false, true)
+            or not view._camera.commit(1) or not view._steady_sr(QHD, packet)
+            or view._steady_sr(UHD, packet) or view.adaptive_status().target_fps != 60):
+        return "adaptive_continuity"
+    for change: Dictionary in [{"adaptive_paused": true}, {"error": "loading"}, {"epoch": 8},
+            {"seq": 1}, {"time_ms": 100}, {"revision": 2}, {"continuity": 10},
+            {"actors": PackedByteArray([1])}]:
+        if view._steady_sr(QHD, packet.merged(change, true)): return "adaptive_cut"
+    var paced := packet.merged({"seq": 5, "previous_presented": 1}, true)
+    if (not view._steady_sr(QHD, paced)
+            or view._steady_sr(QHD, paced.merged({"previous_presented": 2}, true))
+            or view._steady_sr(QHD, paced.merged({"seq": 11}, true))
+            or view._steady_sr(QHD, paced.merged({"time_ms": 100}, true))):
+        return "adaptive_paced"
+    view._scene._awaiting_cast = true
+    if view._steady_sr(QHD, packet): return "adaptive_unsettled"
+    view._scene._awaiting_cast = false
+    view.raw_path = true
+    if view._steady_sr(QHD, packet) or view.adaptive_status().target_fps: return "adaptive_raw"
+    view.raw_path = false
+    for frame in range(1, 6):
+        var bad := _sr_pair(view, frame, 10000000)
+        match frame:
+            1: bad.pop_back()
+            2: bad.reverse()
+            3: bad.append(bad[1])
+            4: bad[1].gpu_ns = bad[0].gpu_ns
+            5: bad[0].gpu_ns = 0
+        view._sr_step(bad, frame + 3)
+    view._sr_step(_sr_pair(view, 6, 10000000), 15)
+    if view._last_sample or view._gpu_ns: return "adaptive_invalid_sample"
+    var delayed := _sr_pair(view, 16, 20000000)
+    var latest := _sr_pair(view, 17, 10000000)
+    view._sr_step(latest, 20)
+    view._sr_step(delayed, 21)
+    view._sr_step(latest, 21)
+    if view._pressure != 1 or view._gpu_ns != 10000000: return "adaptive_replay"
+    for frame in range(18, 38):
+        var elapsed := 17000000 if frame == 18 else 10000000
+        var next := view._sr_step(_sr_pair(view, frame, elapsed), frame + 3)
+        if frame < 36 and next != Vector2i.ZERO: return "adaptive_early"
+        if frame == 36:
+            if next != large: return "adaptive_raise"
+            view._resize_result(false)
+        if frame == 37 and (next != Vector2i.ZERO or view._cooldown != 89
+                or view.adaptive_status().refusals != 1 or not view._steady_sr(QHD, packet)):
+            return "adaptive_refusal"
+    view._adaptive_seq = paced.seq
+    if (not view._camera.prepare(7, paced.seq, paced.time_ms, paced.camera, paced.planes, 1, 0,
+            HD, QHD, 9, PackedByteArray(), PackedByteArray(), false, true)
+            or not view._camera.reset or not view._time_adaptive(paced.seq)
+            or view._time_adaptive(6) or not view._camera.commit(paced.seq)):
+        return "adaptive_paced_timing"
+    # Simulate the input replacement and history cut of a committed resize.
+    view._reset_adaptive()
+    view.agreed_input = large
+    view._route_input = large
+    view._scene._extent = large
+    view._resize_result(true)
+    for frame in range(38, 59):
+        var next := view._sr_step(_sr_pair(view, frame, 19000000), frame + 3)
+        if next != (HD if frame == 58 else Vector2i.ZERO): return "adaptive_lower"
+    if (view._trace_extent(QHD, 7) != large or view._trace_extent(QHD, 8) != HD
+            or view.adaptive_status().input != large or view.adaptive_status().resizes != 1):
+        return "adaptive_restart"
+    view._ticket = 4
+    if view._can_continue() or view._can_continue() or provider.recordings != 3:
+        return "adaptive_record_refused"
+    _sr_pair(view, 59, 19000000)
+    view.set_provider(null)
+    if (view.agreed_input != HD or view.adaptive_status().target_fps or view._gpu_ns
+            or not view._pending_times.is_empty()): return "adaptive_retire"
     return ""
 
 func _check_failed_grid() -> String:
@@ -565,6 +685,8 @@ func _run() -> String:
     if not desktop_error.is_empty(): return desktop_error
     var launch_error := _check_launch()
     if not launch_error.is_empty(): return launch_error
+    var adaptive_error := _check_adaptive()
+    if not adaptive_error.is_empty(): return adaptive_error
     var grid_error := _check_failed_grid()
     if not grid_error.is_empty(): return grid_error
     var provider_error := _check_reconstruction()

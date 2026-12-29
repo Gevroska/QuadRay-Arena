@@ -713,6 +713,22 @@ func _launch_plans() -> void:
             "raw bypass keeps the native limit and preserves the RR bank")
     var sr := v.duplicate()
     sr.mode = "sr"
+    var live := c.duplicate(true)
+    live.query_profiles = func(feature: String, quality: String, inputs: Array[Vector2i],
+            output: Vector2i, adaptive: bool) -> Dictionary:
+        if feature == "sr" and quality == "performance" and inputs == [Menu.INPUT] and output == dst and adaptive:
+            return c
+        return {}
+    _check(Menu.launch_plan(sr, dst, "path", false, live).supported.target_fps == 90
+            and Menu.launch_plan(v, dst, "path", false, live).supported.is_empty(),
+            "a live query replaces stale profiles separately for each feature")
+    live.sr_runtime = "older"
+    var updated := Menu._query(live, sr, dst)
+    _check(not updated.has("sr_effective") and not updated.has("active_feature")
+            and live.has("sr_effective"), "a runtime change invalidates previous model readback")
+    live.query_profiles = Callable()
+    _check(Menu.launch_plan(sr, dst, "path", false, live).supported.is_empty()
+            and c.sr_available, "an expired query cannot reuse cached approvals")
     sr.output_percent = 200
     var raw := Menu.launch_plan(sr, dst, "path", true, c)
     _check(raw.output == Vector2i(5120, 2880) and raw.trace_limit == Menu.OUTPUTS["4k"]

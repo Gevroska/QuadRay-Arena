@@ -327,7 +327,7 @@ func show_fault(code: String, message: String, catalog := false, roster := false
 # Only the host can report an applied pause. Changing pages never implies one.
 func set_paused(applied: bool, route := "", sizes := Vector4i.ZERO) -> void:
     var scaling := ""
-    if (applied and route in ["DLSS SR", "DLSS RR"] and sizes.x > 0 and sizes.y > 0
+    if (applied and route in ["DLSS SR", "DLSS RR", "Trace"] and sizes.x > 0 and sizes.y > 0
             and sizes.z >= sizes.x and sizes.w >= sizes.y):
         scaling = "%s  %dx%d to %dx%d" % [route, sizes.x, sizes.y, sizes.z, sizes.w]
     if scaling != _paused_scaling:

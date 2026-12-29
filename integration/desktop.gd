@@ -399,6 +399,13 @@ func start_next_arena(index: int, settings: String) -> void:
 func request_catalog(graphics: String, folder := "", roster := false) -> void:
     if active or retiring or connecting or reading_catalog: return
     if roster or not menu.retry_catalog: clear_stage_retry()
+    if not roster and pending_career >= 0:
+        # Even the first catalog request can fail. Retry may restore the
+        # launcher's selection only after the new catalog and slot agree.
+        retry_stage = pending_career % 26
+        retry_skill = floori(pending_career / 26.0) % 5 + 1
+        retry_slot = player_slots.classic
+        retry_key = OS.get_environment("QR_CAREER_KEY")
     selected = "classic"
     preset = graphics
     menu.show_home(selected, preset)
@@ -460,17 +467,6 @@ func poll_catalog() -> void:
         connecting = true
         deadline = Time.get_ticks_msec() + 180000
         return
-    var next_stage := -1
-    var level := 1
-    if pending_career >= 0:
-        # A player or profile error cancels automatic launch. Keep the requested
-        # selection for Retry, subject to the same slot, catalog and unlock checks.
-        next_stage = pending_career % 26
-        level = floori(pending_career / 26.0) % 5 + 1
-        retry_stage = next_stage
-        retry_skill = level
-        retry_slot = player_slots.classic
-        retry_key = version_key
     if not prepare_player(): return
     if version_key.length() != 64 or profile.open_profile(save_folder, selected, player_slots[selected], version_key) != OK:
         fault("PROFILE_READ")
@@ -486,16 +482,19 @@ func poll_catalog() -> void:
     records.make_read_only()
     reading_catalog = false
     menu.hide()
-    if (retry_stage >= 0 and retry_stage < records.size() and retry_key == version_key
-            and retry_slot == player_slots.classic and profile.is_unlocked(retry_stage)):
-        campaign.show_catalog(records, profile, retry_stage, retry_skill)
+    var next_stage := retry_stage
+    var level := retry_skill
+    var can_restore: bool = (next_stage >= 0 and next_stage < records.size() and retry_key == version_key
+            and retry_slot == player_slots.classic and profile.is_unlocked(next_stage))
+    if can_restore:
+        campaign.show_catalog(records, profile, next_stage, level)
     else:
         campaign.resume_catalog(records, profile)
     clear_stage_retry()
     campaign.show()
     if pending_career >= 0:
         pending_career = -1
-        if (not now_closing and not retiring and not saving and profile.is_unlocked(next_stage)
+        if (can_restore and not now_closing and not retiring and not saving and profile.is_unlocked(next_stage)
                 and profile.matches_career(save_folder, player_slots.classic, version_key)
                 and control("CATALOG_KEY") == version_key):
             play_stage(next_stage, level)
