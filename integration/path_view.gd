@@ -426,6 +426,7 @@ func _retire_provider(failed := true) -> void:
     if _target_fps: agreed_input = _launch_input
     _retry_delay = 90
     _cooldown = 0
+    _raise_delay = 0
     if failed: _failed_output = _route_output
     if _bound_color.is_valid():
         _present.release_inputs()
@@ -656,6 +657,7 @@ var _last_sample := 0
 var _gpu_ns := 0
 var _pressure := 0
 var _cooldown := 0
+var _raise_delay := 0
 var _retry_delay := 90
 var _resizes := 0
 var _refusals := 0
@@ -714,6 +716,8 @@ func _sr_step(report: Array[Dictionary], current: int) -> Vector2i:
     if _cooldown > 0:
         _cooldown -= 1
         return Vector2i.ZERO
+    var holding := _raise_delay > 0
+    if holding: _raise_delay -= 1
     # Move one approved step after sustained overload. Raising quality
     # needs longer headroom, including the next grid's extra pixels.
     var load_ratio := elapsed * _target_fps / 1.0e9
@@ -722,7 +726,7 @@ func _sr_step(report: Array[Dictionary], current: int) -> Vector2i:
     if load_ratio > 1.04 and index > 0:
         _pressure = mini(0, _pressure) - 1
         if _pressure <= -6: return _launch_levels[index - 1]
-    elif (index + 1 < _launch_levels.size() and load_ratio < 0.8
+    elif (not holding and index + 1 < _launch_levels.size() and load_ratio < 0.8
             and load_ratio * _launch_levels[index + 1].x * _launch_levels[index + 1].y
                     < 0.94 * agreed_input.x * agreed_input.y):
         _pressure = maxi(0, _pressure) + 1
@@ -742,8 +746,9 @@ func raster_start(rd: RenderingDevice, inputs: Variant, steady: bool) -> void:
     _device = rd
     var size := _sr_step(_read_times(rd), _frames + 1)
     if size != Vector2i.ZERO:
+        var lowering := size.x < agreed_input.x
         var accepted: bool = inputs.resize_sr(rd, _generation, size, agreed_output)
-        _resize_result(accepted)
+        _resize_result(accepted, lowering)
         if accepted:
             agreed_input = size
             _reset_adaptive()
@@ -780,7 +785,8 @@ func adapt_sr(rd: RenderingDevice, output: Vector2i, packet: Dictionary) -> void
     # Measure age and sustained pressure in draws after checking continuity.
     var size := _sr_step(_read_times(rd), _frames + 1)
     if size == Vector2i.ZERO: return
-    _resize_result(resize_sr(rd, _generation, size, output))
+    var lowering := size.x < agreed_input.x
+    _resize_result(resize_sr(rd, _generation, size, output), lowering)
 
 # A confirmed predecessor permits timing a paced draw even if the
 # provider requires a temporal reset. This does not authorize history reuse.
@@ -788,14 +794,18 @@ func _time_adaptive(seq: int) -> bool:
     return (_adaptive_seq == seq and seq > 0 and _active_target() > 0
             and (not _camera.reset or _camera.history_reason == &"frame_gap"))
 
-func _resize_result(accepted: bool) -> void:
+func _resize_result(accepted: bool, lowering: bool) -> void:
     if accepted:
         _resizes += 1
         _cooldown = 15
+        # After dropping a grid, wait 60 valid draws total before counting
+        # headroom again. Further overload still gets the usual 15 + 6.
+        _raise_delay = 45 if lowering else 0
         _retry_delay = 90
     else:
         _reset_adaptive()
         _refusals += 1
+        _raise_delay = 0
         _cooldown = _retry_delay
         _retry_delay = mini(720, _retry_delay * 2)
 

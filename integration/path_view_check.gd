@@ -253,7 +253,7 @@ func _check_adaptive() -> String:
         if frame < 36 and next != Vector2i.ZERO: return "adaptive_early"
         if frame == 36:
             if next != large: return "adaptive_raise"
-            view._resize_result(false)
+            view._resize_result(false, false)
         if frame == 37 and (next != Vector2i.ZERO or view._cooldown != 89
                 or view.adaptive_status().refusals != 1 or not view._steady_sr(QHD, packet)):
             return "adaptive_refusal"
@@ -268,7 +268,7 @@ func _check_adaptive() -> String:
     view.agreed_input = large
     view._route_input = large
     view._scene._extent = large
-    view._resize_result(true)
+    view._resize_result(true, false)
     for frame in range(38, 59):
         var next := view._sr_step(_sr_pair(view, frame, 19000000), frame + 3)
         if next != (HD if frame == 58 else Vector2i.ZERO): return "adaptive_lower"
@@ -278,10 +278,42 @@ func _check_adaptive() -> String:
     view._ticket = 4
     if view._can_continue() or view._can_continue() or provider.recordings != 3:
         return "adaptive_record_refused"
+    view._resize_result(true, true)
     _sr_pair(view, 59, 19000000)
     view.set_provider(null)
-    if (view.agreed_input != HD or view.adaptive_status().target_fps or view._gpu_ns
+    if (view.agreed_input != HD or view.adaptive_status().target_fps or view._gpu_ns or view._raise_delay
             or not view._pending_times.is_empty()): return "adaptive_retire"
+    return ""
+
+func _check_sr_recovery() -> String:
+    var low := Vector2i(1920, 1080)
+    var middle := Vector2i(2048, 1152)
+    var high := Vector2i(2176, 1224)
+    var top := Vector2i(2304, 1296)
+    for overloaded: bool in [true, false]:
+        var view := View.new()
+        view._generation = 7
+        view._target_fps = 30
+        view._launch_levels = [low, middle, high, top]
+        view.agreed_input = high
+        for frame in range(1, 28 if overloaded else 119):
+            var elapsed := 37000000 if frame <= 6 or overloaded else 24000000
+            var pair := _sr_pair(view, frame, elapsed)
+            if frame == 40: pair.pop_back()
+            var next := view._sr_step(pair, frame + 3)
+            # A brief recovery (48 or 57 draws) cannot reverse the drop.
+            # One incomplete report delays the first raise by one draw.
+            var expected := Vector2i.ZERO
+            match frame:
+                6: expected = middle
+                27: expected = low if overloaded else Vector2i.ZERO
+                85: expected = high
+                118: expected = top
+            if next != expected: return "adaptive_recovery_%d" % frame
+            if next != Vector2i.ZERO:
+                view._resize_result(true, next.x < view.agreed_input.x)
+                view.agreed_input = next
+                view._reset_adaptive()
     return ""
 
 func _check_failed_grid() -> String:
@@ -687,6 +719,8 @@ func _run() -> String:
     if not launch_error.is_empty(): return launch_error
     var adaptive_error := _check_adaptive()
     if not adaptive_error.is_empty(): return adaptive_error
+    var recovery_error := _check_sr_recovery()
+    if not recovery_error.is_empty(): return recovery_error
     var grid_error := _check_failed_grid()
     if not grid_error.is_empty(): return grid_error
     var provider_error := _check_reconstruction()

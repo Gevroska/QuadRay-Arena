@@ -167,6 +167,10 @@ func _reset_input() -> void:
     super._reset_input()
 
 func _gui_input(event: InputEvent) -> void:
+    # A canceled release can still hit the held button. Drop it before activation.
+    if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.canceled:
+        _release()
+        return
     # Hover and canceled clicks must not arm Enter to erase a career or result.
     # A matching release still activates the button in the base menu.
     var keep_default: bool = _focus == "keep" or (event is InputEventMouseButton

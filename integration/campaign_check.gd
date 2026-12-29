@@ -209,7 +209,7 @@ func _key(code: Key, echo := false) -> void:
         event.echo = echo
         viewport.push_input(event, true)
 
-func _mouse(x: int, y: int, down: bool, double_click := false) -> void:
+func _mouse(x: int, y: int, down: bool, double_click := false, canceled := false) -> void:
     var event := InputEventMouseButton.new()
     event.position = Vector2(x, y)
     event.global_position = event.position
@@ -217,6 +217,7 @@ func _mouse(x: int, y: int, down: bool, double_click := false) -> void:
     event.button_mask = MOUSE_BUTTON_MASK_LEFT if down else 0
     event.pressed = down
     event.double_click = double_click
+    event.canceled = canceled
     viewport.push_input(event, true)
 
 func _click(x: int, y: int) -> void:
@@ -236,6 +237,10 @@ func _check_keep_default(action: String) -> void:
     _mouse(480, 380, false)
     _check(menu._focus == "keep" and menu._held.is_empty() and events.is_empty(),
             "canceled click restores Keep after selecting " + action)
+    _mouse(roundi(hover.position.x), roundi(hover.position.y), true)
+    _mouse(roundi(hover.position.x), roundi(hover.position.y), false, false, true)
+    _check(menu._focus == "keep" and menu._held.is_empty() and action in menu._actions and events.is_empty(),
+            "canceled release over the button cannot approve " + action)
     _key(KEY_ENTER)
 
 func _check_difficulties() -> void:
