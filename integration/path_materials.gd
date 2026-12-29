@@ -108,7 +108,7 @@ func update(generation: int, packet: PackedByteArray, moving: PackedByteArray,
                 merged.encode_s32(p + word * 4, key[word])
         _rebase(merged, Atlas.PREFIX, 0, indices)
     # Actor additions reuse the static vertices aligned on first publication.
-    if not candidate.build_pair(world, merged, generation, fetch, pack.atlas != null):
+    if not candidate.build_pair(world, merged, generation, fetch, pack.packed_tiles):
         return _fail(candidate.last_error)
 
     _source = world.slice(0, Atlas.prefix(world))

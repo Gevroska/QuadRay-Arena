@@ -643,6 +643,13 @@ func _write_attempt() -> bool:
         return false
     return _dir.rename(scratch, name) == OK
 
+# A restored rank hint can match the new bank byte for byte even if the
+# replay result differs. A failed hint write must never revive that rank.
+func _conflicting_attempt(target: String, next: Dictionary, attempt: int) -> bool:
+    if _career_slot < 0: return false
+    var rank := _read_attempt(target, next)
+    return rank != 0 and rank != attempt
+
 # Only publish validated bytes. A same-directory rename replaces the inactive
 # bank. Interruption leaves the active bank intact. Preserve corrupt files.
 func _commit(next: Dictionary, attempt := 0) -> Error:
@@ -666,9 +673,7 @@ func _commit(next: Dictionary, attempt := 0) -> Error:
     var status := _check_banks(target)
     if status != OK:
         return status
-    # A recovered win or plain save can recreate a lost bank byte for byte.
-    # Skip a generation only if it would resurrect a matching defeat.
-    if _career_slot >= 0 and attempt <= 1 and _read_attempt(target, next) > 1:
+    if _conflicting_attempt(target, next, attempt):
         if next.generation >= LIMIT: return ERR_INVALID_DATA
         next.generation += 1
     var scratch := target + ".tmp-" + str(Time.get_ticks_usec())
@@ -690,7 +695,7 @@ func _commit(next: Dictionary, attempt := 0) -> Error:
             return status
     # A missing bank's loss hint can return independently during the write
     # or archival. Retry skips its generation without overwriting the hint.
-    if _career_slot >= 0 and attempt <= 1 and _read_attempt(target, next) > 1:
+    if _conflicting_attempt(target, next, attempt):
         return ERR_BUSY
     # Recheck both banks after the last hint read. A restore during that
     # read can replace either bank, including a newly archived target.

@@ -38,6 +38,7 @@ static func _packet(generation: int, ids: Array) -> PackedByteArray:
 func _frame(generation: int, world: PackedByteArray, moving: PackedByteArray,
         revision: int, fetches: Array, indices: Array) -> bool:
     var before := cache.pack
+    var prior_revision := cache.revision
     var original := moving.duplicate()
     var expected := PackedByteArray()
     if not moving.is_empty():
@@ -50,7 +51,7 @@ func _frame(generation: int, world: PackedByteArray, moving: PackedByteArray,
     calls.clear()
     return (cache.update(generation, world, moving, _fetch)
             and cache.last_error.is_empty() and cache.revision == revision
-            and calls == fetches and (before == cache.pack) == fetches.is_empty()
+            and calls == fetches and (before == cache.pack) == (prior_revision == revision)
             and moving == original and cache.actors == expected and cache.pack.actors.is_empty()
             and (world.is_empty() or cache.pack.world == world.slice(Cache.Atlas.prefix(world))))
 
@@ -95,7 +96,7 @@ func _run() -> String:
             or not _frame(7, empty, empty, 1, [], [])
             or not _frame(7, empty, _packet(7, [3]), 1, [], [3])):
         return "reuse"
-    if (not _frame(7, empty, _packet(7, [4, 2]), 2, [1, 2, 3, 4], [4, 2])
+    if (not _frame(7, empty, _packet(7, [4, 2]), 2, [4], [4, 2])
             or not _frame(7, empty, first, 2, [], [2, 3, 2])
             or cache.pack.world != old_pack.world or old_pack.materials.size() != 4 * 48
             or old_actors != snapshot):
@@ -110,7 +111,7 @@ func _run() -> String:
     variants.encode_float(40, 0.25)
     variants.encode_float(60, 0.75)
     variants.encode_u32(68, 1)
-    if (not _frame(7, empty, variants, 3, [1, 2, 3, 4], [5, 6, 7, 2])
+    if (not _frame(7, empty, variants, 3, [], [5, 6, 7, 2])
             or cache.pack.materials.decode_float(5 * 48 + 12) != 0.25
             or cache.pack.materials.decode_float(6 * 48 + 28) != 0.75):
         return "material_identity"
@@ -129,16 +130,16 @@ func _run() -> String:
             or not _reject(6, _packet(6, [1]), empty)):
         return "stale_or_invalid"
     missing = 5
-    if (not _reject(7, empty, _packet(7, [5]), [1, 2, 3, 4, 5])
+    if (not _reject(7, empty, _packet(7, [5, 6]), [5])
             or not _frame(7, empty, first, 3, [], [2, 3, 2])):
         return "failed_growth"
     missing = -1
-    if not _frame(7, empty, _packet(7, [5]), 4, [1, 2, 3, 4, 5], [8]):
+    if not _frame(7, empty, _packet(7, [5]), 4, [5], [8]):
         return "retry"
 
     if (not _frame(8, _packet(8, [1]), empty, 5, [1], [])
             or not _reject(8, empty, first)
-            or not _frame(8, empty, _packet(8, [3]), 6, [1, 3], [1])):
+            or not _frame(8, empty, _packet(8, [3]), 6, [3], [1])):
         return "new_map"
     cache.clear()
     if (cache.pack.atlas != null or not cache.actors.is_empty() or cache.revision != 6
@@ -163,7 +164,7 @@ func _run() -> String:
         full.encode_float(44 + 16 * i, float(i) / 8192.0)
     for corner in 3:
         full.encode_u32(PREFIX + 20 + 40 * corner, 8191)
-    if (not _frame(1, empty, full, 8, [6], [8192])
+    if (not _frame(1, empty, full, 8, [], [8192])
             or not _reject(1, empty, _packet(1, [7]))
             or cache.last_error != "actor_capacity"
             or not _frame(1, empty, _packet(1, [6]), 8, [], [4097])):
@@ -186,7 +187,7 @@ func _actor_masks() -> String:
         var bad := slots.duplicate()
         bad.encode_u32(36, flag)
         if not _reject(11, empty, bad): return "invalid_actor_mask"
-    if not _frame(11, empty, _packet(11, [3]), 2, [1,2,3], [5]): return "mask_rebuild"
+    if not _frame(11, empty, _packet(11, [3]), 2, [3], [5]): return "mask_rebuild"
     if not _frame(11, empty, slots, 2, [], [1,2,3,4]): return "mask_reuse"
     var table := cache.pack.materials
     for i in 4:
@@ -197,9 +198,60 @@ func _actor_masks() -> String:
             return "actor_mask_packing"
     return ""
 
+func _pixels(id: int) -> Variant:
+    calls.append(id)
+    if id == missing: return null
+    var data := PackedInt32Array([id, id, id % 2, 0]).to_byte_array()
+    for i in id * id:
+        var pixel := 0xff000000 if id == 2 else 0xff001000 + i
+        data.append_array(PackedInt32Array([pixel]).to_byte_array())
+    return data
+
+func _repack() -> String:
+    # Force different origins for the placeholder, solid black base and
+    # clamped cover. Compare their complete records with a fresh build.
+    cache = Cache.new()
+    var world := _packet(9, [0, 2, 4])
+    world.encode_u32(36, 1)
+    world.encode_u32(68, 1 | (3 << 2))
+    calls.clear()
+    if not cache.update(9, world, empty, _pixels) or calls != [2, 4, 3]:
+        return "tile_setup"
+    var initial := cache.pack
+    var snapshot := initial.atlas.get_data()
+    var moving := _packet(9, [5, 3, 6])
+    missing = 6
+    calls.clear()
+    if (cache.update(9, empty, moving, _pixels) or calls != [5, 6]
+            or cache.pack != initial or initial.atlas.get_data() != snapshot):
+        return "tile_rollback"
+    missing = -1
+    calls.clear()
+    if not cache.update(9, empty, moving, _pixels) or calls != [5, 6]:
+        return "tile_retry"
+    var full := Cache.Atlas.new()
+    if (not full.build_pair(world, moving, 9, _pixels)
+            or cache.pack.materials != full.materials or cache.pack.uv != full.uv
+            or cache.pack.world != full.world or cache.actors != full.actors
+            or cache.pack.atlas.get_size() != full.atlas.get_size()
+            or cache.pack.atlas.get_data() != full.atlas.get_data()
+            or initial.atlas.get_data() != snapshot):
+        return "tile_pixels"
+    var image := cache.pack.atlas
+    moving.encode_float(40, 0.125)
+    calls.clear()
+    if (not cache.update(9, empty, moving, _pixels) or cache.pack.atlas != image
+            or not calls.is_empty() or cache.revision != 3):
+        return "tile_shared"
+    if (full.build_pair(_packet(10, [2]), empty, 10, _pixels, initial.packed_tiles)
+            or full.last_error != "texture_source" or full.packed_tiles != null):
+        return "tile_generation"
+    return ""
+
 func _initialize() -> void:
     var failure := _run()
     if failure.is_empty(): failure = _actor_masks()
+    if failure.is_empty(): failure = _repack()
     if failure.is_empty():
         print("QR_PATH_MATERIALS_OK")
         quit(0)

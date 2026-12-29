@@ -435,6 +435,40 @@ func _check_recovered_win() -> void:
         menu.resume_catalog(records, career)
         _selection(1, skill, "reopened victory advances on the saved difficulty")
 
+class InterruptedHint extends "res://profile.gd":
+    var interrupt := false
+
+    func _write_new(file_name: String, text: String) -> Error:
+        if interrupt and ".attempt.tmp-" in file_name: return ERR_FILE_CANT_WRITE
+        return super._write_new(file_name, text)
+
+func _check_recovered_rank() -> void:
+    # Different defeats after a win can also recreate the same best rank
+    # and award totals. An interrupted hint must not revive the older rank.
+    var key := "29".repeat(32)
+    var awards := [1, 0, 0, 0, 3, 0]
+    for slot in [0, 1, 2]:
+        var career := InterruptedHint.new()
+        if (career.open_profile(folder, "classic", slot, key) != OK
+                or career.record(0, 3, 1, Profile.EMPTY) != OK
+                or career.record(2, 3, 1, Profile.EMPTY) != OK
+                or career.record(2, 3, 3, awards) != OK):
+            _check(false, "create a third-place replay")
+            return
+        var target := career._current
+        if (career._dir.rename(target, target + ".held") != OK
+                or career.open_profile(folder, "classic", slot, key) != OK):
+            _check(false, "recover the earlier first place")
+            return
+        career.interrupt = slot != 1
+        var rank := 3 if slot == 2 else 2
+        _check(career.record(2, 3, rank, awards) == OK and career.last_rank == rank,
+                "publish the recovered replay once")
+        _check(career.open_profile(folder, "classic", slot, key) == OK
+                and career.last_rank == (0 if slot == 0 else rank)
+                and career.best_rank(2, 3) == 1 and career.medal_totals() == awards,
+                "only a matching replay rank may survive recovery")
+
 func _check_restored_attempt() -> void:
     # Only the advisory loss file returns while an otherwise identical
     # replacement victory is in flight. Its bank is still missing.
@@ -929,6 +963,7 @@ func _run() -> void:
     await _check_replay_retry()
     await _check_same_skill_retry()
     _check_recovered_win()
+    _check_recovered_rank()
     _check_restored_attempt()
     await _check_replay_restore()
     await _check_recovery()

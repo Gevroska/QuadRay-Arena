@@ -40,12 +40,22 @@ class Tile:
     var size: Vector2i
     var origin: Vector2i
 
+# One immutable image and its rectangles. No decoded tile images or links
+# to earlier generations survive publication.
+class PackedTiles:
+    var generation: int
+    var image: Image
+    var lookup: Dictionary[int, Tile] = {}
+
+var packed_tiles: PackedTiles
+
 func _fail(reason: String) -> bool:
     world = PackedByteArray()
     actors = PackedByteArray()
     materials = PackedByteArray()
     uv = PackedByteArray()
     atlas = null
+    packed_tiles = null
     last_error = reason
     return false
 
@@ -185,9 +195,13 @@ func build(packet: PackedByteArray, generation: int, fetch: Callable) -> bool:
 
 # Both packets address the same texture slots but have independent material
 # tables. Only actor material indices change. Empty moving bytes mean no actors.
-# Set reuse_world only when packet contains our previously published vertices.
+# Only pass previous for an extension of the same map with its already
+# aligned vertices. Texture IDs are immutable until the transport resets.
 func build_pair(packet: PackedByteArray, moving: PackedByteArray, generation: int,
-        fetch: Callable, reuse_world := false) -> bool:
+        fetch: Callable, previous: PackedTiles = null) -> bool:
+    if previous != null and (previous == packed_tiles or previous.generation != generation
+            or previous.image == null or previous.image.is_empty()):
+        return _fail("texture_source")
     if not _validate(packet, generation):
         return false
     var base := packet.decode_u32(16)
@@ -201,7 +215,7 @@ func build_pair(packet: PackedByteArray, moving: PackedByteArray, generation: in
         count += extra
     if table.size() != count * 16:
         return _fail("material_table")
-    if not _build_atlas(table, count, base, fetch):
+    if not _build_atlas(table, count, base, fetch, previous):
         return false
 
     var start := prefix(packet)
@@ -213,7 +227,7 @@ func build_pair(packet: PackedByteArray, moving: PackedByteArray, generation: in
     world = packet.slice(start)
     if world.size() != packet.size() - start:
         return _fail("world_size")
-    if not reuse_world and start == STATIC_PREFIX and world.size() >= 4 * 120:
+    if previous == null and start == STATIC_PREFIX and world.size() >= 4 * 120:
         _align_walls(table, base)
     actors = PackedByteArray()
     if not moving.is_empty():
@@ -222,6 +236,7 @@ func build_pair(packet: PackedByteArray, moving: PackedByteArray, generation: in
             return _fail("actor_size")
         for p in range(20, actors.size(), 40):
             actors.encode_u32(p, base + actors.decode_u32(p))
+    packed_tiles.generation = generation
     last_error = ""
     return true
 
@@ -458,9 +473,11 @@ func _align_walls(table: PackedByteArray, base: int) -> void:
         if walls[i].previous < 0 and walls[i].following >= 0:
             _align_run(walls, i, sizes[walls[i].material])
 
-func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable) -> bool:
+func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable,
+        previous: PackedTiles = null) -> bool:
     var tiles: Array[Tile] = []
     var lookup: Dictionary[int, Tile] = {}
+    var reused := 0
     var remaining := POOL_BYTES
     var area := 0
     var widest := 1
@@ -472,7 +489,17 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
                 continue
             var tile := Tile.new()
             tile.id = id
-            if id == 0:
+            if previous != null and previous.lookup.has(id):
+                # _layout mutates origins, so keep the old tile untouched.
+                var old := previous.lookup[id]
+                tile.size = old.size
+                tile.edge_clamp = old.edge_clamp
+                tile.solid_black = old.solid_black
+                if id != 0:
+                    remaining -= 16 + tile.size.x * tile.size.y * 4
+                    if remaining < 0: return _fail("texture_data")
+                reused += 1
+            elif id == 0:
                 # Approximate opaque surface without a diffuse source.
                 tile.image = Image.create_from_data(1, 1, false, Image.FORMAT_RGBA8,
                         PackedByteArray([255, 255, 255, 255]))
@@ -487,29 +514,43 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
                 if tile.image != null:
                     tile.edge_clamp = data.decode_u32(8) == 1
                     tile.solid_black = _opaque_black(data)
-            if tile.image == null or tile.image.is_empty():
-                return _fail("texture_image")
-            tile.size = tile.image.get_size()
+            if tile.size == Vector2i.ZERO:
+                if tile.image == null or tile.image.is_empty():
+                    return _fail("texture_image")
+                tile.size = tile.image.get_size()
             widest = maxi(widest, tile.size.x)
             area += tile.size.x * tile.size.y
             tiles.append(tile)
             lookup[id] = tile
 
-    tiles.sort_custom(_before)
-    var width := nearest_po2(maxi(widest, ceili(sqrt(float(area)))))
-    var extent := _layout(tiles, width)
-    while extent == Vector2i.ZERO and width < MAX_SIDE:
-        width *= 2
-        extent = _layout(tiles, width)
-    if extent == Vector2i.ZERO:
-        return _fail("atlas_size")
-    # Each mip-zero tap clamps or wraps within one tile.
-    atlas = Image.create_empty(extent.x, extent.y, false, Image.FORMAT_RGBA8)
-    if atlas == null or atlas.is_empty():
-        return _fail("atlas_image")
-    atlas.fill(Color.TRANSPARENT)
-    for tile in tiles:
-        atlas.blit_rect(tile.image, Rect2i(Vector2i.ZERO, tile.size), tile.origin)
+    if previous != null and reused == tiles.size() and reused == previous.lookup.size():
+        # A new material may only change flags, cutoff or roughness.
+        atlas = previous.image
+        lookup = previous.lookup
+    else:
+        tiles.sort_custom(_before)
+        var width := nearest_po2(maxi(widest, ceili(sqrt(float(area)))))
+        var extent := _layout(tiles, width)
+        while extent == Vector2i.ZERO and width < MAX_SIDE:
+            width *= 2
+            extent = _layout(tiles, width)
+        if extent == Vector2i.ZERO:
+            return _fail("atlas_size")
+        # Each mip-zero tap clamps or wraps within one tile.
+        atlas = Image.create_empty(extent.x, extent.y, false, Image.FORMAT_RGBA8)
+        if atlas == null or atlas.is_empty():
+            return _fail("atlas_image")
+        atlas.fill(Color.TRANSPARENT)
+        for tile in tiles:
+            if tile.image != null:
+                atlas.blit_rect(tile.image, Rect2i(Vector2i.ZERO, tile.size), tile.origin)
+                tile.image = null
+            else:
+                var source := previous.lookup[tile.id]
+                atlas.blit_rect(previous.image, Rect2i(source.origin, tile.size), tile.origin)
+    packed_tiles = PackedTiles.new()
+    packed_tiles.image = atlas
+    packed_tiles.lookup = lookup
 
     materials = PackedByteArray()
     if materials.resize(count * 48) != OK:
