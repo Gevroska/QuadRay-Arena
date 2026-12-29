@@ -425,6 +425,8 @@ func _retire_provider(failed := true) -> void:
     _reset_adaptive()
     if _target_fps: agreed_input = _launch_input
     _clear_resize_delays()
+    _raise_watch = 0
+    _recovery_hold = RECOVERY_HOLD
     if failed: _failed_output = _route_output
     if _bound_color.is_valid():
         _present.release_inputs()
@@ -651,6 +653,8 @@ func _poll_times(rd: RenderingDevice) -> void:
 # through reconstruction and overlay. Diagnostic stage logging stays off.
 const MAX_SAMPLE_AGE := 8
 const RESIZE_GUARD := 15
+const RECOVERY_HOLD := 60
+const MAX_RECOVERY_HOLD := 240
 const FIRST_RETRY := 90
 const MAX_RETRY := 720
 var _adaptive_seq := 0
@@ -660,6 +664,8 @@ var _pressure := 0
 var _cooldown := 0
 var _raise_delay := 0
 var _lower_delay := 0
+var _raise_watch := 0
+var _recovery_hold := RECOVERY_HOLD
 var _raise_retry := FIRST_RETRY
 var _lower_retry := FIRST_RETRY
 var _resizes := 0
@@ -716,6 +722,11 @@ func _sr_step(report: Array[Dictionary], current: int) -> Vector2i:
     if seq != _last_sample + 1: _pressure = 0
     _last_sample = seq
     _gpu_ns = elapsed
+    # A raised grid that lasts a full recovery window is sustainable.
+    # Only valid GPU samples count, including those in the shared guard.
+    if _raise_watch > 0:
+        _raise_watch -= 1
+        if not _raise_watch: _recovery_hold = RECOVERY_HOLD
     # Count valid draws once, including the shared lease guard. A refused
     # allocation only delays retries toward that same adjacent grid.
     var hold_raise := _raise_delay > 0
@@ -813,9 +824,15 @@ func _resize_result(accepted: bool, lowering: bool) -> void:
     if accepted:
         _resizes += 1
         _clear_resize_delays()
-        # After dropping a grid, wait 60 valid draws total before counting
-        # headroom again. Further overload still gets the usual 15 + 6.
-        if lowering: _raise_delay = 60
+        # Back off only when a successful raise quickly reverses. A second
+        # step in either direction leaves that pair of grids behind.
+        if lowering:
+            _recovery_hold = mini(MAX_RECOVERY_HOLD, _recovery_hold * 2) if _raise_watch else RECOVERY_HOLD
+            _raise_delay = _recovery_hold
+            _raise_watch = 0
+        else:
+            if _raise_watch: _recovery_hold = RECOVERY_HOLD
+            _raise_watch = RECOVERY_HOLD
     else:
         _reset_adaptive()
         _refusals += 1

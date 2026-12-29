@@ -619,19 +619,33 @@ void sky_guides(ivec2 p) {
 }
 
 // Each path starts from a copy of the same jittered primary surface.
-vec3 trace_path(Surface s, vec3 origin, vec3 ray) {
+vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary) {
     vec3 result = vec3(0.0);
     vec3 throughput = vec3(1.0);
     for (int bounce = 0; bounce < MAX_BOUNCES; ++bounce) {
         // Stop at the opaque boundary without erasing earlier bounces.
         if (s.absorber) break;
         vec3 wo = -ray;
-        result += throughput * (s.emission + direct_light(s,origin,wo));
-        if (view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);
         bool continuation = bounce + 1 < MAX_BOUNCES;
-        result += direct_emitter(s,origin,wo,throughput,continuation,false);
-        if (emitter_words[1] != 0u)
-            result += direct_emitter(s,origin,wo,throughput,continuation,true);
+        // A rotating pickup often has no reusable history. Spend up to four
+        // direct draws per moving primary pixel across all its paths. Each
+        // draw keeps the same MIS partition against the one continuation.
+        int draws = moving_primary && bounce == 0 ? 4 / PATH_SAMPLES : 1;
+        uint start = seed;
+        uint resume = seed;
+        vec3 direct = vec3(0.0);
+        for (int i = 0; i < draws; ++i) {
+            if (i != 0) seed = scramble(start ^ (uint(i)*0xd1b54a35u));
+            direct += throughput * (s.emission + direct_light(s,origin,wo));
+            direct += direct_emitter(s,origin,wo,throughput,continuation,false);
+            if (emitter_words[1] != 0u)
+                direct += direct_emitter(s,origin,wo,throughput,continuation,true);
+            if (i == 0) resume = seed;
+        }
+        // Keep the original continuation stream, including secondary hits.
+        seed = resume;
+        result += direct / float(draws);
+        if (view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);
         if (!continuation) break;
         ray = sample_direction(s,wo);
         float pdf;
@@ -680,7 +694,7 @@ void main() {
             uint key = uint(p.y * size.x + p.x) ^ scramble(view.counts.z) ^ scramble(view.counts.w + 17u);
             for (int path = 0; path < PATH_SAMPLES; ++path) {
                 seed = scramble(key ^ (uint(path) << 30));
-                result += trace_path(s,origin,ray);
+                result += trace_path(s,origin,ray,hit.id >= view.counts.x);
             }
             result /= float(PATH_SAMPLES);
         }

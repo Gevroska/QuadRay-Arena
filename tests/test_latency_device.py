@@ -19,7 +19,9 @@ static auto physical = reinterpret_cast<VkPhysicalDevice>(1);
 static auto device = reinterpret_cast<VkDevice>(2);
 static auto surface = reinterpret_cast<VkSurfaceKHR>(3);
 static auto swapchain = reinterpret_cast<VkSwapchainKHR>(4);
-static auto timeline = reinterpret_cast<VkSemaphore>(5);
+static VkSemaphore timeline{}, retiring{};
+static uint64_t value;
+static bool drained = true, enabled, first_wait;
 static VkAllocationCallbacks allocator{};
 static VkPhysicalDeviceVulkan11Features tail{};
 static VkSwapchainPresentScalingCreateInfoEXT swap_tail{};
@@ -29,7 +31,7 @@ static VkResult device_result{}, swap_result{}, timeline_result{}, modes_result{
 static VkResult count_result{}, enable_result{}, disable_result{}, sleep_result{}, wait_result{};
 static uint32_t count = 2, returned = 2;
 static unsigned queries, devices, surfaces, allocated, destroyed, swaps;
-static unsigned dispatches;
+static unsigned dispatches, markers, reports;
 
 static VKAPI_ATTR void VKAPI_CALL features(VkPhysicalDevice p, VkPhysicalDeviceFeatures2 *q) {
     ++queries;
@@ -87,14 +89,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_swap(VkDevice d, const VkSwapchainC
 static VKAPI_ATTR VkResult VKAPI_CALL semaphore(VkDevice d, const VkSemaphoreCreateInfo *c,
                                                const VkAllocationCallbacks *a, VkSemaphore *out) {
     auto *type = static_cast<const VkSemaphoreTypeCreateInfo *>(c->pNext);
-    assert(d == device && a == &allocator && allocated == destroyed);
+    assert(d == device && a == &allocator && !retiring && drained);
+    assert(allocated == destroyed + unsigned(bool(timeline)));
     assert(type->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO);
     assert(type->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE && !type->initialValue);
-    if (timeline_result == VK_SUCCESS) { *out = timeline; ++allocated; }
+    if (timeline_result == VK_SUCCESS) {
+        retiring = timeline;
+        timeline = *out = reinterpret_cast<VkSemaphore>(uintptr_t(100 + ++allocated));
+        value = 0;
+    }
     return timeline_result;
 }
 static VKAPI_ATTR void VKAPI_CALL destroy(VkDevice d, VkSemaphore s, const VkAllocationCallbacks *a) {
-    assert(d == device && s == timeline && a == &allocator && !timeout);
+    assert(d == device && s && a == &allocator && !timeout && drained);
+    auto &expected = retiring ? retiring : timeline;
+    assert(s == expected);
+    expected = {};
     ++destroyed;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL configure(VkDevice d, VkSwapchainKHR s, const VkLatencySleepModeInfoNV *m) {
@@ -102,21 +112,35 @@ static VKAPI_ATTR VkResult VKAPI_CALL configure(VkDevice d, VkSwapchainKHR s, co
     assert(d == device && s == swapchain);
     assert(m && m->sType == VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV && !m->pNext);
     assert(!m->minimumIntervalUs && !m->lowLatencyBoost);
-    if (!m->lowLatencyMode) return disable_result;
-    return fail_open ? VK_ERROR_INITIALIZATION_FAILED : enable_result;
+    const auto result = !m->lowLatencyMode ? disable_result :
+                        fail_open ? VK_ERROR_INITIALIZATION_FAILED : enable_result;
+    if (result == VK_SUCCESS) enabled = m->lowLatencyMode;
+    return result;
 }
-static VKAPI_ATTR VkResult VKAPI_CALL pace(VkDevice, VkSwapchainKHR, const VkLatencySleepInfoNV *s) {
+static VKAPI_ATTR VkResult VKAPI_CALL pace(VkDevice d, VkSwapchainKHR chain, const VkLatencySleepInfoNV *s) {
     ++dispatches;
-    assert(s->signalSemaphore == timeline && s->value == 1);
+    assert(d == device && chain == swapchain && !retiring && drained);
+    assert(s->signalSemaphore == timeline && s->value == ++value);
+    drained = sleep_result != VK_SUCCESS;
+    first_wait = true;
     return sleep_result;
 }
-static VKAPI_ATTR VkResult VKAPI_CALL poll(VkDevice, const VkSemaphoreWaitInfo *w, uint64_t) {
+static VKAPI_ATTR VkResult VKAPI_CALL poll(VkDevice d, const VkSemaphoreWaitInfo *w, uint64_t ns) {
     ++dispatches;
-    assert(*w->pSemaphores == timeline && *w->pValues == 1);
-    return timeout ? VK_TIMEOUT : wait_result;
+    assert(d == device && !drained && !retiring && ns == (first_wait ? 1000u : 0u));
+    first_wait = false;
+    assert(*w->pSemaphores == timeline && *w->pValues == value);
+    const auto result = timeout ? VK_TIMEOUT : wait_result;
+    drained = result == VK_SUCCESS;
+    return result;
 }
-static VKAPI_ATTR void VKAPI_CALL marker(VkDevice, VkSwapchainKHR, const VkSetLatencyMarkerInfoNV *) {}
-static VKAPI_ATTR void VKAPI_CALL timings(VkDevice, VkSwapchainKHR, VkGetLatencyMarkerInfoNV *) {}
+static VKAPI_ATTR void VKAPI_CALL marker(VkDevice, VkSwapchainKHR, const VkSetLatencyMarkerInfoNV *) {
+    ++markers;
+}
+static VKAPI_ATTR void VKAPI_CALL timings(VkDevice, VkSwapchainKHR, VkGetLatencyMarkerInfoNV *info) {
+    ++reports;
+    info->timingCount = 0;
+}
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL load(VkDevice d, const char *name) {
     assert(d == device);
     if (!std::strcmp(name, missing)) return nullptr;
@@ -229,9 +253,15 @@ int main() {
     assert(open() == VK_SUCCESS && chain == swapchain && session.reflex().available());
     assert(swap.pNext == &swap_tail && !swap_tail.pNext && !open());
     using Access = Reflex::HostAccess;
+    using Recovery = LatencySession::Recovery;
+    auto recover = [&](LatencySession::Ticket ticket, Mode mode = Mode::on) {
+        return session.recover_timeout(ticket, device, chain, mode, Access::quiescent);
+    };
     const auto other = reinterpret_cast<VkDevice>(6);
+    const auto retired = session.ticket();
     timeout = true;
     assert(!session.reflex().begin(1, 1000) && !session.close() && destroyed == 2);
+    assert(recover(retired) == Recovery::rejected);
     session.reflex().observe_device_result(device, VK_TIMEOUT);
     session.reflex().observe_device_result(other, VK_ERROR_DEVICE_LOST);
     assert(!session.reflex().device_lost());
@@ -252,9 +282,11 @@ int main() {
         const auto calls = dispatches;
         const auto prior = destroyed;
         assert(session.reflex().device_lost() && !session.reflex().available());
+        assert(recover(session.ticket()) == Recovery::rejected);
         assert(!session.close() && !session.close());
         assert(!session.close_after_device_loss(other, Access::quiescent));
         assert(!session.close_after_device_loss(device, Access::busy) && destroyed == prior);
+        drained = true; // Confirmed loss and quiescence allow retirement without a signal.
         assert(session.close_after_device_loss(device, Access::quiescent));
         assert(session.close_after_device_loss(device, Access::quiescent) && session.close());
         assert(!session.reflex().device_lost() && calls == dispatches);
@@ -294,6 +326,104 @@ int main() {
     assert(open() == VK_SUCCESS);
     session.reflex().observe_device_result(device, VK_ERROR_DEVICE_LOST);
     retire_lost();
+
+    auto &r = session.reflex();
+    auto expire = [&](uint64_t id) {
+        timeout = true;
+        bool expired = false;
+        assert(!r.begin(id, 1000, &expired) && expired && !r.available());
+    };
+    auto finish = [&] {
+        assert(session.close() && allocated == destroyed && !timeline && !retiring);
+        chain = {};
+    };
+    assert(open() == VK_SUCCESS);
+    auto ticket = session.ticket();
+    assert(recover(ticket) == Recovery::rejected && r.available());
+    Diagnostics run;
+    assert(run.reset(r, 1));
+    assert(r.begin(1, 1000) && r.mark(1, Stage::simulation_start));
+    assert(r.mark(1, Stage::input_sample) && r.mark(1, Stage::simulation_end));
+    assert(r.discard_simulated(1));
+    expire(2);
+    const auto calls = dispatches;
+    const auto foreign = reinterpret_cast<VkSwapchainKHR>(7);
+    LatencySession another;
+    assert(recover({&another, ticket.generation}) == Recovery::rejected);
+    assert(recover(retired) == Recovery::rejected); // Same raw device and swapchain handles.
+    assert(session.recover_timeout(ticket, other, chain, Mode::on, Access::quiescent) == Recovery::rejected);
+    assert(session.recover_timeout(ticket, device, foreign, Mode::on, Access::quiescent) == Recovery::rejected);
+    assert(session.recover_timeout(ticket, device, chain, Mode::on, Access::busy) == Recovery::rejected);
+    assert(recover(ticket, static_cast<Mode>(9)) == Recovery::rejected && dispatches == calls);
+    const auto creations = swaps;
+    uint64_t id = 2;
+    for (Mode mode : {Mode::off, Mode::on}) {
+        const auto old = timeline;
+        const auto before = destroyed;
+        assert(recover(ticket, mode) == Recovery::pending && !r.available());
+        assert(timeline == old && destroyed == before && !r.begin(id + 1, 1000));
+        timeout = false;
+        assert(recover(ticket, mode) == Recovery::reopened && r.available());
+        assert(enabled == (mode == Mode::on) && timeline != old && swaps == creations);
+        assert(destroyed == before + 1 && !value && !run.poll() && run.reset(r, 1));
+        assert(!r.query(1) && !r.query(2) && !r.query(id) && !reports);
+        ++id;
+        assert(r.begin(id, 1000) && value == 1);
+        const auto before_mark = markers;
+        for (unsigned i = 0; i < unsigned(Stage::count); ++i) assert(r.mark(id, Stage(i)));
+        assert(markers == before_mark + unsigned(Stage::count));
+        expire(++id);
+        assert(recover(ticket) == Recovery::rejected);
+        ticket = session.ticket();
+    }
+    timeout = false;
+    assert(recover(ticket) == Recovery::reopened);
+    for (unsigned i = 0; i < RecoveryBudget::limit; ++i) {
+        ticket = session.ticket();
+        expire(++id);
+        timeout = false;
+        assert(recover(ticket) == Recovery::reopened);
+    }
+    assert(!r.begin(id, 1000) && !value); // Preserve the expired ID watermark.
+    finish();
+    assert(recover(ticket) == Recovery::rejected);
+
+    // Exhaustion ends recovery. Normal close still waits for the outstanding signal.
+    assert(open() == VK_SUCCESS);
+    ticket = session.ticket();
+    timeout = true;
+    assert(!r.begin(1, 1000)); // No optional expiry output.
+    for (unsigned i = 1; i < LatencySession::drain_polls; ++i)
+        assert(recover(ticket) == Recovery::pending);
+    assert(recover(ticket) == Recovery::failed && !session.close());
+    timeout = false;
+    assert(recover(ticket) == Recovery::rejected);
+    finish();
+
+    assert(open() == VK_SUCCESS);
+    expire(1);
+    timeout = false;
+    r.observe_device_result(device, VK_ERROR_DEVICE_LOST);
+    retire_lost();
+    assert(open() == VK_SUCCESS);
+    wait_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    assert(!r.begin(1, 1000) && recover(session.ticket()) == Recovery::rejected);
+    wait_result = VK_SUCCESS;
+    finish();
+    for (auto *failure : {&wait_result, &disable_result, &timeline_result, &enable_result}) {
+        for (auto error : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_DEVICE_LOST}) {
+            assert(open() == VK_SUCCESS);
+            ticket = session.ticket();
+            expire(1);
+            timeout = false;
+            *failure = error;
+            assert(recover(ticket) == Recovery::failed && !r.available());
+            assert(recover(session.ticket()) == Recovery::rejected);
+            *failure = VK_SUCCESS;
+            if (error == VK_ERROR_DEVICE_LOST) retire_lost();
+            else finish();
+        }
+    }
 }
 """
 

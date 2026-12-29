@@ -1574,6 +1574,9 @@ func _spot_sample(index: int) -> void:
     if index + 1 < SPOT_CASES.size():
         _next_spot.call_deferred(index + 1)
     else:
+        if not _moving_light():
+            _finish("moving_light")
+            return
         for phase: String in ["off", "on", "shadow", "clear", "moved", "bounded", "gone", "restored", "away", "bounce"]:
             var failure := _flash_sample(phase)
             if not failure.is_empty():
@@ -1586,6 +1589,26 @@ func _spot_sample(index: int) -> void:
             _finish("flash_history_" + issue)
             return
         _next_gi.call_deferred(1)
+
+func _moving_light() -> bool:
+    # Two equal point sources. Four independent draws should miss red
+    # about 1/16 of the time and preserve the one-source expectation.
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 0.001,0.001]).to_byte_array()
+    var lights := PackedFloat32Array([0,0,0,0, 49,0,0,0, 0,0,0,0, 0,49,0,0]).to_byte_array()
+    if not scene.cast_frame(8, scene.frame_id() + 1, camera, _quad(7, 0, 1), lights,
+            Vector3.ZERO, Vector2.ZERO, Vector2(1, 32)): return false
+    var pixels := rd.texture_get_data(scene.radiance, 0)
+    var count := SIZE.x * SIZE.y
+    if pixels.size() != count * 8: return false
+    var total := 0.0
+    var missing := 0
+    for i in count:
+        var red := pixels.decode_half(i * 8)
+        total += red
+        if red == 0.0: missing += 1
+    var expected := SUN_RED * 49.0 / pow(7.0 - 1.0 / 64.0, 2)
+    print("QR_PATH_MOVING red=", total / count, " missing=", missing)
+    return absf(total / count - expected) < 0.012 and missing > 160 and missing < 360
 
 # Warm the actual motion and temporal resolve, then switch the red group
 # without a camera cut. The blue channel must survive both transitions.

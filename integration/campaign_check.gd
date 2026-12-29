@@ -974,6 +974,7 @@ func _run() -> void:
             for j in 17:
                 opponents.append("Opponent %d" % j)
         var title := PREVIEW_TITLE if i == 1 else "Arena %d" % i
+        if i == 5: title = "W".repeat(128)
         var record := {"index": i, "title": title, "map": "fixture%d" % i,
                 "opponents": opponents, "fraglimit": 1 + i, "timelimit": i}
         opponents.make_read_only()
@@ -1138,6 +1139,8 @@ func _run() -> void:
     menu.show_result(result, progress, true)
     await process_frame
     _check("Difficulty / NIGHTMARE!" in menu.fitted, "victory difficulty")
+    _check(menu.cells.get(Vector2(458, 390)) == "Next     /     " + PREVIEW_TITLE,
+            "a short next arena title stays intact")
     _check(menu._focus == "next" and menu._unlock_notice() == "Tier 1 unlocked",
             "saved training win unlocks the first tier")
     _key(KEY_ENTER)
@@ -1212,6 +1215,10 @@ func _run() -> void:
     result.index = 3
     result.new_tier = 2
     menu.show_result(result, progress, true)
+    await process_frame
+    var upcoming: String = menu.cells.get(Vector2(458, 390), "")
+    _check(upcoming.begins_with("Next     /     W") and upcoming.ends_with("…"),
+            "a maximum-length next arena title fits with an ellipsis")
     _check(menu._unlock_notice() == "Tier 2 unlocked", "last missing win unlocks second tier")
     _click(800, 445)
     _check(events.is_empty() and menu._tier == 2 and menu._stage == 5, "first tier to second")

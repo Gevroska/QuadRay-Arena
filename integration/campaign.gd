@@ -494,7 +494,8 @@ func _draw_result() -> void:
             _button("back", "Campaign" if not _records.is_empty() else "Back")
         if "next" in _actions:
             _text(Vector2(458, 361), _unlock_notice(), 19, FIRE, 450, false, true)
-            _text(Vector2(458, 390), "Next     /     " + _records[_next_stage].title, 16, BONE, 450)
+            var upcoming := _fit_field("Next     /     " + _records[_next_stage].title, 450)
+            _text(Vector2(458, 390), upcoming, 16, BONE, 450)
             _button("next", "Next arena")
         elif _result.rank != 1 and "play" in _actions:
             _text(Vector2(458, 380), "Retry on " + difficulty, 16, BONE, 450)

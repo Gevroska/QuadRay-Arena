@@ -676,6 +676,15 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("samples.value = path_samples", SCENE)
         self.assertIn("compute_pipeline_create(shader, [limit, samples])", SCENE)
 
+    def test_extra_draws_leave_continuation_stream_intact(self):
+        path, main = SHADER.split("vec3 trace_path(")[1].split("void main()")
+        self.assertIn("trace_path(s,origin,ray,hit.id >= view.counts.x)", main)
+        self.assertIn("moving_primary && bounce == 0 ? 4 / PATH_SAMPLES : 1", path)
+        self.assertIn("if (i != 0) seed = scramble(start ^", path)
+        self.assertLess(path.index("direct_emitter("), path.index("if (i == 0) resume = seed"))
+        self.assertLess(path.index("seed = resume"), path.index("sample_direction("))
+        self.assertIn("result += direct / float(draws)", path)
+
     def test_sun_normal_incidence_reference(self):
         # White receiver under black sky. At normal incidence the Smith factors
         # are one, Fresnel is F0 and GGX has peak 1 / (pi * roughness^4).

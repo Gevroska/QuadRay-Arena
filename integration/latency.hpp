@@ -297,6 +297,7 @@ public:
 
 class Reflex {
     friend class Diagnostics;
+    friend class LatencySession;
     Device d_{};
     uint64_t configuration_{}; // Survives close and reopen, including handle reuse.
     Mode mode_{};
@@ -309,7 +310,7 @@ class Reflex {
         return std::binary_search(discarded_.begin(), discarded_.begin() + discarded_count_, id);
     }
     unsigned next_ = unsigned(Stage::count);
-    bool active_{}, pending_{}, failed_{}, lost_{}, chosen_{};
+    bool active_{}, pending_{}, failed_{}, lost_{}, chosen_{}, timed_out_{};
 
     bool success(VkResult result) {
         observe_device_result(d_.device, result);
@@ -321,13 +322,15 @@ class Reflex {
         serial_ = id_ = 0;
         discarded_count_ = 0;
         next_ = unsigned(Stage::count);
-        active_ = pending_ = failed_ = lost_ = chosen_ = false;
+        active_ = pending_ = failed_ = lost_ = chosen_ = timed_out_ = false;
     }
 
     bool ready(uint64_t timeout_ns, bool *expired = nullptr) {
         VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0,
                                  1, &d_.timeline, &serial_};
         const VkResult result = d_.wait(d_.device, &info, timeout_ns);
+        // A zero-time poll can prolong an existing timeout, never start one.
+        timed_out_ = result == VK_TIMEOUT && (timeout_ns || timed_out_);
         if (expired && timeout_ns && result == VK_TIMEOUT) *expired = true;
         if (!success(result)) return false;
         pending_ = false;
@@ -489,6 +492,7 @@ public:
     // On failure keep handles alive, retry after the signal or use device-loss teardown.
     bool close() {
         active_ = false;
+        timed_out_ = false; // Retirement cancels recovery even if the drain needs retries.
         if (!d_.device) return true;
         if (lost_ || (pending_ && !ready(0))) return false;
         if (!success(disable_mode())) return false;
