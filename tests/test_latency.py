@@ -148,7 +148,8 @@ static void temporal(unsigned ratio) {
 
 #ifdef QR_LATENCY_VULKAN
 static std::vector<int> events;
-static bool timeout, reject, fail_sleep;
+static bool reject;
+static VkResult wait_result = VK_SUCCESS, sleep_result = VK_SUCCESS;
 static uint64_t signal_value;
 static VKAPI_ATTR VkResult VKAPI_CALL configure(VkDevice, VkSwapchainKHR,
                                                 const VkLatencySleepModeInfoNV *m) {
@@ -160,12 +161,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL configure(VkDevice, VkSwapchainKHR,
 static VKAPI_ATTR VkResult VKAPI_CALL pace(VkDevice, VkSwapchainKHR, const VkLatencySleepInfoNV *s) {
     assert(s->signalSemaphore && s->value == ++signal_value);
     events.push_back(20);
-    return fail_sleep ? VK_ERROR_UNKNOWN : VK_SUCCESS;
+    return sleep_result;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL poll(VkDevice, const VkSemaphoreWaitInfo *w, uint64_t ns) {
     assert(w->semaphoreCount == 1 && *w->pValues == signal_value && ns <= 1000000);
     events.push_back(21);
-    return timeout ? VK_TIMEOUT : VK_SUCCESS;
+    return wait_result;
 }
 static VKAPI_ATTR void VKAPI_CALL mark(VkDevice, VkSwapchainKHR, const VkSetLatencyMarkerInfoNV *m) {
     assert(m->presentID == 100 || m->presentID == 101);
@@ -339,6 +340,98 @@ static void discard_simulation(Device d) {
     assert(!r.begin(full + 1, 1) && !r.available() && r.close());
 }
 
+static void reservations(Device d) {
+    Reflex r;
+    bool expired = true;
+    assert(!r.begin(98, 1, &expired) && !expired && !r.choose_unmarked(98, 100));
+    for (Mode mode : {Mode::off, Mode::on}) {
+        signal_value = 0;
+        events.clear();
+        assert(r.open(d, mode) && !r.choose_unmarked(0, 100));
+        expired = true;
+        assert(r.begin(98, 1, &expired) && !expired);
+        const auto paced = events;
+        assert(!r.choose_unmarked(97, 100) && !r.choose_unmarked(99, 100));
+        assert(!r.choose_unmarked(98, 0) && !r.choose_unmarked(98, 97));
+        assert(!r.choose_unmarked(98, UINT64_MAX));
+        assert(r.choose_unmarked(98, 100) && !r.choose_unmarked(98, 101));
+        assert(!r.choose_unmarked(100, 101) && events == paced && signal_value == 1);
+        for (unsigned i = 0; i < unsigned(Stage::submit_start); ++i) assert(r.mark(100, Stage(i)));
+        assert(!r.discard_simulated(98) && r.discard_simulated(100));
+        assert(!r.choose_unmarked(100, 101) && !r.query(100));
+        assert(r.begin(101, 1) && r.choose_unmarked(101, 101) && signal_value == 2);
+        for (unsigned i = 0; i < unsigned(Stage::count); ++i) assert(r.mark(101, Stage(i)));
+        assert(!r.query(100) && r.close());
+    }
+    // A completed frame must use the chosen ID for every marker and report.
+    signal_value = 0;
+    Diagnostics run;
+    assert(r.open(d, Mode::on) && run.reset(r, 4));
+    assert(r.begin(98, 1) && r.choose_unmarked(98, 100));
+    for (unsigned i = 0; i < unsigned(Stage::count); ++i) assert(r.mark(100, Stage(i)));
+    Trace t{98, 4, {11,12,14,17,18,19,21}};
+    assert(!run.record(t) && !r.choose_unmarked(100, 101));
+    t.frame_id = 100;
+    assert(run.record(t) && r.query(100) && r.close());
+    // A caller that marks directly can no longer choose, even before input sampling.
+    signal_value = 0;
+    assert(r.open(d, Mode::on) && r.begin(100, 1) && r.mark(100, Stage::simulation_start));
+    assert(!r.choose_unmarked(100, 101) && r.mark(100, Stage::input_sample));
+    assert(r.mark(100, Stage::simulation_end) && r.discard_simulated(100) && r.close());
+    for (uint64_t stale : {98, 99, 100}) {
+        signal_value = 0;
+        assert(r.open(d, Mode::on) && r.begin(98, 1) && r.choose_unmarked(98, 100));
+        for (unsigned i = 0; i < unsigned(Stage::submit_start); ++i) assert(r.mark(100, Stage(i)));
+        assert(r.discard_simulated(100));
+        expired = true;
+        assert(!r.begin(stale, 1, &expired) && !expired && signal_value == 1 && r.close());
+    }
+    signal_value = 0;
+    assert(r.open(d, Mode::on) && r.begin(98, 1));
+    r.observe_device_result(d.device, VK_ERROR_DEVICE_LOST);
+    assert(!r.choose_unmarked(98, 100));
+    assert(r.close_after_device_loss(d.device, Reflex::HostAccess::quiescent));
+}
+
+static void wait_failures(Device d) {
+    Reflex r;
+    bool expired;
+    signal_value = 0;
+    for (uint64_t ns : {0, 50000001}) {
+        expired = true;
+        assert(r.open(d, Mode::on) && !r.begin(100, ns, &expired));
+        assert(!expired && !signal_value && !r.available() && r.close());
+    }
+    for (auto result : {VK_TIMEOUT, VK_ERROR_UNKNOWN}) {
+        signal_value = 0;
+        events.clear();
+        sleep_result = result;
+        expired = true;
+        assert(r.open(d, Mode::on) && !r.begin(100, 1, &expired));
+        assert(!expired && !r.available() && r.close());
+        assert((events == std::vector<int>{11,20,10,10}));
+        sleep_result = VK_SUCCESS;
+
+        signal_value = 0;
+        events.clear();
+        wait_result = result;
+        expired = result != VK_TIMEOUT;
+        assert(r.open(d, Mode::on) && !r.begin(100, 1, &expired));
+        assert(expired == (result == VK_TIMEOUT) && !r.available());
+        assert(!r.choose_unmarked(100, 101) && !r.close());
+        wait_result = VK_SUCCESS;
+        assert(r.close() && expired == (result == VK_TIMEOUT));
+        assert((events == std::vector<int>{11,20,21,10,21,21,10}));
+    }
+    signal_value = 0;
+    wait_result = VK_ERROR_DEVICE_LOST;
+    expired = true;
+    assert(r.open(d, Mode::on) && !r.begin(100, 1, &expired));
+    assert(!expired && r.device_lost() && !r.close());
+    assert(r.close_after_device_loss(d.device, Reflex::HostAccess::quiescent));
+    wait_result = VK_SUCCESS;
+}
+
 static void vulkan() {
     Device d{reinterpret_cast<VkDevice>(1), reinterpret_cast<VkSwapchainKHR>(2),
              reinterpret_cast<VkSemaphore>(3), configure, pace, poll, mark, timings,
@@ -379,16 +472,8 @@ static void vulkan() {
     reject = true;
     assert(!r.open(d, Mode::on) && r.close() && events.back() == 10);
     reject = false;
-    signal_value = 0;
-    timeout = true;
-    assert(r.open(d, Mode::on) && !r.begin(100, 1) && !r.available());
-    assert(!r.close());
-    timeout = false;
-    assert(r.close());
-    fail_sleep = true;
-    signal_value = 0;
-    assert(r.open(d, Mode::on) && !r.begin(100, 1) && !r.available() && r.close());
-    fail_sleep = false;
+    wait_failures(d);
+    reservations(d);
     signal_value = 0;
     assert(r.open(d, Mode::on) && r.begin(100, 1) && !r.mark(101, Stage::simulation_start));
     assert(!r.available() && r.close());

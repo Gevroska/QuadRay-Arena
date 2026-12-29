@@ -713,6 +713,19 @@ func _launch_plans() -> void:
             "raw bypass keeps the native limit and preserves the RR bank")
     var sr := v.duplicate()
     sr.mode = "sr"
+    var saved_size := menu.auto_size
+    menu.auto_size = dst
+    for maximum: Vector2i in [dst + Vector2i.RIGHT, dst + Vector2i.DOWN]:
+        var invalid := c.duplicate(true)
+        invalid.sr_profiles.performance[pair].maximum = maximum
+        menu.show_dlss(sr, invalid, _evaluate)
+        _check(not menu._available() and not menu.adaptive_available() and "scale_floor" not in menu.options()
+                and Menu.launch_plan(sr, dst, "path", false, invalid).supported.is_empty(),
+                "menu and launch reject a profile exceeding either output dimension")
+    menu.show_dlss(sr, c, _evaluate)
+    _check(menu._available() and menu.adaptive_available(), "output-sized maximum remains valid")
+    menu.auto_size = saved_size
+    menu.show_dlss(DEFAULTS, _context(), _evaluate)
     var live := c.duplicate(true)
     live.query_profiles = func(feature: String, quality: String, inputs: Array[Vector2i],
             output: Vector2i, adaptive: bool) -> Dictionary:

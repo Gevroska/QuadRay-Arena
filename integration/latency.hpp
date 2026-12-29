@@ -309,7 +309,7 @@ class Reflex {
         return std::binary_search(discarded_.begin(), discarded_.begin() + discarded_count_, id);
     }
     unsigned next_ = unsigned(Stage::count);
-    bool active_{}, pending_{}, failed_{}, lost_{};
+    bool active_{}, pending_{}, failed_{}, lost_{}, chosen_{};
 
     bool success(VkResult result) {
         observe_device_result(d_.device, result);
@@ -321,13 +321,15 @@ class Reflex {
         serial_ = id_ = 0;
         discarded_count_ = 0;
         next_ = unsigned(Stage::count);
-        active_ = pending_ = failed_ = lost_ = false;
+        active_ = pending_ = failed_ = lost_ = chosen_ = false;
     }
 
-    bool ready(uint64_t timeout_ns) {
+    bool ready(uint64_t timeout_ns, bool *expired = nullptr) {
         VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0,
                                  1, &d_.timeline, &serial_};
-        if (!success(d_.wait(d_.device, &info, timeout_ns))) return false;
+        const VkResult result = d_.wait(d_.device, &info, timeout_ns);
+        if (expired && timeout_ns && result == VK_TIMEOUT) *expired = true;
+        if (!success(result)) return false;
         pending_ = false;
         return true;
     }
@@ -391,7 +393,9 @@ public:
     }
 
     // Exactly once before sampling input. Never run on the gameplay clock owner.
-    bool begin(uint64_t id, uint64_t timeout_ns) {
+    // Only a timed-out wait reports expiry. Its signal still needs draining on close.
+    bool begin(uint64_t id, uint64_t timeout_ns, bool *expired = nullptr) {
+        if (expired) *expired = false;
         if (!active_) return false;
         if (!valid_id(id) || id <= id_ || next_ != unsigned(Stage::count) ||
             !timeout_ns || timeout_ns > 50000000) return fault();
@@ -400,8 +404,19 @@ public:
                                   d_.timeline, ++serial_};
         if (!success(d_.sleep(d_.device, d_.swapchain, &info))) return fault();
         pending_ = true;
-        if (!ready(timeout_ns)) return fault();
+        if (!ready(timeout_ns, expired)) return fault();
+        chosen_ = false;
         next_ = 0;
+        return true;
+    }
+
+    // The pacing owner may reserve a floor before the simulation ID is known.
+    // Commit once before the first marker, keeping the same timeline signal.
+    [[nodiscard]] bool choose_unmarked(uint64_t floor, uint64_t actual) noexcept {
+        if (!active_ || pending_ || chosen_ || next_ != unsigned(Stage::simulation_start) ||
+            floor != id_ || actual < floor || !valid_id(actual)) return false;
+        id_ = actual;
+        chosen_ = true;
         return true;
     }
 
@@ -458,6 +473,9 @@ private:
     }
 
 public:
+    // Supply a known completed presentation ID. A reservation floor or
+    // skipped ID may match an unrelated driver record. Diagnostics checks
+    // the frame trace before accepting a report.
     std::optional<DriverIntervals> query(uint64_t id) const {
         if (!active_ || !valid_id(id) || id > id_ || discarded(id) ||
             (id == id_ && next_ != unsigned(Stage::count))) return {};

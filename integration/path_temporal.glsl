@@ -236,6 +236,7 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag,
     bool texture_edge = false;
     bool flat_world = tag == 1.0 && z > 0.0 && length(delta) <= PLANE_MAX_MOTION && n.w >= PLANE_ROUGHNESS
         && abs(target-z) <= PLANE_ERROR*z && all(lessThan(abs(old-vec2(p)),vec2(1.0)));
+    bool stationary = flat_world && delta == vec2(0.0);
     float coverage = 0.0;
     vec3 projected_diffuse = vec3(0.0);
     float roughness = n.w;
@@ -252,6 +253,7 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag,
         float d = texelFetch(previous_depth,q,0).r;
         // Check every tap, including those discarded for albedo. Require
         // identical stored normals and roughness for partial coverage.
+        stationary = stationary && old_n == n;
         flat_world = flat_world && old_n == n && abs(d-target) <= PLANE_ERROR*target;
         vec4 tap = texelFetch(previous_color,q,0);
         if (!finite4(tap) || tap.a < 1.0 || tap.a > MAX_HISTORY
@@ -295,9 +297,12 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag,
             if (any(greaterThan(abs(rgb-current),0.125*(rgb+current)+vec3(0.01)))) return false;
             age = 1.0;
         }
-    } else if (flat_world && delta == vec2(0.0)) {
-        // A tiny jitter tap must not spread a reset across a stationary
-        // wall. Treat reciprocal age as relative noise variance. Its
+    } else if (stationary && age < center_age && (flat_world || check_plane
+            || jitter_plane(p,size,old,z,target,n,a,delta,false))) {
+        // Even a small step can pass ordinary depth tolerance. Require a
+        // plane fit for extra history on slopes. When check_plane is set,
+        // the mandatory fit below still vetoes the entire lookup on failure.
+        // Treat reciprocal age as relative noise variance. Its
         // weighted mean bounds the variance of the blend even for
         // correlated taps. A newly revealed center must still rebuild
         // its own history one frame at a time, even beside older taps.

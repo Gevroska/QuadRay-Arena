@@ -500,7 +500,7 @@ func _exercise() -> void:
             expected = 8320 + 1 + 26 * (3 + 5 * (7 + 8 * (1 + 2 * 2)))
             resume = None
             for visit in ("win", "timeout", "retry_slot", "retry_catalog", "restart", "loss", "reopen",
-                          "locked", "foreign", "fallback", "path", "again"):
+                          "locked", "foreign", "fallback", "path", "again", "recovery"):
                 with self.subTest(visit=visit):
                     env["QR_FIXTURE_VISIT"] = visit
                     env["QR_CAREER_KEY"] = ("b" if visit == "foreign" else "a") * 64
@@ -514,6 +514,11 @@ func _exercise() -> void:
                         env.update(QR_CAREER_NEXT=str(code), QR_PATH_VIEW="1", QR_DESKTOP_WORLD="1")
                     elif visit in ("locked", "foreign", "timeout"):
                         env["QR_CAREER_NEXT"] = str(expected + {"locked": 4, "timeout": 2}.get(visit, 0))
+                    elif visit == "recovery":
+                        latest = saves / f"profile-classic-7-{'a' * 64}.b.json"
+                        self.assertTrue(latest.is_file())
+                        latest.write_bytes(b"{}")
+                        env.update(QR_CAREER_NEXT=str(expected + 2), QR_PATH_VIEW="0", QR_DESKTOP_WORLD="0")
                     logfile = visit + ".log"
                     run = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
                                           "--path", ".", "--script", "career.gd", "--log-file", logfile,

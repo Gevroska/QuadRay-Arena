@@ -497,7 +497,10 @@ func poll_catalog() -> void:
     campaign.show()
     if pending_career >= 0:
         pending_career = -1
-        if (can_restore and not now_closing and not retiring and not saving and profile.is_unlocked(next_stage)
+        # A backup can still unlock the requested arena despite missing results.
+        # Leave its warning visible until the player explicitly chooses Play.
+        if (can_restore and not profile.recovered and not now_closing and not retiring and not saving
+                and profile.is_unlocked(next_stage)
                 and profile.matches_career(save_folder, player_slots.classic, version_key)
                 and control("CATALOG_KEY") == version_key):
             play_stage(next_stage, level)

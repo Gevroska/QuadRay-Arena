@@ -424,9 +424,7 @@ func set_provider(next: ReconstructionProvider) -> void:
 func _retire_provider(failed := true) -> void:
     _reset_adaptive()
     if _target_fps: agreed_input = _launch_input
-    _retry_delay = 90
-    _cooldown = 0
-    _raise_delay = 0
+    _clear_resize_delays()
     if failed: _failed_output = _route_output
     if _bound_color.is_valid():
         _present.release_inputs()
@@ -652,13 +650,18 @@ func _poll_times(rd: RenderingDevice) -> void:
 # Render thread only. Adaptive SR uses two GPU stamps, from the trace
 # through reconstruction and overlay. Diagnostic stage logging stays off.
 const MAX_SAMPLE_AGE := 8
+const RESIZE_GUARD := 15
+const FIRST_RETRY := 90
+const MAX_RETRY := 720
 var _adaptive_seq := 0
 var _last_sample := 0
 var _gpu_ns := 0
 var _pressure := 0
 var _cooldown := 0
 var _raise_delay := 0
-var _retry_delay := 90
+var _lower_delay := 0
+var _raise_retry := FIRST_RETRY
+var _lower_retry := FIRST_RETRY
 var _resizes := 0
 var _refusals := 0
 
@@ -713,20 +716,24 @@ func _sr_step(report: Array[Dictionary], current: int) -> Vector2i:
     if seq != _last_sample + 1: _pressure = 0
     _last_sample = seq
     _gpu_ns = elapsed
+    # Count valid draws once, including the shared lease guard. A refused
+    # allocation only delays retries toward that same adjacent grid.
+    var hold_raise := _raise_delay > 0
+    var hold_lower := _lower_delay > 0
+    if hold_raise: _raise_delay -= 1
+    if hold_lower: _lower_delay -= 1
     if _cooldown > 0:
         _cooldown -= 1
         return Vector2i.ZERO
-    var holding := _raise_delay > 0
-    if holding: _raise_delay -= 1
     # Move one approved step after sustained overload. Raising quality
     # needs longer headroom, including the next grid's extra pixels.
     var load_ratio := elapsed * _target_fps / 1.0e9
     var index := _launch_levels.find(agreed_input)
     if index < 0: return Vector2i.ZERO
-    if load_ratio > 1.04 and index > 0:
+    if not hold_lower and load_ratio > 1.04 and index > 0:
         _pressure = mini(0, _pressure) - 1
         if _pressure <= -6: return _launch_levels[index - 1]
-    elif (not holding and index + 1 < _launch_levels.size() and load_ratio < 0.8
+    elif (not hold_raise and index + 1 < _launch_levels.size() and load_ratio < 0.8
             and load_ratio * _launch_levels[index + 1].x * _launch_levels[index + 1].y
                     < 0.94 * agreed_input.x * agreed_input.y):
         _pressure = maxi(0, _pressure) + 1
@@ -794,20 +801,31 @@ func _time_adaptive(seq: int) -> bool:
     return (_adaptive_seq == seq and seq > 0 and _active_target() > 0
             and (not _camera.reset or _camera.history_reason == &"frame_gap"))
 
+# A new grid or a retired provider invalidates both prior retry candidates.
+func _clear_resize_delays() -> void:
+    _cooldown = 0
+    _raise_delay = 0
+    _lower_delay = 0
+    _raise_retry = FIRST_RETRY
+    _lower_retry = FIRST_RETRY
+
 func _resize_result(accepted: bool, lowering: bool) -> void:
     if accepted:
         _resizes += 1
-        _cooldown = 15
+        _clear_resize_delays()
         # After dropping a grid, wait 60 valid draws total before counting
         # headroom again. Further overload still gets the usual 15 + 6.
-        _raise_delay = 45 if lowering else 0
-        _retry_delay = 90
+        if lowering: _raise_delay = 60
     else:
         _reset_adaptive()
         _refusals += 1
-        _raise_delay = 0
-        _cooldown = _retry_delay
-        _retry_delay = mini(720, _retry_delay * 2)
+        if lowering:
+            _lower_delay = _lower_retry
+            _lower_retry = mini(MAX_RETRY, _lower_retry * 2)
+        else:
+            _raise_delay = _raise_retry
+            _raise_retry = mini(MAX_RETRY, _raise_retry * 2)
+    _cooldown = RESIZE_GUARD
 
 # Render thread, immediately after draw_list_end() for a traced frame.
 func end_timing(packet: Dictionary) -> void:

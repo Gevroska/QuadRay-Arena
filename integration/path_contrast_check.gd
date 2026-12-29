@@ -81,12 +81,25 @@ func _check_wall_history(rd: RenderingDevice, vectors: Motion, target: Resolve) 
     velocity.fill(Color.BLACK)
     for i in 9:
         distance.fill(Color(8, 0, 0))
+        # Quarter-pixel jitter on a receding floor. The diagonal history
+        # tap exceeds the ordinary depth band and must pass the plane fit.
+        for x: int in [32, 64, 96]:
+            for y in range(29, 36):
+                var offset := float(y - 32) + (0.25 if i == 8 else 0.0)
+                distance.fill_rect(Rect2i(x - 3, y, 7, 1), Color(8.0 / (1.0 + 0.012 * offset), 0, 0))
         valid.fill(Color.WHITE)
         color.fill(Color(0.125, 0.125, 0.125))
         if i == 7:
             for x: int in [16, 80, 112, 144]:
                 valid.set_pixel(x + 1, 33, Color.BLACK)
             distance.set_pixel(81, 33, Color(7, 0, 0))
+            # A shallow diagonal step passes ordinary depth tolerance but
+            # cannot establish a slope. Keep its conservative minimum age.
+            valid.set_pixel(129, 33, Color.BLACK)
+            distance.set_pixel(129, 33, Color(8.01, 0, 0))
+            valid.set_pixel(33, 33, Color.BLACK)
+            valid.set_pixel(64, 32, Color.BLACK)
+            distance.set_pixel(97, 33, Color(7.97, 0, 0))
         elif i == 8:
             color.fill(Color(0.140625, 0.140625, 0.140625))
             velocity.set_pixel(112, 32, Color(0.25, 0, 0))
@@ -96,6 +109,8 @@ func _check_wall_history(rd: RenderingDevice, vectors: Motion, target: Resolve) 
                 or rd.texture_update(vectors.validity, 0, valid.get_data()) != OK
                 or rd.texture_update(radiance, 0, color.get_data()) != OK):
             return "wall_history_upload_%d" % i
+        if rd.texture_update(vectors.previous_depth, 0, distance.get_data()) != OK:
+            return "floor_history_depth_%d" % i
         sample_frame += 1
         var jitter := Vector2(-0.25, -0.25) if i == 8 else Vector2.ZERO
         if not target.resolve(generation(), sample_frame, jitter, i == 0):
@@ -113,6 +128,16 @@ func _check_wall_history(rd: RenderingDevice, vectors: Motion, target: Resolve) 
         if (not is_finite(age) or absf(age - expected) > 0.004
                 or not is_finite(value) or absf(value - wanted) > 0.0002):
             return "wall_history_%d_age%f_value%f" % [k, age, value]
+    # Mixed age, fresh center, off-plane diagonal and a shallow step.
+    for x: int in [32, 64, 96, 128]:
+        var p := (32 * size.x + x) * 8
+        var age := history.decode_half(p + 6)
+        var value := history.decode_half(p)
+        var expected := 1.0 + 128.0 / 23.0 if x == 32 else (1.0 if x == 96 else 2.0)
+        if (not is_finite(age) or absf(age - expected) > 0.004
+                or not is_finite(value) or absf(value - (0.125 + 0.015625 / expected)) > 0.0002):
+            return "floor_history_%d_age%f_value%f" % [x, age, value]
+    print("QR_PATH_FLOOR_HISTORY frames=9 controls=3")
     print("QR_PATH_WALL_HISTORY frames=9 controls=4")
     return ""
 

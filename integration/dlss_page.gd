@@ -136,8 +136,6 @@ static func launch_plan(values: Dictionary, display_size: Vector2i, renderer: St
     var profiles: Variant = context.get(feature + "_profiles")
     var presets: Variant = _profile_presets(profiles, quality, pair)
     if not presets is PackedStringArray: return plan
-    var profile: Dictionary = profiles[quality][pair]
-    if profile.maximum.x > dst.x or profile.maximum.y > dst.y: return plan
     var gpu: Variant = context.get("gpu")
     var model := preload("res://dlss_model.gd").evaluate(feature, gpu if gpu is String else "",
             src, dst, runtime, presets, settings[feature + "_manual"], settings[feature + "_preferred"])
@@ -472,6 +470,7 @@ static func _profile_presets(profiles: Variant, quality: String, pair: Vector4i)
     var best: Variant = entry.get("optimal")
     var high: Variant = entry.get("maximum")
     if not (low is Vector2i and best is Vector2i and high is Vector2i): return null
+    if high.x > pair.z or high.y > pair.w: return null
     if not _inside(best, low, high) or not _inside(Vector2i(pair.x, pair.y), low, high): return null
     return _presets(entry.get("presets"))
 

@@ -195,6 +195,20 @@ func _check_handoff() -> void:
                 or host.connecting or host.host_spent or not host.launches.is_empty()):
             quit(35)
             return
+    elif visit == "recovery":
+        # The older Training win still unlocks stage three. Confirm the
+        # requested arena and difficulty only after seeing the backup warning.
+        if (not host.profile.recovered or host.profile.best_rank(0, 3) != 1
+                or host.profile.best_rank(1, 4) != 0 or host.profile.medal_totals()[4] != 2
+                or not panel.visible or panel._stage != 3 or panel._skill != 4 or panel._focus != "play"
+                or host.pending_career != -1 or host.retry_stage != -1 or host.connecting
+                or host.host_spent or not host.launches.is_empty()):
+            quit(61)
+            return
+        _key(KEY_ENTER)
+        if not host.connecting or host.launches != ["PATH 0", "STAGE 3 4"]:
+            quit(62)
+            return
     elif visit == "fallback":
         if (host.preset != "faithful" or not panel.visible or not panel.faithful_fallback
                 or panel._stage != 3 or panel._skill != 4 or panel._focus != "play"

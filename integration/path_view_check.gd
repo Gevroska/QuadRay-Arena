@@ -254,7 +254,7 @@ func _check_adaptive() -> String:
         if frame == 36:
             if next != large: return "adaptive_raise"
             view._resize_result(false, false)
-        if frame == 37 and (next != Vector2i.ZERO or view._cooldown != 89
+        if frame == 37 and (next != Vector2i.ZERO or view._cooldown != 14 or view._raise_delay != 89
                 or view.adaptive_status().refusals != 1 or not view._steady_sr(QHD, packet)):
             return "adaptive_refusal"
     view._adaptive_seq = paced.seq
@@ -283,6 +283,36 @@ func _check_adaptive() -> String:
     view.set_provider(null)
     if (view.agreed_input != HD or view.adaptive_status().target_fps or view._gpu_ns or view._raise_delay
             or not view._pending_times.is_empty()): return "adaptive_retire"
+    return ""
+
+func _check_sr_refusals() -> String:
+    var middle := Vector2i(1408, 792)
+    var high := Vector2i(1536, 864)
+    for rejected_lower: bool in [true, false]:
+        for reverse: bool in [true, false]:
+            var view := View.new()
+            view._generation = 7
+            view._target_fps = 60
+            view._launch_levels = [HD, middle, high]
+            view.agreed_input = middle
+            var lowering := rejected_lower != reverse
+            var elapsed := 20000000 if lowering else 10000000
+            var target := HD if lowering else high
+            var frame := 0
+            # A different candidate can proceed after the shared guard.
+            # Retrying the same one retains the bounded exponential backoff.
+            for delay: int in ([15] if reverse else [90, 180, 360, 720, 720]):
+                view._resize_result(false, rejected_lower)
+                var due := frame + delay + (6 if lowering else 18)
+                while frame < due:
+                    frame += 1
+                    var next := view._sr_step(_sr_pair(view, frame, elapsed), frame + 3)
+                    if next != (target if frame == due else Vector2i.ZERO):
+                        return "adaptive_retry_%s_%s_%d" % [rejected_lower, reverse, frame]
+            view._resize_result(true, lowering)
+            if (view._lower_delay or view._raise_delay != (60 if lowering else 0)
+                    or view._lower_retry != 90 or view._raise_retry != 90):
+                return "adaptive_retry_reset"
     return ""
 
 func _check_sr_recovery() -> String:
@@ -719,6 +749,8 @@ func _run() -> String:
     if not launch_error.is_empty(): return launch_error
     var adaptive_error := _check_adaptive()
     if not adaptive_error.is_empty(): return adaptive_error
+    var refusal_error := _check_sr_refusals()
+    if not refusal_error.is_empty(): return refusal_error
     var recovery_error := _check_sr_recovery()
     if not recovery_error.is_empty(): return recovery_error
     var grid_error := _check_failed_grid()

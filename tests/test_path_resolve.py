@@ -796,7 +796,10 @@ class PathResolveTests(unittest.TestCase):
         code = "".join(TEMPORAL.split())
         self.assertIn("age=min(age,tap.a);inverse_age+=weight/tap.a;", code)
         self.assertIn("if(q==p)center_age=tap.a;", code)
-        self.assertIn("age=1.0;}}elseif(flat_world&&delta==vec2(0.0)){"
+        self.assertIn("boolstationary=flat_world&&delta==vec2(0.0);", code)
+        self.assertIn("stationary=stationary&&old_n==n;", code)
+        self.assertIn("age=1.0;}}elseif(stationary&&age<center_age&&(flat_world||check_plane"
+                      "||jitter_plane(p,size,old,z,target,n,a,delta,false))){"
                       "age=min(center_age,max(age,coverage/inverse_age));}", code)
         weights = taps((0, 0), (0, 0), (-.25, -.25), (0, 0))
         samples = [(w, WALL, .125, 1 if p == (1, 1) else 8) for p, w in weights.items()]
