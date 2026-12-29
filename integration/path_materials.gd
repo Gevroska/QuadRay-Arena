@@ -87,7 +87,15 @@ func update(generation: int, packet: PackedByteArray, moving: PackedByteArray,
             if actors.size() != moving.size() - Atlas.PREFIX:
                 actors = PackedByteArray()
                 return _fail("actor_size")
-            _rebase(actors, 0, _source.decode_u32(16), indices)
+            if ClassDB.class_exists(&"QRActorPacketV1"):
+                var remapped: Variant = ClassDB.class_call_static(&"QRActorPacketV1", &"rebase",
+                        actors, indices, _source.decode_u32(16))
+                if not remapped is PackedByteArray or remapped.size() != actors.size():
+                    actors = PackedByteArray()
+                    return _fail("actor_indices")
+                actors = remapped
+            else:
+                _rebase(actors, 0, _source.decode_u32(16), indices)
         return true
 
     var world := _source

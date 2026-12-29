@@ -259,6 +259,9 @@ func _stage_brushes(actors: PackedByteArray, brushes: PackedByteArray,
         return true
     var steps := serial - _brush_serial
     if not reset and time_delta > 0 and _continuity > 0 and steps >= 1 and steps <= 9:
+        var native := ClassDB.class_exists(&"QRActorPacketV1")
+        var offsets := PackedInt32Array()
+        var meshes: Array[PackedByteArray] = []
         for key in _pending_ranges:
             # A pickup token survives only if the producer matched every
             # intervening view. Inline model numbers carry no such proof.
@@ -267,7 +270,19 @@ func _stage_brushes(actors: PackedByteArray, brushes: PackedByteArray,
                 paired = (time_delta <= 100 and snapshot >= _brush_snapshot
                         and snapshot - _brush_snapshot <= steps)
             if paired and _brush_meshes.has(key):
-                _match_brush(_brush_meshes[key], actors, _pending_ranges[key])
+                var span := _pending_ranges[key]
+                var old := _brush_meshes[key]
+                if old.size() != span.y - span.x: continue
+                if native:
+                    offsets.append(span.x)
+                    meshes.append(old)
+                else:
+                    _match_brush(old, actors, span)
+        if not meshes.is_empty():
+            var matched: Variant = ClassDB.class_call_static(&"QRActorPacketV1", &"poses",
+                    actors, offsets, meshes)
+            if not matched is PackedByteArray or matched.size() != poses.size(): return false
+            poses = matched
     _pending_actors = actors
     _brush_serial = serial
     _brush_snapshot = snapshot

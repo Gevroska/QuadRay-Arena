@@ -76,17 +76,20 @@ bool compatible(int center, int i, float previous_z, bool adjacent) {
 
 // Even the widest pass checks every intervening pixel. A sparse kernel
 // checking only its endpoints would jump across one-pixel fences.
-bool connected(int center, ivec2 dir, int stride) {
-    bool adjacent = stride == 1;
-    int i = center;
-    for (int k=0; k<stride; ++k) {
+bool connected(int center, ivec2 dir, int stride, float center_z, bvec4 sides) {
+    if ((dir.x < 0 && !sides.x) || (dir.x > 0 && !sides.y)
+        || (dir.y < 0 && !sides.z) || (dir.y > 0 && !sides.w)) return false;
+    bool diagonal = dir.x != 0 && dir.y != 0;
+    int offset = dir.x + dir.y*SIDE;
+    int i = center + offset;
+    if (diagonal && !compatible(center,i,center_z,stride == 1)) return false;
+    for (int k=1; k<stride; ++k) {
         float z = abs(albedo_depth_tile[i].w);
         // A diagonal must not pass between two disconnected corners.
-        if (dir.x != 0 && dir.y != 0 &&
-            (!compatible(center,i+dir.x,z,adjacent)
-             || !compatible(center,i+dir.y*SIDE,z,adjacent))) return false;
-        i += dir.x + dir.y*SIDE;
-        if (!compatible(center,i,z,adjacent)) return false;
+        if (diagonal && (!compatible(center,i+dir.x,z,false)
+                     || !compatible(center,i+dir.y*SIDE,z,false))) return false;
+        i += offset;
+        if (!compatible(center,i,z,false)) return false;
     }
     return true;
 }
@@ -134,11 +137,19 @@ void main() {
     float total = 4.0;
     vec3 a = albedo_depth_tile[center].rgb;
     vec4 n = normal_tile[center];
+    // Each first step also guards two diagonals. The clamped halo covers
+    // all four directions even at the image boundary. Keep tap order below.
+    float center_z = abs(albedo_depth_tile[center].w);
+    bool adjacent = stride == 1;
+    bvec4 sides = bvec4(compatible(center,center-1,center_z,adjacent),
+                        compatible(center,center+1,center_z,adjacent),
+                        compatible(center,center-SIDE,center_z,adjacent),
+                        compatible(center,center+SIDE,center_z,adjacent));
     for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x) {
         ivec2 dir = ivec2(x,y);
         ivec2 q = p+stride*dir;
         if (q == p || any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size))) continue;
-        if (!connected(center,dir,stride)) continue;
+        if (!connected(center,dir,stride,center_z,sides)) continue;
         vec3 c = texelFetch(source_color,q,0).rgb;
         if (!finite4(vec4(c,0.0))) continue;
         c = max(c,vec3(0.0));

@@ -605,7 +605,7 @@ func _check_recovery_retry() -> void:
         var career := Profile.new()
         if (career.open_profile(folder, "classic", skill, key) != OK
                 or career.record(0, skill, 2, Profile.EMPTY) != OK
-                or career.record(0, skill, 2, Profile.EMPTY) != OK):
+                or career.record(0, skill, 2, [0, 0, 0, 0, 2, 0]) != OK):
             _check(false, "create retry banks")
             return
         var target := career._current
@@ -619,17 +619,31 @@ func _check_recovery_retry() -> void:
         if (directory.rename(target, target + ".broken") != OK
                 or directory.rename(target + ".saved", target) != OK
                 or career.record(0, skill, 1, awards) != ERR_BUSY or career.is_unlocked(1)
-                or career.medal_totals() != Profile.EMPTY or not career.recovered
-                or directory.rename(target, target + ".saved") != OK):
+                or career.medal_totals() != Profile.EMPTY or not career.recovered):
             _check(false, "protect restored bank on retry")
             return
-        if (career.record(0, skill, 1, awards) != OK or career.recovered
+        var restored := Profile.new()
+        _check(restored.open_profile(folder, "classic", skill, key) == OK and restored.medal_totals()[4] == 2,
+                "restored frags differ from the pre-match snapshot")
+        var win := {"index": 0, "skill": skill, "rank": 1, "score": 3, "awards": awards,
+                "board": [], "save_error": ERR_BUSY}
+        menu.show_result(win, career, false)
+        await process_frame
+        _check(menu.cells.get(Vector2(768, 135)) == "BEFORE MATCH" and menu.cells.get(Vector2(768, 288)) == "0"
+                and menu.cells.get(Vector2(628, 288)) == "3", "pending frags are separate from pre-match totals")
+        if (directory.rename(target, target + ".saved") != OK
+                or career.record(0, skill, 1, awards) != OK or career.recovered
                 or career.open_profile(folder, "classic", skill, key) != OK or career.recovered
                 or career.best_rank(0, skill) != 1 or career.medal_totals() != awards
                 or FileAccess.get_file_as_string(folder.path_join(target + ".broken")) != "{}"
                 or not directory.file_exists(target + ".saved")):
             _check(false, "retry after moving the damaged bank aside")
             return
+        win.save_error = OK
+        menu.show_result(win, career, true)
+        await process_frame
+        _check(menu.cells.get(Vector2(768, 135)) == "SAVED TOTAL" and menu.cells.get(Vector2(768, 288)) == "3",
+                "successful retry displays the committed frag total")
         menu.resume_catalog(records, career)
         _selection(1, skill, "retry opens tier one at skill %d" % skill)
 
@@ -991,7 +1005,7 @@ func _run() -> void:
     _check_restored_attempt()
     await _check_replay_restore()
     await _check_recovery()
-    _check_recovery_retry()
+    await _check_recovery_retry()
     _check_recovery_publication()
     _check_older_restore()
     _check_final_restore()

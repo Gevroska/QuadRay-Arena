@@ -184,6 +184,11 @@ func _validate(packet: PackedByteArray, generation: int, moving := false) -> boo
         if not _valid_material(packet, 32 + i * 16, moving):
             return _fail("world_material")
     # Validate local indices before rebasing. PathScene checks numeric ranges before upload.
+    if moving and ClassDB.class_exists(&"QRActorPacketV1"):
+        var valid: Variant = ClassDB.class_call_static(&"QRActorPacketV1", &"indices", packet, start, count)
+        if not valid is bool or not valid:
+            return _fail("world_index")
+        return true
     for p in range(start + 20, packet.size(), 120):
         var index := packet.decode_u32(p)
         if index >= count or packet.decode_u32(p + 40) != index or packet.decode_u32(p + 80) != index:

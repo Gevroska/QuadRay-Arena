@@ -1314,6 +1314,46 @@ class PathResolveTests(unittest.TestCase):
                         steps[i] = cells
                         self.assertFalse(connected(steps, center))
 
+    def test_spatial_first_step_reuses_only_shared_edges(self):
+        code = "".join(SPATIAL.split())
+        # Recover the cached offsets and direction gates from the shader.
+        offsets = {"-1": -1, "+1": 1, "-SIDE": -16, "+SIDE": 16}
+        self.assertIn("constintSIDE=16;", code)
+        sides = [offsets[key] for key in re.findall(
+            r"compatible\(center,center([+-](?:1|SIDE)),center_z,adjacent\)", code)]
+        gates = re.findall(r"dir\.([xy])([<>])0&&!sides\.([xyzw])", code)
+        self.assertEqual(len(sides), 4)
+        self.assertEqual(len(gates), 4)
+        self.assertIn("floatcenter_z=abs(albedo_depth_tile[center].w);booladjacent=stride==1;", code)
+        self.assertIn("booldiagonal=dir.x!=0&&dir.y!=0;intoffset=dir.x+dir.y*SIDE;", code)
+        self.assertIn("inti=center+offset;if(diagonal&&!compatible(center,i,center_z,stride==1))", code)
+        self.assertIn("for(intk=1;k<stride;++k){floatz=abs(albedo_depth_tile[i].w);", code)
+        self.assertIn("if(diagonal&&(!compatible(center,i+dir.x,z,false)"
+                      "||!compatible(center,i+dir.y*SIDE,z,false)))returnfalse;", code)
+        self.assertIn("i+=offset;if(!compatible(center,i,z,false))", code)
+        self.assertIn("if(q==p||any(lessThan(q,ivec2(0)))||any(greaterThanEqual(q,size)))continue;"
+                      "if(!connected(center,dir,stride,center_z,sides))continue;", code)
+
+        # Compare (previous depth cell, tested cell) in order. Equal lists
+        # admit exactly the same cutouts, slopes and moving surface classes.
+        for width in (1, 2, 4):
+            checks = len(sides)
+            for y in (-1, 0, 1):
+                for x in (-1, 0, 1):
+                    if not (x or y):
+                        continue
+                    step = x + 16*y
+                    cells = (x, 16*y, step) if x and y else (step,)
+                    original = [(k*step, k*step+d) for k in range(width) for d in cells]
+                    cached = [(0, sides["xyzw".index(channel)]) for axis, sign, channel in gates
+                              if (x if axis == "x" else y) == (-1 if sign == "<" else 1)]
+                    remaining = [(0, step)] if x and y else []
+                    for k in range(1, width):
+                        remaining.extend((k*step, k*step+d) for d in cells)
+                    self.assertEqual(cached + remaining, original, (width, x, y))
+                    checks += len(remaining)
+            self.assertEqual(checks, 16*width - 8)
+
     def test_spatial_taps_cannot_jump_cutouts(self):
         self.assertRegex(SPATIAL, r"!\s*connected\s*\([^)]*\)\s*\)\s*continue\b")
         # Matching endpoints on either side of a one-pixel fence would otherwise

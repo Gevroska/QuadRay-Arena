@@ -30,6 +30,109 @@ static void check(Vec a, Vec b) {
 static void put(std::uint8_t *p, std::uint32_t bits) {
     for (int i = 0; i < 4; ++i) p[i] = std::uint8_t(bits >> (8*i));
 }
+static void check_actor_indices() {
+    constexpr std::size_t bytes = 240;
+    alignas(4) std::array<std::uint8_t, bytes+2> packet{};
+    for (std::size_t i = 0; i < packet.size(); ++i) packet[i] = std::uint8_t(37*i+9);
+    auto *data = packet.data()+1;
+    std::array<std::int32_t, 8193> slots{};
+    slots[0] = 8191;
+    slots[8191] = 23;
+    for (int p : {20, 60, 100}) {
+        put(data+p, 0);
+        put(data+120+p, 8191);
+    }
+    const auto original = packet;
+    auto expected = original;
+    for (int p : {20, 60, 100}) {
+        put(expected.data()+1+p, 16383);
+        put(expected.data()+1+120+p, 8215);
+    }
+    assert(actor_indices(data, 120, 1));
+    assert(actor_indices(data, bytes, 8192) && packet == original);
+    assert(rebase_actors(data, bytes, slots.data(), 8192, 8192) && packet == expected);
+    packet = original;
+    // A single local material can refer to the last persistent slot.
+    expected = original;
+    for (int p : {20, 60, 100}) put(expected.data()+1+p, 8191);
+    assert(rebase_actors(data, 120, slots.data(), 1, 0) && packet == expected);
+    packet = original;
+    assert(!actor_indices(nullptr, bytes, 8192));
+    assert(!rebase_actors(nullptr, bytes, slots.data(), 8192, 0));
+    assert(!rebase_actors(data, bytes, nullptr, 8192, 0) && packet == original);
+    auto reject = [&](std::size_t length, std::size_t count) {
+        const auto before = packet;
+        assert(!actor_indices(data, length, count));
+        assert(!rebase_actors(data, length, slots.data(), count, 5));
+        assert(packet == before);
+    };
+    reject(0, 8192);
+    reject(bytes-1, 8192);
+    reject(120*1048577, 8192);
+    reject(120, 0);
+    reject(bytes, 8193);
+    reject(bytes, 8191);
+    // Even an unused mapping must be valid before changing the first triangle.
+    for (int invalid : {-1, 8192}) {
+        slots[8190] = invalid;
+        assert(!rebase_actors(data, bytes, slots.data(), 8192, 0) && packet == original);
+    }
+    slots[8190] = 0;
+    assert(!rebase_actors(data, bytes, slots.data(), 8192, 8193) && packet == original);
+    for (int p : {20, 60, 100}) {
+        put(data+120+p, 0);
+        reject(bytes, 8192);
+        packet = original;
+    }
+    for (int p : {20, 60, 100}) put(data+120+p, 0xffffffffu);
+    reject(bytes, 8192);
+}
+static void check_previous_pose() {
+    constexpr std::size_t bytes = 240, capacity = 96;
+    alignas(4) std::array<std::uint8_t, bytes+4> a{}, b{};
+    alignas(4) std::array<std::uint8_t, capacity+4> output{};
+    for (int offset : {0, 1}) {
+        auto *old = a.data()+offset;
+        auto *now = b.data()+offset;
+        auto *out = output.data()+offset;
+        output.fill(0xa5);
+        const auto untouched = output;
+        auto expected = output;
+        for (int i = 0; i < 6; ++i) {
+            for (int k = 0; k < 40; ++k) {
+                old[40*i+k] = std::uint8_t(71*i+k);
+                now[40*i+k] = old[40*i+k] ^ (k < 12 || k >= 28 ? 0xff : 0);
+            }
+            std::memcpy(expected.data()+offset+16*i, old+40*i, 12);
+            put(expected.data()+offset+16*i+12, 0x3f800000u);
+        }
+        put(old+212, 0);
+        put(now+212, 0);
+        assert(previous_pose(old, now, bytes, out, capacity) && output == expected);
+        output = untouched;
+        assert(previous_pose(old, now, 120, out, capacity));
+        std::memset(expected.data()+offset+48, 0xa5, 48);
+        assert(output == expected);
+        output = untouched;
+        auto reject = [&](std::size_t length, std::size_t room) {
+            assert(!previous_pose(old, now, length, out, room) && output == untouched);
+        };
+        assert(!previous_pose(nullptr, now, bytes, out, capacity));
+        assert(!previous_pose(old, nullptr, bytes, out, capacity));
+        assert(!previous_pose(old, now, bytes, nullptr, capacity) && output == untouched);
+        reject(0, capacity);
+        reject(200, capacity); // Complete vertices but a partial triangle.
+        reject(bytes-1, capacity);
+        reject(120*1048577, 48*1048577);
+        reject(bytes, capacity-1);
+        // The last vertex can veto the whole range, including a signed-zero UV.
+        for (int k = 212; k < 228; ++k) {
+            now[k] ^= 0x80;
+            reject(bytes, capacity);
+            now[k] ^= 0x80;
+        }
+    }
+}
 static void check_actors() {
     // Three triangles, only the first and last emissive. Unaligned packet base.
     constexpr std::size_t bytes = 360;
@@ -120,6 +223,8 @@ static void check_positions() {
     assert(!same_positions(data, end, a, b, SIZE_MAX/32+1));
 }
 int main() {
+    check_actor_indices();
+    check_previous_pose();
     check_actors();
     check_positions();
     float data[] = {7,8,9, 1,0,0, 0,1,0, 0,0,1, 1,0.5f};

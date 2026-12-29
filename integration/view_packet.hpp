@@ -53,6 +53,60 @@ inline bool actor_mesh(const std::uint8_t *data, std::size_t bytes,
     return true;
 }
 
+// The snapshot is little-endian and may start at an unaligned offset.
+// Reject a mismatched corner before modifying any triangle.
+inline std::uint32_t actor_slot(const std::uint8_t *p) noexcept {
+    return std::uint32_t(p[0]) | (std::uint32_t(p[1]) << 8) |
+           (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[3]) << 24);
+}
+
+inline bool actor_indices(const std::uint8_t *data, std::size_t bytes, std::size_t count) noexcept {
+    if (!data || !bytes || bytes % 120 || bytes / 120 > 1048576 || !count || count > 8192)
+        return false;
+    for (std::size_t p = 20; p < bytes; p += 120) {
+        const auto index = actor_slot(data + p);
+        if (index >= count || actor_slot(data + p + 40) != index || actor_slot(data + p + 80) != index)
+            return false;
+    }
+    return true;
+}
+
+// The caller owns an exclusive copy of the triangles. Borrow a disjoint
+// table mapping snapshot-local indices to persistent slots for this call.
+inline bool rebase_actors(std::uint8_t *data, std::size_t bytes, const std::int32_t *slots,
+                          std::size_t count, std::uint32_t base) noexcept {
+    if (!slots || base > 8192 || !actor_indices(data, bytes, count)) return false;
+    for (std::size_t i = 0; i < count; ++i)
+        if (slots[i] < 0 || slots[i] >= 8192) return false;
+    for (std::size_t p = 20; p < bytes; p += 120) {
+        const auto value = base + std::uint32_t(slots[actor_slot(data + p)]);
+        for (auto k : {p, p + 40, p + 80}) {
+            data[k] = std::uint8_t(value);
+            data[k + 1] = std::uint8_t(value >> 8);
+            data[k + 2] = data[k + 3] = 0;
+        }
+    }
+    return true;
+}
+
+// Match only a span already paired by the camera's continuity and identity
+// checks. A mismatch anywhere leaves the entire disjoint output untouched.
+inline bool previous_pose(const std::uint8_t *previous, const std::uint8_t *current,
+                          std::size_t bytes, std::uint8_t *out, std::size_t capacity) noexcept {
+    if (!previous || !current || !out || !bytes || bytes % 120 ||
+        bytes / 120 > 1048576 || capacity < bytes / 40 * 16) return false;
+    for (std::size_t p = 12; p < bytes; p += 40)
+        if (std::memcmp(previous + p, current + p, 16) != 0) return false;
+    for (std::size_t p = 0; p < bytes; p += 40, out += 16) {
+        std::memcpy(out, previous + p, 12);
+        // Little-endian binary32 one marks a valid prior position.
+        out[12] = out[13] = 0;
+        out[14] = 0x80;
+        out[15] = 0x3f;
+    }
+    return true;
+}
+
 // Immutable raster packet on any thread. All byte offsets include the
 // 64-byte prefix. Stop at the first draw header and ignore non-position fields.
 inline bool same_positions(const std::uint8_t *data, std::size_t bytes, std::size_t a,

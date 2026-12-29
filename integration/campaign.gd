@@ -457,7 +457,9 @@ func _draw_result() -> void:
     var totals := _progress.medal_totals()
     _text(Vector2(458, 135), "AWARDS", 14, FIRE, 150, false, true)
     _text(Vector2(628, 135), "MATCH", 14, FIRE, 110, false, true)
-    _text(Vector2(768, 135), "SAVED TOTAL", 14, FIRE, 140, false, true)
+    # A restore can change the bank while the match is running. Until the
+    # write succeeds, only the totals loaded before play are known.
+    _text(Vector2(768, 135), "BEFORE MATCH" if _pending else "SAVED TOTAL", 14, FIRE, 140, false, true)
     for i in AWARDS.size():
         var y := 164 + i * 31
         _text(Vector2(458, y), AWARDS[i], 16, STEEL, 150)
