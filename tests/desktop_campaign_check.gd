@@ -19,6 +19,7 @@ class Host extends "res://desktop.gd":
     var stops := 0
     var finalizes := 0
     var fail_setup := false
+    var catalog_key := "a".repeat(64)
     var catalog := []
 
     func initialize_storage() -> String:
@@ -37,11 +38,13 @@ class Host extends "res://desktop.gd":
         if fail_setup and request.begins_with("SETUP "):
             fail_setup = false
             return "SETUP_INVALID"
+        if player_slots.classic == 6 and request.begins_with("PLAYER "):
+            return "READY" if request == "PLAYER Player" else "PLAYER_INVALID"
         if request in ["WINDOW", "CLEAR_CATALOG", "PLAYER Pilot"] or request.begins_with("SETUP "):
             return "READY"
         if request == "CATALOG ": return "CHECKING"
         if request == "CATALOG_STATUS": return "CATALOG " + JSON.stringify(catalog)
-        if request == "CATALOG_KEY": return "a".repeat(64)
+        if request == "CATALOG_KEY": return catalog_key
         if request in ["PATH 0", "PATH 1"] or request.begins_with("STAGE "):
             launches.append(request)
             return "READY" if request.begins_with("PATH ") else "CHECKING"
@@ -133,27 +136,47 @@ func _check_handoff() -> void:
     if not host.reading_catalog:
         quit(34)
         return
-    host.fail_setup = visit == "restart"
+    var reject := visit in ["restart", "retry_slot", "retry_catalog"]
+    host.fail_setup = reject
     host.poll_catalog()
-    if visit == "restart":
-        # The saved win was on skill three. Retry must restore the requested
-        # skill four without starting a match until the player accepts it.
+    if reject:
         if (host.menu._code != "SETUP_INVALID" or host.pending_career != -1 or host.stops != 1
-                or host.host_spent or not host.launches.is_empty()):
+                or host.retry_stage != 1 or host.retry_skill != 4 or host.retry_slot != 7
+                or host.retry_key != "a".repeat(64) or host.host_spent or not host.launches.is_empty()):
             quit(49)
             return
+        if visit == "retry_slot":
+            # Unlock the same stage so a locked arena cannot mask a stale selection.
+            var other := preload("res://profile.gd").new()
+            if (other.open_profile(folder, "classic", 6, host.catalog_key) != OK
+                    or other.record(0, 2, 1, other.EMPTY) != OK):
+                quit(52)
+                return
+            host.player_slots.classic = 6
+        elif visit == "retry_catalog":
+            host.catalog_key = "b".repeat(64)
         _key(KEY_ENTER)
         if not host.reading_catalog:
             quit(50)
             return
         host.poll_catalog()
+    if visit == "restart":
+        # The saved win used skill three. Require confirmation of skill four.
         if (not panel.visible or panel._stage != 1 or panel._skill != 4
                 or host.connecting or host.retry_stage != -1 or not host.launches.is_empty()):
             quit(51)
             return
         _key(KEY_ENTER)
-    if visit == "foreign":
-        if (host.menu._code != "INPUT_CHANGED" or host.pending_career != -1
+    if visit == "retry_slot":
+        if (not panel.visible or panel._stage != 1 or panel._skill != 2 or host.retry_stage != -1
+                or host.player_name != "Player" or host.pending_career != -1
+                or not host.profile.matches_career(folder, 6, host.catalog_key)
+                or host.connecting or host.host_spent or not host.launches.is_empty()):
+            quit(53)
+            return
+    elif visit in ["foreign", "retry_catalog"]:
+        if (host.menu._code != "INPUT_CHANGED" or host.pending_career != -1 or panel.visible
+                or host.stops != (2 if reject else 1) or host.profile.career_slot != -1
                 or host.connecting or host.host_spent or not host.launches.is_empty()):
             quit(35)
             return

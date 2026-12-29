@@ -35,6 +35,8 @@ static func evaluate(feature: String, gpu: String, input_size: Vector2i, output_
     var pass_name := feature.to_lower()
     var series := _series(gpu)
     var ultra := output_size == Vector2i(3840, 2160)
+    var rounded_qhd := (output_size == Vector2i(2560, 1440)
+            and input_size in [Vector2i(853, 480), Vector2i(854, 480)])
     if pass_name not in ["sr", "rr"]:
         reason = "Unknown DLSS feature."
     elif runtime.is_empty():
@@ -43,16 +45,26 @@ static func evaluate(feature: String, gpu: String, input_size: Vector2i, output_
         reason = "Preset support is unknown for this DLSS version."
     elif series == 0:
         reason = "No recognized GeForce RTX adapter."
-    elif input_size != Vector2i(1280, 720) or (not ultra and output_size != Vector2i(2560, 1440)):
-        reason = "Select 720p input with 1440p or 4K output."
+    elif not rounded_qhd and (input_size != Vector2i(1280, 720)
+            or (not ultra and output_size != Vector2i(2560, 1440))):
+        reason = "No reviewed model presets for these resolutions."
     else:
         var catalog := SR if pass_name == "sr" else RR
         for letter: String in catalog:
             if letter in supported:
                 choices.append(letter)
                 descriptions[letter] = catalog[letter]
+        # A supported letter is not a measured recommendation for 480p.
         if choices.is_empty():
             reason = "No supported presets reported for this feature."
+        elif rounded_qhd:
+            if manual and preferred in choices:
+                requested = preferred
+                reason = "Manual preset %s requested. Auto uses the runtime default." % preferred
+            elif manual:
+                reason = "Manual preset unavailable. Using the runtime default."
+            else:
+                reason = "Auto uses the runtime default. No verified recommendation at this scale."
         else:
             var best := "F"
             var fallback := "D"

@@ -651,20 +651,42 @@ func _fallback(reason: String, disable_epoch := 0) -> bool:
     _status = "FALLBACK"
     return false
 
-func _start(rd: RenderingDevice, extent: Vector2i, packet: Dictionary, moving: int) -> bool:
-    var same_map: bool = rd == _device and _scene.generation() == packet.epoch and _scene.extent() == extent
-    _release(same_map)
-    var pack: Atlas = packet.pack
-    if not Scene.supported(rd): return _fallback("unsupported", packet.epoch)
+func _upload_atlas(rd: RenderingDevice, pack: Atlas) -> RID:
     var fmt := RDTextureFormat.new()
     fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
     fmt.width = pack.atlas.get_width()
     fmt.height = pack.atlas.get_height()
     fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    return rd.texture_create(fmt, RDTextureView.new(), [pack.atlas.get_data()])
+
+func _start(rd: RenderingDevice, extent: Vector2i, packet: Dictionary, moving: int) -> bool:
+    var current_map: bool = rd == _device and _scene.generation() == packet.epoch
+    var same_map: bool = current_map and _scene.extent() == extent
+    var pack: Atlas = packet.pack
+    if current_map and (packet.revision < _revision or packet.seq <= _scene.frame_id()):
+        return _fallback("stale")
+    if (same_map and packet.revision > _revision and moving <= _scene.capacity()
+            and _scene.frame_id() > 0):
+        var staged := _upload_atlas(rd, pack)
+        if staged.is_valid():
+            if _scene.extend_materials(packet.epoch, pack.world, pack.materials, staged, pack.uv):
+                rd.free_rid(_image)
+                _image = staged
+                _revision = packet.revision
+                _camera.discard()
+                return true
+            rd.free_rid(staged)
+    # Capacity, map or input changes and rejected extensions use the full
+    # rebuild. Never cast the new packet against the old material table.
+    _release(same_map)
+    if not Scene.supported(rd): return _fallback("unsupported", packet.epoch)
     _device = rd
-    _image = rd.texture_create(fmt, RDTextureView.new(), [pack.atlas.get_data()])
+    _image = _upload_atlas(rd, pack)
     if not _image.is_valid(): return _fallback("atlas", packet.epoch)
-    _capacity = maxi(_capacity, nearest_po2(maxi(1024, moving)))
+    # Leave space for an actor entering view. The extra 2048 triangles cover
+    # the observed first visibility spikes without doubling every moving BLAS.
+    var reserve := mini(Scene.MAX_TRIANGLES, moving + 2048) if moving > 0 else 0
+    _capacity = maxi(_capacity, maxi(reserve, nearest_po2(maxi(1024, moving))))
     if not _scene.start(packet.epoch, extent, pack.world, _capacity, pack.materials, _image, pack.uv, path_vertices, path_samples):
         return _fallback("scene_" + _scene.last_error, packet.epoch)
     if not _motion.start(_scene): return _fallback("motion_start", packet.epoch)

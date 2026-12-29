@@ -350,7 +350,9 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 6", SCENE)
         self.assertIn(f"const UV_BYTES := {LAYER_UV.size}", SCENE)
         self.assertIn("_uv_buffer = transforms", SCENE)
-        self.assertIn("_uniform(14, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, _uv_buffer)", SCENE)
+        self.assertIn("_bind_outputs(group, _surfaces, _atlas, _uv_buffer)", SCENE)
+        self.assertIn("_bind_outputs(images, surfaces, atlas, transforms)", SCENE)
+        self.assertIn("_uniform(14, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, transforms)", SCENE)
         self.assertIn("if not _update_uv(time_ms): return false", SCENE)
         self.assertIn("binding=14, std430) readonly buffer Transforms { LayerUV transforms[];", SHADER)
 

@@ -2,7 +2,8 @@
 extends RefCounted
 
 # Full scene v1. Use on the main RenderingDevice render thread, outside any
-# active lists. The caller retains the immutable atlas through close(). The
+# active lists. The caller retains each immutable atlas through a successful
+# replacement or close(). Submitted world bytes remain immutable. The
 # scene owns every returned RID. Consume only after a successful cast_frame,
 # before the next cast_frame or close. Close before changing map or extent.
 # A false return leaves the caller responsible for switching to raster.
@@ -61,6 +62,11 @@ var _last_frame := 0
 var _awaiting_cast := false
 var _capacity := 0
 var _material_count := 0
+# Retain the immutable geometry while the static BLAS is live. Compare exact
+# bytes on atlas revisions only. No vertex loop or second CPU mesh copy.
+var _world_snapshot := PackedByteArray()
+var _material_snapshot := PackedByteArray()
+var _uv_snapshot := PackedByteArray()
 var _world_blas: RID
 var _moving_blas: RID
 var _tlas: RID
@@ -133,6 +139,9 @@ func close() -> void:
     _awaiting_cast = false
     _capacity = 0
     _material_count = 0
+    _world_snapshot = PackedByteArray()
+    _material_snapshot = PackedByteArray()
+    _uv_snapshot = PackedByteArray()
     _hit_range = 0
     world_count = 0
     moving_count = 0
@@ -390,6 +399,9 @@ func start(generation: int, extent: Vector2i, world: PackedByteArray, dynamic_ca
     if not _setup(world,materials,atlas,uv,path_vertices,path_samples):
         close()
         return false
+    _world_snapshot = world
+    _material_snapshot = materials.duplicate()
+    _uv_snapshot = uv.duplicate()
     return true
 
 # Godot requires a valid hit range on every non-null TLAS instance. The
@@ -494,6 +506,23 @@ static func _emitters(world: PackedByteArray, materials: PackedByteArray) -> Pac
     if table.size() != 2 + pairs.size() + indices.size(): return PackedByteArray()
     return table.to_byte_array()
 
+static func _kinds(materials: PackedByteArray) -> PackedByteArray:
+    var kinds := PackedByteArray()
+    if kinds.resize(materials.size() / MATERIAL_BYTES) != OK: return PackedByteArray()
+    for i in kinds.size():
+        var offset := i * MATERIAL_BYTES
+        if materials.decode_u32(offset + 44) & 0x80000000:
+            kinds[i] = SKY_APERTURE
+        elif ((materials.decode_u32(offset + 32) & ABSORBER)
+                or (materials.decode_u32(offset + 40) & 0x40000000)
+                or (materials.decode_u32(offset + 36) & (0xc0000000 | LIGHT_ONLY))):
+            kinds[i] = STATIC_ONLY
+        elif _vector(materials, offset + 16) != Vector3.ZERO:
+            kinds[i] = EMISSIVE
+        else:
+            kinds[i] = 0
+    return kinds
+
 func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID,
         uv: PackedByteArray, path_vertices: int, path_samples: int) -> bool:
     var source := RDShaderSource.new()
@@ -530,19 +559,8 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID,
     # reserved tail. The per-dispatch count excludes every stale tail entry.
     _source_offset = table.size()
     if table.resize(_source_offset + _capacity * 4) != OK: return _fail("emitter_capacity")
-    if _material_kind.resize(_material_count) != OK: return _fail("emitter_mask")
-    for i in _material_count:
-        var offset := i * MATERIAL_BYTES
-        if materials.decode_u32(offset + 44) & 0x80000000:
-            _material_kind[i] = SKY_APERTURE
-        elif ((materials.decode_u32(offset + 32) & ABSORBER)
-                or (materials.decode_u32(offset + 40) & 0x40000000)
-                or (materials.decode_u32(offset + 36) & (0xc0000000 | LIGHT_ONLY))):
-            _material_kind[i] = STATIC_ONLY
-        elif _vector(materials, offset + 16) != Vector3.ZERO:
-            _material_kind[i] = EMISSIVE
-        else:
-            _material_kind[i] = 0
+    _material_kind = _kinds(materials)
+    if _material_kind.size() != _material_count: return _fail("emitter_mask")
     var emitters := _own(_rd.storage_buffer_create(table.size(), table))
     _uv_buffer = transforms
     for p in range(0, uv.size(), UV_BYTES):
@@ -586,25 +604,30 @@ func _free_outputs(group: Array[RID]) -> void:
 
 func _make_outputs(size: Vector2i) -> Array[RID]:
     var group: Array[RID] = []
-    var uniforms: Array[RDUniform] = [_uniform(0, RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE, _tlas)]
-    for buffer: RID in [world_vertices, moving_vertices, _surfaces, _lights]:
-        uniforms.append(_uniform(uniforms.size(), RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, buffer))
-    var texture := _uniform(5, RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, _sampler)
-    texture.add_id(_atlas)
-    uniforms.append(texture)
     for format_id in [HDR, SCALAR, HDR, HDR, HDR, SCALAR, IDS]:
         var image := _output(size, format_id)
         if not image.is_valid():
             _free_outputs(group)
             return group
         group.append(image)
-        uniforms.append(_uniform(uniforms.size(), RenderingDevice.UNIFORM_TYPE_IMAGE, image))
-    uniforms.append(_uniform(13, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, _source_buffer))
-    uniforms.append(_uniform(14, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, _uv_buffer))
-    var bindings := _rd.uniform_set_create(uniforms, _shader, 0)
+    var bindings := _bind_outputs(group, _surfaces, _atlas, _uv_buffer)
     if bindings.is_valid(): group.append(bindings)
     else: _free_outputs(group)
     return group
+
+func _bind_outputs(images: Array[RID], surfaces: RID, atlas: RID, transforms: RID) -> RID:
+    if images.size() != 7: return RID()
+    var uniforms: Array[RDUniform] = [_uniform(0, RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE, _tlas)]
+    for buffer: RID in [world_vertices, moving_vertices, surfaces, _lights]:
+        uniforms.append(_uniform(uniforms.size(), RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, buffer))
+    var texture := _uniform(5, RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, _sampler)
+    texture.add_id(atlas)
+    uniforms.append(texture)
+    for image in images:
+        uniforms.append(_uniform(uniforms.size(), RenderingDevice.UNIFORM_TYPE_IMAGE, image))
+    uniforms.append(_uniform(13, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, _source_buffer))
+    uniforms.append(_uniform(14, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, transforms))
+    return _rd.uniform_set_create(uniforms, _shader, 0)
 
 func _use_outputs(group: Array[RID], size: Vector2i) -> void:
     _attachments = group
@@ -644,6 +667,83 @@ func _swap_outputs(size: Vector2i, staged: Array[RID], commit: Callable) -> bool
         _free_outputs(staged)
         return false
     _free_outputs(previous)
+    return true
+
+# Actor slots are append-only for one map. Existing base and cover tiles
+# may move within the atlas. All flags, dimensions, response, emission and
+# animated transforms must survive unchanged to reuse the static light table.
+func _extends_materials(materials: PackedByteArray, uv: PackedByteArray) -> bool:
+    if (_material_snapshot.size() != _material_count * MATERIAL_BYTES
+            or _uv_snapshot.size() != _material_count * UV_BYTES
+            or materials.size() <= _material_snapshot.size()
+            or materials.size() > MAX_MATERIALS * MATERIAL_BYTES
+            or not _valid_uv(materials, uv)
+            or uv.slice(0, _uv_snapshot.size()) != _uv_snapshot): return false
+    for p in range(_uv_snapshot.size(), uv.size(), 4):
+        if uv.decode_u32(p) != 0: return false
+    for p in range(0, _material_snapshot.size(), MATERIAL_BYTES):
+        for offset in [0, 8, 16, 24, 40]:
+            if materials.decode_u64(p + offset) != _material_snapshot.decode_u64(p + offset):
+                return false
+        for offset in [32, 36]:
+            if (materials.decode_u32(p + offset) ^ _material_snapshot.decode_u32(p + offset)) & 0xc000c000:
+                return false
+    return true
+
+# Render owner between lists. On rejection the current set, sequence and
+# outputs are untouched. The view owns both atlas textures until return.
+func extend_materials(generation: int, world: PackedByteArray, materials: PackedByteArray,
+        atlas: RID, uv: PackedByteArray) -> bool:
+    if (not _rd or _rd != RenderingServer.get_rendering_device() or generation != _generation
+            or frame_id() <= 0 or world != _world_snapshot or _attachments.size() != 8
+            or _attachments[7] != _bindings or not _rd.uniform_set_is_valid(_bindings)
+            or not atlas.is_valid() or not _rd.texture_is_valid(atlas)
+            or not _extends_materials(materials, uv)
+            or not _valid_materials(materials, _rd.texture_get_format(atlas))): return false
+    var surface_slot := _resources.find(_surfaces)
+    var uv_slot := _resources.find(_uv_buffer)
+    if surface_slot < 0 or uv_slot < 0 or surface_slot == uv_slot: return false
+    var kinds := _kinds(materials)
+    if kinds.size() != materials.size() / MATERIAL_BYTES: return false
+    for i in range(_material_count, kinds.size()):
+        if kinds[i] == STATIC_ONLY or kinds[i] == SKY_APERTURE: return false
+
+    var next_materials := materials.duplicate()
+    var next_uv := uv.duplicate()
+    if next_materials.size() != materials.size() or next_uv.size() != uv.size(): return false
+    var images: Array[RID] = _attachments.slice(0, 7)
+    var surfaces := _rd.storage_buffer_create(materials.size(), materials)
+    if not surfaces.is_valid(): return false
+    var transforms := _rd.storage_buffer_create(uv.size(), uv)
+    if not transforms.is_valid():
+        _rd.free_rid(surfaces)
+        return false
+    var bindings := _bind_outputs(images, surfaces, atlas, transforms)
+    if not bindings.is_valid():
+        _rd.free_rid(transforms)
+        _rd.free_rid(surfaces)
+        return false
+
+    # Release the old set before its dependencies. The view can now retire
+    # the previous atlas. All seven guides and their consumers stay bound.
+    _rd.free_rid(_bindings)
+    _rd.free_rid(_surfaces)
+    _rd.free_rid(_uv_buffer)
+    _bindings = bindings
+    _attachments[7] = bindings
+    _surfaces = surfaces
+    _resources[surface_slot] = surfaces
+    _uv_buffer = transforms
+    _resources[uv_slot] = transforms
+    _atlas = atlas
+    _material_count = kinds.size()
+    _material_kind = kinds
+    _world_snapshot = world
+    _material_snapshot = next_materials
+    _uv_snapshot = next_uv
+    # Existing UV slots are unchanged. Reapply them even at the same tick.
+    _uv_time = -1
+    _awaiting_cast = true
     return true
 
 func _instance(blas: RID, offset: int) -> RDAccelerationStructureInstance:

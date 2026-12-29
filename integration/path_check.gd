@@ -61,6 +61,7 @@ var resolved_energy: Array[float] = []
 var static_means: Array[float] = []
 var rd: RenderingDevice
 var atlas: RID
+var repacked: RID
 var first := 0.0
 var shadow := 0.0
 var restored := 0.0
@@ -78,6 +79,7 @@ func _finish(reason: String) -> void:
     flow.close()
     scene.close()
     if scene.last_error == "release_hit_range": reason = scene.last_error
+    if repacked.is_valid(): rd.free_rid(repacked)
     if atlas.is_valid(): rd.free_rid(atlas)
     _report.call_deferred(reason, first, shadow, restored)
 
@@ -146,14 +148,63 @@ func _motion_data(frame: int, jitter: Vector2) -> PackedByteArray:
     params.encode_u64(152, frame)
     return params
 
+# Replace the atlas between two live dispatches. Poison the original tile
+# so using the repacked texture without the new rectangle loses the light.
+func _check_growth() -> String:
+    var fmt := RDTextureFormat.new()
+    fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+    fmt.width = 2
+    fmt.height = 1
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    repacked = rd.texture_create(fmt, RDTextureView.new(),
+            [PackedByteArray([0, 0, 0, 255, 255, 255, 255, 255])])
+    if not repacked.is_valid(): return "growth_atlas"
+    var world := _quad(8, 0, 10)
+    var table := scene._material_snapshot.duplicate()
+    table.encode_u32(32, 1)
+    table.append_array(table.duplicate())
+    var uv := PackedByteArray()
+    uv.resize(64)
+    uv.fill(0)
+    var changed := table.duplicate()
+    changed.encode_float(16, 1.0)
+    var before := scene._bindings
+    var image := scene.primary
+    var blas := scene._world_blas
+    if (scene.extend_materials(2, world, table, repacked, uv)
+            or scene.extend_materials(1, _quad(9, 0, 10), table, repacked, uv)
+            or scene.extend_materials(1, world, changed, repacked, uv)
+            or scene.extend_materials(1, world, table, atlas, uv)
+            or scene._bindings != before or scene.frame_id() != 1
+            or not rd.uniform_set_is_valid(before)): return "growth_reject"
+    if (not scene.extend_materials(1, world, table, repacked, uv)
+            or scene._bindings == before or not rd.uniform_set_is_valid(scene._bindings)
+            or scene.primary != image or scene._world_blas != blas
+            or scene.frame_id() != 0 or scene._last_frame != 1): return "growth_commit"
+    # Retire the prior atlas exactly as the live view does. A stale sampler
+    # would invalidate the new set. Keep a separate white tile for later tests.
+    rd.free_rid(atlas)
+    atlas = RID()
+    if not rd.uniform_set_is_valid(scene._bindings): return "growth_sampler"
+    fmt.width = 1
+    atlas = rd.texture_create(fmt, RDTextureView.new(), [PackedByteArray([255, 255, 255, 255])])
+    if not atlas.is_valid(): return "growth_restore"
+    return ""
+
 func _draw_sample(frame: int) -> void:
     var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
     var lights := PackedFloat32Array([-12,8,0,0, 256,256,256,0]).to_byte_array()
     var moving := PackedByteArray()
     # The second sample's occluder is completely behind the camera.
     if frame == 2:
+        var growth := _check_growth()
+        if not growth.is_empty():
+            _finish(growth)
+            return
         camera.encode_float(4, 1.0)
         moving = _quad(-2, 4, 1)
+        for p in range(20, moving.size(), 40):
+            moving.encode_u32(p, 1)
     if frame == 4: moving = _quad(4, -0.5, 1)
     if frame == 5: moving = _quad(4, 0, 1)
     if frame == 6: moving = _quad(0.5, 0, 0.1)
@@ -282,6 +333,8 @@ func _draw_sample(frame: int) -> void:
     if scene.last_error == "release_hit_range":
         _finish(scene.last_error)
         return
+    rd.free_rid(repacked)
+    repacked = RID()
     _emitter_sample(2, 1)
 
 # At x=4, one unit along +Y or +Z moves the previous sample eight pixels

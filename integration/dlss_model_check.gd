@@ -81,8 +81,33 @@ static func _denials() -> bool:
         and _denied("sr", GPU, INPUT, QHD, VERSION, ["D", "F", "K ", "m", "Z"])
         and _denied("rr", GPU, INPUT, UHD, VERSION, ["K", "L", "M"]))
 
+static func _rounded_qhd() -> bool:
+    var gpu := "NVIDIA GeForce RTX 3080"
+    var report := PackedStringArray(REPORT)
+    for size: Vector2i in [Vector2i(853, 480), Vector2i(854, 480)]:
+        for feature: String in ["sr", "rr"]:
+            var letters := PackedStringArray(["K", "L", "M"] if feature == "sr" else ["D", "F"])
+            var auto := Model.evaluate(feature, gpu, size, QHD, VERSION, report, false, letters[0])
+            if (auto.choices != letters or not auto.requested.is_empty() or auto.preferred != letters[0]
+                    or auto.effective != "unconfirmed" or "runtime default" not in auto.reason): return false
+            for letter: String in letters:
+                var chosen := Model.evaluate(feature, gpu, size, QHD, VERSION, report, true, letter)
+                if (chosen.requested != letter or chosen.effective != "unconfirmed"
+                        or letter not in chosen.descriptions or "Auto suggests" in chosen.reason): return false
+            var lost := Model.evaluate(feature, gpu, size, QHD, VERSION, PackedStringArray([letters[1]]),
+                    true, letters[0], letters[0])
+            if (not lost.requested.is_empty() or lost.preferred != letters[0] or lost.effective != "unconfirmed"
+                    or "unavailable" not in lost.reason or "runtime default" not in lost.reason): return false
+            var restored := Model.evaluate(feature, gpu, size, QHD, VERSION, report, true, lost.preferred, letters[1])
+            if restored.requested != letters[0] or restored.effective != letters[1]: return false
+        if (not _denied("sr", gpu, size, QHD, "unknown", REPORT)
+                or not _denied("sr", "unknown", size, QHD, VERSION, REPORT)
+                or not _denied("sr", gpu, size, QHD, VERSION, [])
+                or not _denied("sr", gpu, size, UHD, VERSION, REPORT)): return false
+    return _denied("sr", gpu, Vector2i(855, 480), QHD, VERSION, REPORT)
+
 static func self_check() -> bool:
-    return _presets(QHD) and _presets(UHD) and _changes() and _denials()
+    return _presets(QHD) and _presets(UHD) and _changes() and _denials() and _rounded_qhd()
 
 func _initialize() -> void:
     var ok := self_check()

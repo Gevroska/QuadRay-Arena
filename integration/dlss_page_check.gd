@@ -774,6 +774,22 @@ func _launch_plans() -> void:
     plan = Menu.launch_plan(v, dst, "path", false, c)
     _check(plan.requested_input == Vector2i(853, 480) and plan.supported.input == Vector2i(854, 480)
             and plan.supported.preset.is_empty(), "only the explicitly approved rounded pair can launch")
+    for feature: String in ["sr", "rr"]:
+        var settings := v.duplicate()
+        settings.mode = feature
+        var letter: String = settings[feature + "_preferred"]
+        for size: Vector2i in [Vector2i(853, 480), Vector2i(854, 480)]:
+            var grid := Vector4i(size.x, size.y, dst.x, dst.y)
+            c[feature + "_profiles"].ultra_performance = {grid: {"minimum": size, "optimal": size,
+                    "maximum": size, "presets": PackedStringArray([letter])}}
+            settings[feature + "_manual"] = true
+            plan = Menu.launch_plan(settings, dst, "path", false, c)
+            _check(plan.supported.input == size and plan.supported.preset == letter,
+                    "approved 480p Manual request for " + feature)
+            settings[feature + "_manual"] = false
+            plan = Menu.launch_plan(settings, dst, "path", false, c)
+            _check(plan.supported.preset.is_empty() and plan.settings[feature + "_preferred"] == letter,
+                    "480p Auto keeps the saved " + feature + " letter dormant")
     v.mode = "off"
     v.upscale = false
     v.output_percent = 150

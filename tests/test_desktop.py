@@ -498,12 +498,13 @@ func _exercise() -> void:
             # Stage one, skill four, slot seven, Reflex On, RT renderer, raw requested.
             expected = 8320 + 1 + 26 * (3 + 5 * (7 + 8 * (1 + 2 * 2)))
             resume = None
-            for visit in ("win", "restart", "loss", "reopen", "locked", "foreign", "path", "again"):
+            for visit in ("win", "retry_slot", "retry_catalog", "restart", "loss", "reopen",
+                          "locked", "foreign", "path", "again"):
                 with self.subTest(visit=visit):
                     env["QR_FIXTURE_VISIT"] = visit
                     env["QR_CAREER_KEY"] = ("b" if visit == "foreign" else "a") * 64
                     env.pop("QR_CAREER_NEXT", None)
-                    if visit in ("restart", "loss"):
+                    if visit in ("restart", "loss", "retry_slot", "retry_catalog"):
                         env["QR_CAREER_NEXT"] = str(resume)
                     elif visit in ("path", "again"):
                         code = expected + 2080 if visit == "path" else resume
