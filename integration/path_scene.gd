@@ -455,7 +455,7 @@ func _blas(buffer: RID, triangles: int) -> RID:
     geometry.vertex_stride = VERTEX_BYTES
     geometry.vertex_count = triangles * 3
     var geometries: Array[RDAccelerationStructureGeometry] = [geometry]
-    return _own(_rd.blas_create(geometries,0))
+    return _rd.blas_create(geometries,0)
 
 func _output(size: Vector2i, format_id: RenderingDevice.DataFormat) -> RID:
     var fmt := RDTextureFormat.new()
@@ -587,11 +587,11 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID,
     for rid: RID in [world_vertices,moving_vertices,surfaces,_lights,sampler,emitters,transforms]:
         if not rid.is_valid():
             return _fail("buffers")
-    _world_blas = _blas(world_vertices,world_count)
+    _world_blas = _own(_blas(world_vertices,world_count))
     if not _world_blas.is_valid() or _rd.blas_build(_world_blas) != OK:
         return _fail("world_blas")
     if _capacity > 0:
-        _moving_blas = _blas(moving_vertices,_capacity)
+        _moving_blas = _own(_blas(moving_vertices,_capacity))
         if not _moving_blas.is_valid():
             return _fail("moving_blas")
     _tlas = _own(_rd.tlas_create(2,0))
@@ -620,22 +620,24 @@ func _make_outputs(size: Vector2i) -> Array[RID]:
             _free_outputs(group)
             return group
         group.append(image)
-    var bindings := _bind_outputs(group, _surfaces, _atlas, _uv_buffer)
+    var bindings := _bind_outputs(group, _surfaces, _atlas, _uv_buffer,
+            moving_vertices, _source_buffer, _tlas)
     if bindings.is_valid(): group.append(bindings)
     else: _free_outputs(group)
     return group
 
-func _bind_outputs(images: Array[RID], surfaces: RID, atlas: RID, transforms: RID) -> RID:
+func _bind_outputs(images: Array[RID], surfaces: RID, atlas: RID, transforms: RID,
+        vertices: RID, sources: RID, tlas: RID) -> RID:
     if images.size() != 7: return RID()
-    var uniforms: Array[RDUniform] = [_uniform(0, RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE, _tlas)]
-    for buffer: RID in [world_vertices, moving_vertices, surfaces, _lights]:
+    var uniforms: Array[RDUniform] = [_uniform(0, RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE, tlas)]
+    for buffer: RID in [world_vertices, vertices, surfaces, _lights]:
         uniforms.append(_uniform(uniforms.size(), RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, buffer))
     var texture := _uniform(5, RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, _sampler)
     texture.add_id(atlas)
     uniforms.append(texture)
     for image in images:
         uniforms.append(_uniform(uniforms.size(), RenderingDevice.UNIFORM_TYPE_IMAGE, image))
-    uniforms.append(_uniform(13, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, _source_buffer))
+    uniforms.append(_uniform(13, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, sources))
     uniforms.append(_uniform(14, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, transforms))
     return _rd.uniform_set_create(uniforms, _shader, 0)
 
@@ -677,6 +679,66 @@ func _swap_outputs(size: Vector2i, staged: Array[RID], commit: Callable) -> bool
         _free_outputs(staged)
         return false
     _free_outputs(previous)
+    return true
+
+func _stage_actors(capacity: int, staged: Array[RID]) -> bool:
+    var vertices := _rd.vertex_buffer_create(capacity * TRIANGLE_BYTES, PackedByteArray(), BUILD_INPUT)
+    if not vertices.is_valid(): return false
+    staged.append(vertices)
+    var sources := _rd.storage_buffer_create(_source_offset + capacity * 4)
+    if not sources.is_valid(): return false
+    staged.append(sources)
+    # Only the static light prefix survives. cast_frame supplies the new tail.
+    if _rd.buffer_copy(_source_buffer, sources, 0, 0, _source_offset) != OK: return false
+    var blas := _blas(vertices, capacity)
+    if not blas.is_valid(): return false
+    staged.append(blas)
+    var tlas := _rd.tlas_create(2, 0)
+    if not tlas.is_valid(): return false
+    staged.append(tlas)
+    return true
+
+# The render owner prepares a new moving BLAS, instance table and light
+# tail between draws. Keep the static world, shaders and guide images.
+# The motion pass must either reject without mutation or replace its
+# bindings before the old vertices retire. No fallible work follows it.
+func grow_actors(generation: int, capacity: int, rebind: Callable) -> bool:
+    if (not _rd or _rd != RenderingServer.get_rendering_device() or generation != _generation
+            or not last_error.is_empty() or _last_frame <= 0 or _capacity <= 0
+            or capacity <= _capacity or capacity > MAX_TRIANGLES or not rebind.is_valid()
+            or _attachments.size() != 8 or _attachments[7] != _bindings
+            or not _rd.uniform_set_is_valid(_bindings)): return false
+    var old: Array[RID] = [moving_vertices, _source_buffer, _moving_blas, _tlas]
+    for handle in old:
+        if not handle.is_valid() or not _resources.has(handle): return false
+    var next: Array[RID] = []
+    if not _stage_actors(capacity, next):
+        _free_outputs(next)
+        return false
+    var vertices := next[0]
+    var sources := next[1]
+    var images: Array[RID] = _attachments.slice(0, 7)
+    var bindings := _bind_outputs(images, _surfaces, _atlas, _uv_buffer, vertices, sources, next[3])
+    if not bindings.is_valid():
+        _free_outputs(next)
+        return false
+    var accepted: Variant = rebind.call(self, vertices, capacity)
+    if not accepted is bool or not accepted:
+        _rd.free_rid(bindings)
+        _free_outputs(next)
+        return false
+    _rd.free_rid(_bindings)
+    for handle in old: _resources.erase(handle)
+    _free_outputs(old)
+    _resources.append_array(next)
+    moving_vertices = vertices
+    _source_buffer = sources
+    _moving_blas = next[2]
+    _tlas = next[3]
+    _attachments[7] = bindings
+    _bindings = bindings
+    _capacity = capacity
+    _awaiting_cast = true
     return true
 
 # Actor slots are append-only for one map. Existing base and cover tiles
@@ -728,7 +790,8 @@ func extend_materials(generation: int, world: PackedByteArray, materials: Packed
     if not transforms.is_valid():
         _rd.free_rid(surfaces)
         return false
-    var bindings := _bind_outputs(images, surfaces, atlas, transforms)
+    var bindings := _bind_outputs(images, surfaces, atlas, transforms,
+            moving_vertices, _source_buffer, _tlas)
     if not bindings.is_valid():
         _rd.free_rid(transforms)
         _rd.free_rid(surfaces)

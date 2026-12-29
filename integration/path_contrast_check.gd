@@ -296,8 +296,31 @@ static func check_pickup(probe: SceneTree) -> String:
         if not issue.is_empty(): return "identity_pickup_%d_%s" % [frame, issue]
     print("QR_PATH_IDENTITY_PICKUP frames=8")
     print("QR_PATH_NATIVE_PICKUP frames=8")
+    print("QR_PATH_PICKUP_CORNERS cases=6 directions=2 shading=2")
     print("QR_PATH_PICKUP moving=4 controls=3")
     return ""
+
+# Put a red diagonal next to green moving faces. Block the horizontal
+# side by class, the vertical side by shading, then both by depth or
+# class. Keep a single thin triangle and an open corner as controls.
+static func _pickup_corners(hdr: Image, z: Image, device: Image, ids: PackedByteArray,
+        dx: int, identity: bool) -> void:
+    for k in 6:
+        var center := Vector2i(16, 4 + 4 * k)
+        for i in 4:
+            var q := center + Vector2i(dx * (i & 1), i >> 1)
+            var side := i == 1 or i == 2
+            var world := (k == 0 and i == 1) or (k in [3, 4] and side)
+            var other := k == 1 and i == 2
+            var far := k == 2 and side
+            var blocked := world or other or far
+            var p := (q.y * 64 + q.x) * 16
+            var face := 8 if i == 0 or (i == 3 and k == 4) else 8 + i
+            ids.encode_u32(p, 0 if world else face)
+            ids.encode_u32(p + 12, int(identity != other))
+            hdr.set_pixelv(q, Color.BLUE if blocked else (Color.RED if i == 3 else Color.GREEN))
+            z.set_pixelv(q, Color(8 if far else 4, 0, 0))
+            device.set_pixelv(q, Color(0.875 if far else 0.75, 0, 0))
 
 # Put a one-pixel moving column against a blue wall. Two adjacent triangles
 # within the column must still interpolate, even when flush with the wall.
@@ -331,6 +354,7 @@ static func _native_pickup(probe, frame: int, identity := false) -> String:
         if identity or frame < 2:
             z.set_pixel(x, y, Color(4, 0, 0))
             device.set_pixel(x, y, Color(0.75, 0, 0))
+    if frame < 2: _pickup_corners(hdr, z, device, ids, -1 if frame == 0 else 1, identity)
     var inputs: Array[RID] = probe._present_images(hdr, z, device, ids, hdr if identity else null)
     var issue: String = probe._present_draw(inputs, jitter, 5) if RID() not in inputs else "inputs"
     if issue.is_empty():
@@ -348,6 +372,13 @@ static func _native_pickup(probe, frame: int, identity := false) -> String:
                         or depth_map.decode_float(p) != (4.0 if pickup and (identity or frame < 2) else 8.0)):
                     issue = "column_%d" % col
                     break
+            if frame < 2 and issue.is_empty():
+                for k in 6:
+                    var p := ((4 + 4 * k) * 64 + 16) * 4
+                    if ((rgb[p] > 0) != (k >= 4) or rgb[p+1] <= rgb[p] or rgb[p+2] != 0
+                            or rgb[p+3] != 255 or depth_map.decode_float(p) != 4.0):
+                        issue = "corner_%d" % k
+                        break
     probe.presenter.close()
     for rid in inputs:
         if rid.is_valid(): rd.free_rid(rid)
@@ -548,13 +579,15 @@ static func check_edge(probe) -> String:
                     ids.encode_u32((y * side + x) * 16, 0xffffffff)
         if route in ["native", "sr"]:
             # Equal-depth world and moving faces touch only diagonally
-            # across two sky samples. Keep one thin triangle as a control.
-            for y: int in [4, 8, 12]:
+            # across sky. Keep one thin triangle as a control. The last
+            # corner has a flush wall on one side and sky on the other.
+            for y: int in [4, 8, 12, 16]:
                 var face := 1 if y == 4 else 5
                 ids.encode_u32((y * side + 4) * 16, face)
                 ids.encode_u32(((y + 1) * side + 3) * 16, face if y == 12 else face + 1)
                 source.set_pixel(3, y + 1, Color(256, 256, 256))
                 for q: Vector2i in [Vector2i(3, y), Vector2i(4, y + 1)]:
+                    if y == 16 and q.x == 3: continue
                     source.set_pixelv(q, Color.WHITE)
                     z.set_pixelv(q, Color.BLACK)
                     ids.encode_u32((q.y * side + q.x) * 16, 0xffffffff)
@@ -600,7 +633,7 @@ static func check_edge(probe) -> String:
                 elif rgb.decode_u32(offset + 5 * 64 * 4) != rgb.decode_u32(offset + 8):
                     issue = "flat_wall"
             if issue.is_empty() and route in ["native", "sr"]:
-                for y: int in [4, 8, 12]:
+                for y: int in [4, 8, 12, 16]:
                     var pixel := Vector2i(4, y) if route == "native" else Vector2i(8, 2 * y + 1)
                     var p := (pixel.y * 64 + pixel.x) * 4
                     if (depth_map.decode_float(p) >= 1.0 or rgb[p + 1] < 32

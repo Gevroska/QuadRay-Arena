@@ -273,7 +273,7 @@ class PathTraceTests(unittest.TestCase):
 
     def test_emitter_sampling_contract(self):
         self.assertIn("_source_buffer = emitters", SCENE)
-        self.assertIn("_uniform(13, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, _source_buffer)", SCENE)
+        self.assertIn("_uniform(13, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, sources)", SCENE)
         self.assertIn("binding=13, std430) readonly buffer Emitters", SHADER)
         self.assertIn("visible.id != id", SHADER)
         self.assertNotIn("hit.id < view.counts.x", SHADER)
@@ -350,8 +350,12 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 6", SCENE)
         self.assertIn(f"const UV_BYTES := {LAYER_UV.size}", SCENE)
         self.assertIn("_uv_buffer = transforms", SCENE)
-        self.assertIn("_bind_outputs(group, _surfaces, _atlas, _uv_buffer)", SCENE)
-        self.assertIn("_bind_outputs(images, surfaces, atlas, transforms)", SCENE)
+        bindings = " ".join(SCENE.split())
+        self.assertIn("_bind_outputs(group, _surfaces, _atlas, _uv_buffer, "
+                      "moving_vertices, _source_buffer, _tlas)", bindings)
+        self.assertIn("_bind_outputs(images, surfaces, atlas, transforms, "
+                      "moving_vertices, _source_buffer, _tlas)", bindings)
+        self.assertIn("_bind_outputs(images, _surfaces, _atlas, _uv_buffer, vertices, sources, next[3])", bindings)
         self.assertIn("_uniform(14, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, transforms)", SCENE)
         self.assertIn("if not _update_uv(time_ms): return false", SCENE)
         self.assertIn("binding=14, std430) readonly buffer Transforms { LayerUV transforms[];", SHADER)

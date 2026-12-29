@@ -66,13 +66,20 @@ bool follows_plane(ivec2 center, ivec2 tap, ivec2 size, float z, float d, bool m
         && (!after || continues_at(b, d, z, moving, identity));
 }
 
-// Do not reconnect two silhouettes through diagonally opposite taps.
-// A thin triangle can still span the corner without either side hit.
-bool sky_corner(ivec2 center, ivec2 tap, uint triangle) {
-    return center.x != tap.x && center.y != tap.y
-        && texelFetch(linear_depth, ivec2(center.x, tap.y), 0).r == 0.0
-        && texelFetch(linear_depth, ivec2(tap.x, center.y), 0).r == 0.0
-        && texelFetch(primary, center, 0).x != triangle;
+bool compatible_side(ivec2 center, ivec2 tap, ivec2 size, bool moving, bool identity) {
+    uvec4 hit = texelFetch(primary, tap, 0);
+    if (moving_hit(hit.x) != moving || ((hit.w & 1u) != 0u) != identity) return false;
+    float d = texelFetch(linear_depth, tap, 0).r;
+    return d > 0.0 && (abs(d - distance_out) <= depth_tolerance(distance_out)
+        || follows_plane(center, tap, size, distance_out, d, moving, identity));
+}
+
+// Require both side taps before blending across a corner between faces.
+// One thin triangle can still span the diagonal without either side hit.
+bool connected_corner(ivec2 center, ivec2 tap, ivec2 size, uint triangle, bool moving, bool identity) {
+    if (center.x == tap.x || center.y == tap.y || texelFetch(primary, center, 0).x == triangle) return true;
+    return compatible_side(center, ivec2(center.x, tap.y), size, moving, identity)
+        && compatible_side(center, ivec2(tap.x, center.y), size, moving, identity);
 }
 
 vec3 foreground_rgb(vec2 guide_px, ivec2 size, ivec2 center, bool identity, bool moving) {
@@ -87,11 +94,11 @@ vec3 foreground_rgb(vec2 guide_px, ivec2 size, ivec2 center, bool identity, bool
         if (d == 0.0) continue;
         uvec4 hit = texelFetch(primary, tap, 0);
         if (((hit.w & 1u) != 0u) != identity || moving_hit(hit.x) != moving) continue;
-        if (sky_corner(center, tap, hit.x)) continue;
         // Identity shading bypasses exposure, but its surface is still opaque.
         // Another unlit model can be far behind the nearest rotating face.
         if (abs(d - distance_out) > depth_tolerance(distance_out)
                 && !follows_plane(center, tap, size, distance_out, d, moving, identity)) continue;
+        if (!connected_corner(center, tap, size, hit.x, moving, identity)) continue;
         float w = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y);
         sum += w * (identity ? texelFetch(radiance, tap, 0).rgb : native_tap(tap));
         weight += w;
@@ -141,9 +148,9 @@ vec3 limit_sky_bleed(vec3 hdr, vec2 guide_px, ivec2 size, ivec2 center, bool mov
         // authorize sky color on the nearest surface.
         float d = texelFetch(linear_depth, q, 0).r;
         if (d <= 0.0 || (hit.w & 1u) != 0u || moving_hit(hit.x) != moving) continue;
-        if (sky_corner(center, q, hit.x)) continue;
         if (abs(d - distance_out) > depth_tolerance(distance_out)
                 && !follows_plane(center, q, size, distance_out, d, moving, false)) continue;
+        if (!connected_corner(center, q, size, hit.x, moving, false)) continue;
         surface = true;
         ceiling = max(ceiling, texelFetch(resolved_input, q, 0).rgb);
     }

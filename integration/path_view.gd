@@ -819,8 +819,9 @@ func _start(rd: RenderingDevice, extent: Vector2i, packet: Dictionary, moving: i
     var pack: Atlas = packet.pack
     if current_map and (packet.revision < _revision or packet.seq <= _scene.frame_id()):
         return _fallback("stale")
-    if (same_map and packet.revision > _revision and moving <= _scene.capacity()
-            and _scene.frame_id() > 0):
+    var reserve := mini(Scene.MAX_TRIANGLES, moving + 2048) if moving > 0 else 0
+    var needed := maxi(reserve, nearest_po2(maxi(1024, moving)))
+    if same_map and packet.revision > _revision and _scene.frame_id() > 0:
         var staged := _upload_atlas(rd, pack)
         if staged.is_valid():
             if _scene.extend_materials(packet.epoch, pack.world, pack.materials, staged, pack.uv):
@@ -828,19 +829,21 @@ func _start(rd: RenderingDevice, extent: Vector2i, packet: Dictionary, moving: i
                 _image = staged
                 _revision = packet.revision
                 _camera.discard()
-                return true
-            rd.free_rid(staged)
-    # Capacity, map or input changes and rejected extensions use the full
+                if moving <= _capacity: return true
+            else:
+                rd.free_rid(staged)
+    if (same_map and packet.revision == _revision and moving > _capacity
+            and _scene.grow_actors(packet.epoch, needed, _motion.grow_actors)):
+        _capacity = needed
+        return true
+    # Map or input changes and rejected extensions use the full
     # rebuild. Never cast the new packet against the old material table.
     _release(same_map)
     if not Scene.supported(rd): return _fallback("unsupported", packet.epoch)
     _device = rd
     _image = _upload_atlas(rd, pack)
     if not _image.is_valid(): return _fallback("atlas", packet.epoch)
-    # Leave space for an actor entering view. The extra 2048 triangles cover
-    # the observed first visibility spikes without doubling every moving BLAS.
-    var reserve := mini(Scene.MAX_TRIANGLES, moving + 2048) if moving > 0 else 0
-    _capacity = maxi(_capacity, maxi(reserve, nearest_po2(maxi(1024, moving))))
+    _capacity = maxi(_capacity, needed)
     if not _scene.start(packet.epoch, extent, pack.world, _capacity, pack.materials, _image, pack.uv, path_vertices, path_samples):
         return _fallback("scene_" + _scene.last_error, packet.epoch)
     if not _motion.start(_scene): return _fallback("motion_start", packet.epoch)

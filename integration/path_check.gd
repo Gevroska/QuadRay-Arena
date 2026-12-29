@@ -111,7 +111,7 @@ func _start() -> void:
     var material := PackedFloat32Array([1, 1, 1, 0, 0, 0, 0, 0.7, 0, 0, 0, 0]).to_byte_array()
     material.encode_u32(40, 1)
     material.encode_u32(44, 1)
-    if not scene.start(1, SIZE, _quad(8, 0, 10), 3, material, atlas):
+    if not scene.start(1, SIZE, _quad(8, 0, 10), 1, material, atlas):
         _finish(scene.last_error)
         return
     if not flow.start(scene):
@@ -181,6 +181,26 @@ func _check_growth() -> String:
             or scene._bindings == before or not rd.uniform_set_is_valid(scene._bindings)
             or scene.primary != image or scene._world_blas != blas
             or scene.frame_id() != 0 or scene._last_frame != 1): return "growth_commit"
+    var vertices := scene.moving_vertices
+    var vectors := flow.motion
+    var poses := flow._poses
+    var resources := scene._resources.size()
+    before = scene._bindings
+    var reject := func(_scene, _buffer, _capacity): return false
+    if (scene.grow_actors(2, 4, flow.grow_actors) or scene.grow_actors(1, 1, flow.grow_actors)
+            or scene.grow_actors(1, Scene.MAX_TRIANGLES + 1, flow.grow_actors)
+            or scene.grow_actors(1, 4, reject) or scene._bindings != before
+            or scene.moving_vertices != vertices or not flow.is_bound_to(scene)
+            or scene.capacity() != 1 or flow._poses != poses
+            or not rd.uniform_set_is_valid(before)): return "actors_reject"
+    # Grow alongside the atlas, then dispatch two triangles into the new
+    # storage. The next frame drops both and must leave no stale hit.
+    if (not scene.grow_actors(1, 4, flow.grow_actors) or scene.capacity() != 4
+            or scene._bindings == before or scene.moving_vertices == vertices
+            or scene._resources.size() != resources or not flow.is_bound_to(scene)
+            or flow._poses == poses or flow.motion != vectors or scene.primary != image
+            or scene._world_blas != blas or scene.frame_id() != 0
+            or scene._last_frame != 1): return "actors_commit"
     # Retire the prior atlas exactly as the live view does. A stale sampler
     # would invalidate the new set. Keep a separate white tile for later tests.
     rd.free_rid(atlas)
@@ -735,8 +755,16 @@ func _emitter_sample(generation: int, frame: int) -> void:
             if not problem.is_empty():
                 _finish(problem)
                 return
-        if not scene.start(generation, SIZE, world, 4 if dynamic else 2, base, atlas):
+        var capacity := 1 if mixed else (4 if dynamic else 2)
+        if not scene.start(generation, SIZE, world, capacity, base, atlas):
             _finish("emitter_" + scene.last_error)
+            return
+    if mixed and frame == 2:
+        # Keep a nonempty static emitter prefix across a live BLAS swap.
+        # This radiance-only fixture has no dependent motion buffers.
+        var accept := func(_scene, _buffer, _capacity): return true
+        if not scene.grow_actors(generation, 4, accept):
+            _finish("emitter_growth")
             return
     var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
     # Prefix two non-emissive moving faces, then move them clear of the light.

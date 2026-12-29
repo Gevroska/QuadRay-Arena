@@ -571,11 +571,13 @@ func play_stage(index: int, difficulty: int) -> void:
         return
     stage = index
     skill = difficulty
+    if not profile.career_is_current(save_folder, player_slots.classic, version_key):
+        fault("CAREER_CHANGED")
+        return
     if menu.career_only:
         var renderer: int = menu.PRESETS.find(preset)
         var slot := int(player_slots.classic)
-        if (renderer < 0 or slot < 0 or slot >= Slots.COUNT or not profile.matches_career(save_folder, slot, version_key)
-                or control("CATALOG_KEY") != version_key):
+        if renderer < 0 or slot < 0 or slot >= Slots.COUNT or control("CATALOG_KEY") != version_key:
             fault("STAGE_INVALID")
             return
         if host_spent or (preset == "path") != (OS.get_environment("QR_PATH_VIEW") == "1"):
@@ -2777,6 +2779,8 @@ func fault(code: String, already_stopped := false) -> void:
         if menu.career_only: message = "Check your Classic installation and reopen the campaign launcher."
     elif code == "PROFILE_READ":
         message = "Could not read the selected player or campaign. Choose another player slot, or restore a backup and retry."
+    elif code == "CAREER_CHANGED":
+        message = "The campaign save changed or could not be read. Retry to reload progress before choosing an arena."
     elif code in ["STATE_WRITE", "ROOT_UNSAFE"]:
         message = "Check your save directory, free space and write permissions. Preserve any damaged profiles for recovery."
     elif code in ["APPEARANCE_INVALID", "APPEARANCE_MISSING"]:

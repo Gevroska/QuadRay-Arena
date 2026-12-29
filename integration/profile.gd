@@ -171,6 +171,11 @@ func matches_career(folder: String, slot: int, version_key: String) -> bool:
             and _dir.get_current_dir().replace("\\", "/") == folder.replace("\\", "/")
             and _prefix == "profile-classic-%d-%s" % [slot, version_key])
 
+# A restore while browsing can change unlocks or make the next result unsavable.
+# Keep the open snapshot intact. A match still needs fresh checks at commit time.
+func career_is_current(folder: String, slot: int, version_key: String) -> bool:
+    return matches_career(folder, slot, version_key) and _check_banks(_next_bank()) == OK
+
 func has_career_results() -> bool:
     # A validated nonempty history always points to a played row, even after a loss.
     return _career_slot >= 0 and best_rank(last_stage, last_skill) != 0
@@ -541,6 +546,9 @@ func _write_new(file_name: String, text: String) -> Error:
     file.close()
     return status
 
+func _next_bank() -> String:
+    return _prefix + (".b.json" if _current == _prefix + ".a.json" else ".a.json")
+
 # Fail closed if the on-disk profile changed since open. This also catches
 # sequential use of stale handles. The host must still serialize writers.
 func _check_banks(target: String, require_missing := false) -> Error:
@@ -654,7 +662,7 @@ func _commit(next: Dictionary, attempt := 0) -> Error:
     if _bank != Bank.CONFIGS:
         next.settings = settings.duplicate(true)
     next.generation += 1
-    var target := _prefix + (".b.json" if _current == _prefix + ".a.json" else ".a.json")
+    var target := _next_bank()
     var status := _check_banks(target)
     if status != OK:
         return status

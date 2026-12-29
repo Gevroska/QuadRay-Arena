@@ -396,11 +396,50 @@ func _run() -> void:
             return
         host.free()
     var status := await _check_careers()
+    if status == 0: status = await _check_stale_selection(folder)
     if status != 0:
         quit(status)
         return
     print("QR_FINAL_OK")
     quit(0)
+
+# A restored reset can relock Tier 1 while the menu still offers Play.
+func _check_stale_selection(folder: String) -> int:
+    var other := preload("res://profile.gd").new()
+    if (preload("res://slots.gd").choose(folder, "classic", 7, "Pilot", "faithful") != OK
+            or other.open_profile(folder, "classic", 7, "a".repeat(64)) != OK
+            or other.record(0, 3, 1, other.EMPTY) != OK):
+        return 60
+    var first := folder.path_join(other._current)
+    var host := Host.new()
+    root.add_child(host)
+    await process_frame
+    _key(KEY_TAB)
+    _key(KEY_ENTER)
+    if not host.reading_catalog or host.player_slots.classic != 7: return 61
+    host.poll_catalog()
+    var panel := host.campaign
+    if not panel.visible or panel._stage != 1 or panel._focus != "play" or other.reset_career() != OK:
+        return 62
+    var second := folder.path_join(other._current)
+    var before := FileAccess.get_file_as_bytes(first)
+    var reset := FileAccess.get_file_as_bytes(second)
+    _key(KEY_ENTER)
+    if (host.menu._code != "CAREER_CHANGED" or not host.menu.retry_catalog or panel.visible
+            or host.connecting or host.now_closing or not host.launches.is_empty()):
+        return 63
+    _key(KEY_ENTER)
+    if not host.reading_catalog: return 64
+    host.poll_catalog()
+    if (not panel.visible or panel._stage != 0 or panel._skill != 1 or host.profile.is_unlocked(1)
+            or host.connecting or not host.launches.is_empty() or first == second or before.is_empty()
+            or reset.is_empty() or FileAccess.get_file_as_bytes(first) != before
+            or FileAccess.get_file_as_bytes(second) != reset):
+        return 65
+    _key(KEY_ENTER)
+    if not host.connecting or host.launches != ["PATH 0", "STAGE 0 1"]: return 66
+    host.free()
+    return 0
 
 func _select(panel, action: String) -> bool:
     for step in panel._actions.size():
@@ -452,6 +491,9 @@ func _check_careers() -> int:
                     return 28
                 var bank := folder.path_join(other._current)
                 var before := FileAccess.get_file_as_bytes(bank)
+                # Even a stale Play callback must leave an unsaved win available for Retry.
+                host.play_stage(0, level)
+                if not host.saving or not panel.visible or not host.launches.is_empty(): return 67
                 _key(KEY_ENTER)
                 if (not host.saving or panel._result.save_error != ERR_BUSY or panel._actions != ["retry"]
                         or panel._result.rank != 1 or host.profile.is_unlocked(1) or before.is_empty()

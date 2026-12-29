@@ -125,17 +125,41 @@ func _setup(warm: Programs) -> bool:
     validity = _target(RenderingDevice.DATA_FORMAT_R8_UNORM)
     device_depth = _target(RenderingDevice.DATA_FORMAT_R32_SFLOAT)
     previous_depth = _target(RenderingDevice.DATA_FORMAT_R32_SFLOAT)
+    _set = _bind(_source.moving_vertices, _poses)
+    return _set.is_valid()
+
+func _bind(vertices: RID, poses: RID) -> RID:
     var entries: Array[RDUniform] = []
-    for rid: RID in [_primary, _source.world_vertices, _source.moving_vertices,
-            _poses, _params, motion, validity, device_depth, previous_depth]:
-        if not rid.is_valid(): return false
+    for rid: RID in [_primary, _source.world_vertices, vertices,
+            poses, _params, motion, validity, device_depth, previous_depth]:
+        if not rid.is_valid(): return RID()
         var item := RDUniform.new()
         item.binding = entries.size()
         item.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE if item.binding == 0 or item.binding >= 5 else RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
         item.add_id(rid)
         entries.append(item)
-    _set = _rd.uniform_set_create(entries, programs.shader, 0)
-    return _set.is_valid()
+    return _rd.uniform_set_create(entries, programs.shader, 0)
+
+# Render owner only. Scene keeps the old vertices alive until this set
+# and its pose buffer have been replaced. Output image identities survive.
+func grow_actors(scene: Scene, vertices: RID, capacity: int) -> bool:
+    if (not is_bound_to(scene) or _rd != RenderingServer.get_rendering_device()
+            or capacity <= scene.capacity() or capacity > Scene.MAX_TRIANGLES
+            or not vertices.is_valid() or vertices == scene.moving_vertices): return false
+    var slot := _owned.find(_poses)
+    if slot < 0: return false
+    var poses := _rd.storage_buffer_create(capacity * POSE_BYTES)
+    if not poses.is_valid(): return false
+    var bindings := _bind(vertices, poses)
+    if not bindings.is_valid():
+        _rd.free_rid(poses)
+        return false
+    _rd.free_rid(_set)
+    _rd.free_rid(_poses)
+    _set = bindings
+    _poses = poses
+    _owned[slot] = poses
+    return true
 
 func is_bound_to(scene: Scene) -> bool:
     return (_rd != null and scene != null and scene == _source and scene.primary == _primary
