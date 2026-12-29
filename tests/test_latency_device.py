@@ -11,9 +11,17 @@ from tools import prep
 
 
 HARNESS = r"""// SPDX-License-Identifier: GPL-2.0-or-later
+#include <chrono>
+struct FixtureClock {
+    using time_point = std::chrono::steady_clock::time_point;
+    inline static time_point stamp{};
+    static time_point now() noexcept { return stamp; }
+};
+#define QR_LATENCY_TEST_CLOCK FixtureClock
 #include "latency_device.hpp"
 #include <cassert>
 using namespace qr::latency;
+using namespace std::chrono_literals;
 
 static auto physical = reinterpret_cast<VkPhysicalDevice>(1);
 static auto device = reinterpret_cast<VkDevice>(2);
@@ -254,6 +262,7 @@ int main() {
     assert(swap.pNext == &swap_tail && !swap_tail.pNext && !open());
     using Access = Reflex::HostAccess;
     using Recovery = LatencySession::Recovery;
+    auto &now = FixtureClock::stamp;
     auto recover = [&](LatencySession::Ticket ticket, Mode mode = Mode::on) {
         return session.recover_timeout(ticket, device, chain, mode, Access::quiescent);
     };
@@ -360,9 +369,19 @@ int main() {
     for (Mode mode : {Mode::off, Mode::on}) {
         const auto old = timeline;
         const auto before = destroyed;
+        const auto initial = dispatches;
         assert(recover(ticket, mode) == Recovery::pending && !r.available());
+        assert(dispatches == initial + 1); // Immediate even on a newly replaced timeline.
         assert(timeline == old && destroyed == before && !r.begin(id + 1, 1000));
         timeout = false;
+        for (unsigned i = 0; i < 32; ++i) assert(recover(ticket, mode) == Recovery::pending);
+        now += 11999us;
+        assert(recover(ticket, mode) == Recovery::pending);
+        assert(recover(retired) == Recovery::rejected);
+        assert(session.recover_timeout(ticket, device, foreign, mode, Access::quiescent) == Recovery::rejected);
+        assert(session.recover_timeout(ticket, device, chain, mode, Access::busy) == Recovery::rejected);
+        assert(dispatches == initial + 1 && timeline == old && destroyed == before);
+        now += 1us;
         assert(recover(ticket, mode) == Recovery::reopened && r.available());
         assert(enabled == (mode == Mode::on) && timeline != old && swaps == creations);
         assert(destroyed == before + 1 && !value && !run.poll() && run.reset(r, 1));
@@ -388,20 +407,44 @@ int main() {
     finish();
     assert(recover(ticket) == Recovery::rejected);
 
-    // Exhaustion ends recovery. Normal close still waits for the outstanding signal.
+    // A long gap allows one poll, with no catch-up burst. The eighth can still succeed.
+    static_assert(LatencySession::drain_polls == 8);
+    for (bool signal : {false, true}) {
+        assert(open() == VK_SUCCESS);
+        ticket = session.ticket();
+        timeout = true;
+        assert(!r.begin(1, 1000)); // No optional expiry output.
+        const auto initial = dispatches;
+        for (unsigned i = 1; i < LatencySession::drain_polls; ++i) {
+            assert(recover(ticket) == Recovery::pending);
+            assert(recover(ticket) == Recovery::pending && dispatches == initial + i);
+            now += i == 1 ? 120ms : 12ms;
+        }
+        timeout = !signal;
+        if (signal) {
+            assert(recover(ticket) == Recovery::reopened && r.available());
+        } else {
+            assert(recover(ticket) == Recovery::failed && dispatches == initial + 8);
+            assert(!session.close()); // Teardown still polls the outstanding signal.
+            timeout = false;
+            assert(recover(ticket) == Recovery::rejected);
+        }
+        finish();
+    }
+
+    // Shutdown and loss cancel recovery immediately, even inside the interval.
     assert(open() == VK_SUCCESS);
-    ticket = session.ticket();
-    timeout = true;
-    assert(!r.begin(1, 1000)); // No optional expiry output.
-    for (unsigned i = 1; i < LatencySession::drain_polls; ++i)
-        assert(recover(ticket) == Recovery::pending);
-    assert(recover(ticket) == Recovery::failed && !session.close());
+    expire(1);
+    assert(recover(session.ticket()) == Recovery::pending);
+    const auto before_close = dispatches;
+    assert(!session.close() && recover(session.ticket()) == Recovery::rejected);
+    assert(dispatches == before_close + 1);
     timeout = false;
-    assert(recover(ticket) == Recovery::rejected);
     finish();
 
     assert(open() == VK_SUCCESS);
     expire(1);
+    assert(recover(session.ticket()) == Recovery::pending);
     timeout = false;
     r.observe_device_result(device, VK_ERROR_DEVICE_LOST);
     retire_lost();

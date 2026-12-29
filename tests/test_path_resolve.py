@@ -678,7 +678,7 @@ class PathResolveTests(unittest.TestCase):
         # before computing either highlight support or spatial color weights.
         self.assertIn("rgb+=weight*at_center(tap.rgb,a.rgb,old_a.rgb,min(n.w,old_n.w));", temporal)
         self.assertIn("c=at_center(max(c,vec3(0.0)),a.rgb,other_a.rgb,min(n.w,other_n.w));"
-                      "brightest=max(brightest,peak(c));sum+=c;", temporal)
+                      "floatvalue=peak(c);runner_up=max(runner_up,min(brightest,value));", temporal)
         self.assertRegex(spatial, r"c=at_center\(c,a,b,min\(n.w,m.w\)\);[^{}]+color_edge=peak\(abs\(base.rgb-c\)")
 
     def test_absolute_and_relative_diffuse_edges(self):
@@ -1290,6 +1290,39 @@ class PathResolveTests(unittest.TestCase):
         # A bright background seen through a gap cannot influence the foreground estimate.
         self.assertEqual(limit_peak(spark, support + [(SKY, 512)]), limit_peak(spark, support))
         self.assertEqual(limit_peak(spark, support[:3] + [(SKY, 0)] * 5), spark)
+
+    def test_isolated_neighbor_cannot_keep_stale_lighting(self):
+        # Flat stationary patch, age one before a lighting change. Independently
+        # test each sample against every other sample in the same footprint.
+        def resolve(values, bound_neighbors=True):
+            samples = []
+            for i, value in enumerate(values):
+                others = [(WALL, v) for j, v in enumerate(values) if j != i]
+                limited = limit_peak((value,) * 3, others)[0]
+                samples.append(limited if i == 0 or bound_neighbors else value)
+            mean = sum(samples) / len(samples)
+            variance = sum((x - mean)**2 for x in samples) / len(samples)
+            radius = 2*sqrt(variance) + .125*mean + .01
+            prior = 8.
+            if abs(prior - mean) > 2*radius:
+                return samples[0], 1
+            clipped = min(mean + radius, max(mean - radius, prior))
+            return (samples[0] + clipped) / 2, 2
+
+        single = [.125]*8 + [64.]
+        self.assertEqual(resolve(single, False), (4.0625, 2))
+        self.assertEqual(resolve(single), (.125, 1))
+        self.assertEqual(resolve(single[::-1]), (1.25, 1))
+        pair = [.125]*7 + [64., 64.]
+        self.assertEqual(resolve(pair), (4.0625, 2))
+        self.assertEqual(resolve(pair[::-1]), (36., 2))
+        # Three supporting samples remain insufficient at a silhouette.
+        self.assertEqual(resolve([.125]*3 + [64.]), (4.0625, 2))
+        code = "".join(TEMPORAL.split())
+        self.assertIn("strongest=c;c=previous;brightest=value;}sum+=c;squares+=c*c;", code)
+        self.assertIn("floattap_ceiling=FIREFLY_GAIN*max(peak(current),runner_up)+FIREFLY_FLOOR;"
+                      "if(count>=FIREFLY_SUPPORT&&brightest>tap_ceiling)strongest*=tap_ceiling/brightest;"
+                      "sum+=strongest;squares+=strongest*strongest;vec3mean=", code)
 
     def test_spatial_taps_follow_current_history_class(self):
         # The private diffuse alpha is the class, even where ordinary

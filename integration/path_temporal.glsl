@@ -410,6 +410,8 @@ void main() {
     vec3 squares = vec3(0.0);
     float count = 0.0;
     float brightest = 0.0;
+    float runner_up = 0.0;
+    vec3 strongest = vec3(0.0);
     // The path scene has constant sky radiance. Only surface hits need a
     // neighborhood estimate. Never mix shadow or radiance into the guides.
     if (z > 0.0) {
@@ -437,7 +439,16 @@ void main() {
             if (!finite4(vec4(c,0.0))) continue;
             if (i < 4) sides[i] = true;
             c = at_center(max(c,vec3(0.0)),a.rgb,other_a.rgb,min(n.w,other_n.w));
-            brightest = max(brightest,peak(c));
+            // Hold the strongest tap out of both moments. Subtracting its
+            // square later can erase the variance of all the dimmer taps.
+            float value = peak(c);
+            runner_up = max(runner_up,min(brightest,value));
+            if (value > brightest) {
+                vec3 previous = strongest;
+                strongest = c;
+                c = previous;
+                brightest = value;
+            }
             sum += c;
             squares += c*c;
             count += 1.0;
@@ -450,6 +461,12 @@ void main() {
     vec4 history;
     float age = 1.0;
     if (reproject(p,size,z,n,a,tag,current,history)) {
+        // A single noisy neighbor must not authorize stale lighting at
+        // this pixel. The center and all other taps can support a real edge.
+        float tap_ceiling = FIREFLY_GAIN*max(peak(current),runner_up) + FIREFLY_FLOOR;
+        if (count >= FIREFLY_SUPPORT && brightest > tap_ceiling) strongest *= tap_ceiling/brightest;
+        sum += strongest;
+        squares += strongest*strongest;
         vec3 mean = (sum + current)/(count+1.0);
         vec3 variance = (squares + current*current)/(count+1.0) - mean*mean;
         vec3 radius = 2.0*sqrt(max(variance,vec3(0.0))) + 0.125*mean + 0.01;

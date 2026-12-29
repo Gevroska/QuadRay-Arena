@@ -267,6 +267,14 @@ func check_reveal(rd: RenderingDevice, vectors: Motion, target: Resolve) -> Stri
         ids.resize(size.x * size.y * 16)
         ids.fill(0)
         _rotating_edge(i, distance, color, velocity, ids)
+        # Two stationary wall patches dim together. Only the lower patch
+        # has a second bright tap supporting the first one on frame two.
+        for y: int in [8, 56]:
+            var patch := Rect2i(10, y - 2, 5, 5)
+            velocity.fill_rect(patch, Color.BLACK)
+            if i == 0: color.fill_rect(patch, Color(8, 8, 8))
+            if i == 1: color.set_pixel(12, y, Color(64, 64, 64))
+        if i == 1: color.set_pixel(13, 56, Color(64, 64, 64))
         var projected := distance.get_data()
         for y in size.y:
             for x in range(left, left + 4):
@@ -314,6 +322,21 @@ func check_reveal(rd: RenderingDevice, vectors: Motion, target: Resolve) -> Stri
         var output := rd.texture_get_data(target.color, 0)
         if history.size() != size.x * size.y * 8 or output.size() != history.size():
             return "reveal_readback_%d" % i
+        if i == 1:
+            for y in range(7, 10):
+                for x in range(11, 14):
+                    var offset := (y * size.x + x) * 8
+                    var expected := 1.25 if x == 12 and y == 8 else low.r
+                    if history.decode_half(offset) != expected or history.decode_half(offset + 6) != 1.0:
+                        return "firefly_history_%d_%d_%f" % [x, y, history.decode_half(offset)]
+            # With two bright taps the neighboring history remains valid,
+            # and both lit texels must still blend their full HDR values.
+            for y: int in [55, 56]:
+                for x: int in [12, 13]:
+                    var offset := (y * size.x + x) * 8
+                    var expected := 36.0 if y == 56 else 4.0625
+                    if history.decode_half(offset) != expected or history.decode_half(offset + 6) != 2.0:
+                        return "firefly_support_%d_%d_%f" % [x, y, history.decode_half(offset)]
         for quadrant: int in 4:
             for mask: int in 4:
                 var offset := ((8 + 16 * quadrant) * size.x + 146 + 4 * mask) * 8
@@ -354,6 +377,7 @@ func check_reveal(rd: RenderingDevice, vectors: Motion, target: Resolve) -> Stri
             var value := output.decode_half((32 * size.x + x) * 8)
             if not is_finite(value) or absf(value - 0.140625) > 0.001:
                 return "reveal_control_%d_%d_%f" % [i, x, value]
+    print("QR_PATH_FIREFLY_HISTORY neighbors=8 supported=4")
     print("QR_PATH_CORNER_HISTORY frames=3 blocked=12 controls=4")
     print("QR_PATH_ROTATING_EDGE frames=3 sides=2")
     print("QR_PATH_ACTOR_SEAMS frames=3 motion=4 projection=2 shear=1")

@@ -4,6 +4,7 @@
 #include "latency.hpp"
 
 #ifdef QR_LATENCY_VULKAN
+#include <chrono>
 #include <cstring>
 
 namespace qr::latency {
@@ -135,6 +136,12 @@ public:
 // or close_after_device_loss() succeeds, including after a failed open.
 // Never wait on the simulation thread.
 class LatencySession {
+#ifdef QR_LATENCY_TEST_CLOCK
+    // The single-translation-unit mock dispatch advances time without sleeping.
+    using PollClock = QR_LATENCY_TEST_CLOCK;
+#else
+    using PollClock = std::chrono::steady_clock;
+#endif
     Reflex reflex_;
     VkDevice device_{};
     VkSwapchainKHR swapchain_{};
@@ -144,6 +151,7 @@ class LatencySession {
     const VkAllocationCallbacks *allocator_{};
     uint64_t generation_{};
     unsigned polls_{};
+    PollClock::time_point last_poll_{};
 
     static VkResult new_timeline(PFN_vkCreateSemaphore create, VkDevice device,
                                  const VkAllocationCallbacks *allocator, VkSemaphore &out) {
@@ -155,6 +163,7 @@ class LatencySession {
 
     void release_timeline() {
         if (timeline_) destroy_(device_, timeline_, allocator_);
+        polls_ = 0;
         timeline_ = {};
         swapchain_ = {};
         device_ = {};
@@ -236,6 +245,12 @@ public:
             (mode != Mode::off && mode != Mode::on && mode != Mode::boost))
             return Recovery::rejected;
 
+        // Several presentation hooks can visit the same detached timeout.
+        // Only a real poll starts a new interval. The first is immediate.
+        const auto now = PollClock::now();
+        if (polls_ && now - last_poll_ < std::chrono::milliseconds{12})
+            return Recovery::pending;
+        last_poll_ = now;
         ++polls_;
         if (!r.ready(0)) {
             if (r.timed_out_ && polls_ < drain_polls) return Recovery::pending;
