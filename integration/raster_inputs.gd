@@ -110,7 +110,8 @@ var _mode := ""
 var _rd: RenderingDevice
 var _resources: Array[RID] = []
 var _grid := Grid.new()
-var _pipelines := preload("res://native_pipeline.gd").new()
+const Pipelines := preload("res://native_pipeline.gd")
+var _pipelines := Pipelines.new()
 var _params: RID
 var _pipeline: RID
 var _shader: RID
@@ -340,7 +341,13 @@ func _world(renderer: Variant, data: PackedByteArray) -> bool:
     if dl == RenderingDevice.INVALID_ID: return false
     var shift := viewport_shift(camera.jitter, input_size)
     var last := RID()
+    var reset_draw := Pipelines.main_depth_reset(data, first, split)
     for i in split:
+        if i == reset_draw:
+            _rd.draw_list_end()
+            dl = _rd.draw_list_begin(_grid._fb, RenderingDevice.DRAW_CLEAR_DEPTH, PackedColorArray(), 1.0, 0)
+            if dl == RenderingDevice.INVALID_ID: return false
+            last = RID()
         var p := first + i * 144
         var a := data.decode_u32(p + 96)
         var b := data.decode_u32(p + 100)

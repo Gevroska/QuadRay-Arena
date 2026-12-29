@@ -2,6 +2,7 @@
 extends RefCounted
 
 const HudLayout := preload("res://hud_layout.gd")
+const Pipelines := preload("res://native_pipeline.gd")
 
 var rd: RenderingDevice
 var target: RID
@@ -21,7 +22,7 @@ var fb: RID
 var shader: RID
 var mesh: RID
 var mesh_set: RID
-var pipelines = preload("res://native_pipeline.gd").new()
+var pipelines = Pipelines.new()
 var images := {}
 var samplers := {}
 var cumulative := PackedInt64Array([0,0,0,0,0,0,0,0])
@@ -406,7 +407,17 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
     var last := RID()
     var first_draw: int = raster_sr.split if raster_active else 0
     p = length+64 + 144 * first_draw
+    var reset_draw := -1
+    if not traced and not raster_active:
+        reset_draw = Pipelines.main_depth_reset(data, p, count)
     for i in range(first_draw, count):
+        if i == reset_draw:
+            rd.draw_list_end()
+            dl = rd.draw_list_begin(fb, RenderingDevice.DRAW_CLEAR_DEPTH, PackedColorArray(), 1.0, 0)
+            if dl == RenderingDevice.INVALID_ID:
+                fail("world depth")
+                return
+            last = RID()
         if p == sight:
             p += 144
             continue

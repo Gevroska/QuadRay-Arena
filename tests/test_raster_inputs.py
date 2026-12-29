@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Headless synthetic fixtures for the desktop raster camera and SR draw split."""
+"""Synthetic headless and Vulkan checks for raster views, depth and SR draw splitting."""
 import os
 from pathlib import Path
 import shutil
@@ -15,6 +15,7 @@ extends SceneTree
 
 const Planner := preload("res://raster_inputs.gd")
 const Renderer := preload("res://native_render.gd")
+const Pipeline := preload("res://native_pipeline.gd")
 
 func packet(entries: Array) -> PackedByteArray:
     var b := PackedByteArray()
@@ -171,8 +172,41 @@ func resize_check(target: Vector2i) -> String:
     if route.resize_sr(null,1,LARGE,target): return "retired"
     return ""
 
+func depth_reset_check() -> String:
+    # A full secondary view alone qualifies for native depth isolation.
+    # Raster SR still requires a preceding full-screen background.
+    var data := packet([[0,0],[0,0]])
+    var first := 64 + 2 * 96
+    data.encode_u32(first+140,3)
+    if Pipeline.main_depth_reset(data,first,2) != 1: return "native secondary"
+    if Planner.world_draw_count(data) != -1: return "secondary without background split"
+    if Pipeline.main_depth_reset(data.slice(0,first+287),first,2) != -1: return "short draw"
+    for tag in [0x51520402,0x51520403]:
+        data.encode_u32(60,tag)
+        if Pipeline.main_depth_reset(data,first,2) != -1: return "legacy depth reset"
+
+    data = packet([[1,0],[0,0],[0,0],[1,0],[0,0],[2,0]])
+    first = 64 + 6 * 96
+    data.encode_u32(first+136,2)
+    data.encode_u32(first+140,0)
+    for i in [1,2]: data.encode_u32(first+144*i+140,3)
+    var original := data.duplicate()
+    if (Planner.world_draw_count(data) != 5 or Pipeline.main_depth_reset(data,first,6) != 3
+            or Pipeline.main_depth_reset(data,first,5) != 3 or data != original):
+        return "secondary group before actor"
+    if Pipeline.main_depth_reset(data,first,3) != -1: return "no main depth"
+    # Reject a cropped view, HUD, invalid source, or interrupted prefix.
+    for edit in [[0,124,96],[0,140,1],[1,116,1],[1,92,2],[1,140,1],[2,136,2],
+            [3,92,2],[3,120,1],[3,128,54],[3,136,2],[3,140,0],[3,140,4]]:
+        var changed := data.duplicate()
+        changed.encode_u32(first+144*edit[0]+edit[1],edit[2])
+        if Pipeline.main_depth_reset(changed,first,6) != -1: return "invalid prefix %s" % [edit]
+    return ""
+
 func check() -> String:
     if RenderingServer.get_rendering_device() != null: return "expected a dummy renderer"
+    var depth_issue := depth_reset_check()
+    if not depth_issue.is_empty(): return depth_issue
     for target in [QHD,UHD]:
         var issue := resize_check(target)
         if not issue.is_empty(): return issue
@@ -336,6 +370,49 @@ func _scene(draws: Array, i: int) -> PackedByteArray:
             data.encode_u32(pos+28,spec[3])
     return data
 
+func _depth_isolation(renderer: Renderer, route: Planner, frame: int) -> String:
+    # All three opaque draws reuse the same pipeline. The main triangles
+    # overlap on the left and leave the secondary color exposed on the right.
+    var secondary := [0x100,16.0,-0.5,0xffff0000,1]
+    var main := [0x100,64.0,0.5,0xff00ff00,1]
+    var behind := [0x100,96.0,0.75,0xff0000ff,1]
+    var rd := renderer.rd
+    for sr in [false,true]:
+        var draws := [secondary,main,behind]
+        if sr: draws.push_front([0x22,32.0,0.0,0xff000000,2])
+        var data := _scene(draws,frame)
+        var first := 64 + 96*draws.size()
+        if sr:
+            data.encode_u32(first+136,2)
+            data.encode_u32(first+140,0)
+        data.encode_u32(first+144*int(sr)+140,3)
+        for j in [draws.size()-2,draws.size()-1]:
+            data.encode_float(64+96*j+32,1.0)
+            data.encode_float(64+96*j+64+4,1.0)
+        var size := route.input_size if sr else renderer.extent
+        var left := (size.y / 2) * size.x + size.x / 4
+        var right := left + size.x / 2
+        if sr:
+            if rd.buffer_update(renderer.mesh,0,first,data) != OK: return "depth mesh"
+            if not route.prepare(data,"faithful") or not route._world(renderer,data) or not route._guides(data):
+                return "depth dispatch"
+            var clean := rd.texture_get_data(route.clean,0)
+            var mask := rd.texture_get_data(route.fallback_mask,0)
+            if clean.decode_half(left*8+2) < 0.99 or clean.decode_half(right*8+4) < 0.99:
+                return "SR primary or secondary color"
+            if mask[left] != 0 or mask[right] != 255: return "secondary coverage"
+            if not route.camera.commit(5+frame): return "depth commit"
+        else:
+            renderer.draw(data,{},"faithful")
+            if renderer.failed: return "native depth draw"
+            var pixels := rd.texture_get_data(renderer.target,0)
+            if pixels.decode_u32(left*4) != main[3] or pixels.decode_u32(right*4) != secondary[3]:
+                return "native primary or secondary color"
+        var depth := rd.texture_get_data(route.device_depth if sr else renderer.zbuffer,0)
+        if depth.decode_float(left*4) != 0.75 or depth.decode_float(right*4) != 1.0:
+            return "depth isolation sr=%s" % sr
+    return ""
+
 func _exercise(renderer: Renderer, route: Planner) -> String:
     var rd := renderer.rd
     if not renderer.register_image(1, PackedInt32Array([1,1,1,0,-1]).to_byte_array()): return "image"
@@ -388,7 +465,9 @@ func _exercise(renderer: Renderer, route: Planner) -> String:
             return "background dispatch"
         if rd.texture_get_data(route.fallback_mask,0)[180*640+320] != 255: return "background mask %d" % j
         if not route.camera.commit(5+cases.size()+j): return "background commit"
-    return _presentation(renderer, route, cases.size()+2)
+    var issue := _depth_isolation(renderer,route,cases.size()+2)
+    if not issue.is_empty(): return issue
+    return _presentation(renderer, route, cases.size()+3)
 
 # Allow a synthetic SR writer to clear slot 5 without an additional shader.
 class ClearTargets extends "res://path_targets.gd":

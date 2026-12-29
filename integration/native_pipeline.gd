@@ -6,6 +6,32 @@ var shader: RID
 var fb_format: int
 var cache := {}
 
+# Desktop raster camera v1 shares a color target across views. A reflected
+# view uses a different eye, so its depth cannot occlude the primary view.
+# Only recognize a leading group of full secondary views. HUD draws reuse
+# the source field, and a background model alone is not a secondary view.
+static func main_depth_reset(data: PackedByteArray, first: int, count: int) -> int:
+    if (first < 64 or count < 2 or count > 4096 or first > data.size() - count * 144
+            or data.decode_u32(60) != 0x51520404):
+        return -1
+    var secondary := false
+    for i in count:
+        var p := first + i * 144
+        var kind := data.decode_u32(p + 92)
+        var overlay := data.decode_u32(p + 136)
+        var source := data.decode_u32(p + 140)
+        if (kind == 2 or kind > 3 or overlay > 2
+                or data.decode_s32(p + 116) != 0 or data.decode_s32(p + 120) != 0
+                or data.decode_s32(p + 124) != 960 or data.decode_s32(p + 128) != 540):
+            return -1
+        if overlay == 2:
+            if secondary or source != 0: return -1
+            continue
+        if source != 3:
+            return i if secondary and source in [1, 2] else -1
+        secondary = true
+    return -1
+
 func init(device: RenderingDevice, program: RID, fmt: int) -> void:
     rd = device
     shader = program
