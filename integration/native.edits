@@ -388,6 +388,7 @@
 +}
 +#define QR_WORLD_TRANSPORT
 +#include "world_bus.h"
++#define QR_WORLD_PORTALS tr.world->entityString
 +#include "world_extract.h"
 +#include "world_models.h"
 +#include "world_frame.h"

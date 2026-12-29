@@ -18,6 +18,8 @@
 // Static v2 only. The exact low word below and a positive high word
 // denote a nonblocking additive area source with no UV transform.
 #define QR_WORLD_LIGHT_ONLY 0x8003u
+// Static v2 planar reflector. Exact word, no image, cutoff or roughness.
+#define QR_WORLD_MIRROR 2u
 #define QR_ACTOR_VERSION 0x51525703u
 // Actor v3 only. Exact low bits 0..2 combined, plus optional visibility.
 // An identity-colored opaque image is unlit at the primary hit only.

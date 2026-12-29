@@ -643,6 +643,62 @@ static func _wall_edge(probe, side: int, shift: float, moving: bool) -> String:
         if rid.is_valid(): rd.free_rid(rid)
     return issue
 
+# Trace a light behind the eye, then the environment. Deliberately wrong
+# vertex normals must not rotate a planar reflection or its RR guide.
+static func check_planar(probe, camera: PackedByteArray) -> String:
+    var scene = probe.scene
+    var rd: RenderingDevice = probe.rd
+    var atlas: RID = probe.atlas
+    var size: Vector2i = scene.extent()
+    var mirror := PackedFloat32Array([1,1,1,0, 0,0,0,0, 0,0,0,0]).to_byte_array()
+    mirror.encode_u32(40, PLANAR_MIRROR | 1)
+    mirror.encode_u32(44, 1)
+    var panel: PackedByteArray = probe._quad(8, 0, 3)
+    for p in range(0, panel.size(), VERTEX_BYTES):
+        panel.encode_float(p + 28, -0.8)
+        panel.encode_float(p + 32, 0.6)
+    var light: PackedByteArray = probe._quad(-1, 0, 2)
+    for p in range(0, light.size(), VERTEX_BYTES): light.encode_u32(p + 20, 1)
+    var lamp := mirror.duplicate()
+    lamp.encode_u32(40, 1)
+    lamp.encode_float(20, 4.0)
+    lamp.encode_float(28, 0.7)
+    var center := 32 * size.x + 32
+    for target in [true, false]:
+        scene.close()
+        if scene.last_error == "release_hit_range": return scene.last_error
+        var world := panel.duplicate()
+        var table := mirror.duplicate()
+        if target:
+            world.append_array(light)
+            table.append_array(lamp)
+        if not scene.start(16, size, world, 0, table, atlas, PackedByteArray(), 1 if target else 4):
+            return "start_" + scene.last_error
+        for frame in range(1, 4):
+            var skip := frame == 2
+            if not scene.cast_frame(16, frame, camera, PackedByteArray(), PackedByteArray(),
+                    Vector3(2,0,0), Vector2(0.5,0.5), Vector2(1,32), 0, false, 0, false, true, skip):
+                return "cast_" + scene.last_error
+            var expected := [0,4,0] if target else [2,0,0]
+            var images := [scene.radiance, scene.diffuse, scene.specular, scene.normals]
+            var values := [expected, [0,0,0,0], [1,1,1,1], [-1,0,0,0]]
+            for i in images.size():
+                var pixels := rd.texture_get_data(images[i], 0)
+                if pixels.size() != size.x * size.y * 8: return "readback"
+                for j in values[i].size():
+                    var value := pixels.decode_half(center * 8 + j * 2)
+                    if not is_finite(value) or absf(value - float(values[i][j])) > 0.001:
+                        return "guide_%d_%d_%f" % [i, j, value]
+            var depth := rd.texture_get_data(scene.depth, 0)
+            var spec := rd.texture_get_data(scene.hit_distance, 0)
+            if depth.size() != size.x * size.y * 4 or spec.size() != depth.size(): return "distance"
+            var length := 9.0 - 1.0 / 64.0 if target and not skip else 0.0
+            if (not is_equal_approx(depth.decode_float(center * 4), 8.0)
+                    or not is_equal_approx(spec.decode_float(center * 4), length)):
+                return "depth_%d" % frame
+    print("QR_PLANAR_OK frames=6")
+    return ""
+
 # Use the scrolling probe's red/white tile without a transform. The same
 # center ray tests a point shadow looking forward and depth looking back.
 static func check_inverse_cutout(probe, camera: PackedByteArray, reverse: PackedByteArray) -> String:

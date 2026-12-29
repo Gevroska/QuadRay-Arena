@@ -600,6 +600,19 @@ func _run() -> String:
     if not unlit_error.is_empty(): return unlit_error
     var emission_error := _separate_emission(packet)
     if not emission_error.is_empty(): return emission_error
+    var reflector := _static_packet(packet)
+    reflector.encode_u32(32, 0)
+    reflector.encode_u32(36, Atlas.PLANAR_MIRROR)
+    reflector.encode_float(40, 0.0)
+    reflector.encode_float(44, 0.0)
+    if (not result.build(reflector, 7, _fetch) or result.materials.decode_u32(40) != 0x4001
+            or result.materials.decode_u32(44) != 1):
+        return "mirror_record"
+    for pair in [[32, 1], [36, 65538], [40, 1], [44, 1], [4, Atlas.VERSION]]:
+        var bad_mirror := reflector.duplicate()
+        bad_mirror.encode_u32(pair[0], pair[1])
+        if Atlas._valid_material(bad_mirror, 32): return "mirror_fields"
+    if Atlas._valid_material(reflector, 32, true): return "mirror_actor"
     var absorber_error := _absorber(packet)
     if not absorber_error.is_empty(): return absorber_error
     var wall_error := _walls()

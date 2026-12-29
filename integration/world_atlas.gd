@@ -17,6 +17,7 @@ const STATIC_PREFIX := PREFIX + MAX_MATERIALS * UV_BYTES
 const TEXTURE_SLOTS := 8192
 const OVERLAY_MASK := 0x7ffc # Static material bits 2..14 hold a second texture ID.
 const BASE_UV := 0x8000 # With a cover, select paired rotation v1.
+const PLANAR_MIRROR := 2 # Static v2, no base texture or emission.
 const LIGHT_ONLY := 0x8003 # Static v2 additive area source with no visible surface.
 const POOL_BYTES := 256 * 1024 * 1024
 const MAX_SIDE := 8192
@@ -82,6 +83,9 @@ static func _valid_material(packet: PackedByteArray, pos: int, moving := false) 
     if cutoff == -0.5:
         return (packet.decode_u32(4) == (ACTOR_VERSION if moving else STATIC_VERSION)
                 and id > 0 and flags == 0)
+    if flags == PLANAR_MIRROR:
+        return (not moving and packet.decode_u32(4) == STATIC_VERSION
+                and id == 0 and cutoff == 0.0 and roughness == 0.0)
     if flags == 3:
         return not moving and id == 0 and cutoff == 0.0 and roughness == 1.0
     if flags & 2:
@@ -591,6 +595,8 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
             # Pack visibility and primary lighting outside the 14-bit tile origin.
             x |= (flags & ACTOR_MASK) << 16
             if (flags & ~ACTOR_MASK) == ACTOR_UNLIT: x |= 0x4000
+        elif flags == PLANAR_MIRROR:
+            w |= 0x4000
         elif flags == 0 and table.decode_float(src + 8) == 0.0 and tile.solid_black:
             # Only exact opaque static bases. Actors, cutouts, animation,
             # emitters and layered materials keep their original response.

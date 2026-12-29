@@ -782,6 +782,53 @@ static int qr_world_sun(const bmodel_t *model, float direction[3], float irradia
     return 1;
 }
 
+#ifdef QR_WORLD_PORTALS
+// Use a local cursor into the immutable map, independent of the current
+// visibility set. The game places untargeted portal surfaces at mirrors.
+// A targeted or ambiguous plane must never become a reflector.
+static int qr_world_mirror(const srfSurfaceFace_t *face, char *cursor) {
+    if (!cursor || face->numPoints < 3 || face->numPoints > MAX_FACE_POINTS) return 0;
+    float norm = 0;
+    for (int j = 0; j < 3; ++j) norm += face->plane.normal[j] * face->plane.normal[j];
+    if (!qr_world_finite(norm) || fabsf(norm - 1.0f) > 0.001f) return 0;
+    int found = 0;
+    while (cursor) {
+        const char *token = COM_Parse(&cursor);
+        if (!*token) return cursor ? 0 : found;
+        if (strcmp(token, "{")) return 0;
+        int portal = 0, target = 0, valid = 0, seen = 0;
+        float origin[3];
+        for (;;) {
+            token = COM_Parse(&cursor);
+            if (!*token || !strcmp(token, "{")) return 0;
+            if (!strcmp(token, "}")) break;
+            int kind = !Q_stricmp(token, "classname") ? 1 :
+                       !Q_stricmp(token, "target") ? 2 : !Q_stricmp(token, "origin") ? 3 : 0;
+            if (kind && (seen & (1 << kind))) return 0;
+            seen |= 1 << kind;
+            token = COM_Parse(&cursor);
+            if (!cursor || !strcmp(token, "}") || !strcmp(token, "{")) return 0;
+            if (kind == 1) portal = !Q_stricmp(token, "misc_portal_surface");
+            if (kind == 2) target = 1;
+            if (kind == 3) {
+                char extra;
+                valid = sscanf(token, "%f %f %f %c", origin, origin+1, origin+2, &extra) == 3;
+            }
+        }
+        if (!portal) continue;
+        if (!valid) return 0;
+        float distance = 0;
+        for (int j = 0; j < 3; ++j)
+            distance += (origin[j] - face->points[0][j]) * face->plane.normal[j];
+        if (!qr_world_finite(distance)) return 0;
+        if (fabsf(distance) > 64.0f) continue;
+        if (target) return 0;
+        found = 1;
+    }
+    return found;
+}
+#endif
+
 // Append one contiguous brush model, including its nonvisible surfaces.
 static int qr_world_append(QRWorld *out, QRWorldLookup *lookup, const bmodel_t *model,
                            const unsigned *texture_ids, int static_world) {
@@ -800,6 +847,15 @@ static int qr_world_append(QRWorld *out, QRWorldLookup *lookup, const bmodel_t *
         int result = qr_world_material(surface->shader, texture_ids, &material,
                                        static_world ? &uv : NULL);
         if (result < 0) return 0;
+#ifdef QR_WORLD_PORTALS
+        const shader_t *shader = qr_world_shader(surface->shader);
+        if (!result && static_world && *data == SF_FACE && shader->sort == SS_PORTAL &&
+            !shader->defaultShader && !shader->numDeforms &&
+            qr_world_mirror((const srfSurfaceFace_t *)data, QR_WORLD_PORTALS)) {
+            material = (QRWorldMaterial){0, QR_WORLD_MIRROR, 0.0f, 0.0f};
+            result = 1;
+        }
+#endif
         if (!result) {
             ++out->omitted;
             continue;

@@ -12,6 +12,7 @@ const VERTEX_BYTES := 40
 const TRIANGLE_BYTES := 3 * VERTEX_BYTES
 const MATERIAL_BYTES := 48
 const ACTOR_UNLIT := 0x4000
+const PLANAR_MIRROR := 0x4000 # Width bit 14, static only.
 const ABSORBER := 0x8000
 const ACTOR_VISIBILITY := 0xc0000000
 const LIGHT_ONLY := 0x4000 # Y bit 14. Static additive area source.
@@ -272,7 +273,12 @@ static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> boo
         var y := data.decode_u32(p+36)
         var width := data.decode_u32(p+40)
         var height := data.decode_u32(p+44)
-        if (width | height) & 0xc000: return false
+        if width & PLANAR_MIRROR:
+            if (width != (PLANAR_MIRROR | 1) or height != 1 or ((x | y) & ~0x3fff)
+                    or data.decode_float(p+12) != 0.0 or data.decode_float(p+28) != 0.0
+                    or _vector(data,p+16) != Vector3.ZERO or _vector(data,p) != Vector3.ONE):
+                return false
+        elif (width | height) & 0xc000: return false
         var light_only := (y & LIGHT_ONLY) != 0
         var composited := (y & 0x80000000) != 0
         var sky := (height & 0x80000000) != 0
@@ -528,7 +534,7 @@ static func _kinds(materials: PackedByteArray) -> PackedByteArray:
         if materials.decode_u32(offset + 44) & 0x80000000:
             kinds[i] = SKY_APERTURE
         elif ((materials.decode_u32(offset + 32) & ABSORBER)
-                or (materials.decode_u32(offset + 40) & 0x40000000)
+                or (materials.decode_u32(offset + 40) & (0x40000000 | PLANAR_MIRROR))
                 or (materials.decode_u32(offset + 36) & (0xc0000000 | LIGHT_ONLY))):
             kinds[i] = STATIC_ONLY
         elif _vector(materials, offset + 16) != Vector3.ZERO:

@@ -90,6 +90,31 @@ typedef struct {
 } srfTriangles_t;
 typedef struct { surfaceType_t surfaceType; int width, height; drawVert_t verts[9]; } srfGridMesh_t;
 
+// Model the renderer's shared token buffer, including quoted origin triples.
+#include <stdio.h>
+#include <string.h>
+#define SS_PORTAL 1
+#define Q_stricmp strcmp
+static char *entities;
+#define QR_WORLD_PORTALS entities
+static char *COM_Parse(char **s) {
+    static char token[128];
+    char *start = *s;
+    while (*start == ' ') ++start;
+    token[0] = 0;
+    if (!*start) {
+        *s = NULL;
+        return token;
+    }
+    int quoted = *start == '"';
+    start += quoted;
+    size_t n = strcspn(start, quoted ? "\"" : " ");
+    if (n >= sizeof(token)) { *s = NULL; return token; }
+    memcpy(token, start, n);
+    token[n] = 0;
+    *s = start + n + (quoted && start[n]);
+    return token;
+}
 #include "world_extract.h"
 #include "sun_parser.h"
 
@@ -1509,6 +1534,38 @@ int main(void) {
         .points = {{0, 0, 7}, {4, 0, 7}, {0, 2, 7, -2.5f, 3.25f, 0.5f, 0.5f}},
         .indices = {2, 0, 1}
     };
+    shader_t portal = {.sort = SS_PORTAL};
+    msurface_t window = {&face.surfaceType, &portal};
+    bmodel_t room = {&window, 1};
+    entities = "{ classname worldspawn } { origin \"0 0 71\" classname misc_portal_surface } "
+               "{ classname misc_portal_surface target camera origin \"0 0 72\" }";
+    assert(extract(&room) && world.materials == 1 && world.triangles == 1);
+    assert(world.table[0].flags == QR_WORLD_MIRROR && world.table[0].texture == 0 &&
+           world.table[0].roughness == 0 && world.table[0].cutoff == 0);
+    face.plane.normal[2] = 0;
+    assert(!extract(&room) && world.omitted == 1);
+    face.plane.normal[2] = 1;
+    portal.numDeforms = 1;
+    assert(!extract(&room) && world.omitted == 1);
+    portal.numDeforms = 0;
+    char *rejected[] = {NULL, "",
+        "{ classname misc_portal_surface origin \"0 0 7\" } \"\" "
+        "{ classname misc_portal_surface target remote origin \"0 0 7\" }",
+        "{ classname misc_portal_surface origin \"0 0 72\" origin \"0 0 7\" }",
+        "{ classname other classname misc_portal_surface origin \"0 0 7\" }",
+        "{ classname other origin \"0 0 7\" }",
+        "{ classname misc_portal_surface target remote origin \"0 0 7\" }",
+        "{ classname misc_portal_surface origin \"0 0 7\" } "
+        "{ origin \"0 0 6\" target remote classname misc_portal_surface }",
+        "{ classname misc_portal_surface origin \"0 0 72\" }",
+        "{ classname misc_portal_surface origin \"0 0 NaN\" }",
+        "{ classname misc_portal_surface origin \"0 0\" }",
+        "{ classname misc_portal_surface origin \"0 0 7\""};
+    for (size_t case_id = 0; case_id < sizeof(rejected)/sizeof(*rejected); ++case_id) {
+        entities = rejected[case_id];
+        assert(!extract(&room) && world.omitted == 1);
+    }
+    entities = NULL;
     check_layers(&face.surfaceType);
     check_uv_modifiers(&face.surfaceType);
     check_selected_uv(&face.surfaceType);

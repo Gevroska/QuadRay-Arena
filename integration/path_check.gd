@@ -2117,6 +2117,10 @@ func _scrolling_mask(camera: PackedByteArray) -> void:
     if not issue.is_empty():
         _finish("inverse_cutout_" + issue)
         return
+    issue = ContrastScene.check_planar(self, camera)
+    if not issue.is_empty():
+        _finish("planar_" + issue)
+        return
     issue = _absorber(camera)
     if not issue.is_empty():
         _finish("absorber_" + issue)

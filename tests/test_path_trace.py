@@ -340,7 +340,7 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("sources.size(), sun_count]).to_byte_array())\n"
                       "    pc.append_array(PackedInt32Array([dynamic_count, int(range_lights), int(raster_sky),\n"
                       "            int(skip_mirror_guide)]).to_byte_array())", SCENE)
-        self.assertIn("if (view.groups.w == 0u && !s.absorber && dot(reflection,s.geometric) > 0.0)", SHADER)
+        self.assertIn("if ((s.mirror || view.groups.w == 0u) && !s.absorber && dot(reflection,s.geometric) > 0.0)", SHADER)
         self.assertEqual(unpack_from("<2f", view, 96), (1, 32))
         self.assertEqual(unpack_from("<4I", view, 80), (2, 1, 99, 1 << 30))
         self.assertIn("pc.encode_u64(88,frame_id)", SCENE)
@@ -639,7 +639,7 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("vec3 bsdf = scatter(s,wo,wi,pdf);", direct)
         self.assertIn("return bsdf * sun.intensity.rgb;", direct)
         self.assertNotRegex(direct, r"choose_light|random|falloff|previous_pdf")
-        loop = SHADER.split("for (int bounce =")[1].split("if (!continuation) break;")[0]
+        loop = SHADER.split("for (int bounce =")[1].rsplit("if (!continuation) break;", 1)[0]
         self.assertIn("if (view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);", loop)
         self.assertIn("trace_scene(origin, wi, 0.001, MAX_DISTANCE, NO_SHADOW, SKY, false)", direct)
         self.assertIn("if (!sky_aperture(visible.id)) return vec3(0.0);", direct)
@@ -678,7 +678,7 @@ class PathTraceTests(unittest.TestCase):
                                  r"sky_guides\(p\);")
         self.assertIn("result = view.groups.z != 0u ? vec3(0.0) : view.sky.rgb;", SHADER)
         self.assertIn("result += throughput * view.sky.rgb;", SHADER.split("void main()")[0])
-        self.assertIn("if (!sky_aperture(reflected.id)) length_spec = reflected.distance;", SHADER)
+        self.assertIn("if (view.groups.w == 0u && !sky_aperture(reflected.id)) length_spec = reflected.distance;", SHADER)
 
     def test_path_sampling_keeps_single_guides_and_linear_average(self):
         main = SHADER.split("void main()")[1]

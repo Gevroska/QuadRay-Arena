@@ -256,6 +256,7 @@ struct Surface {
     float roughness;
     bool unlit;
     bool absorber;
+    bool mirror;
 };
 
 // Both the light sample and the BSDF hit must use the same current set.
@@ -285,8 +286,11 @@ Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf, bool camera_hit) {
     n = normalize(n);
     if (dot(n,g) < 0.0) n = -n;
     if (dot(n,outgoing) <= 0.0) n = g;
+    // Ideal planar reflection uses the face plane, never the interpolated normal.
+    if ((m.rect.z & 0x4000u) != 0u)
+        return Surface(g, g, vec3(0.0), vec3(0.0), 0.0, false, false, true);
     if ((m.rect.x & ABSORBER) != 0u)
-        return Surface(g, n, vec3(0.0), vec3(0.0), m.emission_roughness.a, true, true);
+        return Surface(g, n, vec3(0.0), vec3(0.0), m.emission_roughness.a, true, true, false);
     vec3 color = surface_color(a,b,c,w,m).rgb;
     // The native additive stage draws the visible glow after tone mapping.
     // The background still reflects light. Keep the compiler's area source
@@ -302,7 +306,7 @@ Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf, bool camera_hit) {
         }
     }
     return Surface(g, n, color, emission, m.emission_roughness.a,
-                   camera_hit && (m.rect.x & ACTOR_UNLIT) != 0u, false);
+                   camera_hit && (m.rect.x & ACTOR_UNLIT) != 0u, false, false);
 }
 
 // Dielectric GGX and Lambert diffuse share a mixture PDF for path sampling.
@@ -593,21 +597,24 @@ vec3 direct_sun(Surface s, vec3 origin, vec3 wo) {
     return bsdf * sun.intensity.rgb;
 }
 
-void write_guides(ivec2 p, Hit hit, vec3 ray, vec3 origin, Surface s) {
+void write_guides(ivec2 p, Hit hit, vec3 ray, vec3 origin, Surface s, out Hit reflected) {
     // The specular guide uses the unperturbed reflection, independent of the
     // random lobe selected for the continuation ray. Misses have zero length.
     vec3 reflection = reflect(ray,s.normal);
     float length_spec = 0.0;
-    if (view.groups.w == 0u && !s.absorber && dot(reflection,s.geometric) > 0.0) {
-        Hit reflected = trace_scene(origin, reflection, 0.001, MAX_DISTANCE, 0u, SKY, false);
-        if (!sky_aperture(reflected.id)) length_spec = reflected.distance;
+    // Reuse the primary reflection query for all samples. Disabling the
+    // distance guide must not remove radiance from native or SR frames.
+    reflected = Hit(SKY, vec3(0.0), 0.0, 0.0);
+    if ((s.mirror || view.groups.w == 0u) && !s.absorber && dot(reflection,s.geometric) > 0.0) {
+        reflected = trace_scene(origin, reflection, 0.001, MAX_DISTANCE, 0u, SKY, false);
+        if (view.groups.w == 0u && !sky_aperture(reflected.id)) length_spec = reflected.distance;
     }
     imageStore(depth, p, vec4(hit.distance * dot(ray,view.forward_tan_y.xyz)));
-    imageStore(normals, p, vec4(s.normal,linear_roughness(s.roughness)));
+    imageStore(normals, p, vec4(s.normal,s.mirror ? 0.0 : linear_roughness(s.roughness)));
     // Diffuse alpha marks filter eligibility. Keep primary emitters sharp.
-    float filterable = s.unlit || any(greaterThan(s.emission,vec3(0.0))) ? 0.0 : 1.0;
+    float filterable = s.mirror || s.unlit || any(greaterThan(s.emission,vec3(0.0))) ? 0.0 : 1.0;
     imageStore(diffuse, p, vec4(s.color*(1.0-F0),filterable));
-    imageStore(specular, p, vec4(s.absorber ? vec3(0.0) : specular_visibility(s)*F0,1.0));
+    imageStore(specular, p, vec4(s.mirror ? vec3(1.0) : s.absorber ? vec3(0.0) : specular_visibility(s)*F0,1.0));
     imageStore(hit_distance, p, vec4(length_spec));
     imageStore(primary, p, uvec4(hit.id,floatBitsToUint(hit.weights.yz),s.unlit ? 1u : 0u));
 }
@@ -628,8 +635,22 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary) {
     for (int bounce = 0; bounce < MAX_BOUNCES; ++bounce) {
         // Stop at the opaque boundary without erasing earlier bounces.
         if (s.absorber) break;
-        vec3 wo = -ray;
         bool continuation = bounce + 1 < MAX_BOUNCES;
+        if (s.mirror) {
+            // Secondary mirrors consume a vertex and have no competing
+            // direct-light PDF. Bound parallel facing mirrors by the same cap.
+            if (!continuation) break;
+            ray = reflect(ray,s.geometric);
+            Hit next_hit = trace_scene(origin, ray, 0.001, MAX_DISTANCE, 0u, SKY, false);
+            if (next_hit.id == SKY || sky_aperture(next_hit.id)) {
+                result += throughput * view.sky.rgb;
+                break;
+            }
+            s = evaluate(next_hit,-ray,0.0,false);
+            origin += ray*next_hit.distance + s.geometric*BIAS;
+            continue;
+        }
+        vec3 wo = -ray;
         // A rotating pickup often has no reusable history. Spend up to four
         // direct draws per moving primary pixel across all its paths. Each
         // draw keeps the same MIS partition against the one continuation.
@@ -687,8 +708,24 @@ void main() {
     } else {
         Surface s = evaluate(hit,-ray,0.0,true);
         origin += ray*hit.distance + s.geometric*BIAS;
-        write_guides(p,hit,ray,origin,s);
-        if (s.unlit) {
+        Hit reflected;
+        write_guides(p,hit,ray,origin,s,reflected);
+        // Keep depth and motion on the mirror. Redirect the camera before
+        // shading so even the one-vertex mode lights the reflected surface.
+        bool environment = false;
+        if (s.mirror) {
+            hit = reflected;
+            environment = hit.id == SKY || sky_aperture(hit.id);
+            if (!environment) {
+                ray = reflect(ray,s.geometric);
+                s = evaluate(hit,-ray,0.0,false);
+                origin += ray*hit.distance + s.geometric*BIAS;
+            }
+        }
+        if (environment) {
+            // Reflection misses see the environment even under raster sky.
+            result = view.sky.rgb;
+        } else if (s.unlit) {
             // Identity-colored actors and black absorbers need no scattering.
             result = s.color;
         } else {

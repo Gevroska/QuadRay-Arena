@@ -632,8 +632,11 @@ func _write_attempt() -> bool:
     # Do not replace an unrecognized file or newer metadata format.
     var previous := _attempt_line(name)
     if _dir.file_exists(name) and previous.is_empty(): return false
-    var scratch := name + ".tmp-" + str(Time.get_ticks_usec())
     var expected := _attempt_text(_last_rank, _progress)
+    # A recovered replay can recreate the exact bank and placement.
+    # Its verified hint already survives reload, even on a read-only file.
+    if previous == expected: return true
+    var scratch := name + ".tmp-" + str(Time.get_ticks_usec())
     # A short write would lose this retry and block future hints on this bank.
     if _write_new(scratch, expected) != OK or _attempt_line(scratch) != expected: return false
     # A backup can arrive while the hint is staged. The match is already

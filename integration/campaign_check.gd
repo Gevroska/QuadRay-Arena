@@ -520,10 +520,17 @@ func _check_recovered_rank() -> void:
         var rank := 3 if slot == 2 else 2
         _check(career.record(2, 3, rank, awards) == OK and career.last_rank == rank,
                 "publish the recovered replay once")
+        _check(career.retry_unconfirmed == (slot == 0),
+                "only an interrupted replacement with a different rank needs a retry warning")
         _check(career.open_profile(folder, "classic", slot, key) == OK
                 and career.last_rank == (0 if slot == 0 else rank)
                 and career.best_rank(2, 3) == 1 and career.medal_totals() == awards,
                 "only a matching replay rank may survive recovery")
+        menu.resume_catalog(records, career)
+        var selected := 1 if slot == 0 else 2
+        _selection(selected, 3, "reopen the first gap or the verified replay in slot %d" % slot)
+        _key(KEY_ENTER)
+        _expect("%d/3" % selected)
 
 func _check_restored_attempt() -> void:
     # Only the advisory loss file returns while an otherwise identical
