@@ -11,9 +11,12 @@ func init(device: RenderingDevice, program: RID, fmt: int) -> void:
     shader = program
     fb_format = fmt
 
-func pipeline(state: int, cull: int, bias: bool, footprint := 1) -> RID:
+func pipeline(state: int, cull: int, bias: bool, footprint := 1, keep_distance := false,
+        mark_effect := false) -> RID:
     if footprint < 1 or footprint > 3: return RID()
     var key := (state & 0x301ff) | (cull << 18) | (int(bias) << 20) | ((footprint - 1) << 21)
+    if keep_distance: key |= 1 << 23
+    if mark_effect: key |= 1 << 24
     if cache.has(key):
         return cache[key]
     var src := state & 15
@@ -50,7 +53,12 @@ func pipeline(state: int, cull: int, bias: bool, footprint := 1) -> RID:
         a.src_alpha_blend_factor = RenderingDevice.BLEND_FACTOR_ONE
         a.dst_alpha_blend_factor = RenderingDevice.BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
     var color := RDPipelineColorBlendState.new()
-    color.attachments = [a,RDPipelineColorBlendStateAttachment.new()]
+    var distance := RDPipelineColorBlendStateAttachment.new()
+    if keep_distance:
+        distance.write_r = false
+        # A tracked overlay must also preserve any earlier untracked effect.
+        distance.write_g = mark_effect
+    color.attachments = [a, distance]
     var rid := rd.render_pipeline_create(shader,fb_format,RenderingDevice.INVALID_ID,RenderingDevice.RENDER_PRIMITIVE_TRIANGLES,raster,RDPipelineMultisampleState.new(),depth,color)
     if rid.is_valid(): cache[key] = rid
     return rid

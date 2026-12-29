@@ -411,5 +411,5 @@
 @@ server/sv_main.c 1084 1
 +    }
 +    playerState_t *a=SV_GameClientNum(local),*b=SV_GameClientNum(opponent);
-@@ sdl/sdl_input.c 1280 0
+@@ sdl/sdl_input.c 1284 0
 +            if (getenv("QR_CAMPAIGN") || getenv("QR_SKIRMISH")) continue;

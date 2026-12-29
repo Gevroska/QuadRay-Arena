@@ -956,6 +956,19 @@ func _run() -> void:
     menu.set_paused(true)
     menu.show_pause()
     _check(menu._pause_status() == "Match paused.", "pause applied before opening")
+    menu.set_paused(true, "DLSS SR", Vector4i(1408, 792, 2560, 1440))
+    _check(menu._pause_status() == "Paused  /  DLSS SR  1408x792 to 2560x1440",
+            "pause shows actual SR input and output")
+    menu.set_paused(true, "DLSS RR", Vector4i(1280, 720, 3840, 2160))
+    _check(menu._pause_status() == "Paused  /  DLSS RR  1280x720 to 3840x2160",
+            "late completion updates the held menu")
+    menu.set_paused(true, "DLSS SR", Vector4i.ZERO)
+    _check(menu._pause_status() == "Match paused.", "missing input clears the previous result")
+    menu.set_paused(false, "DLSS SR", Vector4i(1280, 720, 2560, 1440))
+    _check(menu._pause_status() == "Gameplay continues while this menu is open.",
+            "unconfirmed pause ignores any previous scaling")
+    menu.set_paused(true)
+    _check(menu._pause_status() == "Match paused.", "no scaling retained after resume")
     menu.set_paused(false)
     _key(KEY_DOWN)
     _key(KEY_TAB)
@@ -993,6 +1006,27 @@ func _run() -> void:
         _click(390, 430)
         _key(KEY_ESCAPE)
         _expect(action)
+    # The confirmation overlaps both Cancel on the replacement launch and
+    # Back when the previous match could not finish its recording.
+    for failed_recording in [false, true]:
+        menu.show_confirmation("restart")
+        _click(390, 430)
+        _expect("restart")
+        menu.show_loading("Restarting the match", false)
+        if failed_recording:
+            menu.show_fault("DEMO_WRITE", "Recording not saved.", true)
+        else:
+            menu.show_loading("Loading arena")
+        _mouse(Vector2(390, 430), true, true)
+        _mouse(Vector2(390, 430), false)
+        _check(events.is_empty() and menu._focus == ("retry" if failed_recording else "cancel")
+                and ("back" if failed_recording else "cancel") in menu._actions,
+                "restart does not activate the next page")
+        _click(390, 430)
+        if failed_recording:
+            _check(menu._page == Front.Page.HOME, "intentional Back after restart fault")
+        else:
+            _expect("cancel")
     menu.show_confirmation("leave")
     _mouse(Vector2(390, 430), true)
     menu.hide()

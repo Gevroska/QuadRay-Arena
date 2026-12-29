@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -773,13 +774,19 @@ inline void safe_root(const std::filesystem::path &dir) {
 // with LOCALAPPDATA set. Create each parent below the checked private root
 // before starting the child. Never follow a redirect or replace a file.
 inline void prepare_local_cache(const std::filesystem::path &root) {
-    auto parent = input_detail::checked_dir(root);
-    for (const auto *part : {L"AppData", L"Local"}) {
-        const auto child = input_detail::local_path(parent / part);
-        if (!CreateDirectoryW(child.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
-            throw Fault("STATE_WRITE");
-        parent = input_detail::checked_dir(child);
-    }
+    const auto base = input_detail::checked_dir(root);
+    const auto ensure = [&](std::initializer_list<const wchar_t *> parts) {
+        auto parent = base;
+        for (const auto *part : parts) {
+            const auto child = input_detail::local_path(parent / part);
+            if (!CreateDirectoryW(child.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+                throw Fault("STATE_WRITE");
+            parent = input_detail::checked_dir(child);
+        }
+    };
+    ensure({L"AppData", L"Local"});
+    // Godot opens this directory during renderer startup, before any scripts.
+    ensure({L"Godot", L"app_userdata", L"QuadRay Arena", L"shader_cache"});
 }
 
 inline void verify_file(const std::filesystem::path &file, const std::string &hex) {

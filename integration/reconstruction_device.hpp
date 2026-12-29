@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
-#include "dlss.hpp"
-#include "latency.hpp"
+#include "reconstruction.hpp"
+#include <optional>
 #include <thread>
 #include <vulkan/vulkan_core.h>
 
 namespace qr::render {
-static_assert(dlss::contract_version == 1 && latency::version == 1);
 
 // Bound by the render owner independently of the submitted image manifest.
 // Issue a fresh nonzero lifetime token for each pinned batch of resources.
@@ -18,6 +17,8 @@ struct ReconstructionRoute {
     std::uint64_t lifetime_token{}, frame_id{}, map_generation{};
     dlss::Pass pass = dlss::Pass::off;
     dlss::Extent output{};
+    // Supply the configured request independently of manifest data. Absent means legacy.
+    std::optional<dlss::Request> request{};
 };
 
 // The producer records the role when writing or reserving the image. Lookup
@@ -126,14 +127,15 @@ inline bool conflicts(const ReconstructionImage &a, const ReconstructionImage &b
 [[nodiscard]] inline bool borrow_reconstruction_images(
         const ReconstructionRoute route, const dlss::Images images,
         const ReconstructionCallbacks callbacks) noexcept {
+    const auto request = route.request.value_or(
+        dlss::Request{route.output, true, route.pass == dlss::Pass::rr});
     if (route.owner != std::this_thread::get_id() || !route.device ||
         route.queue_family >= VK_QUEUE_FAMILY_FOREIGN_EXT || !route.lifetime_token ||
         !callbacks.lookup || !callbacks.consume ||
-        (route.pass != dlss::Pass::sr && route.pass != dlss::Pass::rr) ||
-        !(route.output == dlss::performance || route.output == dlss::ultra_performance) ||
+        !(route.output == request.output) || !reconstruction_detail::valid_request(route.pass, request) ||
         !latency::valid_id(route.frame_id) || !latency::valid_id(route.map_generation) ||
         images.frame_id != route.frame_id || images.map_generation != route.map_generation ||
-        !dlss::detail::valid(images, route.output, route.pass)) return false;
+        !dlss::detail::valid(images, route.output, route.pass, request.input_extent())) return false;
 
     BorrowedImages batch{};
     batch.depth_format = images.depth.format;

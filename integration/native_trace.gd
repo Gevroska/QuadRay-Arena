@@ -35,10 +35,13 @@ func matches_extent(fmt: RDTextureFormat, extent: Vector2i) -> bool:
         and fmt.samples == RenderingDevice.TEXTURE_SAMPLES_1
         and Vector2i(fmt.width, fmt.height) == extent)
 
-func start(depth: RID, target: RID, extent: Vector2i) -> bool:
+func start(depth: RID, target: RID, extent: Vector2i, negotiated := false) -> bool:
     if rd != null:
         return failed("already_started")
-    if (extent.x < 16 * 60 or extent.x > 16 * 240 or extent.x % 16 != 0
+    if negotiated:
+        if (extent.x < 320 or extent.y < 180 or extent.x > 3840 or extent.y > 2160
+                or absi(extent.x * 9 - extent.y * 16) > 16): return failed("extent")
+    elif (extent.x < 16 * 60 or extent.x > 16 * 480 or extent.x % 16 != 0
             or extent.y * 16 != extent.x * 9):
         return failed("extent")
     var main := RenderingServer.get_rendering_device()
@@ -50,7 +53,10 @@ func start(depth: RID, target: RID, extent: Vector2i) -> bool:
     var mask_format := main.texture_get_format(target)
     if not matches_extent(distance_format, extent) or not matches_extent(mask_format, extent):
         return failed("texture_extent")
-    if (distance_format.format != RenderingDevice.DATA_FORMAT_R32_SFLOAT
+    # Negotiated raster SR stores effect coverage in G. The shadow shader
+    # always reads the forward distance from R.
+    var expected := RenderingDevice.DATA_FORMAT_R32G32_SFLOAT if negotiated else RenderingDevice.DATA_FORMAT_R32_SFLOAT
+    if (distance_format.format != expected
             or mask_format.format != RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
             or (distance_format.usage_bits & RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT) == 0
             or (mask_format.usage_bits & RenderingDevice.TEXTURE_USAGE_STORAGE_BIT) == 0):
@@ -63,8 +69,6 @@ func start(depth: RID, target: RID, extent: Vector2i) -> bool:
     return true
 
 func close() -> void:
-    if rd == null:
-        return
     # Invalidate queued readbacks before releasing the counter, even on restart.
     generation += 1
     readback_failed = false
@@ -74,6 +78,9 @@ func close() -> void:
     last_hits = 0
     max_hits = 0
     var passed := true
+    # Device loss retires all of its handles. Never free them on a new RD.
+    if not is_instance_valid(rd) or rd != RenderingServer.get_rendering_device():
+        resources.clear()
     resources.reverse()
     for handle in resources:
         # The TLAS references the hit record. Retire it before the table.

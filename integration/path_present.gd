@@ -11,21 +11,61 @@ var _pipeline: RID
 var _linear: RID
 var _nearest: RID
 var _bindings: RID
+var _detail_set: RID
+var _detail_shader: RID
+var _detail_depth: RID
 var _meter_shader: RID
 var _meter_pipeline: RID
 var _meter_set: RID
 var _exposure: RID
 var _last_us := 0
 var _framebuffer: RID
+var _sr_world_count := 0
+var _raw := false
+# Equal-sized SR and RR outputs are already aligned to display pixels.
+var reconstructed := false
+# Set after binding, before draw. Standalone callers default to color size.
+var framebuffer_extent := Vector2i.ZERO
+var opaque_sky := false
 
 func release_inputs() -> void:
+    _sr_world_count = 0
+    framebuffer_extent = Vector2i.ZERO
+    opaque_sky = false
+    reconstructed = false
     if not _rd: return
+    _release_detail()
     if _bindings.is_valid() and _rd.uniform_set_is_valid(_bindings):
         _rd.free_rid(_bindings)
     if _meter_set.is_valid() and _rd.uniform_set_is_valid(_meter_set):
         _rd.free_rid(_meter_set)
     _bindings = RID()
     _meter_set = RID()
+
+func _release_detail() -> void:
+    if _detail_set.is_valid() and _rd.uniform_set_is_valid(_detail_set):
+        _rd.free_rid(_detail_set)
+    _detail_set = RID()
+    _detail_shader = RID()
+    _detail_depth = RID()
+
+# Render thread, before the overlay list. The depth image is borrowed for
+# this input binding. Failure leaves the existing raster overlay available.
+func detail_set(shader: RID, depth: RID) -> RID:
+    if not _rd or not _bindings.is_valid() or not depth.is_valid(): return RID()
+    if (_detail_shader == shader and _detail_depth == depth and _detail_set.is_valid()
+            and _rd.uniform_set_is_valid(_detail_set)):
+        return _detail_set
+    _release_detail()
+    var guide := RDUniform.new()
+    guide.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+    guide.binding = 0
+    guide.add_id(_nearest)
+    guide.add_id(depth)
+    _detail_set = _rd.uniform_set_create([guide], shader, 1)
+    _detail_shader = shader
+    _detail_depth = depth
+    return _detail_set
 
 func close() -> void:
     if not _rd: return
@@ -58,7 +98,7 @@ func _extent(image: RID, format_id: RenderingDevice.DataFormat) -> Vector2i:
     return Vector2i(fmt.width, fmt.height)
 
 func start(rd: RenderingDevice, framebuffer: RID, color: RID, depth: RID, device_depth: RID,
-        primary: RID, radiance: RID) -> bool:
+        primary: RID, radiance: RID, sr_world_count := 0, resolved := RID(), valid := RID()) -> bool:
     if _rd and (_rd != rd or _framebuffer != framebuffer or _bindings.is_valid()):
         last_error = "already_started"
         return false
@@ -74,10 +114,23 @@ func start(rd: RenderingDevice, framebuffer: RID, color: RID, depth: RID, device
             or _extent(color, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT) == Vector2i.ZERO):
         return _fail("inputs")
 
+    if sr_world_count < 0 or sr_world_count > 0x7fffffff: return _fail("sr_count")
+    if sr_world_count:
+        if (size != _extent(resolved, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
+                or size != _extent(valid, RenderingDevice.DATA_FORMAT_R8_UNORM)
+                or resolved == color or resolved == radiance):
+            return _fail("sr_guides")
+    else:
+        # Valid descriptors for the inactive branch. No extra texture allocation.
+        resolved = color if size == _extent(color, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT) else radiance
+        valid = depth
+    reconstructed = sr_world_count > 0 or size != _extent(color, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
+    _raw = color == radiance
+    _sr_world_count = sr_world_count
     if not _pipeline.is_valid():
         _framebuffer = framebuffer
         if not _create_pipelines(rd, framebuffer): return false
-    return _bind(rd, color, depth, device_depth, primary, radiance)
+    return _bind(rd, color, depth, device_depth, primary, radiance, resolved, valid)
 
 func _create_pipelines(rd: RenderingDevice, framebuffer: RID) -> bool:
     var source := RDShaderSource.new()
@@ -129,7 +182,7 @@ func _create_pipelines(rd: RenderingDevice, framebuffer: RID) -> bool:
     return true
 
 func _bind(rd: RenderingDevice, color: RID, depth: RID, device_depth: RID,
-        primary: RID, radiance: RID) -> bool:
+        primary: RID, radiance: RID, resolved: RID, valid: RID) -> bool:
     var entries: Array[RDUniform] = []
     for image: RID in [color, depth, device_depth]:
         var item := RDUniform.new()
@@ -151,7 +204,7 @@ func _bind(rd: RenderingDevice, color: RID, depth: RID, device_depth: RID,
     entries.append(storage)
     # Both guides belong to the same trace as the depth inputs. Keep the
     # original material color available at the input grid after upscaling.
-    for image: RID in [primary, radiance]:
+    for image: RID in [primary, radiance, resolved, valid]:
         var item := RDUniform.new()
         item.binding = entries.size()
         item.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
@@ -193,13 +246,19 @@ func meter(jitter: Vector2) -> bool:
 
 # First draw of the caller's full-viewport list on the borrowed framebuffer.
 # The caller checks frame freshness and rebinds its own pipeline for overlays.
-func draw(list: int, jitter: Vector2) -> void:
+func draw(list: int, jitter: Vector2, world_count := 0) -> void:
     if not _rd or list == RenderingDevice.INVALID_ID or not _rd.uniform_set_is_valid(_bindings):
         last_error = "draw_inputs"
         return
     _rd.draw_list_bind_render_pipeline(list, _pipeline)
     _rd.draw_list_bind_uniform_set(list, _bindings, 0)
-    var offset := PackedFloat32Array([jitter.x, jitter.y]).to_byte_array()
+    var offset := PackedFloat32Array([jitter.x, jitter.y, 0.0, 0.0,
+            framebuffer_extent.x, framebuffer_extent.y]).to_byte_array()
+    # Native presentation also needs the world/actor split. Only SR has
+    # motion validity and an independent clean input bound for recovery.
+    offset.encode_u32(8, _sr_world_count if _sr_world_count else world_count)
+    offset.encode_u32(12, int(_raw) | (int(reconstructed) << 1) | (int(_sr_world_count > 0) << 2)
+            | (int(opaque_sky) << 3))
     _rd.draw_list_set_push_constant(list, offset, offset.size())
     _rd.draw_list_draw(list, false, 1, 3)
     last_error = ""

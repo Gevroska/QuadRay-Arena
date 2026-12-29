@@ -6,6 +6,9 @@
 #include <map>
 #include <string>
 #include <player_hashes.h>
+#ifdef QR_EMBEDDED_CAREER
+#include <bcrypt.h>
+#endif
 
 namespace {
 namespace fs = std::filesystem;
@@ -62,7 +65,7 @@ std::wstring checks() {
     LocalFree(args);
     if (count == 1) return L"";
     if (count == 2 && (option == L"--safe-video" || option == L"--menu-test" || option == L"--campaign-quick" ||
-                       option == L"--campaign-test" || option == L"--path-quick" ||
+                       option == L"--campaign-tier-quick" || option == L"--campaign-test" || option == L"--path-quick" ||
                        option == L"--path-campaign" || option == L"--skirmish-test")) return option;
     if (count != 3 || (option != L"--verify" && option != L"--match-test") ||
         modes.empty() || modes.size() > 256 || modes.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz,") != std::wstring::npos)
@@ -70,15 +73,64 @@ std::wstring checks() {
     return option + L" " + modes;
 }
 
+// Only the live handles exclude another writer. Reuse an existing lock file.
+struct SaveWriter : Handle {
+    explicit SaveWriter(const fs::path &lockfile)
+        : Handle(CreateFileW(lockfile.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                             nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr)) {
+        if (value == INVALID_HANDLE_VALUE)
+            throw Fault(GetLastError() == ERROR_SHARING_VIOLATION ? "STATE_BUSY" : "STATE_WRITE");
+        qr::input_detail::check_handle(value, lockfile, false);
+    }
+};
+
+// The launcher alone owns this unnamed job. If it exits during handoff,
+// Windows retires the suspended child and releases its copy of the writer.
+struct WindowStartup {
+    Handle job{CreateJobObjectW(nullptr, nullptr)};
+
+    bool attach(HANDLE process, const SaveWriter &writer) const {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION policy{};
+        policy.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        HANDLE child_writer = nullptr;
+        return job.value && SetInformationJobObject(job.value, JobObjectExtendedLimitInformation,
+                                                    &policy, sizeof(policy)) &&
+               AssignProcessToJobObject(job.value, process) &&
+               DuplicateHandle(GetCurrentProcess(), writer.value, process, &child_writer,
+                               0, FALSE, DUPLICATE_SAME_ACCESS);
+    }
+
+    bool resume(HANDLE thread) const {
+        // Once running, the window must survive launcher exit and keep its
+        // exclusive handle until it finishes saving and exits itself.
+        if (ResumeThread(thread) != 1) return false;
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION policy{};
+        return SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &policy, sizeof(policy));
+    }
+};
+
 int launch(const fs::path &app, const fs::path &root, const std::wstring &test, HANDLE log) {
     diagnostic(log, "PREFLIGHT");
-    // All profile banks and pins in this state directory have a single writer.
-    const auto lockfile = root / L"player.lock";
-    Handle writer(CreateFileW(lockfile.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                              OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    if (writer.value == INVALID_HANDLE_VALUE)
-        throw Fault(GetLastError() == ERROR_SHARING_VIOLATION ? "STATE_BUSY" : "STATE_WRITE");
-    qr::input_detail::check_handle(writer.value, lockfile, false);
+    SaveWriter writer(root / L"player.lock");
+#ifdef QR_EMBEDDED_CAREER
+    // Keep the writer across clean match handoffs. The simulation owns
+    // process-lifetime state. Never restart on a crash or an ordinary exit.
+    constexpr DWORD career_exit = 0x51520000;
+    // The high bank carries the debug view for this launch chain only.
+    constexpr DWORD presets = 26 * 5 * 8 * 2 * 4;
+    constexpr DWORD combinations = presets * 2;
+    DWORD next = combinations;
+    if (!test.empty() && test != L"--safe-video") throw Fault("ARGUMENT");
+    // The local launcher supplies a pinned Classic installation. Bind the
+    // whole sequence to its content, without exporting a filesystem path.
+    std::string record;
+    qr::input_detail::recorded_root(qr::input_detail::record(root, 1), 1, record);
+    const auto career_key = qr::input_detail::campaign_key(record);
+    for (;;) {
+    qr::verify_file(app / "simulation.dll", player_sim);
+    qr::verify_file(app / "renderer_opengl1.dll", player_renderer);
+    qr::verify_file(app / "SDL2.dll", player_sdl);
+#endif
     qr::verify_file(app / "window.exe", player_exe);
     qr::verify_file(app / "window.pck", player_pck);
     qr::verify_file(app / "native.dll", player_dll);
@@ -91,6 +143,30 @@ int launch(const fs::path &app, const fs::path &root, const std::wstring &test, 
         {L"APPDATA", root}, {L"LOCALAPPDATA", root}, {L"PATH", fs::path(win) / L"System32"},
         {L"QUADRAY_STATE", root}, {L"SYSTEMROOT", win}, {L"TEMP", root}, {L"TMP", root},
         {L"USERPROFILE", root}, {L"WINDIR", win}, {L"__GL_SHADER_DISK_CACHE_PATH", root}};
+#ifdef QR_EMBEDDED_CAREER
+    unsigned char id[16];
+    if (BCryptGenRandom(nullptr, id, sizeof(id), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        throw Fault("SESSION_ID");
+    std::wstring session = L"Local\\QRArena";
+    for (auto v : id) {
+        constexpr wchar_t hex[] = L"0123456789abcdef";
+        session += hex[v >> 4];
+        session += hex[v & 15];
+    }
+    values[L"QR_SESSION"] = session;
+    values[L"QR_DESKTOP"] = L"1";
+    values[L"QR_CAMPAIGN"] = L"2";
+    values[L"QR_FRAME_TIMING"] = L"1";
+    values[L"QR_REFLEX_DESKTOP"] = L"1";
+    values[L"QR_CAREER_KEY"] = std::wstring(career_key.begin(), career_key.end());
+    if (next < combinations) {
+        values[L"QR_CAREER_NEXT"] = std::to_wstring(next);
+        if ((next % presets) / (presets / 4) == 3) {
+            values[L"QR_PATH_VIEW"] = L"1";
+            values[L"QR_DESKTOP_WORLD"] = L"1";
+        }
+    }
+#endif
     std::wstring env;
     for (const auto &item : values) {
         env += item.first + L"=" + item.second;
@@ -109,6 +185,9 @@ int launch(const fs::path &app, const fs::path &root, const std::wstring &test, 
         // The pack defaults to a window so recovery works before scripts run.
         if (test == L"--safe-video") command += L"--windowed --resolution 960x540 ";
         else command += L"--fullscreen ";
+#ifdef QR_EMBEDDED_CAREER
+        command += L"--render-thread safe --rendering-driver vulkan ";
+#endif
         command += L"--disable-crash-handler --audio-driver Dummy --log-file \"" +
                                trace.wstring() + L"\" -- " + test;
         if (!CreateProcessW((app / L"window.exe").c_str(), command.data(), nullptr, nullptr, FALSE,
@@ -116,13 +195,10 @@ int launch(const fs::path &app, const fs::path &root, const std::wstring &test, 
             throw Fault("WINDOW_START");
         Handle process(pi.hProcess), thread(pi.hThread);
         std::wstring name = L"Local\\QuadRayWindow" + std::to_wstring(pi.dwProcessId);
+        WindowStartup startup;
         Handle ready(CreateEventW(nullptr, TRUE, FALSE, name.c_str()));
-        // The window retains its copy until process exit, even if the launcher dies.
-        HANDLE child_writer = nullptr;
         if (!ready.value || GetLastError() == ERROR_ALREADY_EXISTS ||
-            !DuplicateHandle(GetCurrentProcess(), writer.value, pi.hProcess, &child_writer,
-                             0, FALSE, DUPLICATE_SAME_ACCESS) ||
-            ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
+            !startup.attach(process.value, writer) || !startup.resume(thread.value)) {
             TerminateProcess(pi.hProcess, 1);
             throw Fault("WINDOW_SIGNAL");
         }
@@ -138,13 +214,27 @@ int launch(const fs::path &app, const fs::path &root, const std::wstring &test, 
         if (first == WAIT_FAILED) throw Fault("WINDOW_SIGNAL");
         if (WaitForSingleObject(ready.value, 0) != WAIT_OBJECT_0) throw Fault("WINDOW_INIT");
         diagnostic(log, "MENU_READY");
+#ifdef QR_EMBEDDED_CAREER
+        diagnostic(log, "CAREER_WINDOW " + std::to_string(pi.dwProcessId));
+#endif
         WaitForSingleObject(process.value, INFINITE);
         DWORD status = 1;
         if (!GetExitCodeProcess(process.value, &status)) throw Fault("WINDOW_STATUS");
+#ifdef QR_EMBEDDED_CAREER
+        if (status >= career_exit && status - career_exit < combinations) {
+            diagnostic(log, "CAREER_HANDOFF");
+            next = status - career_exit;
+            break;
+        }
+#endif
         diagnostic(log, status ? "WINDOW_FAILURE" : "CLOSED");
         return static_cast<int>(status);
     }
+#ifdef QR_EMBEDDED_CAREER
+    } // Fresh session after the last window released all resources.
+#else
     return 1;
+#endif
 }
 } // namespace
 

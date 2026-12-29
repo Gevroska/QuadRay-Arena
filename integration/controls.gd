@@ -111,11 +111,11 @@ func _capture(event: InputEventWithModifiers) -> void:
     else:
         return
     if value == 0:
-        _error = "That input is unavailable. Try another key or mouse button."
+        _error = _slot_name(_target) + "    Input unavailable. Try another key or mouse button."
         queue_redraw()
         return
     if not Bindings.allowed((_target >> 1) + 1, value):
-        _error = "Wheel steps are only for weapon selection. Try another key or mouse button."
+        _error = _slot_name(_target) + "    Wheel steps are only for weapon selection. Try a key or button."
         queue_redraw()
         return
     var other := _draft.find(value)
@@ -230,6 +230,14 @@ func _button(action: String, title: String, primary := false) -> void:
 func _slot_name(slot: int) -> String:
     return Bindings.title((slot >> 1) + 1) + ("  /  Primary" if slot % 2 == 0 else "  /  Alternate")
 
+func _binding_prompt(slot: int) -> String:
+    var action := "Press a key or click a mouse button."
+    if Bindings.allowed((slot >> 1) + 1, -MOUSE_BUTTON_WHEEL_UP):
+        action = "Press a key, click a mouse button or scroll the wheel."
+    if _modifier != 0:
+        action = "Release " + Bindings.label(_modifier) + " to bind it."
+    return _slot_name(slot) + "    " + action
+
 func _draw_conflict() -> void:
     var question := "Assign %s to %s?" % [Bindings.label(_draft[_source]), _slot_name(_target)]
     _text(Vector2(52, 126), question, 24, FIRE, 856, true, true)
@@ -269,11 +277,7 @@ func _draw() -> void:
             _text(Vector2(612, 82), "ALTERNATE", 14, FIRE, 222, true, true)
             _text(Vector2(368, 449), "%d / %d" % [_sheet + 1, _sheets()], 16, BONE, 82, true)
             if _target >= 0:
-                status = "Press a key or click a mouse button."
-                if Bindings.allowed((_target >> 1) + 1, -MOUSE_BUTTON_WHEEL_UP):
-                    status = "Press a key, click a mouse button or scroll the wheel."
-                if _modifier != 0:
-                    status = "Release " + Bindings.label(_modifier) + " to bind it."
+                status = _binding_prompt(_target)
                 hint = "ESC    Cancel binding"
         _text(Vector2(52, 406), status if _error.is_empty() else _error, 16,
                 STEEL if _error.is_empty() else FIRE, 856)

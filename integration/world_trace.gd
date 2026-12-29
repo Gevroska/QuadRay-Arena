@@ -94,7 +94,7 @@ static func valid_frame(frame: PackedByteArray, tail: int, epoch: int) -> bool:
         # before fetching the world. The camera checks each range against
         # validated, rebased geometry before authorizing correspondence.
         if (size < Atlas.PREFIX + 120 or frame.decode_u32(end + 4) != Atlas.ACTOR_VERSION
-                or extra + 16 > frame.size() or frame.decode_u32(extra) != 0x51525001):
+                or extra + 16 > frame.size() or frame.decode_u32(extra) not in [0x51525001, 0x51525002]):
             return false
         var entries := frame.decode_u32(extra + 12)
         if entries < 1 or entries > 255 or extra + 16 + 12 * entries != frame.size(): return false
@@ -145,7 +145,7 @@ static func _probe(pack: Atlas, epoch: int, sequence: int, camera: PackedByteArr
         var exposed := with_eye_light(camera, lights)
         if scene.cast_frame(epoch, sequence, camera, pack.actors, exposed,
                 Vector3(0.1, 0.1, 0.1), Vector2.ZERO, planes, time_ms,
-                exposed.size() > lights.size(), dynamic_count):
+                exposed.size() > lights.size(), dynamic_count, true):
             result = _read(rd, scene, planes)
     scene.close()
     rd.free_rid(image)

@@ -27,6 +27,11 @@ func release_cursor() -> void:
     root.title = "QuadRay Arena  /  Native  |  Click to play  •  F5 restart  •  F10 quit"
 
 func capture() -> void:
+    # Loading a match may finish after the player switches applications.
+    # Keep the cursor released until a click in this window.
+    if not root.has_focus():
+        release_cursor()
+        return
     Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
     released = false
     root.title = "QuadRay Arena  /  Native  |  Escape releases mouse  •  F5 restart  •  F10 quit"

@@ -11,7 +11,8 @@ from tools import prep
 
 
 HARNESS = r"""// SPDX-License-Identifier: GPL-2.0-or-later
-#include "latency_input.h"
+#include "native_bus.h"
+#include <stdio.h>
 #include <assert.h>
 #include <stddef.h>
 #ifdef __cplusplus
@@ -107,7 +108,74 @@ static void reuse(void) {
     assert(!q.slots[0].sequence && q.producer_invalid == 1 && q.invalid == 1);
 }
 
+static void desktop_receipts(void) {
+    char name[64];
+    snprintf(name, sizeof(name), "Local\\QRArena%032lx", (unsigned long)GetCurrentProcessId());
+    HANDLE owner = NULL, duplicate = NULL;
+    assert(!qr_cpu_section("Local\\QRArena", &owner, 0));
+    QRLatencyFrames *f = qr_cpu_section(name, &owner, 40);
+    assert(owner && f && f->bytes == sizeof(*f));
+    assert(!qr_cpu_section(name, &duplicate, 0) && !duplicate);
+    f->version = 0;
+    assert(!qr_cpu_section(name, NULL, 0));
+    f->version = QR_CPU_VERSION;
+    QRLatencyFrames *client = qr_cpu_section(name, NULL, 0);
+    QRLatencyFrames *renderer = qr_cpu_section(name, NULL, 0);
+    assert(client && renderer && client != f && client != renderer);
+    QRBus *bus = (QRBus *)VirtualAlloc(NULL, sizeof(QRBus), MEM_RESERVE, PAGE_READWRITE);
+    assert(bus && VirtualAlloc(bus, offsetof(QRBus, events), MEM_COMMIT, PAGE_READWRITE));
+    bus->epoch = 5;
+    QRSlot *slot = &bus->slots[0];
+    slot->state = 3;
+    slot->length = 64;
+    uint32_t header[16] = {QR_MAGIC};
+    header[14] = 5;
+    QRFrameReader reader;
+    memset(&reader, 0, sizeof(reader));
+    QRFrameTiming out;
+    for (unsigned i = 1; i <= 3; ++i) {
+        qr_input_publish(&f->desktop_input, i, qr_input_stamp_us());
+        qr_cpu_begin(client);
+        qr_cpu_sample(client, 5, 0);
+        qr_cpu_dequeue(client, &client->desktop_input, i);
+        client->pending.end_us = qr_input_stamp_us();
+        client->active_view = 1;
+        qr_cpu_publish(renderer, 0, i, 5);
+        slot->number = header[13] = i;
+        header[15] = 0x51520401u + i;
+        memcpy(slot->data, header, sizeof(header));
+        QRFrameTiming valid = f->slots[0];
+        f->slots[0].end_us = UINT64_MAX;
+        qr_cpu_read(&reader, f, bus, 0);
+        assert(!reader.cached.version && reader.last_number == i - 1);
+        f->slots[0] = valid;
+        f->slots[0].input_id = INT64_MAX;
+        qr_cpu_read(&reader, f, bus, 0);
+        assert(!reader.cached.version && reader.last_input == i - 1);
+        f->slots[0] = valid;
+        qr_cpu_read(&reader, f, bus, 0);
+        qr_cpu_publish(renderer, 0, i, 5);
+        assert(!f->slots[0].version);
+        assert(!qr_cpu_take(&reader, bus, i, 4, &out));
+        assert(qr_cpu_take(&reader, bus, i, 5, &out));
+        assert(out.id == 40 + i && out.input_id == i && out.number == i);
+        assert(!qr_cpu_take(&reader, bus, i, 5, &out));
+    }
+    qr_cpu_begin(client);
+    qr_cpu_sample(client, 5, 0);
+    qr_cpu_sample(client, 0, 1);
+    client->pending.end_us = qr_input_stamp_us();
+    client->active_view = 1;
+    qr_cpu_publish(renderer, 0, 4, 5);
+    assert(!f->slots[0].version && f->desktop_input.measured == 3);
+    assert(VirtualFree(bus, 0, MEM_RELEASE));
+    assert(UnmapViewOfFile(client) && UnmapViewOfFile(renderer));
+    assert(UnmapViewOfFile(f) && CloseHandle(owner));
+    assert(!qr_cpu_section(name, NULL, 0));
+}
+
 int main(void) {
+    desktop_receipts();
     layout_and_clock();
     histogram();
     retirement();

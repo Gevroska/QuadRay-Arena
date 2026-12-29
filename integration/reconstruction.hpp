@@ -6,7 +6,7 @@
 #include "dlss.hpp"
 
 namespace qr::render {
-static_assert(dlss::contract_version == 1 && latency::version == 1);
+static_assert(dlss::contract_version == 1 && dlss::negotiation_version == 1 && latency::version == 1);
 
 struct Sample {
     std::uint64_t frame_id, map_generation, history_epoch;
@@ -20,18 +20,26 @@ struct Inputs {
     dlss::Pass pass;
 };
 
+namespace reconstruction_detail {
+// RR may fall back to SR at preflight. Only the selected pass can consume the batch.
+constexpr bool valid_request(dlss::Pass pass, const dlss::Request &request) noexcept {
+    return request.sr && (pass == dlss::Pass::sr || (pass == dlss::Pass::rr && request.rr)) &&
+           dlss::detail::validate(request) == dlss::Status::ok;
+}
+} // namespace reconstruction_detail
+
 // Godot resource manifest v1. Decode metadata on the render thread before
 // resolving engine-owned IDs on the same live device. IDs are not pointers
 // or Vulkan handles. A valid packet alone cannot prove resource lifetime.
-inline bool decode_images(const void *source, std::size_t length, dlss::Pass pass,
-                          dlss::Extent output, std::uint64_t frame, std::uint64_t generation,
-                          dlss::Images &result) noexcept {
+inline bool decode_request_images(const void *source, std::size_t length, dlss::Pass pass,
+                                  const dlss::Request &request, std::uint64_t frame,
+                                  std::uint64_t generation, dlss::Images &result) noexcept {
     result = {};
+    const auto render = request.input_extent(), output = request.output;
     const bool rr = pass == dlss::Pass::rr;
     const unsigned count = rr ? 10 : 6;
-    if (!source || (!rr && pass != dlss::Pass::sr) || length != 40 + count * 24 ||
-        !latency::valid_id(frame) || !latency::valid_id(generation) ||
-        !(output == dlss::performance || output == dlss::ultra_performance)) return false;
+    if (!source || !reconstruction_detail::valid_request(pass, request) || length != 40 + count * 24 ||
+        !latency::valid_id(frame) || !latency::valid_id(generation)) return false;
     const auto *bytes = static_cast<const unsigned char *>(source);
     auto u32 = [&](unsigned pos) {
         std::uint32_t value = 0;
@@ -40,7 +48,7 @@ inline bool decode_images(const void *source, std::size_t length, dlss::Pass pas
     };
     auto u64 = [&](unsigned pos) { return u32(pos) | (std::uint64_t(u32(pos + 4)) << 32); };
     if (u32(0) != 0x51524901 || u32(4) != (rr ? 2u : 1u) || u64(8) != frame ||
-        u64(16) != generation || u32(24) != dlss::input.width || u32(28) != dlss::input.height ||
+        u64(16) != generation || u32(24) != render.width || u32(28) != render.height ||
         u32(32) != output.width || u32(36) != output.height) return false;
     dlss::Images images{};
     images.noisy_path_radiance = rr;
@@ -55,9 +63,17 @@ inline bool decode_images(const void *source, std::size_t length, dlss::Pass pas
         *slots[i] = {u64(p), {u32(p + 8), u32(p + 12)}, dlss::Format(u32(p + 16))};
     }
     if (images.depth.format != dlss::Format::device_r32f ||
-        !dlss::detail::valid(images, output, pass)) return false;
+        !dlss::detail::valid(images, output, pass, render)) return false;
     result = images;
     return true;
+}
+
+// Original v1 callers always expect the fixed 720p source and one of two targets.
+inline bool decode_images(const void *source, std::size_t length, dlss::Pass pass,
+                          dlss::Extent output, std::uint64_t frame, std::uint64_t generation,
+                          dlss::Images &result) noexcept {
+    return decode_request_images(source, length, pass, {output, true, pass == dlss::Pass::rr},
+                                 frame, generation, result);
 }
 
 // One viewport on its render thread. A borrowed provider must outlive the
@@ -67,7 +83,7 @@ inline bool decode_images(const void *source, std::size_t length, dlss::Pass pas
 class Reconstruction {
     dlss::Session session_;
     latency::History history_;
-    dlss::Extent output_{};
+    dlss::Request request_{};
     dlss::Pass pass_ = dlss::Pass::off;
     std::optional<Inputs> pending_;
 
@@ -82,7 +98,7 @@ public:
     }
     [[nodiscard]] dlss::Plan configure(dlss::Request request) {
         discard();
-        output_ = request.output;
+        request_ = request;
         const auto plan = session_.configure(request);
         pass_ = plan.pass;
         return plan;
@@ -99,8 +115,9 @@ public:
             discard();
             return nullptr;
         }
+        const auto render = request_.input_extent();
         latency::View v{sample.frame_id, sample.map_generation, sample.history_epoch,
-                        dlss::input.width, dlss::input.height, output_.width, output_.height,
+                        render.width, render.height, request_.output.width, request_.output.height,
                         sample.exposure, view.world_to_clip};
         const auto packet = history_.prepare(v, moving, sample.camera_cut);
         if (!packet) {
@@ -120,8 +137,8 @@ public:
             discard();
             return {dlss::Status::sequence};
         }
-        if (!decode_images(packet, length, pass_, output_, frame_id,
-                           pending_->temporal.map_generation, images)) {
+        if (!decode_request_images(packet, length, pass_, request_, frame_id,
+                                   pending_->temporal.map_generation, images)) {
             discard();
             return {dlss::Status::resources};
         }

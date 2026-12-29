@@ -260,12 +260,54 @@ struct DriverIntervals {
     std::optional<uint64_t> gpu_render_us, driver_us, os_queue_us;
 };
 
+// The render owner charges a fresh callback slot only after successful
+// detach. A stable interval earns back one retry. Never accumulate credit
+// while healthy or count a simulation-only marker, polling or a stale receipt.
+class RecoveryBudget {
+    unsigned used_{}, progress_{}, cooldown_{};
+public:
+    static constexpr unsigned limit = 8;
+    static constexpr unsigned interval = 64;
+    static constexpr unsigned slots = 8192;
+    bool available() const noexcept { return used_ < limit; }
+    unsigned charge() noexcept {
+        if (available()) {
+            ++used_;
+            // A burst of slow scenes must not consume all callbacks in a
+            // few frames. Leave the first retry immediate, then let normal
+            // presentation continue for 4, 8, 16, 32 or 64 fresh scenes.
+            cooldown_ = used_ < 2 ? 0 : 1u << std::min(used_, 6u);
+        }
+        return used_;
+    }
+    // Called only for a successful, fresh, untagged main-chain warmup.
+    // This never repays debt or changes the simulation cadence.
+    bool ready_after_warmup() noexcept {
+        if (!cooldown_) return true;
+        --cooldown_;
+        return false;
+    }
+    void presented() noexcept {
+        if (used_ && ++progress_ == interval) {
+            --used_;
+            progress_ = 0;
+        }
+    }
+};
+
 class Reflex {
     friend class Diagnostics;
     Device d_{};
     uint64_t configuration_{}; // Survives close and reopen, including handle reuse.
     Mode mode_{};
     uint64_t serial_{}, id_{};
+    // Only increasing frame IDs can be spent. Keep every discarded ID
+    // through this swapchain lifetime even after the retry budget recovers.
+    std::array<uint64_t, RecoveryBudget::slots> discarded_{};
+    unsigned discarded_count_{};
+    bool discarded(uint64_t id) const noexcept {
+        return std::binary_search(discarded_.begin(), discarded_.begin() + discarded_count_, id);
+    }
     unsigned next_ = unsigned(Stage::count);
     bool active_{}, pending_{}, failed_{}, lost_{};
 
@@ -277,6 +319,7 @@ class Reflex {
     void reset() {
         d_ = {};
         serial_ = id_ = 0;
+        discarded_count_ = 0;
         next_ = unsigned(Stage::count);
         active_ = pending_ = failed_ = lost_ = false;
     }
@@ -289,11 +332,18 @@ class Reflex {
         return true;
     }
 
+    // Keep an explicit Off structure during fault recovery and teardown.
+    // This avoids a local Windows crash observed with a null argument.
+    VkResult disable_mode() {
+        VkLatencySleepModeInfoNV info{VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV, nullptr,
+                                      VK_FALSE, VK_FALSE, 0};
+        return d_.configure(d_.device, d_.swapchain, &info);
+    }
     bool fault() {
         active_ = false;
         if (d_.device) {
             failed_ = true;
-            if (!lost_) success(d_.configure(d_.device, d_.swapchain, nullptr));
+            if (!lost_) success(disable_mode());
         }
         return false;
     }
@@ -355,6 +405,17 @@ public:
         return true;
     }
 
+    // Render owner only, after callback removal and pace drain. Only an
+    // ended, unbound simulation may be retired this way. Preserve both
+    // ID watermarks. No presentation or additional marker is produced.
+    [[nodiscard]] bool discard_simulated(uint64_t id) noexcept {
+        if (!active_ || failed_ || lost_ || pending_ || !id || id != id_ ||
+            next_ != unsigned(Stage::submit_start) || discarded_count_ == discarded_.size()) return false;
+        discarded_[discarded_count_++] = id;
+        next_ = unsigned(Stage::count);
+        return true;
+    }
+
     bool mark(uint64_t id, Stage stage) {
         constexpr VkLatencyMarkerNV events[] = {
             VK_LATENCY_MARKER_SIMULATION_START_NV, VK_LATENCY_MARKER_INPUT_SAMPLE_NV,
@@ -398,7 +459,7 @@ private:
 
 public:
     std::optional<DriverIntervals> query(uint64_t id) const {
-        if (!active_ || !valid_id(id) || id > id_ ||
+        if (!active_ || !valid_id(id) || id > id_ || discarded(id) ||
             (id == id_ && next_ != unsigned(Stage::count))) return {};
         std::optional<DriverIntervals> result;
         visit_reports([&](const DriverIntervals &report) {
@@ -412,7 +473,7 @@ public:
         active_ = false;
         if (!d_.device) return true;
         if (lost_ || (pending_ && !ready(0))) return false;
-        if (!success(d_.configure(d_.device, d_.swapchain, nullptr))) return false;
+        if (!success(disable_mode())) return false;
         reset();
         return true;
     }
@@ -481,7 +542,8 @@ public:
     // Count malformed or excess traces once. Ignore duplicates and foreign IDs.
     bool record(const Trace &trace) {
         if (!current() || trace.map_generation != map_ || trace.frame_id <= last_id_ ||
-            trace.frame_id != source_->id_ || source_->next_ != unsigned(Stage::count)) return false;
+            trace.frame_id != source_->id_ || source_->discarded(trace.frame_id) ||
+            source_->next_ != unsigned(Stage::count)) return false;
         last_id_ = trace.frame_id;
         auto cpu = correlate(trace);
         if (!cpu || samples_.size() == capacity) {

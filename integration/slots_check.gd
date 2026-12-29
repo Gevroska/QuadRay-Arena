@@ -783,6 +783,13 @@ func _dlss_banks() -> void:
     _check(directory.rename(original, original + ".moved") == OK and bank.save() == OK
             and not bank.recovered and bank.open_dlss(root) == OK and bank.settings == prior,
             "retry when the damaged DLSS bank has already been moved")
+    var scale := preload("res://dlss_page.gd").upgrade(bank.settings)
+    scale.target = "auto"
+    scale.output_percent = 175
+    scale.target_fps = 144
+    bank.settings = scale.duplicate()
+    _check(bank.save() == OK and bank.open_dlss(root) == OK and bank.settings == scale,
+            "custom output percentage and manual preferences survive reopening")
 
 func _career_reset() -> void:
     var root := folder.path_join("career")

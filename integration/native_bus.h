@@ -162,3 +162,57 @@ static inline QRBus *qr_connect(void) {
     qr_view_stamp = bus && tracing ? (volatile LONG64 *)((unsigned char *)bus + size - 8) : NULL;
     return bus;
 }
+
+// The ordinary desktop child receives this grant only when its match owns
+// a separate timing section. No process-local pointer crosses the bus.
+static inline QRLatencyFrames *qr_cpu_child(void) {
+    const char *opt = getenv("QR_FRAME_TIMING");
+    const char *desktop = getenv("QR_DESKTOP");
+    return desktop && !strcmp(desktop, "1") && opt && !strcmp(opt, "1")
+        ? qr_cpu_section(getenv("QR_SESSION"), NULL, 0) : NULL;
+}
+
+typedef struct {
+    QRFrameTiming cached;
+    uint64_t last_id, last_input, last_end_us;
+    uint32_t last_epoch, last_number;
+} QRFrameReader;
+
+// Sole reader on the Godot owner thread. Copy before releasing the slot.
+// Validate the real scene header (seq at 52, epoch at 56) independently
+// of the slot envelope. A new scene always retires the previous receipt.
+static inline void qr_cpu_read(QRFrameReader *reader, QRLatencyFrames *f, QRBus *bus, unsigned index) {
+    reader->cached.version = 0;
+    if (!f || !bus || index >= 2 || f->version != QR_CPU_VERSION || f->bytes != sizeof(*f)) return;
+    QRSlot *slot = &bus->slots[index];
+    if (slot->state != 3 || !slot->number || slot->length < 64 || slot->length > QR_BLOCK) return;
+    uint32_t header[16];
+    memcpy(header, slot->data, sizeof(header));
+    const QRFrameTiming t = f->slots[index];
+    if (header[0] != QR_MAGIC || header[13] != slot->number ||
+        (header[15] != 0x51520402 && header[15] != 0x51520403 && header[15] != 0x51520404) ||
+        t.version != QR_CPU_VERSION || t.slot != index || t.number != slot->number ||
+        t.epoch != header[14] || t.epoch != (uint32_t)InterlockedCompareExchange(&bus->epoch, 0, 0) ||
+        t.epoch < reader->last_epoch || t.id <= reader->last_id || t.number <= reader->last_number ||
+        t.start_us < reader->last_end_us || !qr_cpu_valid(&t) || t.end_us > qr_input_stamp_us() ||
+        (int64_t)t.id > InterlockedCompareExchange64(&f->reserved_id, 0, 0) ||
+        (t.input_id && (t.input_id <= reader->last_input || t.input_id > f->desktop_input.published))) return;
+    reader->cached = t;
+    reader->last_id = t.id;
+    reader->last_epoch = t.epoch;
+    reader->last_number = t.number;
+    reader->last_end_us = t.end_us;
+    if (t.input_id) reader->last_input = t.input_id;
+}
+
+// Return the detached copy once for the exact scene, never a borrowed
+// pointer into the mapping. The caller must reset the reader on detach.
+static inline int qr_cpu_take(QRFrameReader *reader, QRBus *bus, int64_t number, int64_t epoch,
+                              QRFrameTiming *out) {
+    const QRFrameTiming *t = &reader->cached;
+    if (!bus || !out || t->version != QR_CPU_VERSION || number != t->number || epoch != t->epoch ||
+        epoch != InterlockedCompareExchange(&bus->epoch, 0, 0)) return 0;
+    *out = *t;
+    reader->cached.version = 0;
+    return 1;
+}

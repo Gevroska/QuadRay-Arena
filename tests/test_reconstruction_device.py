@@ -36,13 +36,13 @@ struct Fixture {
     unsigned lookups{}, calls{};
     bool missing{}, wrong_id{}, accept = true;
 
-    Fixture(Pass pass, Extent target, Format depth = Format::device_r32f)
+    Fixture(Pass pass, Extent target, Format depth = Format::device_r32f, Extent render = input)
         : route{std::this_thread::get_id(), handle<VkDevice>(1), 3, 43, 21, 2, pass, target},
-          images{{first,input,Format::rgba16f}, {first+1,input,depth},
-                 {first+2,input,Format::rg16f}, {first+3,input,Format::r8},
+          images{{first,render,Format::rgba16f}, {first+1,render,depth},
+                 {first+2,render,Format::rg16f}, {first+3,render,Format::r8},
                  {first+4,{1,1},Format::r32f}, {first+5,target,Format::rgba16f},
-                 {first+6,input,Format::rgba16f}, {first+7,input,Format::rgba16f},
-                 {first+8,input,Format::rgba16f}, {first+9,input,Format::r32f},
+                 {first+6,render,Format::rgba16f}, {first+7,render,Format::rgba16f},
+                 {first+8,render,Format::rgba16f}, {first+9,render,Format::r32f},
                  pass == Pass::rr, 21, 2} {
         const auto rgba = VK_FORMAT_R16G16B16A16_SFLOAT;
         const auto scalar = VK_FORMAT_R32_SFLOAT;
@@ -69,7 +69,7 @@ struct Fixture {
             r.type = VK_IMAGE_TYPE_2D;
             r.view_type = VK_IMAGE_VIEW_TYPE_2D;
             r.format = r.view_format = formats[i];
-            const auto size = i == 4 ? Extent{1,1} : i == 5 ? target : input;
+            const auto size = i == 4 ? Extent{1,1} : i == 5 ? target : render;
             r.extent = {size.width, size.height, 1};
             r.layers = r.mip_levels = 1;
             r.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -129,7 +129,43 @@ struct Fixture {
     }
 };
 
+static void negotiated(Pass pass) {
+    const bool rr = pass == Pass::rr;
+    const Extent hd{1920,1080};
+    for (Request request : {Request{performance,true,rr,Quality::dlaa,performance},
+                            Request{performance,true,rr,Quality::custom,hd},
+                            Request{hd,true,rr,Quality::custom,input}}) {
+        Fixture base(pass, request.output, Format::device_r32f, request.render);
+        assert(!base.run() && !base.lookups && !base.calls);
+        base.route.request = request;
+        auto reject = [&](auto change) {
+            auto f = base;
+            change(f);
+            assert(!f.run() && !f.lookups && !f.calls);
+        };
+        reject([](auto &f) { f.route.request->sr = false; });
+        if (rr) reject([](auto &f) { f.route.request->rr = false; });
+        reject([](auto &f) { f.route.request->render = {}; });
+        reject([](auto &f) { f.route.output = f.images.output.extent = ultra_performance; });
+        if (request.quality == Quality::custom)
+            reject([](auto &f) { f.route.request->quality = Quality::dlaa; });
+        reject([](auto &f) { f.images.output.extent = ultra_performance; });
+        reject([&](auto &f) {
+            const auto stale = request.render == performance ? input : performance;
+            f.images = Fixture(pass, request.output, Format::device_r32f, stale).images;
+        });
+        reject([&](auto &f) { ++(rr ? f.images.normal_roughness : f.images.motion).extent.width; });
+        auto native = base;
+        ++native.records[0].extent.height;
+        assert(!native.run() && native.lookups == 1 && !native.calls);
+        if (!rr) base.route.request->rr = true; // Preflight fallback uses the clean SR batch.
+        assert(base.run() && base.calls == 1);
+    }
+}
+
 int main() {
+    negotiated(Pass::sr);
+    negotiated(Pass::rr);
     for (Extent target : {performance, ultra_performance}) {
         for (Pass pass : {Pass::sr, Pass::rr}) {
             for (Format depth : {Format::device_r32f, Format::d32f, Format::linear_r32f}) {

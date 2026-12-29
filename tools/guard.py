@@ -30,6 +30,8 @@ integration/fx.h integration/fx_bus.h integration/inputs.py
 integration/integrity.py integration/live.edits integration/livepack.py
 integration/menu.py integration/native.cpp integration/native.edits
 integration/native.gd integration/native.gdextension integration/native_bus.h
+integration/raster_inputs.gd integration/raster_guides.glsl tests/test_raster_inputs.py
+integration/raster_present.gd integration/raster_present.frag
 integration/native_pipeline.gd integration/native_render.gd integration/native_trace.gd
 integration/hud_layout.gd integration/hud_layout_check.gd integration/hud_render_check.gd
 integration/native_trace.glsl integration/play.cpp integration/play.gd
@@ -59,6 +61,7 @@ integration/scene.vert tests/test_integration.py
 integration/desktop.py integration/desktop.gd integration/desktop.hpp
 integration/front.gd integration/profile.gd integration/desktop_inputs.hpp
 integration/player.tscn integration/ui_check.gd integration/desktop_pack.gd
+integration/desktop_latency.gd tests/desktop_campaign_check.gd
 integration/desktop_boot.cpp
 tests/test_desktop.py
 integration/catalog.hpp integration/standings.h integration/campaign.gd

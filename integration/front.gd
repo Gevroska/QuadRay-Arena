@@ -5,6 +5,7 @@ extends Control
 # Pass player-facing messages here, never paths, logs or raw exception strings.
 signal preset_chosen
 signal launch(profile: String, preset: String)
+signal retry_storage()
 signal content_requested(profile: String, preset: String)
 signal setup_requested(profile: String, preset: String)
 signal players_requested(profile: String, preset: String)
@@ -51,7 +52,7 @@ const LABEL := {
     "credits": "Credits", "content": "Content", "players": "Players", "setup": "Setup",
     "demos": "Demos", "play_demo": "Play demo", "demo_prev": "Previous", "demo_next": "Next",
     "play": "PLAY", "campaign": "Campaign", "skirmish": "Skirmish", "direct": "Direct LAN", "quit": "Quit", "retry": "Retry", "locate": "Locate content",
-    "safe": "Try Faithful", "back": "Back", "resume": "Resume",
+    "safe": "Try Faithful", "back": "Back", "resume": "Resume", "retry_storage": "Retry save folder",
     "restart": "Restart match", "match_controls": "Controls",
     "bots": "Bots", "bot_add": "Add bot", "bot_drop": "Remove bot",
     "bot_prev": "−", "bot_next": "+", "skill_prev": "−", "skill_next": "+",
@@ -79,6 +80,7 @@ const INK := Color("0d0e13")
 var player_labels := {}
 var _page := Page.HOME
 var free_only := false
+var career_only := false
 var path_supported := false:
     set(enabled):
         if path_supported == enabled:
@@ -101,6 +103,7 @@ var _focus := ""
 var _held := ""
 var _confirmation := ""
 var _paused := false
+var _paused_scaling := ""
 var _record_status := ""
 var _demo_ids: Array = []
 var _demo_index := 0
@@ -168,6 +171,21 @@ func show_home(profile: String, preset: String) -> void:
     retry_roster = false
     _profile = profile if profile in PROFILES else "classic"
     _preset = preset if preset in PRESETS and (preset != "path" or path_supported) else "faithful"
+    if career_only:
+        _profile = "classic"
+        _add("credits", 366, 149, 110, 39)
+        _add("classic", 52, 196, 424, 49)
+        var left := 52
+        for i in PRESETS.size():
+            _add(PRESETS[i], left, 292, PRESET_WIDTHS[i], 49)
+            left += PRESET_WIDTHS[i] + 8
+        if not path_supported: _actions.erase("path")
+        _add("campaign", 52, 382, 312, 62)
+        _add("quit", 372, 382, 104, 62)
+        _add("players", 510, 354, 290, 44)
+        _add("setup", 808, 354, 110, 44)
+        _focus = "campaign"
+        return
     _add("demos", 158, 149, 94, 39)
     _add("credits", 260, 149, 98, 39)
     _add("content", 366, 149, 110, 39)
@@ -275,6 +293,17 @@ func show_fault(code: String, message: String, catalog := false, roster := false
     _begin(Page.FAULT)
     _code = code.left(24).replace("\n", " ")
     _wrap(message)
+    if _code == "STORAGE_INIT":
+        _add("retry_storage", 52, 334, 424, 49)
+        _add("quit", 52, 394, 424, 49)
+        _focus = "retry_storage"
+        return
+    if _code == "PROFILE_READ":
+        _add("players", 52, 334, 424, 49)
+        _add("retry", 52, 394, 208, 49)
+        _add("back", 268, 394, 208, 49)
+        _focus = "players"
+        return
     # A failed child exit is latched until the player process exits. Changing
     # renderer or content cannot recover it. A recording cannot be resubmitted.
     if _code == "STOP_FAILED":
@@ -290,13 +319,20 @@ func show_fault(code: String, message: String, catalog := false, roster := false
         _add("retry", 52, 334, 424, 49)
     else:
         _add("retry", 52, 334, 208, 49)
-        _add("locate", 268, 334, 208, 49)
+        if not career_only: _add("locate", 268, 334, 208, 49)
     _add("safe", 52, 394, 208, 49)
     _add("back", 268, 394, 208, 49)
     _focus = "retry"
 
 # Only the host can report an applied pause. Changing pages never implies one.
-func set_paused(applied: bool) -> void:
+func set_paused(applied: bool, route := "", sizes := Vector4i.ZERO) -> void:
+    var scaling := ""
+    if (applied and route in ["DLSS SR", "DLSS RR"] and sizes.x > 0 and sizes.y > 0
+            and sizes.z >= sizes.x and sizes.w >= sizes.y):
+        scaling = "%s  %dx%d to %dx%d" % [route, sizes.x, sizes.y, sizes.z, sizes.w]
+    if scaling != _paused_scaling:
+        _paused_scaling = scaling
+        queue_redraw()
     if _paused != applied:
         _paused = applied
         if not applied:
@@ -310,7 +346,9 @@ func set_paused(applied: bool) -> void:
         queue_redraw()
 
 func _pause_status() -> String:
-    return "Match paused." if _paused else "Gameplay continues while this menu is open."
+    if not _paused: return "Gameplay continues while this menu is open."
+    if _paused_scaling.is_empty(): return "Match paused."
+    return "Paused  /  " + _paused_scaling
 
 # A fresh host report is required for every confirmed pause.
 func set_demo_recording(status: String) -> void:
@@ -619,6 +657,8 @@ func _activate(action: String) -> void:
         _focus = ""
         _release()
         cancel_loading.emit()
+    elif action == "retry_storage":
+        retry_storage.emit()
     elif action in ["play", "retry", "safe"]:
         if action == "safe":
             _preset = "faithful"
@@ -716,8 +756,10 @@ func _gui_input(event: InputEvent) -> void:
     if not event is InputEventMouse:
         return
     # A second click can land on an unrelated action after a page change.
-    if (_page in [Page.HOME, Page.PAUSE, Page.CONFIRM, Page.ORDERS, Page.BOTS, Page.DEMOS] and event is InputEventMouseButton
-            and event.double_click and event.pressed and event.button_index == MOUSE_BUTTON_LEFT):
+    # Confirm Restart overlaps Cancel while loading and Back on a recording failure.
+    if (_page in [Page.HOME, Page.LOADING, Page.FAULT, Page.PAUSE, Page.CONFIRM, Page.ORDERS, Page.BOTS, Page.DEMOS]
+            and event is InputEventMouseButton and event.double_click and event.pressed
+            and event.button_index == MOUSE_BUTTON_LEFT):
         _release()
         return
     var point: Vector2 = (event.position - _origin()) / _zoom()
@@ -778,7 +820,7 @@ func _plate(action: String) -> void:
     var box := _bounds[action]
     var p := box.position
     var e := box.end
-    var primary := action in ["play", "resume", "retry", "play_demo"]
+    var primary := action in ["play", "resume", "retry", "retry_storage", "play_demo"]
     var chosen := action == _profile or action == _preset
     if is_managing_bots():
         chosen = action == "slot%d" % _bot_target
@@ -834,7 +876,7 @@ func _plate(action: String) -> void:
         title += " #%d" % (_bot_target + 1)
     if action == "players":
         var label: String = player_labels.get(_profile, "Player")
-        title = "Players    /    " + (label if label.length() <= 12 else label.left(11) + "…")
+        title = "Choose player" if _page == Page.FAULT else "Players    /    " + (label if label.length() <= 12 else label.left(11) + "…")
     var ink := INK if primary else BONE
     _text(pos, title, pixels, ink if action in _actions else STEEL, box.size.x, true, true)
     if primary and box.size.x >= 140:
@@ -1093,7 +1135,9 @@ func _draw() -> void:
             hint = "ESC    Back         TAB    Navigate         ENTER    Select" if fault else ""
             if fault and _code == "STOP_FAILED":
                 hint = "ENTER    Exit game"
-            elif fault and _profile == "free" and _code != "DEMO_WRITE":
+            elif fault and _code == "STORAGE_INIT":
+                hint = "TAB    Navigate         ENTER    Retry or exit"
+            elif fault and _profile == "free" and _code not in ["DEMO_WRITE", "PROFILE_READ"]:
                 hint = "ESC    Back         TAB    Navigate         Repair the Free runtime if files are missing."
             elif "cancel" in _actions:
                 hint = "ESC    Cancel loading"

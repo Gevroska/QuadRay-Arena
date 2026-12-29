@@ -1,0 +1,379 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+extends SceneTree
+
+# The normal desktop owns all menu wiring and persistence. Replace only the
+# native boundary. No game, renderer or real player bank participates.
+class Career extends "res://profile.gd":
+    var fail_next := false
+
+    func _write_new(file_name: String, text: String) -> Error:
+        if fail_next:
+            fail_next = false
+            return ERR_FILE_CANT_WRITE
+        return super._write_new(file_name, text)
+
+class Host extends "res://desktop.gd":
+    var bank := Career.new()
+    var launches: Array[String] = []
+    var outcome := ""
+    var stops := 0
+    var finalizes := 0
+    var catalog := []
+
+    func initialize_storage() -> String:
+        set_process(false)
+        loaded = true
+        profile = bank
+        for index in 26:
+            catalog.append({"index": index, "title": "Arena %d" % index, "map": "fixture%d" % index,
+                    "opponents": ["Opponent"], "fraglimit": 2, "timelimit": 0})
+        return "READY"
+
+    func arena_texture(_index: int, _roster: bool) -> Texture2D:
+        return null
+
+    func control(request: String) -> String:
+        if request in ["WINDOW", "CLEAR_CATALOG", "PLAYER Pilot"] or request.begins_with("SETUP "):
+            return "READY"
+        if request == "CATALOG ": return "CHECKING"
+        if request == "CATALOG_STATUS": return "CATALOG " + JSON.stringify(catalog)
+        if request == "CATALOG_KEY": return "a".repeat(64)
+        if request in ["PATH 0", "PATH 1"] or request.begins_with("STAGE "):
+            launches.append(request)
+            return "READY" if request.begins_with("PATH ") else "CHECKING"
+        if menu.career_only and request == "FINALIZE":
+            finalizes += 1
+            return "PLAYING"
+        if request == "STOP": stops += 1
+        if request == "RESULT":
+            var reply := outcome
+            outcome = ""
+            return reply
+        if request == "STOP": return "IDLE"
+        push_error("Unexpected host request")
+        return "UNEXPECTED"
+
+    func finish(arena: int, level: int, rank: int) -> bool:
+        if (not connecting or active or campaign.visible
+                or launches != ["PATH 0", "STAGE %d %d" % [arena, level]]):
+            return false
+        launches.clear()
+        var score := 3 - rank
+        var board := [{"slot": 0, "place": rank, "score": score, "player": true},
+                      {"slot": 1, "place": 3 - rank, "score": rank, "player": false}]
+        if rank == 2: board.reverse()
+        outcome = "RESULT " + JSON.stringify({"index": arena, "skill": level, "rank": rank,
+                "score": score, "awards": [0,0,0,0,score,0], "board": board})
+        ready_for_play = true
+        return result_pending() and campaign.visible and not connecting and outcome.is_empty()
+
+func _initialize() -> void:
+    if OS.get_cmdline_user_args() == PackedStringArray(["--synthetic-career"]):
+        _check_handoff.call_deferred()
+        return
+    _run.call_deferred()
+
+func _key(code: Key) -> void:
+    for down in [true, false]:
+        var event := InputEventKey.new()
+        event.keycode = code
+        event.pressed = down
+        root.push_input(event, true)
+
+# A Windows exit code is the entire launch request. Each visit uses a fresh
+# host. Only the synthetic state folder is shared between processes.
+func _check_handoff() -> void:
+    var visit := OS.get_environment("QR_FIXTURE_VISIT")
+    var folder := OS.get_environment("QUADRAY_STATE")
+    if visit == "win":
+        if preload("res://slots.gd").choose(folder, "classic", 7, "Pilot", "rt", ["classic"]) != OK:
+            quit(31)
+            return
+    ProjectSettings.set_setting("quadray/embedded_career", true)
+    var host := Host.new()
+    root.add_child(host)
+    await process_frame
+    # The synthetic argument skipped hardware configuration. Exercise the
+    # real resume decoder, including safe display recovery.
+    var args := PackedStringArray()
+    if visit in ["restart", "path"]: args.append("--safe-video")
+    if visit == "path": host.menu.path_supported = true
+    host.open_startup(args)
+    var panel := host.campaign
+    var manual := visit in ["win", "reopen"]
+    if (not host.menu.career_only or host.testing or host.host_spent
+            or host.reading_catalog == manual or host.player_slots.classic != 7):
+        quit(32)
+        return
+    if manual:
+        if host.menu._focus != "campaign" or host.video.reflex_requested or host.video.raw_path:
+            quit(33)
+            return
+        _key(KEY_ENTER)
+    if not host.reading_catalog:
+        quit(34)
+        return
+    host.poll_catalog()
+    if visit == "foreign":
+        if (host.menu._code != "INPUT_CHANGED" or host.pending_career != -1
+                or host.connecting or host.host_spent or not host.launches.is_empty()):
+            quit(35)
+            return
+    elif visit == "path":
+        if (host.preset != "path" or host.launches != ["PATH 1", "STAGE 1 4"]
+                or not host.video.raw_path or not host.video.reflex_requested
+                or not host.connecting or host.pending_career != -1):
+            quit(44)
+            return
+    elif (host.preset != "rt" or host.player_name != "Pilot" or host.profile.recovered
+            or not host.profile.matches_career(folder, 7, "a".repeat(64))
+            or host.pending_career != -1):
+        quit(36)
+        return
+    if visit == "win":
+        host.video.reflex_requested = true
+        host.video.raw_path = true
+        panel._activate("skill4")
+        panel._activate("play")
+        host.bank.fail_next = true
+        if (not host.finish(0, 4, 1) or not host.saving or not host.host_spent
+                or host.profile.is_unlocked(1) or panel._actions != ["retry"]):
+            quit(37)
+            return
+        panel._activate("retry")
+        if (host.saving or panel._focus != "next" or host.profile.medal_totals()[4] != 2
+                or host.stops != 1 or not host.profile.is_unlocked(1)):
+            quit(38)
+            return
+        panel._activate("next")
+        panel._activate("play")
+        if not host.now_closing or not host.launches.is_empty():
+            quit(39)
+            return
+    elif visit in ["restart", "loss"]:
+        if (host.launches != ["PATH 0", "STAGE 1 4"] or not host.connecting
+                or not host.video.reflex_requested or not host.video.raw_path or not host.host_spent
+                or host.profile.best_rank(0, 4) != 1 or host.profile.best_rank(1, 4) != 0
+                or host.profile.medal_totals()[4] != 2):
+            quit(40)
+            return
+        if visit == "restart":
+            host.ready_for_play = true
+            host.restart()
+            if (not host.now_closing or host.finalizes != 1 or host.stops != 1
+                    or host.launches != ["PATH 0", "STAGE 1 4"]):
+                quit(41)
+                return
+        elif not host.finish(1, 4, 2) or host.saving or host.stops != 1 or panel._focus != "play":
+            quit(42)
+            return
+    elif visit in ["reopen", "locked"]:
+        if (host.host_spent or host.connecting or not host.launches.is_empty()
+                or not panel.visible or panel._stage != 1 or panel._skill != 4
+                or host.profile.best_rank(0, 4) != 1 or host.profile.best_rank(1, 4) != 2
+                or host.profile.medal_totals()[4] != 3 or host.profile.is_unlocked(5)):
+            quit(43)
+            return
+    print("QR_HANDOFF_OK ", visit)
+    if visit not in ["win", "restart"]: quit(0)
+
+func _run() -> void:
+    var folder := OS.get_environment("QUADRAY_STATE")
+    var seed := preload("res://profile.gd").new()
+    if (preload("res://slots.gd").choose(folder, "classic", 3, "Pilot", "faithful") != OK
+            or seed.open_profile(folder, "classic", 3, "a".repeat(64)) != OK):
+        quit(2)
+        return
+    for arena in 24:
+        if seed.record(arena, 4, 1, seed.EMPTY) != OK:
+            quit(3)
+            return
+    # Recreate the desktop at each launch to require disk-backed selection.
+    for visit in 4:
+        var host := Host.new()
+        root.add_child(host)
+        await process_frame
+        if host.testing or host.menu._focus != "play" or host.player_slots.classic != 3:
+            quit(4)
+            return
+        _key(KEY_TAB)
+        _key(KEY_ENTER)
+        if not host.reading_catalog:
+            quit(5)
+            return
+        host.poll_catalog()
+        var panel := host.campaign
+        if (not panel.visible or panel._focus != "play" or not host.launches.is_empty()
+                or panel._stage != (24 if visit == 0 else 25) or panel._skill != (5 if visit >= 2 else 4)
+                or host.profile.is_complete() != (visit > 0) or host.profile.recovered):
+            quit(6)
+            return
+        if visit == 0:
+            _key(KEY_ENTER)
+            if (not host.finish(24, 4, 1) or panel._focus != "next" or panel._unlock_notice() != "Final unlocked"):
+                quit(7)
+                return
+            _key(KEY_ENTER)
+            if panel._stage != 25 or not host.launches.is_empty():
+                quit(8)
+                return
+            _key(KEY_ENTER)
+            if not host.finish(25, 4, 2) or panel._focus != "play" or host.profile.is_complete():
+                quit(9)
+                return
+            _key(KEY_ENTER)
+            host.bank.fail_next = true
+            if (not host.finish(25, 4, 1) or panel._actions != ["retry"] or not host.saving
+                    or not panel._save_notice().is_empty()
+                    or host.profile.is_complete() or host.profile.medal_totals()[4] != 3):
+                quit(10)
+                return
+            # A close request may arrive with the pointer still over Retry save.
+            var retry_area: Rect2 = panel._bounds["retry"]
+            host.shutdown()
+            var hover := InputEventMouseMotion.new()
+            hover.position = panel._origin() + Vector2(320, 445) * panel._zoom()
+            panel._gui_input(hover)
+            if (panel._focus != "keep" or not panel._bounds["keep"].encloses(retry_area)
+                    or panel._bounds["discard"].intersects(retry_area)):
+                quit(28)
+                return
+            _key(KEY_ENTER)
+            if (not host.saving or panel._actions != ["retry"] or panel._result.index != 25
+                    or panel._result.rank != 1 or host.profile.is_complete() or host.profile.medal_totals()[4] != 3):
+                quit(29)
+                return
+            _key(KEY_ENTER)
+            if (host.saving or panel._save_notice() != "Campaign complete"
+                    or not host.profile.is_complete() or host.profile.medal_totals()[4] != 5
+                    or panel._focus != "back" or "next" in panel._actions or not panel._unlock_notice().is_empty()):
+                quit(11)
+                return
+            _key(KEY_ENTER)
+            if not panel._result.is_empty() or panel._stage != 25 or panel._skill != 4:
+                quit(12)
+                return
+        elif visit == 1:
+            # From Play, move up to difficulty four, then right to five.
+            _key(KEY_UP)
+            _key(KEY_RIGHT)
+            _key(KEY_ENTER)
+            if panel._skill != 5 or host.profile.best_rank(25, 5) != 0 or not host.launches.is_empty():
+                quit(13)
+                return
+            _key(KEY_TAB)
+            _key(KEY_ENTER)
+            if (not host.finish(25, 5, 2) or panel._focus != "play" or "next" in panel._actions
+                    or panel._save_notice() != "Progress saved"):
+                quit(14)
+                return
+            _key(KEY_ESCAPE)
+        elif visit == 2:
+            if (host.profile.best_rank(25, 4) != 1 or host.profile.best_rank(25, 5) != 2
+                    or host.profile.medal_totals()[4] != 6):
+                quit(15)
+                return
+            # A win on another skill improves its own rank without completing the career again.
+            _key(KEY_ENTER)
+            if (not host.finish(25, 5, 1) or panel._focus != "back" or "next" in panel._actions
+                    or panel._save_notice() != "Progress saved" or not panel._unlock_notice().is_empty()):
+                quit(17)
+                return
+            _key(KEY_ENTER)
+        elif (host.profile.best_rank(25, 4) != 1 or host.profile.best_rank(25, 5) != 1
+                or host.profile.best_awards(25, 4)[4] != 2 or host.profile.best_awards(25, 5)[4] != 2
+                or host.profile.medal_totals()[4] != 8):
+            quit(18)
+            return
+        _key(KEY_ESCAPE)
+        if panel.visible or not host.menu.visible or host.connecting or not host.launches.is_empty():
+            quit(16)
+            return
+        host.free()
+    var status := await _check_careers()
+    if status != 0:
+        quit(status)
+        return
+    print("QR_FINAL_OK")
+    quit(0)
+
+func _select(panel, action: String) -> bool:
+    for step in panel._actions.size():
+        if panel._focus == action:
+            _key(KEY_ENTER)
+            return true
+        _key(KEY_TAB)
+    return false
+
+# Exercise all stage and difficulty pairs through the same desktop controls.
+# Slot three holds the separate final replay career.
+func _check_careers() -> int:
+    var folder := OS.get_environment("QUADRAY_STATE")
+    var verified := 0
+    for level in range(1, 6):
+        var slot := level - 1 if level <= 3 else level
+        if preload("res://slots.gd").choose(folder, "classic", slot, "Pilot", "faithful") != OK:
+            return 20
+        var host := Host.new()
+        root.add_child(host)
+        await process_frame
+        _key(KEY_TAB)
+        _key(KEY_ENTER)
+        if not host.reading_catalog or host.player_slots.classic != slot:
+            return 21
+        host.poll_catalog()
+        var panel := host.campaign
+        if not panel.visible or not _select(panel, "skill%d" % level) or panel._skill != level:
+            return 22
+        for arena in 26:
+            if (panel._stage != arena or panel._skill != level or not _select(panel, "play")
+                    or not host.finish(arena, level, 2) or panel._focus != "play" or "next" in panel._actions
+                    or panel._save_notice() != "Progress saved" or not panel._unlock_notice().is_empty()
+                    or host.profile.best_rank(arena, level) != 2 or host.profile.is_complete()):
+                return 23
+            _key(KEY_ENTER)
+            host.bank.fail_next = true
+            if (not host.finish(arena, level, 1) or panel._actions != ["retry"] or not host.saving
+                    or not panel._save_notice().is_empty() or not panel._unlock_notice().is_empty()
+                    or panel._result.save_error != ERR_FILE_CANT_WRITE
+                    or host.profile.best_rank(arena, level) != 2 or host.profile.medal_totals()[4] != arena * 3 + 1):
+                return 24
+            if arena == 0:
+                # A second handle publishes a different result between retries.
+                # Preserve it until the test moves that synthetic bank aside.
+                var other := preload("res://profile.gd").new()
+                if (other.open_profile(folder, "classic", slot, "a".repeat(64)) != OK
+                        or other.record(0, level, 2, [0,0,0,0,7,0]) != OK):
+                    return 28
+                var bank := folder.path_join(other._current)
+                var before := FileAccess.get_file_as_bytes(bank)
+                _key(KEY_ENTER)
+                if (not host.saving or panel._result.save_error != ERR_BUSY or panel._actions != ["retry"]
+                        or panel._result.rank != 1 or host.profile.is_unlocked(1) or before.is_empty()
+                        or FileAccess.get_file_as_bytes(bank) != before
+                        or DirAccess.rename_absolute(bank, bank + ".held") != OK):
+                    return 29
+            _key(KEY_ENTER)
+            var unlock := ""
+            if arena == 24: unlock = "Final unlocked"
+            elif arena % 4 == 0: unlock = "Tier %d unlocked" % (1 + floori(arena / 4.0))
+            var complete := arena == 25
+            if (host.saving or panel._result.save_error != OK or panel._unlock_notice() != unlock
+                    or panel._focus != ("back" if complete else "next")
+                    or panel._save_notice() != ("Campaign complete" if complete else "Progress saved")
+                    or host.profile.is_complete() != complete or host.profile.best_rank(arena, level) != 1):
+                return 25
+            var disk := preload("res://profile.gd").new()
+            if (disk.open_profile(folder, "classic", slot, "a".repeat(64)) != OK or disk.recovered
+                    or disk.last_stage != arena or disk.last_skill != level or disk.best_rank(arena, level) != 1
+                    or disk.best_rank(arena, level % 5 + 1) != 0 or disk.is_complete() != complete
+                    or disk.medal_totals()[4] != 3 * (arena + 1) or disk.best_awards(arena, level)[4] != 2):
+                return 26
+            _key(KEY_ENTER)
+            if (not panel._result.is_empty() or panel._stage != mini(arena + 1, 25) or panel._skill != level
+                    or not host.launches.is_empty()):
+                return 27
+            verified += 1
+        host.free()
+    print("QR_MATRIX_OK ", verified)
+    return 0

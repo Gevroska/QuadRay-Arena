@@ -198,9 +198,15 @@ func _done(rid: RID, number: int) -> void:
 # of ray-query support. A red retained surface stands in front of a green
 # cloud layer. A blue ordinary world pass must never cover the empty sky.
 class TraceFilter:
-    func _trace_extent(output: Vector2i) -> Vector2i:
+    var has_sky := false
+    var skipped := 0
+    func _trace_extent(output: Vector2i, _epoch := 0, _device: RenderingDevice = null) -> Vector2i:
         return output / 3
-    func begin(_rd: RenderingDevice, _fb: RID, _size: Vector2i, _packet: Dictionary) -> bool:
+    func skip_sky() -> bool:
+        skipped += 1
+        return false
+    func begin(_rd: RenderingDevice, _fb: RID, _size: Vector2i, _packet: Dictionary, raster_sky := false) -> bool:
+        has_sky = raster_sky
         return true
     func draw(_list: int, _packet: Dictionary) -> bool:
         return true
@@ -209,7 +215,56 @@ class TraceFilter:
     func close() -> void:
         pass
 
+# CPU-only state check. A draw can survive replay without supplying a base.
+static func _sky_policy() -> String:
+    var probe := Renderer.new()
+    var trace := TraceFilter.new()
+    probe.path_view = trace
+    if (not probe._begin_path({}, true, true) or probe._begin_path({}, false, false)
+            or trace.skipped != 1 or not trace.has_sky or not probe._begin_path({}, false, true)
+            or trace.has_sky or trace.skipped != 1):
+        return "sky pipeline fallback"
+    var packet := PackedByteArray()
+    packet.resize(144)
+    packet.fill(0)
+    packet.encode_float(64, 1.0)
+    packet.encode_float(68, 1.0)
+    packet.encode_u32(112, 6)
+    packet.encode_u32(124, 960)
+    packet.encode_u32(128, 540)
+    for state: int in [0, 0x100, 0x12, 0x22, 0x25, 0x65, 0x53, 0x165,
+            0x10000100, 0x20000100, 0x40000100]:
+        packet.encode_u32(80, state)
+        packet.encode_u32(92, 3 if state in [0x22, 0x25] else 0)
+        if (not Renderer._raster_sky(packet, 0)
+                or Renderer._opaque_sky(packet, 0) != (state in [0, 0x100, 0x12])):
+            return "sky blend %x" % state
+    packet.encode_u32(80, 0x100)
+    for pair: Array in [[64, 0], [68, 0], [80, 0x10000], [92, 2], [112, 0],
+            [116, 1], [120, 1], [124, 480], [128, 270], [132, 1], [136, 2]]:
+        var altered := packet.duplicate()
+        altered.encode_u32(pair[0], pair[1])
+        if Renderer._opaque_sky(altered, 0): return "sky gate %d" % pair[0]
+    # Adjacent opaque and additive stages sharing the same positions
+    # need polygon offset on an ordinary panel but never at sky depth.
+    var stages := PackedByteArray()
+    stages.resize(64 + 12 * 32)
+    stages.fill(0)
+    var base := stages.size()
+    stages.append_array(packet)
+    packet.encode_float(72, 6)
+    packet.encode_u32(80, 0x22)
+    packet.encode_u32(92, 3)
+    stages.append_array(packet)
+    if Renderer._surface_detail(stages, base + 144, base): return "sky received detail bias"
+    stages.encode_float(base + 64, 0.0)
+    stages.encode_float(base + 144 + 64, 0.0)
+    if not Renderer._surface_detail(stages, base + 144, base): return "panel lost detail bias"
+    return ""
+
 func _sky_layers() -> String:
+    var issue := _sky_policy()
+    if not issue.is_empty(): return issue
     var packet := _packet(5, 32, false)
     packet.encode_u32(4, 3)
     _quad(packet, 0, Rect2(0, 0, 320, 480), 0xff0000ff)
@@ -234,6 +289,7 @@ func _sky_layers() -> String:
         RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "path"))
         var drawn: int = await completed
         if drawn != 5 + i: return "sky draw"
+        if renderer.path_view.has_sky != (i == 0): return "sky detection"
         canvas.render_target_update_mode = SubViewport.UPDATE_ONCE
         await process_frame
         await RenderingServer.frame_post_draw
@@ -245,6 +301,55 @@ func _sky_layers() -> String:
         if sky.b > 0.35 or sky.r > 0.35 or (sky.g > 0.35 if i else sky.g < 0.9):
             return "sky layer"
     print("QR_SKY_LAYER_OK")
+    return ""
+
+# Blue stands in for a camera miss. A red foreground must occlude the
+# sky entirely. A green layer either adds to blue or blends with it.
+func _sky_blends() -> String:
+    var packet := _packet(27, 32, false)
+    packet.encode_u32(4, 3)
+    _quad(packet, 0, Rect2(0, 0, 640, 480), 0xffff0000)
+    _quad(packet, 1, Rect2(0, 0, 320, 480), 0xff0000ff)
+    _quad(packet, 2, Rect2(0, 0, 640, 480), 0x8000ff00)
+    for i in 3:
+        var p := DRAWS + 144 * i
+        _draw(packet, i, 6 * i, 6, 0)
+        packet.encode_u32(p + 80, 0x100)
+        packet.encode_u32(p + 92, 0)
+        packet.encode_u32(p + 136, 1 if i != 2 else 0)
+        packet.encode_float(p + 64, 1.0 if i == 2 else 0.0)
+    renderer.path_view = TraceFilter.new()
+    for i in 4:
+        if i < 2:
+            packet.encode_u32(DRAWS + 80, 0x10000)
+        else:
+            # Put the two sky layers back to back behind the presenter's
+            # farthest D32 foreground value. Try inferred and explicit bias.
+            _quad(packet, 0, Rect2(0, 0, 320, 480), 0xff0000ff)
+            _quad(packet, 1, Rect2(0, 0, 640, 480), 0xffff0000)
+            packet.encode_u32(DRAWS + 80, 0x100)
+            packet.encode_u32(DRAWS + 64, 0x3f7fffff)
+            packet.encode_u32(DRAWS + 68, 0x3f7fffff)
+            packet.encode_float(DRAWS + 144 + 64, 1.0)
+            packet.encode_u32(DRAWS + 144 + 136, 0)
+            packet.encode_u32(DRAWS + 288 + 108, int(i == 3))
+        packet.encode_u32(DRAWS + 288 + 80, 0x65 if i == 1 else 0x22)
+        packet.encode_u32(DRAWS + 288 + 92, 0 if i == 1 else 3)
+        RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "path"))
+        var drawn: int = await completed
+        if drawn != 27 + i or renderer.path_view.has_sky != (i >= 2): return "sky base choice"
+        canvas.render_target_update_mode = SubViewport.UPDATE_ONCE
+        await process_frame
+        await RenderingServer.frame_post_draw
+        var image := canvas.get_texture().get_image()
+        if image == null or image.get_size() != renderer.extent: return "sky blend readback"
+        var front := image.get_pixel(340, 382)
+        var sky := image.get_pixel(1020, 382)
+        if front.r < 0.9 or front.g > 0.1 or front.b > 0.1: return "sky blend foreground"
+        if sky.r > 0.1 or minf(sky.g, sky.b) < 0.35: return "sky blend destination"
+        if i == 1 and maxf(sky.g, sky.b) > 0.85: return "sky alpha"
+        if i != 1 and minf(sky.g, sky.b) < 0.9: return "sky addition"
+    print("QR_SKY_BLEND_OK")
     return ""
 
 func _panel_layers() -> String:
@@ -339,6 +444,30 @@ func _split_panel() -> String:
         packet.encode_u32(p + 96, i + 1)
     if not Renderer._surface_detail(packet, glow, DRAWS): return "split panel"
     if Renderer._surface_detail(packet, glow, DRAWS + 144): return "missing lightmap draw"
+    var stacked := _packet(25, 32, false)
+    for i in 4:
+        var q := DRAWS + 144 * i
+        for word in range(q, q + 144, 4): stacked.encode_u32(word, 0)
+        _draw(stacked, i, 6 * i, 6, 0)
+        _quad(stacked, i, Rect2(40, 20, 320, 240), 0xffffffff)
+        stacked.encode_u32(q + 80, [0x100, 0x13, 0x22, 0x22][i])
+        stacked.encode_u32(q + 92, 3 if i >= 2 else 0)
+        stacked.encode_u32(q + 96, i+1)
+    if not Renderer._surface_detail(stacked, glow, DRAWS): return "base first"
+    if not Renderer._surface_detail(stacked, glow + 144, DRAWS): return "second glow"
+    var paired := stacked.duplicate()
+    for first_state: int in [0x22, 0x25]:
+        for second_state: int in [0x22, 0x25]:
+            paired.encode_u32(glow + 80, first_state)
+            paired.encode_u32(glow + 144 + 80, second_state)
+            if not Renderer._surface_detail(paired, glow + 144, DRAWS): return "paired additive modes"
+    for field: int in [116, 120, 124, 128]:
+        var excluded := paired.duplicate()
+        for layer in 4:
+            excluded.encode_u32(DRAWS + 144 * layer + field, 1)
+        if Renderer._surface_detail(excluded, glow, DRAWS): return "alpha glow scope %d" % field
+    stacked.encode_float(64 + 18 * 32, 99.0)
+    if Renderer._surface_detail(stacked, glow + 144, DRAWS): return "detached glow"
     for i in 3:
         var p := DRAWS + i * 144
         for field: int in [80, 84, 92, 100, 104, 108, 112, 116, 128, 132, 136]:
@@ -440,6 +569,203 @@ func _alpha_layers() -> String:
     print("QR_ALPHA_COVER_OK")
     return ""
 
+# A one-channel coverage step stands in for traced depth. The additive
+# detail spans the entire viewport, including the uncovered half.
+class GlowFilter extends TraceFilter:
+    var guide := RID()
+    var shift := Vector2.ZERO
+    func detail_coverage(_shader: RID) -> RID:
+        return guide
+    func detail_jitter() -> Vector2:
+        return shift
+
+func _glow_draw(packet: PackedByteArray, textures: Dictionary, shift: float) -> void:
+    var filter: GlowFilter = renderer.path_view
+    filter.shift = Vector2(shift, 0)
+    # First frame registers the synthetic guide and exercises the fallback.
+    filter.guide = renderer.images[4][2] if textures.is_empty() else RID()
+    renderer.draw(packet, textures, "path")
+
+func _glow_coverage() -> String:
+    var packet := _packet(31, 32, false)
+    packet.encode_u32(4, 3)
+    for i in 3:
+        var p := DRAWS + i * 144
+        for word in range(p, p + 144, 4): packet.encode_u32(word, 0)
+        _draw(packet, i, 6 * i, 6, 0)
+        _quad(packet, i, Rect2(0, 0, 640, 480), [0xff0000ff, 0xffff0000, 0xff00ff00][i])
+        packet.encode_u32(p + 80, 0x22 if i == 2 else 0x100)
+        packet.encode_u32(p + 92, 3 if i == 2 else 0)
+        packet.encode_float(p + 64, 1.0 if i == 0 else 0.0)
+    var guide := _image(false)
+    for y in 64:
+        for x in range(32, 64): guide[16 + (64 * y + x) * 4] = 0
+    renderer.path_view = GlowFilter.new()
+    for i in 7:
+        var shift: float = [0.0, 0.0, -0.375, 0.375, 0.0, 0.0, 0.375][i]
+        if i == 6:
+            # Keep full alpha so the same exact green check applies.
+            packet.encode_u32(DRAWS + 288 + 80, 0x25)
+        if i >= 4:
+            # Keep the projected rectangle fixed. With unit view axis,
+            # its forward depth first misses the guide, then matches it.
+            var distance := 0.5 if i == 4 else 1.0
+            for index in [1, 2]:
+                var p: int = DRAWS + 144 * index
+                packet.encode_float(p, 2.0 * distance / 960)
+                packet.encode_float(p + 20, -2.0 * distance / 540)
+                packet.encode_float(p + 44, 1.0)
+                packet.encode_float(p + 48, -distance)
+                packet.encode_float(p + 52, distance)
+                packet.encode_float(p + 60, distance)
+        var textures := {4: guide} if i == 0 else {}
+        packet.encode_u32(52, 31 + i)
+        RenderingServer.call_on_render_thread(_glow_draw.bind(packet, textures, shift))
+        var drawn: int = await completed
+        if drawn != 31 + i: return "glow draw"
+        canvas.render_target_update_mode = SubViewport.UPDATE_ONCE
+        await process_frame
+        await RenderingServer.frame_post_draw
+        var image := canvas.get_texture().get_image()
+        if image == null or image.get_size() != renderer.extent: return "glow readback"
+        var center := image.get_width() >> 1
+        for x in range(center - 16, center + 16):
+            var c := image.get_pixel(x, image.get_height() >> 1)
+            var covered := (x + 0.5) * 64.0 / image.get_width() + shift < 32.0
+            var lit := i == 0 or (covered and i != 4)
+            if c.r8 < 250 or c.b8 > 2 or absi(c.g8 - int(lit) * 255) > 2:
+                return "glow coverage %d/%d" % [i, x]
+    print("QR_GLOW_COVERAGE_OK")
+    return ""
+
+# Drive the real path presenter and native sky replay in one draw list.
+# A cyan wall borders a dim blue environment. Vertical jitter puts a
+# foreground tap under every other first miss along the staircase.
+class ReplayFilter extends TraceFilter:
+    var present := preload("res://path_present.gd").new()
+    var images: Array[RID] = []
+    var device: RenderingDevice
+    var target: RID
+    var pixels := PackedByteArray()
+    var rendered := false
+    const SHIFT := Vector2(0, 0.375)
+
+    func _trace_extent(output: Vector2i, _epoch := 0, _device: RenderingDevice = null) -> Vector2i:
+        return output
+
+    func _inputs(size: Vector2i) -> void:
+        var hdr := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGBAH)
+        var depth := Image.create_empty(size.x, size.y, false, Image.FORMAT_RF)
+        var far_z := Image.create_empty(size.x, size.y, false, Image.FORMAT_RF)
+        hdr.fill(Color(0, 256, 256))
+        depth.fill(Color(8, 0, 0))
+        # Stress the presenter's last representable foreground depth.
+        far_z.fill(Color.WHITE)
+        var ids := PackedByteArray()
+        ids.resize(size.x * size.y * 16)
+        ids.fill(0)
+        for y in range(300, 380):
+            var edge := 640 + ((y - 300) >> 1)
+            var sky := Rect2i(edge, y, 48, 1)
+            hdr.fill_rect(sky, Color(0, 0, 0.125))
+            depth.fill_rect(sky, Color.BLACK)
+            for x in range(edge, edge + 48):
+                ids.encode_u32((y * size.x + x) * 16, 0xffffffff)
+        # The nearest tap beside the first miss is unlit. The next
+        # closest is a bright white surface one row down.
+        ids.encode_u32((300 * size.x + 639) * 16 + 12, 1)
+        hdr.set_pixel(639, 300, Color(0, 0.25, 0))
+        hdr.set_pixel(639, 301, Color(256, 256, 256))
+        var fmt := RDTextureFormat.new()
+        fmt.width = size.x
+        fmt.height = size.y
+        fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+        var data: Array[PackedByteArray] = [hdr.get_data(), depth.get_data(), far_z.get_data(), ids, hdr.get_data()]
+        for format_id: RenderingDevice.DataFormat in [
+                RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, RenderingDevice.DATA_FORMAT_R32_SFLOAT,
+                RenderingDevice.DATA_FORMAT_R32_SFLOAT, RenderingDevice.DATA_FORMAT_R32G32B32A32_UINT,
+                RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT]:
+            fmt.format = format_id
+            images.append(device.texture_create(fmt, RDTextureView.new(), [data[images.size()]]))
+
+    func begin(rd: RenderingDevice, fb: RID, size: Vector2i, _packet: Dictionary, raster_sky := false) -> bool:
+        device = rd
+        rendered = false
+        has_sky = raster_sky
+        if images.is_empty(): _inputs(size)
+        present.release_inputs()
+        if RID() in images or not present.start(rd, fb, images[0], images[1], images[2], images[3], images[4]):
+            return false
+        present.framebuffer_extent = size
+        present.opaque_sky = raster_sky
+        return present.meter(SHIFT)
+
+    func draw(list: int, _packet: Dictionary) -> bool:
+        present.draw(list, SHIFT)
+        return present.last_error.is_empty()
+
+    func end_timing(_packet: Dictionary) -> void:
+        # Read the actual attachment after overlay replay, before canvas filtering.
+        pixels = device.texture_get_data(target, 0)
+        rendered = true
+
+    func close() -> void:
+        present.close()
+        for image in images:
+            if image.is_valid(): device.free_rid(image)
+        images.clear()
+
+func _sky_replay() -> String:
+    var probe := ReplayFilter.new()
+    probe.target = renderer.target
+    renderer.path_view = probe
+    var packet := _packet(38, 32, false)
+    packet.encode_u32(4, 1)
+    _quad(packet, 0, Rect2(0, 0, 640, 480), 0x800000ff)
+    _draw(packet, 0, 0, 6, 0)
+    packet.encode_float(DRAWS + 64, 1.0)
+    packet.encode_u32(DRAWS + 108, 1)
+    var failures := 0
+    for i in 4:
+        # Additive cloud, source alpha, opaque sky, depth-disabled control.
+        var state: int = [0x22, 0x65, 0x100, 0x10000][i]
+        packet.encode_u32(52, 38 + i)
+        packet.encode_u32(DRAWS + 80, state)
+        packet.encode_u32(DRAWS + 92, 3 if i == 0 else 0)
+        if i == 2:
+            # Leave column 640 uncovered by the opaque triangles while
+            # retaining the full viewport and all 64 staircase controls.
+            var left := 641.0 * 640.0 / renderer.extent.x
+            _quad(packet, 0, Rect2(left, 0, 640.0 - left, 480), 0x800000ff)
+        RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "faithful"))
+        var drawn: int = await completed
+        var rgb := probe.pixels
+        if (drawn != 38 + i or not probe.rendered or probe.has_sky != (i == 2)
+                or rgb.size() != renderer.extent.x * renderer.extent.y * 4):
+            return "sky replay draw %d" % i
+        if i == 2:
+            var gap := (300 * renderer.extent.x + 640) * 4
+            if (rgb[gap] != 0 or absi(rgb[gap + 1] - 137) > 1 or rgb[gap + 2] != 0
+                    or rgb.decode_u32(gap) != rgb.decode_u32(gap - 4)
+                    or rgb.decode_u32(gap + 4) != 0xff0000ff):
+                return "sky replay unlit gap"
+        var bad := 0
+        for y in range(308, 372):
+            var edge := 640 + ((y - 300) >> 1)
+            var p := (y * renderer.extent.x + edge) * 4
+            var clean := p + 8 * 4
+            # At the -2.5 stop floor, blue 0.125 maps to display code 40.
+            var red: int = [255, 128, 255, 0][i]
+            var blue: int = [40, 20, 0, 40][i]
+            if (rgb[p-4] != 0 or rgb[p-3] < 250 or rgb[p-2] < 250 or rgb[p-1] != 255
+                    or absi(rgb[clean] - red) > 1 or rgb[clean+1] != 0
+                    or absi(rgb[clean+2] - blue) > 1 or rgb[clean+3] != 255):
+                return "sky replay control %d/%d" % [i, y]
+            if rgb.decode_u32(p) != rgb.decode_u32(clean): bad += 1
+        print("QR_SKY_REPLAY state=%x rows=64 bad=%d" % [state, bad])
+        failures += bad
+    return "" if failures == 0 else "sky replay edge %d" % failures
+
 func _exercise() -> String:
     RenderingServer.call_on_render_thread(renderer.init.bind(_done, Vector2i(1360, 765)))
     var initialized: int = await completed
@@ -469,7 +795,13 @@ func _exercise() -> String:
     if not issue.is_empty(): return issue
     issue = _split_panel()
     if not issue.is_empty(): return issue
-    return await _alpha_layers()
+    issue = await _alpha_layers()
+    if not issue.is_empty(): return issue
+    issue = await _sky_blends()
+    if not issue.is_empty(): return issue
+    issue = await _glow_coverage()
+    if not issue.is_empty(): return issue
+    return await _sky_replay()
 
 func _initialize() -> void:
     canvas.disable_3d = true

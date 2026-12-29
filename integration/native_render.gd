@@ -10,6 +10,13 @@ var distance_tex: RID
 var mask: RID
 var rt: RefCounted
 var path_view: Variant = null
+# Optional raster camera consumer. Never installed on the path route.
+var raster_sr: Variant = null
+var raster_active := false
+# Written by the render thread. The desktop copies these values during
+# completion, while the next submission is still blocked by pending.
+var frame_route := ""
+var frame_sizes := Vector4i.ZERO
 var fb: RID
 var shader: RID
 var mesh: RID
@@ -39,12 +46,12 @@ var extent := Vector2i.ZERO
 var hud_scale := 1.0
 
 static func scene_extent(window_pixels: Vector2i) -> Vector2i:
-    var scale := clampi(mini(window_pixels.x / 16, window_pixels.y / 9), 60, 240)
+    var scale := clampi(mini(window_pixels.x / 16, window_pixels.y / 9), 60, 480)
     return Vector2i(16, 9) * scale
 
 static func allocation_sizes(window_pixels: Vector2i) -> Array[Vector2i]:
     var sizes: Array[Vector2i] = [scene_extent(window_pixels)]
-    for width: int in [2560, 1920, 1280, 960]:
+    for width: int in [3840, 2560, 1920, 1280, 960]:
         if width < sizes.back().x:
             sizes.append(Vector2i(width, width * 9 / 16))
     return sizes
@@ -103,7 +110,7 @@ func init(cb: Callable, window_pixels := Vector2i(960, 540)) -> void:
         fail("framebuffer")
         return
     print("QR_NATIVE_TARGET ", extent.x, "x", extent.y, " fallback=", extent != scene_extent(window_pixels))
-    mesh = rd.storage_buffer_create(16777216)
+    mesh = rd.storage_buffer_create(64 + 16777216)
     if not mesh.is_valid():
         fail("geometry buffer")
         return
@@ -155,23 +162,49 @@ func register_image(id: int, b: PackedByteArray) -> bool:
     images[id] = [tex,a,bset]
     return a.is_valid() and bset.is_valid()
 
+# A single-texture world glow has a spare sampler. Its full viewport
+# lets the draw carry the exact guide transform.
+static func _can_guide_glow(data: PackedByteArray, p: int) -> bool:
+    return (data.decode_u32(p + 84) == 0 and data.decode_u32(p + 100) == 0
+            and data.decode_float(p + 64) == 0.0 and data.decode_float(p + 68) == 1.0
+            and data.decode_s32(p + 116) == 0 and data.decode_s32(p + 120) == 0
+            and data.decode_s32(p + 124) == 960 and data.decode_s32(p + 128) == 540)
+
 # The native animation pass uses the same triangles as the opaque surface.
 # Raster and ray depths round differently even on a flat panel. Reuse the
 # polygon-offset pipeline only for an immediate same-surface additive pass.
 static func _surface_detail(data: PackedByteArray, p: int, first: int) -> bool:
     if p <= first or data.decode_u32(p+92) != 3 or data.decode_u32(p+132) != 0:
         return false
+    # Depth-one clouds may use the same opaque/additive pairing. Pulling
+    # them forward defeats even the closest representable far-plane hit.
+    if data.decode_float(p + 64) == 1.0 and data.decode_float(p + 68) == 1.0: return false
+    # Kind 3 includes ONE/ONE and SRC_ALPHA/ONE. A matched alpha-scaled
+    # glow needs the same sky rejection. Leave other alpha effects alone.
+    var state := data.decode_u32(p + 80)
+    if (state & 0x301ff) != 0x22 and (state != 0x25 or not _can_guide_glow(data, p)):
+        return false
     var prev := p - 144
-    if data.decode_u32(prev + 80) == 0x53:
+    var prior := data.decode_u32(prev + 80)
+    if prior in [0x22, 0x25]:
+        # A second animated additive pass can share the same opaque base.
+        # Validate its positions and state against the first glow as well.
+        if (p < first + 288 or data.decode_u32(prev + 92) != 3
+                or data.decode_u32(prev - 144 + 80) in [0x22, 0x25]
+                or state not in [0x22, 0x25]
+                or not _surface_detail(data, prev, first)):
+            return false
+        return _static_layers(data, prev, first, [prior, state], 3, 3)
+    if prior in [0x53, 0x13]:
         # Split lightmap and diffuse. Bias only the glow on this surface.
-        if p < first + 288 or p + 144 > data.size(): return false
+        if p < first + 288 or p + 144 > data.size() or state not in [0x22, 0x25]: return false
         var diffuse := data.decode_u32(prev + 96)
         var baked := data.decode_u32(prev - 144 + 96)
         var glow := data.decode_u32(p + 96)
         return (baked != diffuse and baked != glow and diffuse != glow
-                and _static_layers(data, p - 288, first, [0x100, 0x53, 0x22], 3))
+                and _static_layers(data, p - 288, first, [0x100, prior, state], 3))
     var count := data.decode_u32(p+112)
-    if ((data.decode_u32(p+80) & 0x301ff) != 0x22 or data.decode_u32(p+136) != 0
+    if (data.decode_u32(p+136) != 0
             or data.decode_u32(prev+92) != 0 or data.decode_u32(prev+136) != 0
             or (data.decode_u32(prev+80) & 0x301ff) != 0x100
             or count == 0 or count != data.decode_u32(prev+112)
@@ -203,7 +236,7 @@ static func _alpha_cover(data: PackedByteArray, p: int, first: int) -> int:
 # Callers supply a bounded draw range. Require consecutive static triangles
 # with identical positions and projections. UVs, colors and images may differ.
 static func _static_layers(data: PackedByteArray, base: int, first: int,
-        states: Array, last_kind: int) -> bool:
+        states: Array, last_kind: int, first_kind := 0) -> bool:
     var layers := states.size()
     var count := data.decode_u32(base + 112)
     var start := data.decode_float(base + 72)
@@ -215,7 +248,7 @@ static func _static_layers(data: PackedByteArray, base: int, first: int,
         if (data.decode_u32(q + 80) != states[i]
                 or data.decode_float(q + 72) != start + i * count
                 or data.decode_u32(q + 112) != count
-                or data.decode_u32(q + 92) != (last_kind if i == layers - 1 else 0)
+                or data.decode_u32(q + 92) != (last_kind if i == layers - 1 else first_kind)
                 or data.decode_u32(q + 132) or data.decode_u32(q + 136)
                 or data.decode_u32(q + 84) or data.decode_u32(q + 100)
                 or not data.decode_u32(q + 96) or data.decode_u32(q + 108)
@@ -233,10 +266,34 @@ static func _static_layers(data: PackedByteArray, base: int, first: int,
                     return false
     return true
 
+# All eligible depth-tested sky layers still replay, including clouds and suns.
+static func _raster_sky(data: PackedByteArray, p: int) -> bool:
+    return (data.decode_u32(p+92) != 2 and data.decode_u32(p+136) != 2
+            and data.decode_float(p+68) == 1.0 and data.decode_float(p+64) == 1.0
+            and not data.decode_u32(p+132) and not (data.decode_u32(p+80) & 0x10000)
+            and data.decode_u32(p+112) > 0)
+
+# Only an opaque base replaces the primary environment. A cloud, cutout
+# or additive sun alone still needs the destination below it. The packet
+# viewport is in engine pixels even when the presentation size differs.
+static func _opaque_sky(data: PackedByteArray, p: int) -> bool:
+    if not _raster_sky(data, p): return false
+    var state := data.decode_u32(p + 80)
+    # No blending or ONE/ZERO. Any alpha test can leave holes.
+    var blend := state & 0xff
+    return ((blend == 0 or blend == 0x12) and (state & 0x70000000) == 0
+            and data.decode_s32(p + 116) == 0 and data.decode_s32(p + 120) == 0
+            and data.decode_s32(p + 124) == 960 and data.decode_s32(p + 128) == 540)
+
+func _begin_path(snapshot: Dictionary, raster_sky: bool, sky_ready: bool) -> bool:
+    if path_view == null: return false
+    if not sky_ready: return path_view.skip_sky()
+    return path_view.begin(rd, fb, extent, snapshot, raster_sky)
+
 func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot: Dictionary = {}) -> void:
     if failed: return
     var start := Time.get_ticks_usec()
-    if mode == "rt" and rt == null:
+    if mode == "rt" and rt == null and raster_sr == null:
         rt = preload("res://native_trace.gd").new()
         if not rt.start(distance_tex,mask,extent):
             rt.close()
@@ -249,16 +306,24 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
             return
     var count := data.decode_u32(4)
     var length := data.decode_u32(8)
-    if rd.buffer_update(mesh,0,length,data.slice(64,64+length)) != OK:
+    # Upload the header with the vertices to avoid a full scene copy.
+    # scene.vert skips the header for both the main and cover vertex reads.
+    if (length > 16777216 or data.size() < 64 + length
+            or rd.buffer_update(mesh, 0, 64 + length, data) != OK):
         fail("vertex buffer")
         return
     var p := length+64
     var states: Array[RID] = []
     var detail_states: Dictionary[int,RID] = {}
+    var glow: Dictionary[int,bool] = {}
     var masks: Dictionary[int,int] = {}
+    var raster_sky := false
+    var sky_ready := true
+    var trace_size := extent
+    if path_view != null:
+        trace_size = path_view._trace_extent(extent, snapshot.get("epoch", 0), rd)
     for i in count:
-        # Mode four is private to the validated pair below. A packet must
-        # never supply the cover offset used by the vertex shader.
+        # Only the renderer can select the cover and depth-guide modes.
         if data.decode_u32(p + 84) > 3:
             fail("texture combination")
             return
@@ -267,10 +332,16 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
             fail("pipeline %d %d %d" % [data.decode_u32(p+80),data.decode_u32(p+104),data.size()])
             return
         states.append(rid)
+        if path_view != null and not raster_sky: raster_sky = _opaque_sky(data, p)
+        # Honor explicit polygon offset on raster fallback only. Traced
+        # sky must stay at exactly one for every replayed layer.
+        if path_view != null and data.decode_u32(p+108) and _raster_sky(data, p):
+            var unbiased: RID = pipelines.pipeline(data.decode_u32(p+80), data.decode_u32(p+104), false)
+            if unbiased.is_valid(): detail_states[i] = unbiased
+            else: sky_ready = false
         if path_view != null and data.decode_u32(p+80) == 0x83:
             var cover := _alpha_cover(data,p,length+64)
             if cover >= 0:
-                var trace_size: Vector2i = path_view._trace_extent(extent)
                 var scale := clampi(ceili(maxf(float(extent.x)/trace_size.x, float(extent.y)/trace_size.y)), 1, 3)
                 var inner: RID = pipelines.pipeline(0x65, data.decode_u32(p+104), true, scale)
                 if inner.is_valid():
@@ -278,10 +349,11 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
                         masks[index] = cover
                         detail_states[index] = inner
         if path_view != null and _surface_detail(data,p,length+64):
+            if _can_guide_glow(data, p):
+                glow[i] = true
             # Nearest jittered depth can lie half an input pixel away on
             # each axis. Bound that displacement in output pixels.
-            var source: Vector2i = path_view._trace_extent(extent)
-            var footprint := clampi(ceili(maxf(float(extent.x)/source.x, float(extent.y)/source.y)), 1, 3)
+            var footprint := clampi(ceili(maxf(float(extent.x)/trace_size.x, float(extent.y)/trace_size.y)), 1, 3)
             var detail: RID = pipelines.pipeline(data.decode_u32(p+80),data.decode_u32(p+104),true,footprint)
             if detail.is_valid(): detail_states[i] = detail
         p += 144
@@ -300,15 +372,33 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
             sight_frame.call_deferred(image, size, data.decode_u32(64+start_vertex*32+28))
             break
         if sight < 0: sight_frame.call_deferred(RID(), Vector2.ZERO, 0)
-    var traced: bool = path_view != null and path_view.begin(rd, fb, extent, snapshot)
+    var traced := _begin_path(snapshot, raster_sky, sky_ready)
+    var coverage := RID()
+    var jitter := Vector2.ZERO
+    if traced and not glow.is_empty() and path_view.has_method("detail_coverage"):
+        coverage = path_view.detail_coverage(shader)
+        jitter = path_view.detail_jitter()
+    raster_active = path_view == null and raster_sr != null and raster_sr.begin(self, data, mode)
     var dl := rd.draw_list_begin(fb,RenderingDevice.DRAW_CLEAR_ALL,PackedColorArray([Color(0.015,0.024,0.033,1),Color(0,0,0,0)]),1.0,0)
     if dl == RenderingDevice.INVALID_ID:
         fail("draw list")
         return
+    if raster_active and not raster_sr.draw(dl):
+        # A failed presenter may already have drawn. Clear before replaying
+        # the original packet once, without re-registering images or sight.
+        rd.draw_list_end()
+        raster_sr.close()
+        raster_active = false
+        dl = rd.draw_list_begin(fb, RenderingDevice.DRAW_CLEAR_ALL,
+                PackedColorArray([Color(0.015,0.024,0.033,1), Color(0,0,0,0)]), 1.0, 0)
+        if dl == RenderingDevice.INVALID_ID:
+            fail("raster fallback")
+            return
     if traced: traced = path_view.draw(dl, snapshot)
     var last := RID()
-    p = length+64
-    for i in count:
+    var first_draw: int = raster_sr.split if raster_active else 0
+    p = length+64 + 144 * first_draw
+    for i in range(first_draw, count):
         if p == sight:
             p += 144
             continue
@@ -324,13 +414,13 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
             # Ordinary geometry starts at zero. HUD subviews have their own range.
             var sky := (kind != 2 and data.decode_u32(p+136) != 2
                     and far_depth == 1.0 and data.decode_float(p+64) == 1.0)
-            if (data.decode_u32(p+132) or (sky and (data.decode_u32(p+80) & 0x10000))
+            if (data.decode_u32(p+132) or (sky and not _raster_sky(data, p))
                     or (not overlay and kind != 2 and kind != 3 and not weapon and not sky)):
                 p += 144
                 continue
             if detail_states.has(i):
                 states[i] = detail_states[i]
-                if not _reported_detail:
+                if not sky and not _reported_detail:
                     print("QR_PATH_DETAIL coplanar")
                     _reported_detail = true
             if sky and not _reported_sky:
@@ -344,7 +434,8 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
             rd.draw_list_bind_render_pipeline(dl,states[i])
             last = states[i]
         rd.draw_list_bind_uniform_set(dl,images[first][1],0)
-        rd.draw_list_bind_uniform_set(dl,images[second][2],1)
+        var guided := traced and coverage.is_valid() and glow.has(i) and not layout.has(p)
+        rd.draw_list_bind_uniform_set(dl,coverage if guided else images[second][2],1)
         rd.draw_list_bind_uniform_set(dl,mesh_set,2)
         var pc := data.slice(p,p+112)
         if traced and masks.has(i):
@@ -365,19 +456,44 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
                 rd.draw_list_set_push_constant(dl,pc,112)
                 rd.draw_list_draw(dl,false,1,span.count)
         else:
-            for k in 4:
-                pc.encode_float(96+k*4,float(data.decode_s32(p+116+k*4)))
+            if guided:
+                pc.encode_u32(84, 5)
+                pc.encode_float(96, jitter.x)
+                pc.encode_float(100, jitter.y)
+                pc.encode_float(104, extent.x)
+                pc.encode_float(108, extent.y)
+            else:
+                for k in 4:
+                    pc.encode_float(96+k*4,float(data.decode_s32(p+116+k*4)))
             rd.draw_list_set_push_constant(dl,pc,112)
             rd.draw_list_draw(dl,false,1,data.decode_u32(p+112))
         p += 144
     rd.draw_list_end()
     if traced: path_view.end_timing(snapshot)
-    if mode=="rt" and data.decode_u32(48)>=64:
+    if mode=="rt" and not raster_active and data.decode_u32(48)>=64:
+        if not rt:
+            rt = preload("res://native_trace.gd").new()
+            if not rt.start(distance_tex, mask, extent):
+                rt.close()
+                rt = null
+                fail("ray initialization")
+                return
         var n := data.decode_s32(p+56)
         if n>0 and n<=36864 and n%3==0 and data.decode_s32(p+60)==0:
             if not rt.cast_frame(data.slice(p),n):
                 fail("dispatch")
                 return
+    frame_route = ""
+    frame_sizes = Vector4i.ZERO
+    var actual_input := Vector2i.ZERO
+    if raster_active:
+        frame_route = "DLSS SR"
+        actual_input = raster_sr.input_size
+    elif traced and path_view.has_method("presented_route"):
+        frame_route = path_view.presented_route()
+        if not frame_route.is_empty(): actual_input = path_view.presented_input()
+    if not frame_route.is_empty():
+        frame_sizes = Vector4i(actual_input.x, actual_input.y, extent.x, extent.y)
     rendered += 1
     triangles += length/96
     total_work += Time.get_ticks_usec()-start
@@ -392,6 +508,7 @@ func report() -> void:
 func close() -> void:
     report()
     if not rd: return
+    if raster_sr != null: raster_sr.close()
     if path_view != null: path_view.close()
     if rt: rt.close()
     pipelines.close()

@@ -38,6 +38,7 @@ void main() {
     var injected := false
     var drains := 0
     var slots := PackedInt64Array()
+    var recorded: RID
 
     # All reads are tracked on the same Godot device. No uniform set
     # or borrowed RID survives the dispatch.
@@ -93,6 +94,10 @@ void main() {
             # The next draw must not show it, even for this one frame.
             injected = true
             error = ""
+            # RR supplies a matching receipt without a recorded write.
+            # SR exercises rejection without a receipt.
+            if mode == View.Images.RR:
+                return View.Submission.new(textures[5], expected_seq, EPOCH, history)
             return null
         if evaluated > 2: return null
         slots.clear()
@@ -121,9 +126,19 @@ void main() {
         rd.free_rid(bindings)
         if list == RenderingDevice.INVALID_ID: return null
         error = ""
+        recorded = textures[5]
         return View.Submission.new(textures[5], expected_seq, EPOCH, history)
 
+    func order_for_sampling(device: RenderingDevice, output: RID, seq: int,
+            epoch: int, reset_id: int) -> bool:
+        # Godot tracks the completed compute list's storage image dependency.
+        var ordered := (device == rd and recorded.is_valid() and output == recorded
+                and seq == expected_seq and epoch == EPOCH and reset_id == history)
+        recorded = RID()
+        return ordered
+
     func retire() -> void:
+        recorded = RID()
         retired += 1
         for handle: RID in [nearest, pipeline, shader]:
             if handle.is_valid(): rd.free_rid(handle)

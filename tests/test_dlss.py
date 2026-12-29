@@ -33,6 +33,7 @@ struct View {
 };
 
 static Images scene(const Temporal &t, bool noisy = false) {
+    Extent input{t.input_width, t.input_height};
     Extent out{t.output_width, t.output_height};
     return {{1, input, Format::rgba16f}, {2, input, Format::d32f}, {3, input, Format::rg16f},
             {4, input, Format::r8}, {5, {1, 1}, Format::r32f}, {6, out, Format::rgba16f},
@@ -40,7 +41,7 @@ static Images scene(const Temporal &t, bool noisy = false) {
             {10, input, Format::r32f}, noisy, t.frame_id, t.map_generation};
 }
 
-struct Mock final : Provider {
+struct Mock : Provider {
     std::string calls;
     Pass deny = Pass::off, bad_settings = Pass::off, mismatch = Pass::off;
     bool setup_ok = true, evaluation_ok = true;
@@ -81,6 +82,183 @@ struct Mock final : Provider {
         calls += 'x';
     }
 };
+
+struct Negotiated final : Mock {
+    Request expected{};
+    Bounds sr{}, rr{};
+    Pass rejected = Pass::off;
+    bool allow_resize = false;
+    bool resize_sr(Quality q, Extent render, Extent out) noexcept override {
+        assert(active == Pass::sr && q == expected.quality && out == expected.output);
+        assert(detail::contains(sr, render));
+        calls += 'd';
+        return allow_resize;
+    }
+
+    void expect(Request request) {
+        expected = request;
+        target = request.output;
+        sr = rr = {request.render, request.render, request.render};
+    }
+    bool query(Pass p, Quality q, Extent render, Extent out, Bounds &sizes) noexcept override {
+        assert(active == Pass::off && (p == Pass::sr || (p == Pass::rr && expected.rr)));
+        assert(q == expected.quality && render == expected.render && out == expected.output);
+        calls += 'q';
+        sizes = p == Pass::sr ? sr : rr;
+        return p != rejected;
+    }
+    bool configure_negotiated(Pass p, Quality q, Extent render, Extent out) noexcept override {
+        assert(active == Pass::off && (p == Pass::sr || (p == Pass::rr && expected.rr)));
+        assert(q == expected.quality && render == expected.render && out == expected.output);
+        active = p;
+        calls += p == Pass::sr ? 'S' : 'R';
+        return setup_ok;
+    }
+};
+
+static void profiles() {
+    for (bool rr : {false, true}) {
+        Negotiated m;
+        Session s(&m);
+        Temporal t;
+        for (auto request : {
+                Request{performance, true, rr, Quality::dlaa, performance},
+                Request{performance, true, rr, Quality::custom, performance},
+                Request{performance, true, rr, Quality::custom, {1920, 1080}},
+                Request{performance, true, rr, Quality::performance, input},
+                Request{performance, true, rr, Quality::ultra_performance, {853, 480}},
+                Request{performance, true, rr, Quality::ultra_performance, {854, 480}},
+                Request{performance, true, rr, Quality::custom, {870, 490}},
+                Request{performance, true, rr, Quality::custom, {871, 490}},
+                Request{ultra_performance, true, rr, Quality::ultra_performance, input},
+                Request{{1920, 1080}, true, rr, Quality::quality, input},
+                Request{{1920, 1080}, true, rr, Quality::balanced, {1114, 626}},
+                Request{{1920, 1080}, true, rr, Quality::ultra_quality, {1478, 832}},
+                Request{{960, 540}, true, rr, Quality::custom, {320, 180}}}) {
+            m.calls.clear();
+            m.expect(request);
+            const auto plan = s.configure(request);
+            assert(plan.pass == (rr ? Pass::rr : Pass::sr));
+            const std::string retire = t.frame_id == 1 ? "" : "x";
+            assert(m.calls == retire + (rr ? "sqrqR" : "sqS"));
+            const auto extent = request.input_extent();
+            t.input_width = extent.width;
+            t.input_height = extent.height;
+            t.output_width = request.output.width;
+            t.output_height = request.output.height;
+            assert(s.evaluate(t, View{}, scene(t, rr)).evaluated == plan.pass && m.last.reset);
+            assert(m.last.motion_scale_x == 1.f / extent.width && m.last.motion_scale_y == 1.f / extent.height);
+            ++t.frame_id;
+            assert(s.evaluate(t, View{}, scene(t, rr)).evaluated == plan.pass && !m.last.reset);
+            ++t.frame_id;
+        }
+    }
+}
+
+static void limits() {
+    for (unsigned units = 60; units <= 240; ++units) {
+        const Extent out{16 * units, 9 * units};
+        for (unsigned percent = 34; percent <= 100; ++percent) {
+            const Extent render{(out.width * percent + 50) / 100, (out.height * percent + 50) / 100};
+            assert(detail::validate({out, true, true, Quality::custom, render}) == Status::ok);
+        }
+    }
+    static_assert(detail::valid_extents({427, 240}, input));
+    static_assert(!detail::valid_extents({426, 240}, input));
+    static_assert(detail::valid_extents({1532, 861}, performance));
+    static_assert(!detail::valid_extents({1525, 857}, performance));
+    const Request want{performance, true, true, Quality::custom, {1920, 1080}};
+    Mock legacy;
+    assert(Session(&legacy).configure(want).pass == Pass::off && legacy.calls == "sr");
+    Negotiated m;
+    Session s(&m);
+    for (Request bad : {
+            Request{{1920, 1080}, true, true},
+            Request{performance, true, true, Quality::legacy, input},
+            Request{performance, true, true, Quality::custom},
+            Request{performance, true, true, Quality::dlaa, input},
+            Request{performance, true, true, Quality::quality, performance},
+            Request{performance, true, true, static_cast<Quality>(99), input},
+            Request{{944, 531}, true, true, Quality::custom, {640, 360}},
+            Request{{3856, 2169}, true, true, Quality::custom, input},
+            Request{{1920, 1081}, true, true, Quality::custom, input},
+            Request{performance, true, true, Quality::custom, {852, 480}},
+            Request{performance, true, true, Quality::custom, {1920, 1079}},
+            Request{performance, true, true, Quality::custom, {2561, 1441}},
+            Request{performance, true, true, Quality::custom, {0xffffffffu, 0xffffffffu}}}) {
+        assert(s.configure(bad).pass == Pass::off && m.calls.empty());
+    }
+    m.expect(want);
+    m.rr = m.sr = {};
+    assert(s.configure(want).sr == Status::settings);
+    m.rr = m.sr = {input, performance, want.render};
+    assert(s.configure(want).rr == Status::settings);
+    m.rr = m.sr = {input, input, {1920, 1079}};
+    assert(s.configure(want).sr == Status::resolution);
+    m.rr = m.sr = {{1921, 1080}, performance, performance};
+    assert(s.configure(want).rr == Status::resolution && m.active == Pass::off);
+    m.rr = m.sr = {input, input, performance};
+    m.rejected = Pass::rr;
+    auto plan = s.configure(want);
+    assert(plan.pass == Pass::sr && plan.rr == Status::settings);
+    Temporal t;
+    t.input_width = want.render.width;
+    t.input_height = want.render.height;
+    assert(s.evaluate(t, View{}, scene(t, true)).status == Status::resources);
+    ++t.frame_id;
+    assert(s.evaluate(t, View{}, scene(t)).evaluated == Pass::sr);
+    m.rejected = Pass::off;
+    m.deny = Pass::sr;
+    plan = s.configure(want);
+    assert(plan.pass == Pass::rr && plan.sr == Status::unsupported);
+    ++t.frame_id;
+    assert(s.evaluate(t, View{}, scene(t, true)).reconstructed() && m.last.reset);
+    m.deny = Pass::off;
+    m.setup_ok = false;
+    m.calls.clear();
+    assert(s.configure(want).rr == Status::setup && m.calls == "xsqrqRx" && m.active == Pass::off);
+    m.setup_ok = true;
+    m.evaluation_ok = false;
+    m.calls.clear();
+    assert(s.configure(want).pass == Pass::rr);
+    ++t.frame_id;
+    assert(s.evaluate(t, View{}, scene(t, true)).status == Status::evaluation && m.calls == "sqrqRex");
+    ++t.frame_id;
+    assert(s.evaluate(t, View{}, scene(t)).status == Status::evaluation && m.calls == "sqrqRex");
+    m.evaluation_ok = true;
+    assert(s.configure(want).pass == Pass::rr);
+    assert(s.evaluate(t, View{}, scene(t, true)).reconstructed() && m.last.reset);
+}
+
+static void stale() {
+    for (bool rr : {false, true}) {
+        Negotiated m;
+        Session s(&m);
+        Temporal t;
+        m.expect({performance, true, rr, Quality::performance, input});
+        assert(s.configure(m.expected).pass != Pass::off);
+        assert(s.evaluate(t, View{}, scene(t, rr)).upscaled());
+        m.expect({performance, true, rr, Quality::custom, {1920, 1080}});
+        assert(s.configure(m.expected).pass != Pass::off);
+        const auto calls = m.calls;
+        assert(s.evaluate(t, View{}, scene(t, rr)).status == Status::sequence);
+        ++t.frame_id;
+        assert(s.evaluate(t, View{}, scene(t, rr)).status == Status::temporal);
+        ++t.frame_id;
+        auto stale_images = scene(t, rr);
+        t.input_width = 1920;
+        t.input_height = 1080;
+        assert(s.evaluate(t, View{}, stale_images).status == Status::resources);
+        ++t.frame_id;
+        auto bad = scene(t, rr);
+        (rr ? bad.specular_distance : bad.motion).extent = input;
+        assert(s.evaluate(t, View{}, bad).status == Status::resources);
+        ++t.frame_id;
+        assert(s.evaluate(t, View{}, scene(t, !rr)).status == Status::resources && m.calls == calls);
+        ++t.frame_id;
+        assert(s.evaluate(t, View{}, scene(t, rr)).upscaled() && m.last.reset);
+    }
+}
 
 static void routing() {
     for (Extent target : {performance, ultra_performance}) {
@@ -274,7 +452,63 @@ static void lifecycle() {
     assert(s.evaluate(t, View{}, scene(t, true)).reconstructed() && m.last.reset);
 }
 
+static void resize_between_frames() {
+    Negotiated provider;
+    Session s(&provider);
+    Temporal t;
+    constexpr Extent large{1920,1080};
+    const Request sr{performance,true,false,Quality::performance,input};
+    provider.expect(sr);
+    provider.sr = {input, input, performance};
+    assert(!s.resize_sr(large));
+    assert(s.configure(sr).pass == Pass::sr);
+    auto step = [&]() { return s.evaluate(t, View{}, scene(t)); };
+    assert(step().upscaled() && provider.last.reset);
+    assert(!s.resize_sr({1264,711}) && !s.resize_sr({1920,1079}));
+    assert(!s.resize_sr(performance) && s.resize_sr(input));
+    assert(provider.calls == "sqSe");
+    assert(!s.resize_sr(large));
+    ++t.frame_id;
+    assert(step().upscaled() && !provider.last.reset);
+    provider.allow_resize = true;
+    assert(s.resize_sr(large));
+    assert(step().status == Status::sequence);
+    t.input_width = large.width;
+    t.input_height = large.height;
+    ++t.frame_id;
+    assert(step().upscaled() && provider.last.reset);
+    assert(provider.last.motion_scale_x == 1.f / large.width && provider.last.motion_scale_y == 1.f / large.height);
+    assert(s.resize_sr(large));
+    ++t.frame_id;
+    assert(step().upscaled() && !provider.last.reset);
+    assert(s.resize_sr(input));
+    ++t.frame_id;
+    assert(step().status == Status::temporal);
+    t.input_width = input.width;
+    t.input_height = input.height;
+    ++t.frame_id;
+    assert(step().upscaled() && provider.last.reset);
+    assert(provider.calls == "sqSededeede");
+    auto rr = sr;
+    rr.rr = true;
+    provider.expect(rr);
+    provider.sr = provider.rr = {input, input, performance};
+    assert(s.configure(rr).pass == Pass::rr && !s.resize_sr(large));
+    provider.rejected = Pass::rr;
+    assert(s.configure(rr).pass == Pass::sr && !s.resize_sr(large));
+    provider.expect({performance,true,false,Quality::dlaa,performance});
+    provider.sr = {input, input, performance};
+    assert(s.configure(provider.expected).pass == Pass::sr && !s.resize_sr(large));
+    provider.expect(sr);
+    assert(s.configure(sr).pass == Pass::sr && !s.resize_sr(large));
+    assert(s.configure({}).pass == Pass::off && !s.resize_sr(input));
+}
+
 int main() {
+    resize_between_frames();
+    profiles();
+    limits();
+    stale();
     routing();
     negotiation();
     errors();

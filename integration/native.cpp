@@ -10,6 +10,13 @@
 #define QR_WORLD_TRANSPORT
 #include "world_bus.h"
 #ifdef QR_DESKTOP
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstdint>
+#include <cwchar>
+#include <set>
+#include <string_view>
 #include <utility>
 #include "desktop.hpp"
 #include "lan_exchange.hpp"
@@ -135,6 +142,12 @@ void receive(void *,GDExtensionClassInstancePtr,const GDExtensionConstVariantPtr
     if(!data) {nil(result);return;}
     const bool ok=copy_bytes(args[0],result,data,length);
     if(acquired){
+#ifdef QR_DESKTOP
+        if (auto *match = desktop::game.get(); match && match->data == bus && match->frames) {
+            // Both the scene and timing slot still belong to this reader.
+            qr_cpu_read(&match->reader, match->frames, bus, ok ? unsigned(acquired - bus->slots) : 2u);
+        }
+#endif
         if(ok){last=acquired->number;InterlockedIncrement(&bus->displayed);}
         InterlockedExchange(&acquired->state,0);
     }
@@ -150,8 +163,12 @@ void send_event(void *,GDExtensionClassInstancePtr,const GDExtensionConstVariant
     }
 #ifdef QR_DESKTOP
     if (desktop::game && desktop::game->replay) return;
+    const auto *match = desktop::game.get();
+    auto *timing = match && match->data == bus && match->frames ? &match->frames->desktop_input : nullptr;
+#else
+    auto *timing = qr_timing;
 #endif
-    const uint64_t ingress=qr_timing ? qr_input_stamp_us() : 0;
+    const uint64_t ingress=timing ? qr_input_stamp_us() : 0;
     const DWORD stamp=qr_stamp();
     auto type=api<GDExtensionInterfaceVariantGetType>("variant_get_type");
     auto decode=api<GDExtensionInterfaceGetVariantToTypeConstructor>(
@@ -169,7 +186,7 @@ void send_event(void *,GDExtensionClassInstancePtr,const GDExtensionConstVariant
     }
     auto &ev=bus->events[index];
     ev.stamp=stamp;ev.kind=(uint32_t)words[0];ev.a=(int32_t)words[1];ev.b=(int32_t)words[2];
-    if (qr_timing) qr_input_publish(qr_timing,(unsigned)index,ingress);
+    if (timing) qr_input_publish(timing,(unsigned)index,ingress);
     InterlockedExchange(&bus->write,(index+1)%512);
 }
 #ifdef QR_DESKTOP
@@ -379,12 +396,228 @@ struct PeerPlan {
 PeerPlan peer_plan;
 qr::lan::Exchange peer_link;
 
+// Display commands v1. Only the desktop owner thread may enter here.
+// Godot supplies normalized rectangles, never Windows names or device IDs.
+// Keep a single temporary exclusive mode across matches until explicit release.
+namespace screen_mode {
+using Mode = std::array<DWORD, 3>;
+struct Screens {
+    RECT bounds[64]{};
+    HMONITOR monitors[64]{};
+    unsigned count = 0;
+    LONG x = 0, y = 0;
+};
+
+BOOL CALLBACK visit(HMONITOR monitor, HDC, LPRECT rect, LPARAM context) {
+    auto &list = *reinterpret_cast<Screens *>(context);
+    if (!rect || list.count == 64) return FALSE;
+    list.x = (std::min)(list.x, rect->left);
+    list.y = (std::min)(list.y, rect->top);
+    list.bounds[list.count] = *rect;
+    list.monitors[list.count++] = monitor;
+    return TRUE;
+}
+
+struct Display {
+    MONITORINFOEXW info{};
+    DISPLAY_DEVICEW panel{};
+};
+
+bool same(const Display &a, const Display &b) {
+    return !std::wcscmp(a.info.szDevice, b.info.szDevice) &&
+           !std::wcscmp(a.panel.DeviceID, b.panel.DeviceID);
+}
+
+// Reject cloned outputs and disconnected or ambiguous identities. The panel
+// interface is an internal hot-plug guard only. It never leaves this process.
+bool identify(const wchar_t *name, DISPLAY_DEVICEW &panel) {
+    bool found = false;
+    for (DWORD i = 0; i < 64; ++i) {
+        DISPLAY_DEVICEW device{};
+        device.cb = sizeof(device);
+        if (!EnumDisplayDevicesW(name, i, &device, EDD_GET_DEVICE_INTERFACE_NAME)) return found;
+        if (!(device.StateFlags & DISPLAY_DEVICE_ACTIVE)) continue;
+        if (found || !device.DeviceID[0]) return false;
+        panel = device;
+        found = true;
+    }
+    return false;
+}
+
+bool locate(const DWORD *rect, Display &display) {
+    Screens list;
+    if (!EnumDisplayMonitors(nullptr, nullptr, visit, reinterpret_cast<LPARAM>(&list))) return false;
+    HMONITOR match = nullptr;
+    for (unsigned i = 0; i < list.count; ++i) {
+        const RECT &r = list.bounds[i];
+        if (r.left - std::int64_t(list.x) != rect[0] || r.top - std::int64_t(list.y) != rect[1] ||
+            r.right - std::int64_t(r.left) != rect[2] || r.bottom - std::int64_t(r.top) != rect[3]) continue;
+        if (match) return false;
+        match = list.monitors[i];
+    }
+    auto &info = display.info;
+    info.cbSize = sizeof(info);
+    return match && GetMonitorInfoW(match, reinterpret_cast<MONITORINFO *>(&info)) &&
+           identify(info.szDevice, display.panel);
+}
+
+Mode triple(const DEVMODEW &mode) {
+    return {mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency};
+}
+
+bool read(const wchar_t *name, DWORD index, DEVMODEW &mode) {
+    mode = {};
+    mode.dmSize = sizeof(mode);
+    return EnumDisplaySettingsW(name, index, &mode) != FALSE;
+}
+
+bool eligible(const DEVMODEW &mode, DWORD orientation) {
+    auto [width, height, hz] = triple(mode);
+    return width >= 640 && width <= 16384 && height >= 360 && height <= 16384 &&
+           hz >= 2 && hz <= 1000 && mode.dmBitsPerPel == 32 &&
+           !(mode.dmDisplayFlags & DM_INTERLACED) && mode.dmDisplayOrientation == orientation;
+}
+
+struct Lease {
+    bool active = false;
+    Display display{};
+    DEVMODEW original{};
+    Mode applied{};
+};
+Lease lease;
+bool busy = false;
+
+bool current(const Display &display, DEVMODEW &actual) {
+    DISPLAY_DEVICEW panel{};
+    return identify(display.info.szDevice, panel) &&
+           !std::wcscmp(panel.DeviceID, display.panel.DeviceID) &&
+           read(display.info.szDevice, ENUM_CURRENT_SETTINGS, actual);
+}
+
+// No registry writes, topology edits or default-device fallback. Rebuild the
+// request for each call so a driver cannot alter the saved desktop mode.
+bool change(const Display &display, const Mode &target, DWORD flags) {
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    mode.dmPelsWidth = target[0];
+    mode.dmPelsHeight = target[1];
+    mode.dmDisplayFrequency = target[2];
+    return ChangeDisplaySettingsExW(display.info.szDevice, &mode, nullptr, flags, nullptr)
+           == DISP_CHANGE_SUCCESSFUL;
+}
+
+bool restore() {
+    if (!lease.active) return true;
+    DEVMODEW live{};
+    // Keep the lease on transient query failure for an explicit retry. If
+    // Windows reused this device name for a new panel, give up ownership.
+    DISPLAY_DEVICEW panel{};
+    if (!identify(lease.display.info.szDevice, panel)) return false;
+    if (std::wcscmp(panel.DeviceID, lease.display.panel.DeviceID)) {
+        lease.active = false;
+        return false;
+    }
+    if (!read(lease.display.info.szDevice, ENUM_CURRENT_SETTINGS, live)) return false;
+    // Never override a user or system change made during the preview.
+    if (triple(live) != lease.applied || !eligible(live, lease.original.dmDisplayOrientation)) {
+        lease.active = false;
+        return true;
+    }
+    const auto target = triple(lease.original);
+    if (triple(live) != target &&
+        (!change(lease.display, target, CDS_TEST) ||
+         !current(lease.display, live) || triple(live) != lease.applied ||
+         !eligible(live, lease.original.dmDisplayOrientation) || !change(lease.display, target, 0) ||
+         !current(lease.display, live) || triple(live) != target ||
+         !eligible(live, lease.original.dmDisplayOrientation))) return false;
+    lease.active = false;
+    return true;
+}
+
+constexpr const char *unavailable = "DISPLAY_UNAVAILABLE";
+constexpr const char *failed_restore = "DISPLAY_RESTORE";
+
+std::string command(std::string_view input) {
+    // ChangeDisplaySettingsEx may synchronously dispatch window messages.
+    if (busy) return unavailable;
+    busy = true;
+    struct Guard { ~Guard() { busy = false; } } guard;
+    if (input == "DISPLAY_RELEASE") return restore() ? "READY" : failed_restore;
+    bool apply = input.substr(0, 12) == "DISPLAY_SET ";
+    if (!apply && input.substr(0, 14) != "DISPLAY_MODES ") return unavailable;
+    input.remove_prefix(apply ? 12 : 14);
+    DWORD args[7]{};
+    for (int i = 0; i < (apply ? 7 : 4); ++i) {
+        if (i) {
+            if (input.empty() || input.front() != ' ') return unavailable;
+            input.remove_prefix(1);
+        }
+        auto result = std::from_chars(input.data(), input.data() + input.size(), args[i]);
+        if (result.ec != std::errc{}) return unavailable;
+        input.remove_prefix(result.ptr - input.data());
+    }
+    if (!input.empty()) return unavailable;
+    Display display;
+    DEVMODEW live{}, entry{};
+    if (!locate(args, display) || !read(display.info.szDevice, ENUM_CURRENT_SETTINGS, live) ||
+        !eligible(live, live.dmDisplayOrientation) || live.dmPelsWidth != args[2] ||
+        live.dmPelsHeight != args[3]) return unavailable;
+    std::set<Mode> modes;
+    for (DWORD i = 0; ; ++i) {
+        if (i == 16384) return unavailable;
+        if (!read(display.info.szDevice, i, entry)) break;
+        if (eligible(entry, live.dmDisplayOrientation)) modes.insert(triple(entry));
+        if (modes.size() > 4096) return unavailable;
+    }
+    if (!modes.count(triple(live))) return unavailable;
+    if (!apply) {
+        std::string reply = "MODES " + std::to_string(live.dmDisplayFrequency);
+        for (const auto &mode : modes)
+            for (DWORD value : mode) reply += " " + std::to_string(value);
+        return reply;
+    }
+    Mode target{args[4], args[5], args[6]};
+    if (!modes.count(target) || (lease.active && (!same(lease.display, display) ||
+        lease.applied != triple(live) || lease.original.dmDisplayOrientation != live.dmDisplayOrientation)))
+        return unavailable;
+    if (target == triple(live)) return "READY";
+    if (!change(display, target, CDS_TEST | CDS_FULLSCREEN)) return unavailable;
+    Display checked;
+    if (!locate(args, checked) || !same(display, checked) || !current(display, entry) ||
+        triple(entry) != triple(live) || !eligible(entry, live.dmDisplayOrientation)) return unavailable;
+    // Keep the first desktop snapshot through successive previews. Verify
+    // the driver's actual selection even after an unsuccessful switch.
+    if (!lease.active) lease = {true, display, live, triple(live)};
+    const bool ok = change(display, target, CDS_FULLSCREEN);
+    if (!current(display, entry)) {
+        lease.applied = target;
+        return failed_restore;
+    }
+    lease.applied = triple(entry);
+    if (ok && lease.applied == target && eligible(entry, live.dmDisplayOrientation)) return "READY";
+    return restore() ? unavailable : failed_restore;
+}
+} // namespace screen_mode
+
 std::string session_control(const std::string &request) {
     using namespace desktop;
     using namespace std::chrono_literals;
     if (std::this_thread::get_id() != owner) return "THREAD";
+    if (request.rfind("DISPLAY_", 0) == 0) return screen_mode::command(request);
     static bool path_requested = false;
+    static bool raster_requested = false;
     if (request == "PATH_STATUS") return attached_world() ? "READY" : "OFF";
+    if (request == "FRAME_TIMING") {
+        if (!game || !bus || game->data != bus || !game->frames) return "OFF";
+        QRFrameTiming t{};
+        if (!qr_cpu_take(&game->reader, bus, last, bus->epoch, &t)) return "UNAVAILABLE";
+        std::ostringstream result;
+        result << "CPU " << t.number << ' ' << t.epoch << ' ' << t.id << ' ' << t.start_us
+               << ' ' << t.sample_us << ' ' << t.end_us << ' ' << t.input_id
+               << ' ' << t.ingress_us << ' ' << t.consumed_us;
+        return result.str();
+    }
     if (request == "SERVER_INFO") return server_info(bus);
     if (request == "WINDOW") {
         std::wstring name = L"Local\\QuadRayWindow" + std::to_wstring(GetCurrentProcessId());
@@ -396,6 +629,7 @@ std::string session_control(const std::string &request) {
     }
     if (request == "STOP") {
         path_requested = false;
+        raster_requested = false;
         peer_link.close();
         peer_plan = {};
         sound.close();
@@ -607,6 +841,17 @@ std::string session_control(const std::string &request) {
         if (!game->pending_selection) publish_selection();
         return "READY";
     }
+    // QR_Match accumulates local server weapon IDs. Scope a before/after
+    // sample to the same live Classic session without changing STATUS.
+    if (request.rfind("WEAPON_BITS ", 0) == 0) {
+        if (!game || !bus || game->data != bus || game->mode != 1 || game->replay ||
+            !game->live() || !bus->connected || bus->shutdown) return "BUSY";
+        const LONG expected = bus->epoch;
+        if (expected <= 0 || request != "WEAPON_BITS " + std::to_string(expected)) return "BUSY";
+        const LONG bits = InterlockedCompareExchange(&bus->weapon_bits, 0, 0);
+        if (expected != bus->epoch || !bus->connected) return "BUSY";
+        return std::to_string(bits);
+    }
     if (request == "STATUS") {
         if (preparing.valid()) {
             if (preparing.wait_for(0s) != std::future_status::ready) return "CHECKING";
@@ -641,6 +886,7 @@ std::string session_control(const std::string &request) {
     // PATH v1 is a one-shot selection immediately before an idle launch.
     // A failed request must not opt the next match into path tracing.
     const bool path_view = std::exchange(path_requested, false);
+    const bool raster_sr = std::exchange(raster_requested, false);
     if (request.compare(0, 5, "ROOT ") == 0) {
         auto path = fs::u8path(request.substr(5));
         path.make_preferred();
@@ -664,12 +910,17 @@ std::string session_control(const std::string &request) {
         path_requested = request == "PATH 1";
         return "READY";
     }
-    const auto stage_request = [path_view] {
+    if (request == "RASTER_SR 1") {
+        raster_requested = true;
+        return "READY";
+    }
+    const auto stage_request = [path_view, raster_sr] {
         StageRequest stage;
         stage.player = player_name;
         stage.setup = setup_request;
         stage.output = sound.selected;
         stage.path_view = path_view;
+        stage.raster_sr = raster_sr;
         return stage;
     };
     if (timed || request == "LAN_STATUS") return "LAN_IDLE";
@@ -942,6 +1193,7 @@ void init(void *,GDExtensionInitializationLevel level) {
 void fini(void *,GDExtensionInitializationLevel level) {
     if(level!=GDEXTENSION_INITIALIZATION_SCENE) return;
 #ifdef QR_DESKTOP
+    screen_mode::command("DISPLAY_RELEASE");
     // Normal exits have drained through the frame loop. On emergency unload
     // no worker can survive the extension code it is running.
     while (session_control("STOP") == "STOPPING") Sleep(5);

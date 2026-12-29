@@ -7,6 +7,44 @@ extends RefCounted
 const Scene := preload("res://path_scene.gd")
 const Motion := preload("res://motion_pass.gd")
 
+# The old and staged passes can overlap. Each owns its own history,
+# textures and descriptors, and releases one program reference on close().
+class Programs extends RefCounted:
+    var _device: RenderingDevice
+    var _users := 1
+    var temporal_shader: RID
+    var spatial_shader: RID
+    var temporal: RID
+    var spatial: RID
+    var sampler: RID
+
+    func _init(device: RenderingDevice) -> void:
+        _device = device
+
+    func retain(device: RenderingDevice) -> bool:
+        if (_users <= 0 or not is_instance_valid(_device) or _device != device
+                or not temporal_shader.is_valid() or not spatial_shader.is_valid()
+                or not temporal.is_valid() or not spatial.is_valid() or not sampler.is_valid()
+                or not device.compute_pipeline_is_valid(temporal)
+                or not device.compute_pipeline_is_valid(spatial)): return false
+        _users += 1
+        return true
+
+    func release() -> void:
+        assert(_users > 0)
+        _users -= 1
+        if _users: return
+        if is_instance_valid(_device) and _device == RenderingServer.get_rendering_device():
+            for handle: RID in [sampler, spatial, temporal, spatial_shader, temporal_shader]:
+                if handle.is_valid(): _device.free_rid(handle)
+        temporal_shader = RID()
+        spatial_shader = RID()
+        temporal = RID()
+        spatial = RID()
+        sampler = RID()
+        _device = null
+
+var programs: Programs
 var last_error := ""
 var color: RID:
     get:
@@ -26,9 +64,6 @@ var _write := 0
 var _accumulated: Array[RID] = []
 var _inputs: Array[RID] = []
 var _owned: Array[RID] = []
-var _sampler: RID
-var _temporal: RID
-var _spatial: RID
 var _output: RID
 var _temporal_sets: Array[RID] = []
 var _spatial_sets: Array[RID] = []
@@ -44,19 +79,20 @@ func _own(handle: RID) -> RID:
 
 func close() -> void:
     # A prematurely retired input may have already invalidated its sets.
-    for handle: RID in _spatial_sets + _temporal_sets:
-        if handle.is_valid() and _rd.uniform_set_is_valid(handle):
-            _rd.free_rid(handle)
+    if is_instance_valid(_rd) and _rd == RenderingServer.get_rendering_device():
+        for handle: RID in _spatial_sets + _temporal_sets:
+            if handle.is_valid() and _rd.uniform_set_is_valid(handle):
+                _rd.free_rid(handle)
+        _owned.reverse()
+        for handle in _owned: _rd.free_rid(handle)
     _spatial_sets.clear()
     _temporal_sets.clear()
-    _owned.reverse()
-    for handle in _owned: _rd.free_rid(handle)
     _owned.clear()
+    if programs:
+        programs.release()
+        programs = null
     _inputs.clear()
     _accumulated.clear()
-    _sampler = RID()
-    _temporal = RID()
-    _spatial = RID()
     _output = RID()
     _scene = null
     _motion = null
@@ -82,8 +118,8 @@ func _current(generation: int, frame: int) -> bool:
     return (_rd != null and generation == _generation and _motion.is_current(_scene, generation, frame)
             and _scene.extent() == _extent and _sources() == _inputs)
 
-func start(scene: Scene, motion: Motion) -> bool:
-    if _rd: return _fail("already_started")
+func start(scene: Scene, motion: Motion, warm: Programs = null) -> bool:
+    if _rd or programs: return _fail("already_started")
     if not scene or not motion or scene.generation() <= 0 or not motion.is_bound_to(scene):
         return _fail("inputs")
     _rd = RenderingServer.get_rendering_device()
@@ -93,7 +129,7 @@ func start(scene: Scene, motion: Motion) -> bool:
     _extent = scene.extent()
     _generation = scene.generation()
     _inputs = _sources()
-    if not _setup():
+    if not _setup(warm):
         close()
         return false
     last_error = ""
@@ -105,7 +141,7 @@ func _shader(path: String) -> RID:
     if source.source_compute.is_empty(): return RID()
     var code := _rd.shader_compile_spirv_from_source(source, false)
     if not code or not code.compile_error_compute.is_empty(): return RID()
-    return _own(_rd.shader_create_from_spirv(code))
+    return _rd.shader_create_from_spirv(code)
 
 func _texture(format_id: RenderingDevice.DataFormat) -> RID:
     var fmt := RDTextureFormat.new()
@@ -124,7 +160,7 @@ func _bindings(shader: RID, sampled: Array[RID], written: Array[RID]) -> RID:
         var item := RDUniform.new()
         item.binding = entries.size()
         item.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
-        item.add_id(_sampler)
+        item.add_id(programs.sampler)
         item.add_id(texture)
         entries.append(item)
     for texture in written:
@@ -143,24 +179,35 @@ func _accumulate(shader: RID, previous: Array[RID], current: Array[RID]) -> RID:
     sampled.append_array(previous)
     return _bindings(shader, sampled, current)
 
-func _setup() -> bool:
-    for handle in _inputs:
-        if not handle.is_valid() or not _rd.texture_is_valid(handle): return _fail("inputs")
-    var temporal := _shader("res://path_temporal.glsl")
-    if not temporal.is_valid(): return _fail("temporal_shader")
-    var spatial := _shader("res://path_spatial.glsl")
-    if not spatial.is_valid(): return _fail("spatial_shader")
-    _temporal = _own(_rd.compute_pipeline_create(temporal))
-    _spatial = _own(_rd.compute_pipeline_create(spatial))
-    if not _temporal.is_valid() or not _spatial.is_valid(): return _fail("pipeline")
+func _compile() -> bool:
+    programs.temporal_shader = _shader("res://path_temporal.glsl")
+    if not programs.temporal_shader.is_valid(): return _fail("temporal_shader")
+    programs.spatial_shader = _shader("res://path_spatial.glsl")
+    if not programs.spatial_shader.is_valid(): return _fail("spatial_shader")
+    programs.temporal = _rd.compute_pipeline_create(programs.temporal_shader)
+    programs.spatial = _rd.compute_pipeline_create(programs.spatial_shader)
+    if not programs.temporal.is_valid() or not programs.spatial.is_valid(): return _fail("pipeline")
     var state := RDSamplerState.new()
     state.min_filter = RenderingDevice.SAMPLER_FILTER_NEAREST
     state.mag_filter = RenderingDevice.SAMPLER_FILTER_NEAREST
     state.mip_filter = RenderingDevice.SAMPLER_FILTER_NEAREST
     state.repeat_u = RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE
     state.repeat_v = RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE
-    _sampler = _own(_rd.sampler_create(state))
-    if not _sampler.is_valid(): return _fail("sampler")
+    programs.sampler = _rd.sampler_create(state)
+    if not programs.sampler.is_valid(): return _fail("sampler")
+    return true
+
+func _setup(warm: Programs) -> bool:
+    for handle in _inputs:
+        if not handle.is_valid() or not _rd.texture_is_valid(handle): return _fail("inputs")
+    if warm:
+        if not warm.retain(_rd): return _fail("programs")
+        programs = warm
+    else:
+        programs = Programs.new(_rd)
+        if not _compile(): return false
+    var temporal := programs.temporal_shader
+    var spatial := programs.spatial_shader
 
     # Each temporal bank holds linear HDR with sample count in alpha, then
     # depth, normal with roughness, and diffuse with the history class in
@@ -198,22 +245,23 @@ func _dispatch(pipeline: RID, bindings: RID, params: PackedByteArray) -> bool:
 # Use the same input-pixel jitter as cast_frame, positive right and down.
 # Pass reset on cuts and restarts. A failure invalidates color and forces a
 # fresh history on the next success without lowering the frame watermark.
-func resolve(generation: int, frame: int, jitter: Vector2, reset: bool) -> bool:
+func resolve(generation: int, frame: int, jitter: Vector2, reset: bool, previous_presented := 0) -> bool:
     if frame <= _last or not _current(generation, frame): return _fail("stale_frame")
     if not jitter.is_finite() or absf(jitter.x) > 1.0 or absf(jitter.y) > 1.0:
         return _fail("jitter")
-    var restart := reset or not _valid or frame != _last + 1
+    var contiguous := frame == _last + 1 or (previous_presented == _last and _last > 0 and frame - _last <= 9)
+    var restart := reset or not _valid or not contiguous
     var delta := Vector2.ZERO if restart else _jitter - jitter
     var params := PackedFloat32Array([delta.x, delta.y, 0, 0]).to_byte_array()
     params.encode_u32(8, int(restart))
     params.encode_u32(12, _scene.world_count)
-    if not _dispatch(_temporal, _temporal_sets[_write], params): return false
+    if not _dispatch(programs.temporal, _temporal_sets[_write], params): return false
     var first := 3 * _write
-    if not _dispatch(_spatial, _spatial_sets[first], PackedInt32Array([1, 0, 0, 0]).to_byte_array()):
+    if not _dispatch(programs.spatial, _spatial_sets[first], PackedInt32Array([1, 0, 0, 0]).to_byte_array()):
         return false
-    if not _dispatch(_spatial, _spatial_sets[first + 1], PackedInt32Array([2, 0, 0, 0]).to_byte_array()):
+    if not _dispatch(programs.spatial, _spatial_sets[first + 1], PackedInt32Array([2, 0, 0, 0]).to_byte_array()):
         return false
-    if not _dispatch(_spatial, _spatial_sets[first + 2], PackedInt32Array([4, 1, 0, 0]).to_byte_array()):
+    if not _dispatch(programs.spatial, _spatial_sets[first + 2], PackedInt32Array([4, 1, 0, 0]).to_byte_array()):
         return false
     _write = 1 - _write
     _last = frame

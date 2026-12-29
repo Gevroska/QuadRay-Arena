@@ -85,6 +85,303 @@ func _welcome() -> void:
     _check(decisions == ["back"] and previews.is_empty(), "unavailable display can return to Setup")
     decisions.clear()
 
+func _reflex() -> void:
+    menu.show_video(Display.DEFAULTS, SCREENS)
+    _check("reflex" not in menu._rows, "no Reflex without embedded host")
+    menu.reflex_available = true
+    menu.show_video(Display.DEFAULTS, SCREENS)
+    _check(menu._value("reflex") == "Off" and "reflex" in menu._actions, "Reflex default")
+    menu._scroll_rows(1)
+    _click(536, 336)
+    _check(menu.reflex_requested and "Classic" in menu._status()
+            and menu._draft == Display.DEFAULTS, "Reflex is independent of sync and cap")
+    menu.show_video(Display.DEFAULTS, SCREENS)
+    _check(menu._value("reflex") == "On", "request survives reopening Video")
+    menu._scroll_rows(1)
+    _click(536, 336)
+    _check(not menu.reflex_requested, "Reflex off")
+    menu.reflex_available = false
+
+func _debug_path() -> void:
+    menu.show_video(Display.DEFAULTS, SCREENS)
+    _check(not menu.raw_path and menu._button_title("raw_path").ends_with("Off"), "debug default")
+    _click(747, 224)
+    _check(menu.raw_path and "denoising" in menu._status() and menu._draft == Display.DEFAULTS
+            and not menu._pending and previews.is_empty(), "raw bypass without display edits")
+    _key(KEY_ESCAPE)
+    _check(decisions == ["back"], "leave debug setup")
+    decisions.clear()
+    menu.show_video(Display.DEFAULTS, SCREENS)
+    _check(menu.raw_path and menu._button_title("raw_path").ends_with("On"), "session diagnostic")
+    for i in menu._actions.find("raw_path"): _key(KEY_TAB)
+    _key(KEY_ENTER)
+    _check(not menu.raw_path and menu._focus == "raw_path" and previews.is_empty(), "keyboard restore")
+
+func _render_options() -> void:
+    var page := Video.Graphics.new()
+    var prefs := preload("res://profile.gd").DLSS_DEFAULTS
+    page.show_dlss(page.upgrade(prefs), {}, preload("res://dlss_model.gd").evaluate)
+    menu.graphics = page
+    menu.path_supported = true
+    menu.show_video(Display.DEFAULTS, SCREENS)
+    _mouse(240, 171, true, false, MOUSE_BUTTON_WHEEL_DOWN)
+    _check(menu._offset == 1 and menu._draft == Display.DEFAULTS, "scroll without changes")
+    menu._layout("fps")
+    _check("Shift + wheel" in menu._status() and not menu._show_graphics(), "scrolled FPS help")
+    _check(menu._button_title("defaults") == "Display defaults", "reset scope")
+    _key(KEY_PAGEUP)
+    _click(302, 441)
+    _check(menu._offset > 0 and menu._focus == "renderer", "jump to inline graphics")
+    _check(menu._value("output") == "Match display" and menu._value("output_scale") == "100%"
+            and page.output_pixels() == Vector2i(1920,1080), "match display on first launch")
+    menu._layout("output_scale")
+    var track := menu._track(menu._bounds.output_scale)
+    var y := roundi(track.get_center().y)
+    var x := roundi(track.position.x)
+    _mouse(x, y, true)
+    _check(page.output_percent() == 50 and page.output_pixels() == Vector2i(960, 540), "scale minimum")
+    var drag := InputEventMouseMotion.new()
+    drag.position = Vector2(x + 80, y)
+    drag.global_position = drag.position
+    drag.button_mask = MOUSE_BUTTON_MASK_LEFT
+    viewport.push_input(drag, true)
+    _check(page.output_percent() == 125 and page.output_pixels() == Vector2i(2400,1350)
+            and "2400" in menu._status() and menu._value("output") == "Custom", "live output preview")
+    _mouse(x + 185, y, false)
+    _check(page.output_percent() == 200 and page.output_pixels() == Vector2i(3840,2160)
+            and menu._held.is_empty(), "release beyond slider")
+    _key(KEY_LEFT)
+    _check(page.output_percent() == 199 and page.output_pixels() == Vector2i(3824,2151), "step and round")
+    _key(KEY_RIGHT)
+    _key(KEY_RIGHT)
+    _check(page.output_percent() == 200 and page._draft.percent == 50
+            and page.output_size(page._draft, Vector2i(2560,1440)) == Vector2i(5120,2880)
+            and page.output_size(page._draft, Vector2i(3840,2160)) == Vector2i(7680,4320),
+            "output scale independent of DLSS and display")
+    _check(preload("res://profile.gd").valid_dlss(page._draft), "valid supersampling")
+    for bad_value in [49, 201, 88.5, "100"]:
+        var bad := page._draft.duplicate()
+        bad.output_percent = bad_value
+        _check(not preload("res://profile.gd").valid_dlss(bad), "invalid output scale")
+    menu._change("output", 1)
+    _check(menu._value("output") == "Match display" and not page._draft.has("output_percent"),
+            "reset scale in one action")
+    menu._change("renderer", -1)
+    menu._change("output", -1)
+    _check(menu.renderer_choice == "path" and page.output_pixels() == Vector2i(3840, 2160)
+            and page._draft.mode == "off", "independent output and path tracing")
+    _check("trace" in menu._rows and page._draft.trace == "720p", "legacy trace budget")
+    for limit in [1920, 2560, 3840]:
+        menu._change("trace", 1)
+        _check(page.trace_limit(page._draft).x == limit and menu._render_sizes().begins_with(str(limit))
+                and preload("res://profile.gd").valid_dlss(page._draft), "native trace resolution")
+    var bad_trace := page._draft.duplicate()
+    bad_trace.trace = "8k"
+    _check(not preload("res://profile.gd").valid_dlss(bad_trace), "reject invalid limit")
+    var before_jump := page._draft.duplicate()
+    _click(747, 36)
+    _check(menu._focus == "upscale" and menu._bounds.upscale.has_area()
+            and page._draft == before_jump and menu._draft == Display.DEFAULTS,
+            "target shortcut shows disabled DLSS without enabling it or changing the cap")
+    menu._change("upscale", 1)
+    _check("target_fps" in menu._rows and page.option_text("target_fps") == "Off", "adaptive starts off")
+    _click(747, 36)
+    _check(menu._focus == "target_fps" and menu._bounds.target_fps.has_area()
+            and menu._bounds.quality.has_area() and menu._bounds.upscale.has_area()
+            and "unavailable" in page.target_help() and not page._draft.target_fps,
+            "show the target with its prerequisites before changing the budget")
+    menu._change("target_fps", 1)
+    _check(page._draft.target_fps == 30 and "fixed" in page.option_text("target_fps"), "unknown range locks")
+    var invalid_goal := page._draft.duplicate()
+    invalid_goal.target_fps = 999
+    _check(not preload("res://profile.gd").valid_dlss(invalid_goal), "reject invalid budget")
+    menu._change("target_fps", -1)
+    _check("trace" not in menu._rows and page.trace_limit(page._draft) == Video.Graphics.INPUT
+            and page._draft.trace == "output", "separate provider fallback")
+    menu._change("quality", 1)
+    _check(page.input_pixels() == Vector2i(1280,720) and page._draft.mode == "sr", "4K 3x")
+    var context := {"gpu": "NVIDIA GeForce RTX 4090", "sr_available": true,
+            "sr_runtime": preload("res://dlss_model.gd").RUNTIME, "sr_supported": PackedStringArray(["L"]),
+            "active_feature": "sr", "active_manual": false, "active_input": Video.Graphics.INPUT,
+            "active_output": Vector2i(3840, 2160), "sr_effective": "L"}
+    page.refresh_context(context)
+    menu._layout("quality")
+    _check("Auto scaling target FPS" in menu._scaling_help() and "Enable DLSS" not in menu._scaling_help(),
+            "a working SR request already has DLSS enabled")
+    _check(menu._render_status() == "Request L / active unconfirmed", "draft cannot claim a live preset")
+    page.show_dlss(page._draft, context, preload("res://dlss_model.gd").evaluate)
+    menu._layout("quality")
+    _check(menu._render_status() == "Request L / active L", "matched readback confirms the preset")
+    _check(menu._target_title().ends_with("Off") and "check the available" in page.target_help(),
+            "an unqueried range is not reported as fixed")
+    var locked := context.duplicate(true)
+    locked.sr_profiles = {"ultra_performance": {Vector4i(1280,720,3840,2160): {
+            "minimum": Video.Graphics.INPUT, "optimal": Video.Graphics.INPUT,
+            "maximum": Video.Graphics.INPUT, "presets": PackedStringArray(["L"])}}}
+    page.refresh_context(locked)
+    _check("Fixed" in menu._target_title() and "fixed input" in page.target_help(),
+            "a fixed SR profile is identified even with the target turned off")
+    var fixed := page._draft.duplicate()
+    var adaptive := fixed.duplicate()
+    adaptive.target = "1440p"
+    adaptive.quality = "performance"
+    var supported := context.duplicate(true)
+    supported.adaptive_pair = Vector4i(1280, 720, 2560, 1440)
+    supported.adaptive_quality = "performance"
+    supported.adaptive_levels = [Video.Graphics.INPUT, Vector2i(1408, 792), Vector2i(1536, 864)]
+    page.show_dlss(adaptive, supported, preload("res://dlss_model.gd").evaluate)
+    menu._layout("monitor")
+    _click(747, 36)
+    _check(menu._target_title().ends_with("Off") and menu._focus == "target_fps",
+            "supported target shortcut starts on the budget")
+    _key(KEY_RIGHT)
+    _check(menu._target_title().ends_with("30") and menu._draft == Display.DEFAULTS
+            and menu._bounds.scale_floor.has_area() and menu._bounds.scale_ceiling.has_area()
+            and "864" in page.target_help(), "show the effective range without touching the cap")
+    _key(KEY_LEFT)
+    _check(page._draft == adaptive and "scale_floor" not in menu._actions,
+            "restore fixed scaling with no change to the starting profile")
+    menu.raster_supported = true
+    menu._change("renderer", 1)
+    for with_model in [true, false]:
+        var raster := supported.duplicate(true)
+        if not with_model: raster.sr_supported = PackedStringArray()
+        page.show_dlss(adaptive, raster, preload("res://dlss_model.gd").evaluate)
+        menu._layout("monitor")
+        _click(747, 36)
+        _key(KEY_RIGHT)
+        _click(747, 36)
+        var budget_y := roundi(menu._bounds.target_fps.get_center().y)
+        _check(page._draft.target_fps == 30 and menu._bounds.scale_ceiling.has_area(),
+                "raster shortcut exposes the adjustable range")
+        _click(316, budget_y)
+        var replacement := "quality" if with_model else "upscale"
+        _check(menu._bounds[replacement].has_point(Vector2(316, budget_y)),
+                "removing the bounds moves a different row under the pointer")
+        _click(316, budget_y, true)
+        _check(page._draft == adaptive, "double click cannot change the replacement row")
+    menu._change("renderer", -1)
+    menu.raster_supported = false
+    page.show_dlss(fixed, context, preload("res://dlss_model.gd").evaluate)
+    menu._layout("quality")
+    page.refresh_context({})
+    menu._change("reconstruction", 1)
+    before_jump = page._draft.duplicate()
+    _click(747, 36)
+    _check(menu._focus == "reconstruction" and menu._bounds.reconstruction.has_area()
+            and "Fixed (RR)" in menu._target_title() and page._draft == before_jump,
+            "shortcut opens the RR dependency without changing the saved route")
+    menu._change("upscale", 1)
+    _check(page._draft.mode == "rr" and not page._draft.upscale and page.input_pixels() == page.output_pixels()
+            and not page._available(), "native-size RR request has its own support check")
+    menu._change("upscale", 1)
+    menu._change("quality", 1)
+    menu._change("percent", 1)
+    menu._change("bounces", 1)
+    for count in [2, 4, 1]:
+        menu._change("samples", 1)
+        _check(page._draft.samples == count and preload("res://profile.gd").valid_dlss(page._draft),
+                "paths per pixel")
+    var invalid := page._draft.duplicate()
+    invalid.samples = 3
+    _check(not preload("res://profile.gd").valid_dlss(invalid), "unsupported path count")
+    invalid.erase("samples")
+    _check(preload("res://profile.gd").valid_dlss(invalid) and page.upgrade(invalid).samples == 1,
+            "old path count default")
+    _check(page._draft.percent == 51 and page.input_pixels() == Vector2i(1958,1102)
+            and page._draft.bounces == 0 and not menu._editing_cap, "custom scale and direct lighting")
+    menu._change("quality", 1)
+    _check(page.input_pixels() == page.output_pixels(), "DLAA input")
+    _check("Ray Reconstruction is unavailable" in menu._scaling_help(), "unsupported RR has separate advice")
+    menu._change("reconstruction", 1)
+    _click(747, 36)
+    _check(menu._focus == "quality" and "Fixed (100%)" in menu._target_title()
+            and menu._bold.get_string_size(menu._target_title(), HORIZONTAL_ALIGNMENT_LEFT, -1, 17).x
+            <= menu._bounds.target_jump.size.x - 12, "DLAA shortcut and longest title")
+    _check("DLAA is unavailable" in menu._scaling_help() and "Enable DLSS" not in menu._scaling_help(),
+            "an unsupported scale explains the fallback even when DLSS is on")
+    menu._change("quality", 1)
+    _check("Ultra Quality is unavailable" in menu._scaling_help(), "unsupported Ultra Quality")
+    menu._change("quality", -1)
+    menu._change("reconstruction", 1)
+    _check(menu._render_label() == "Native denoising" and menu._render_status() == "DLSS unavailable"
+            and menu._render_sizes() == "1280 × 720 → 3840 × 2160"
+            and "Requested 3840 × 2160" in menu._status(), "unsupported request and native trace size")
+    menu._activate("raw_path")
+    _check(menu._render_label() == "Raw samples" and "bypassed" in menu._render_status(),
+            "raw takes precedence over unavailable requests")
+    _click(747, 36)
+    _check(menu.raw_path and menu._focus == "raw_path", "shortcut preserves debug bypass")
+    menu._activate("raw_path")
+    menu._change("renderer", 1)
+    _check(menu._render_label() == "Faithful" and "inactive" in menu._render_status()
+            and "→" not in menu._render_sizes(), "no trace settings on raster")
+    menu.raster_supported = true
+    page._draft.mode = "rr"
+    menu._layout("renderer")
+    _check(page._draft.mode == "sr" and menu.graphics_to_save().mode == "rr"
+            and "reconstruction" not in menu._rows and "bounces" not in menu._rows
+            and "target_fps" in menu._rows, "raster exposes target FPS and preserves path preferences")
+    _check("native rendering" in menu._status(), "unsupported raster profile")
+    menu._layout("fps")
+    _check("DLSS target FPS" in menu._status(), "frame limit points to automatic scaling")
+    for i in menu._actions.size():
+        if menu._focus == "target_jump": break
+        _key(KEY_TAB, true)
+    _check(menu._focus == "target_jump", "keyboard navigation reaches the target shortcut")
+    _key(KEY_ENTER)
+    _check(page._draft.quality == "dlaa" and menu._focus == "quality"
+            and menu._bounds.quality.has_area() and menu.graphics_to_save().mode == "rr",
+            "raster DLAA shortcut opens the fixed-size dependency and keeps path RR")
+    for quality in ["ultra_quality", "quality", "balanced", "performance"]:
+        _key(KEY_RIGHT)
+        _check(page._draft.quality == quality, "raster keyboard scale " + quality)
+    for i in menu._actions.size():
+        if menu._focus == "target_jump": break
+        _key(KEY_TAB)
+    _check(menu._focus == "target_jump", "performance can return to the target shortcut")
+    _key(KEY_ENTER)
+    _check(menu._focus == "target_fps" and menu._bounds.target_fps.has_area()
+            and menu.graphics_to_save().mode == "rr", "raster keyboard shortcut preserves path preference")
+    for choice in ["enhanced", "rt"]:
+        menu._change("renderer", 1)
+        _check(menu.renderer_choice == choice and page._draft.mode == "sr", "raster SR selection")
+    menu._change("renderer", 1)
+    _check(menu.renderer_choice == "path" and page._draft.mode == "rr"
+            and "target_fps" in menu._rows and "reconstruction" in menu._rows, "restore path request")
+    menu._change("renderer", 1)
+    menu.raster_supported = false
+    menu.remember_rr = false
+    var saved := page._draft.duplicate()
+    menu._activate("defaults")
+    _check(page._draft == saved, "display defaults preserve graphics")
+    page.show_dlss(saved, {}, preload("res://dlss_model.gd").evaluate, "", false)
+    menu.show_video(Display.DEFAULTS, SCREENS)
+    _click(302, 441)
+    _check(menu._show_graphics() and "read-only" in menu._status() and "dlss" not in menu._actions
+            and "renderer" not in menu._actions and "output" not in menu._actions
+            and "target_jump" not in menu._actions, "read-only graphics")
+    _key(KEY_PAGEDOWN)
+    _click(536, 116)
+    menu._change("output", 1)
+    _check(page._draft == saved and menu.renderer_choice == "faithful"
+            and menu._draft == Display.DEFAULTS and menu._focus == "jump", "no stale or hidden row changes")
+    _click(302, 441)
+    _check(menu._offset == 0 and "preview" in menu._actions, "return to writable display settings")
+    menu.graphics = null
+    page.free()
+    var desktops := SCREENS.duplicate(true)
+    desktops[1].modes = [Vector3i(1280,720,60), Vector3i(1280,720,120), Vector3i(1920,1080,144)]
+    menu.show_video(Display.DEFAULTS, desktops)
+    menu._change("mode", 1)
+    _check("refresh rate" in menu._status(), "exclusive timing guidance")
+    menu._change("resolution", 1)
+    menu._change("hz", 1)
+    _check(menu._draft.hz == 120 and menu._window_size() == Vector2i(1280,720)
+            and menu._draft.fps == Display.DEFAULTS.fps, "exclusive timing independent of cap")
+    menu._change("mode", -1)
+    _check(not menu._draft.has("hz"), "leaving exclusive clears timing")
+
 func _choices() -> void:
     var screens := SCREENS.duplicate(true)
     menu.show_video(Display.DEFAULTS, screens)
@@ -116,13 +413,13 @@ func _choices() -> void:
     _check(menu._draft.mode == 2 and menu._window_size() == Vector2i(960, 540), "windowed")
     _check(menu._scene_size() == "960 × 540", "windowed target uses the client size")
     _click(536, 116)
-    _check(menu._screen == 0 and menu._sizes == [Vector2i(640, 360), Vector2i(800, 450)]
+    _check(menu._screen == 0 and menu._sizes == [Vector2i(640, 360), Vector2i(800, 450), Vector2i(1024, 600)]
             and menu._window_size() == Vector2i(640, 360), "switch to smaller monitor")
     _click(316, 226)
-    _check(menu._window_size() == Vector2i(800, 450), "reverse wrap and exact fit")
+    _check(menu._window_size() == Vector2i(1024, 600), "reverse wrap to native")
     _mouse(316, 226, true)
     _mouse(536, 226, false)
-    _check(menu._window_size() == Vector2i(800, 450), "drag between steps")
+    _check(menu._window_size() == Vector2i(1024, 600), "drag between steps")
     _mouse(426, 226, true, false, MOUSE_BUTTON_WHEEL_UP)
     _mouse(426, 226, false, false, MOUSE_BUTTON_WHEEL_UP)
     _check(menu._window_size() == Vector2i(640, 360), "wheel cycles fitting sizes")
@@ -137,13 +434,13 @@ func _choices() -> void:
 func _custom_cap() -> void:
     menu.show_video(Display.DEFAULTS, SCREENS)
     var row: Rect2 = menu._bounds.fps
-    _check(row.encloses(Video.CUSTOM) and row.encloses(Video.SET_CAP)
-            and Video.CUSTOM.end.x < row.end.x - 264 and Video.SET_CAP.end.x < row.end.x - 44
+    _check(row.encloses(menu.CUSTOM) and row.encloses(menu.SET_CAP)
+            and menu.CUSTOM.end.x < row.end.x - 264 and menu.SET_CAP.end.x < row.end.x - 44
             and ThemeDB.fallback_font.get_string_size(Video.TITLES.fps,
-                    HORIZONTAL_ALIGNMENT_LEFT, -1, 17).x <= Video.CUSTOM.position.x - row.position.x - 20,
+                    HORIZONTAL_ALIGNMENT_LEFT, -1, 17).x <= menu.CUSTOM.position.x - row.position.x - 20,
             "custom button clears title and arrows")
     for action: String in ["custom", "cancel_cap", "set_cap"]:
-        var box := Video.SET_CAP if action == "set_cap" else Video.CUSTOM
+        var box := menu.SET_CAP if action == "set_cap" else menu.CUSTOM
         _check(menu._bold.get_string_size(menu._button_title(action),
                 HORIZONTAL_ALIGNMENT_LEFT, -1, 17).x <= box.size.x - 12, action + " fits")
     _mouse(230, 281, true)
@@ -191,6 +488,10 @@ func _custom_cap() -> void:
     _click(536, 281)
     _click(536, 281, true)
     _check(menu._draft.fps == 165, "double-clicking the preset arrow advances twice")
+    _click(337, 281)
+    var lower: int = menu._draft.fps
+    _click(338, 281, true)
+    _check(lower < 165 and menu._draft.fps == lower, "a repeat cannot reverse direction")
     _key(KEY_1)
     _key(KEY_3)
     _key(KEY_7)
@@ -277,9 +578,8 @@ func _unavailable() -> void:
     screens[0].usable = Vector2i(672, 423)
     menu.show_video(values, screens)
     _click(536, 226)
-    _click(825, 441)
-    _check("preview" not in menu._actions and "resolution" not in menu._actions
-            and previews.is_empty(), "no size fits")
+    _check("preview" in menu._actions and menu._window_size() == screens[0].size
+            and previews.is_empty(), "native still fits a short work area")
     _key(KEY_ESCAPE)
     _check(decisions == ["back"], "escape cancels")
     decisions.clear()
@@ -359,6 +659,9 @@ func _run() -> void:
     await process_frame
     _check(menu.size == Vector2(960, 540), "fill host")
     await _welcome()
+    _reflex()
+    _debug_path()
+    _render_options()
     _choices()
     await _custom_cap()
     _unavailable()

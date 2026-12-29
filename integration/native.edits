@@ -70,12 +70,26 @@
 +static void QR_SubmitViewIdentity(const refdef_t *view) {
 +    static int enabled=-1;
 +    static QRBus *owner;
++    static int raster;
 +    if (enabled<0) {
 +        const char *path=getenv("QR_PATH_VIEW");
++        const char *opt=getenv("QR_RASTER_SR");
 +        enabled=path && !strcmp(path,"1");
++        raster=!enabled && opt && !strcmp(opt,"1");
 +    }
-+    if (!enabled || !view || (view->rdflags & RDF_NOWORLDMODEL) || view->x || view->y ||
++    if ((!enabled && !raster) || !view || (view->rdflags & RDF_NOWORLDMODEL) || view->x || view->y ||
 +        view->width!=QR_W || view->height!=QR_H) return;
++#ifdef QR_OBSERVE_VIEW
++    // Raster-only camera v1 has no attached world or shared stamp. Submit
++    // its continuity token on the same thread, replacing the brush witness.
++    // Zero snapshot and mask never attest to moving geometry.
++    if (raster) {
++        const unsigned empty[8]={0};
++        unsigned id=QR_ViewIdentity(view->time);
++        if (re.StageBrushView) re.StageBrushView(view->time,id,0,empty);
++        return;
++    }
++#endif
 +    if (!owner) owner=qr_connect();
 +    if (!owner || !qr_view_stamp) return;
 +    unsigned id=QR_ViewIdentity(view->time);
@@ -181,11 +195,28 @@
 +    } else if (closing) { Cbuf_AddText("quit\n"); return; }
 @@ client/cl_main.c 3038 0
 +    if (clc.demoplaying) msec=QR_DemoMsec(msec);
+@@ client/cl_main.c 3166 0
++    extern void QR_FrameView(int);
++    QR_FrameView(clc.state == CA_ACTIVE && cl.snap.valid);
+@@ client/cl_main.c 3167 0
++    QR_FrameView(0);
+@@ client/cl_scrn.c 529 0
++            // The active VM has returned from prediction and drawing.
++            extern void QR_FramePredicted(void);
++            if (stereoFrame == STEREO_CENTER) QR_FramePredicted();
+@@ qcommon/common.c 3167 0
++#ifndef DEDICATED
++    // The engine has finished pacing and is about to sample real input.
++    extern void QR_BeginSimulation(void);
++    QR_BeginSimulation();
++#endif
 @@ renderergl1/tr_backend.c 914 2
 +extern void QR_Start(void);
 @@ renderergl1/tr_backend.c 930 0
 +    extern void QR_CaptureActors(float,float);
 +    QR_CaptureActors(r_znear->value,v->zFar);
++    extern void QR_RasterCamera(float,float);
++    QR_RasterCamera(r_znear->value,v->zFar);
 @@ renderergl1/tr_backend.c 933 9
 @@ renderergl1/tr_backend.c 978 1
 +	QR_Start();
@@ -237,6 +268,8 @@
 @@ renderergl1/tr_init.c 1271 0
 +    extern void QR_EndCapture(void);
 +    QR_EndCapture();
++    extern void QR_CloseFrameTiming(void);
++    QR_CloseFrameTiming();
 @@ renderergl1/tr_init.c 1373 0
 +    re.StageBrushView = RE_StageBrushView;
 @@ renderergl1/tr_local.h 325 0
@@ -333,6 +366,13 @@
 +    uint32_t magic,draws,geometry,missing,overflow,world,models,hud,effects,dual,lights,ms,scene_bytes,seq,unused[2];
 +} QRHead;
 +static QRBus *shared;
++static QRLatencyFrames *qr_render_frames;
++static int qr_checked_frames;
++void QR_CloseFrameTiming(void) {
++    if (qr_render_frames) UnmapViewOfFile(qr_render_frames);
++    qr_render_frames=NULL;
++    qr_checked_frames=0;
++}
 +static unsigned ids[65536],pool_offset,nextid;
 +static QRDraw calls[4096];
 +static QRHead h;
@@ -340,6 +380,10 @@
 +static int qr_image,qr_flags;
 +static QRBus *connect_native(void) {
 +    if(!shared) shared=qr_connect();
++    if(shared && !qr_checked_frames) {
++        qr_render_frames=qr_cpu_child();
++        qr_checked_frames=1;
++    }
 +    return shared;
 +}
 +#define QR_WORLD_TRANSPORT
@@ -405,7 +449,27 @@
 +    pool_offset+=size+16;
 +    ids[qr_image]=id;
 +}
++// Desktop raster camera v1 follows the QRScene caster array. An
++// unsupported frame retains the original packet with no partial suffix.
++static struct {
++    float near_plane, far_plane;
++    uint32_t time_ms, continuity;
++} qr_raster;
++typedef char QRRasterSize[sizeof(qr_raster)==16 ? 1 : -1];
++static int qr_raster_enabled, qr_raster_views;
++void QR_RasterCamera(float near_plane, float far_plane) {
++    if (!qr_raster_enabled) return;
++    ++qr_raster_views;
++    qr_raster.near_plane=near_plane;
++    qr_raster.far_plane=far_plane;
++    qr_raster.time_ms=(unsigned)backEnd.refdef.time;
++    qr_raster.continuity=backEnd.refdef.qr_snapshot ? 0 : backEnd.refdef.qr_serial;
++}
 +void QR_Start(void) {
++    const char *raster=getenv("QR_RASTER_SR");
++    qr_raster_enabled=raster && !strcmp(raster,"1") && !getenv("QR_PATH_VIEW") &&
++        !getenv("QR_TRACE_WORLD") && getenv("QR_DESKTOP");
++    qr_raster_views=0;
 +    qr_discard_frame();
 +    memset(&h,0,sizeof(h));
 +    h.magic=QR_MAGIC;
@@ -524,6 +588,12 @@
 +                d->depth[3]=(float)((surface.flags & 0x7ffcu)>>2);
 +        }
 +    }
++    // Never reproject a moving entity, depth-hacked gun or deformed
++    // surface as stationary world geometry. HUD categories are unchanged.
++    if (qr_raster_enabled && !backEnd.projection2D && d->spare[1]!=2)
++        d->spare[2]=!qr_in_scene ? 3 :
++            (backEnd.currentEntity==&tr.worldEntity && tess.shader &&
++             !tess.shader->numDeforms && d->depth[1]==1.0f ? 1 : 2);
 +    d->depth[2]=(float)(h.geometry/32);
 +    d->count=n;
 +    QRVertex *v=(QRVertex *)(geometry+h.geometry);
@@ -546,7 +616,9 @@
 +    unsigned scene=qr_ready?64+qr_scene.count*12:0;
 +    unsigned available=QR_BLOCK-sizeof(h)-h.geometry-h.draws*sizeof(QRDraw)-scene;
 +    unsigned extra=tracing?qr_frame_size(available):0;
-+    h.scene_bytes=scene+extra;
++    int raster=qr_raster_enabled && !tracing && scene && qr_raster_views==1 &&
++        available>=sizeof(qr_raster) && shared->connected;
++    h.scene_bytes=scene+extra+(raster ? sizeof(qr_raster) : 0);
 +    for(int i=0;i<2;i++) {
 +        QRSlot *slot=&shared->slots[i];
 +        if(InterlockedCompareExchange(&slot->state,1,0)!=0)continue;
@@ -555,6 +627,7 @@
 +        h.unused[1]=0x51520402; // Desktop camera epoch extension, bytes 56 and 60.
 +        // Mark every connected camera, including a rejected or missing extension.
 +        if(qr_continuous && scene && shared->connected) h.unused[1]=0x51520403;
++        if(raster) h.unused[1]=0x51520404;
 +        unsigned char *out=slot->data;
 +        unsigned length=sizeof(h)+h.geometry+h.draws*sizeof(QRDraw)+h.scene_bytes;
 +        memcpy(out,&h,sizeof(h));out+=sizeof(h);
@@ -562,8 +635,10 @@
 +        memcpy(out,calls,h.draws*sizeof(QRDraw));out+=h.draws*sizeof(QRDraw);
 +        if(scene)memcpy(out,&qr_scene,scene);
 +        if(extra)qr_write_frame(out+scene);
++        if(raster)memcpy(out+scene,&qr_raster,sizeof(qr_raster));
 +        slot->length=length;
 +        slot->number=h.seq;
++        qr_cpu_publish(qr_render_frames,(unsigned)i,h.seq,h.unused[0]);
 +        InterlockedExchange(&slot->state,2);
 +        return;
 +    }
@@ -573,8 +648,41 @@
 @@ renderergl1/tr_shade.c 164 0
 +    QR_Draw(numIndexes,indexes);return;
 +
+@@ sdl/sdl_input.c 1251 0
++    extern void QR_FrameSample(LONG,int);
++    if (bus) QR_FrameSample(bus->epoch,0);
+@@ sdl/sdl_input.c 1255 0
++        QR_FrameSample(0,1);
 @@ sdl/sdl_input.c 1262 0
-+        if (qr_timing) qr_input_consume(qr_timing,(unsigned)index,qr_input_stamp_us());
++        extern void QR_FrameDequeue(unsigned);
++        QR_FrameDequeue((unsigned)index);
+@@ sdl/sdl_input.c 1288 0
++// One client per child process. The simulation owns this view until
++// process exit. The renderer DLL has a separate view for its own lifetime.
++static QRLatencyFrames *qr_sim_frames;
++void QR_BeginSimulation(void) {
++    static int checked;
++    if (!checked) {
++        qr_sim_frames=qr_cpu_child();
++        checked=1;
++    }
++    qr_cpu_begin(qr_sim_frames);
++}
++void QR_FrameSample(LONG epoch,int lost) {
++    qr_cpu_sample(qr_sim_frames,epoch,lost);
++}
++void QR_FrameDequeue(unsigned index) {
++    if (qr_sim_frames) qr_cpu_dequeue(qr_sim_frames,&qr_sim_frames->desktop_input,index);
++    else if (qr_timing) qr_input_consume(qr_timing,index,qr_input_stamp_us());
++}
++void QR_FrameView(int active) {
++    if (qr_sim_frames && (DWORD)qr_sim_frames->thread==GetCurrentThreadId())
++        qr_sim_frames->active_view=active;
++}
++void QR_FramePredicted(void) {
++    if (qr_sim_frames && (DWORD)qr_sim_frames->thread==GetCurrentThreadId() && qr_sim_frames->active_view)
++        qr_sim_frames->pending.end_us=qr_input_stamp_us();
++}
 @@ sdl/sdl_glimp.c 1188 26
 +extern void QR_Geometry(void);
 +static void QR_Submit(void) { QR_Geometry(); }

@@ -14,6 +14,8 @@ void main() {
     uvec2 p=gl_LaunchIDEXT.xy;
     float z=texelFetch(depth_map,ivec2(p),0).r;
     imageStore(mask,ivec2(p),vec4(0.));
+    // Raster SR tags depth writers without reliable motion by sign.
+    if(z<0.)z=z< -1.0 ? -z : 0.0;
     if(z<=0.)return;
     vec2 uv=(vec2(p)+0.5)/vec2(gl_LaunchSizeEXT.xy)*2.-1.;
     vec3 loc=unpack3(0)+z*(unpack3(3)-uv.x*v[12]*unpack3(6)-uv.y*v[13]*unpack3(9));

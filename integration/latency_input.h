@@ -5,6 +5,7 @@
 #define NOMINMAX
 #endif
 #include <stdint.h>
+#include <string.h>
 #include <windows.h>
 
 // Windows x64, little-endian v1. One externally owned, zeroed mapping per
@@ -100,4 +101,117 @@ static inline void qr_input_consume(QRLatencyInput *q, unsigned slot, uint64_t c
     ++q->histogram[bucket];
     ++q->measured;
     if (age > q->max_us) q->max_us = age;
+}
+
+// CPU correlation only. All QPC stamps are in microseconds. The child
+// reserves IDs before input, including frames that never acquire a scene
+// slot. A missing or invalid record never affects scene delivery.
+enum { QR_CPU_VERSION = 0x51524601 };
+typedef struct {
+    uint32_t version, slot, number, epoch;
+    uint64_t id, start_us, sample_us, end_us;
+    uint64_t input_id, ingress_us, consumed_us;
+} QRFrameTiming;
+
+typedef struct {
+    uint32_t version, bytes;
+    volatile LONG64 reserved_id;
+    volatile LONG thread;
+    int32_t active_view;
+    QRFrameTiming pending, slots[2];
+    QRLatencyInput desktop_input; // Developer runs use their existing input suffix.
+} QRLatencyFrames;
+typedef char QRFrameLayout[sizeof(QRFrameTiming) == 72 && sizeof(QRLatencyFrames) == 88576 ? 1 : -1];
+
+// Creator retains the handle until shutdown. Neither stale sections nor
+// differently versioned mappings may participate in a new session.
+static inline QRLatencyFrames *qr_cpu_section(const char *session, HANDLE *owner, LONG64 prior) {
+    char name[64];
+    if (owner) *owner = NULL;
+    if (!session || strlen(session) != 45 || strncmp(session, "Local\\QRArena", 13) ||
+        strspn(session + 13, "0123456789abcdefABCDEF") != 32 || prior < 0 || prior == INT64_MAX)
+        return NULL;
+    memcpy(name, session, 45);
+    memcpy(name + 45, "-frames-v1", sizeof("-frames-v1"));
+    HANDLE mapping = owner ? CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+                                                0, sizeof(QRLatencyFrames), name)
+                           : OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);
+    if (!mapping) return NULL;
+    QRLatencyFrames *f = NULL;
+    if (!owner || GetLastError() != ERROR_ALREADY_EXISTS)
+        f = (QRLatencyFrames *)MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(QRLatencyFrames));
+    if (owner && f) {
+        f->version = QR_CPU_VERSION;
+        f->bytes = sizeof(*f);
+        f->reserved_id = prior;
+        *owner = mapping;
+    } else {
+        CloseHandle(mapping);
+        if (f && (f->version != QR_CPU_VERSION || f->bytes != sizeof(*f))) {
+            UnmapViewOfFile(f);
+            return NULL;
+        }
+    }
+    return f;
+}
+
+// Only the synchronous client thread owns pending, across the client and
+// renderer DLL. Never wait for another thread or for a free scene slot.
+static inline void qr_cpu_begin(QRLatencyFrames *f) {
+    if (!f) return;
+    LONG tid = (LONG)GetCurrentThreadId();
+    LONG owner = InterlockedCompareExchange(&f->thread, tid, 0);
+    if (owner && owner != tid) return;
+    memset(&f->pending, 0, sizeof(f->pending));
+    f->active_view = 0;
+    LONG64 prior = InterlockedCompareExchange64(&f->reserved_id, 0, 0);
+    if (prior < 0 || prior == INT64_MAX) return;
+    f->pending.id = (uint64_t)InterlockedIncrement64(&f->reserved_id);
+    f->pending.start_us = qr_input_stamp_us();
+}
+
+static inline void qr_cpu_sample(QRLatencyFrames *f, LONG epoch, int lost) {
+    if (!f || (DWORD)InterlockedCompareExchange(&f->thread, 0, 0) != GetCurrentThreadId()) return;
+    f->pending.epoch = !lost && epoch > 0 ? (uint32_t)epoch : 0;
+    f->pending.sample_us = qr_input_stamp_us();
+}
+
+// Keep the last dequeued event. Capture before the input producer can
+// reclaim the slot. An invalid dequeue invalidates this entire sample.
+static inline void qr_cpu_dequeue(QRLatencyFrames *f, QRLatencyInput *q, unsigned slot) {
+    const uint64_t now = qr_input_stamp_us(), measured = q->measured;
+    qr_input_consume(q, slot, now);
+    if (!f || (DWORD)InterlockedCompareExchange(&f->thread, 0, 0) != GetCurrentThreadId()) return;
+    if (q->measured == measured) {
+        f->pending.epoch = 0;
+        return;
+    }
+    f->pending.input_id = q->last_sequence;
+    f->pending.ingress_us = q->slots[slot].ingress_us;
+    f->pending.consumed_us = now;
+}
+
+static inline int qr_cpu_valid(const QRFrameTiming *t) {
+    return t->id && t->id <= INT64_MAX && t->epoch && t->epoch <= INT32_MAX &&
+        t->start_us && t->start_us <= t->sample_us && t->sample_us <= t->end_us &&
+        ((!t->input_id && !t->ingress_us && !t->consumed_us) ||
+         (t->input_id && t->input_id <= INT64_MAX && t->ingress_us &&
+          t->ingress_us <= t->consumed_us && t->sample_us <= t->consumed_us &&
+          t->consumed_us <= t->end_us));
+}
+
+// Called only under producer state 1. Invalidate the previous occupant
+// even on a loading screen, a map transition or a second scene flush.
+static inline void qr_cpu_publish(QRLatencyFrames *f, unsigned slot, uint32_t number, uint32_t epoch) {
+    if (!f || slot >= 2) return;
+    QRFrameTiming *out = &f->slots[slot];
+    memset(out, 0, sizeof(*out));
+    if ((DWORD)InterlockedCompareExchange(&f->thread, 0, 0) != GetCurrentThreadId() ||
+        !f->active_view) return;
+    f->active_view = 0;
+    if (!number || epoch != f->pending.epoch || !qr_cpu_valid(&f->pending)) return;
+    *out = f->pending;
+    out->version = QR_CPU_VERSION;
+    out->slot = slot;
+    out->number = number;
 }

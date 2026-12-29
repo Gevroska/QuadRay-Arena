@@ -15,6 +15,8 @@ class BoundaryTests(unittest.TestCase):
     def test_graphics_manifest(self):
         for name in ("integration/dlss.hpp",
                      "integration/latency.hpp",
+                     "integration/desktop_latency.gd",
+                     "tests/desktop_campaign_check.gd",
                      "integration/motion.glsl",
                      "integration/motion_pass.gd",
                      "integration/path_check.gd",
@@ -63,6 +65,8 @@ class BoundaryTests(unittest.TestCase):
             self.assertRaises(ValueError, guard.check, name, b"text", "120000")
             self.assertRaises(ValueError, guard.check, name, b"MZ")
         for path in ("integration/SDK/latency.hpp", "integration/dlss.dll",
+                     "integration/desktop_latency.gd.uid", "integration/desktop_latency.dll",
+                     "tests/desktop_campaign_check.gd.uid",
                      "integration/world_atlas.png", "integration/world_models.h.bak",
                      "integration/world_lamps.h.bak", "tests/test_world_lamps.pyc",
                      "integration/world_frame.bin", "tests/test_world_transport.exe",
@@ -160,6 +164,18 @@ class BoundaryTests(unittest.TestCase):
                      "tools/arena.bsp", "tools/arena.aas", "tools/avatars.md3", "tests/arena.pk3",
                      "tools/glyphs.tga", "tests/glyphs.png"):
             self.assertRaises(ValueError, guard.check, name, b"text")
+
+    def test_raster_input_policy(self):
+        for name in ("integration/raster_inputs.gd", "integration/raster_guides.glsl",
+                     "integration/raster_present.gd", "integration/raster_present.frag",
+                     "tests/test_raster_inputs.py"):
+            guard.check(name, b"source")
+            for mode in ("100755", "120000", "160000"):
+                self.assertRaises(ValueError, guard.check, name, b"text", mode)
+            for raw in (b"MZ", b"PK\x03\x04", b"IBSP", b"IDP3", b"X" + b":/account"):
+                self.assertRaises(ValueError, guard.check, name, raw)
+            for suffix in (".uid", ".spv", ".bak", ".png"):
+                self.assertRaises(ValueError, guard.check, name + suffix, b"text")
 
     def test_public_integration_policy(self):
         for name in ("integration/native.gd", "integration/common.edits",

@@ -1,0 +1,559 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Headless synthetic fixtures for the desktop raster camera and SR draw split."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from tools import prep
+
+INTEGRATION = Path(__file__).resolve().parents[1] / "integration"
+CHECK = r'''# SPDX-License-Identifier: GPL-2.0-or-later
+extends SceneTree
+
+const Planner := preload("res://raster_inputs.gd")
+const Renderer := preload("res://native_render.gd")
+
+func packet(entries: Array) -> PackedByteArray:
+    var b := PackedByteArray()
+    var count := entries.size()
+    var start := 64 + count * 96
+    var end := start + count * 144
+    b.resize(end + 80)
+    b.encode_u32(0, 0x51520004)
+    b.encode_u32(4, count)
+    b.encode_u32(8, count * 96)
+    b.encode_u32(48, 80)
+    b.encode_u32(52, 5)
+    b.encode_u32(56, 1)
+    b.encode_u32(60, 0x51520404)
+    for k in [12, 28, 44, 48]: b.encode_float(end + k, 1.0)
+    b.encode_float(end + 52, 0.5625)
+    b.encode_float(end + 64, 4.0)
+    b.encode_float(end + 68, 1024.0)
+    b.encode_u32(end + 72, 100)
+    b.encode_u32(end + 76, 7)
+    for i in count:
+        var p := start + 144 * i
+        b.encode_float(p + 68, 1.0)
+        b.encode_float(p + 72, 3.0 * i)
+        b.encode_u32(p + 92, entries[i][0])
+        b.encode_u32(p + 112, 3)
+        b.encode_u32(p + 124, 96 if entries[i][1] == 2 else 960)
+        b.encode_u32(p + 128, 54 if entries[i][1] == 2 else 540)
+        b.encode_u32(p + 136, entries[i][1])
+        b.encode_u32(p + 140, 2 if entries[i][0] == 1 else 1)
+    return b
+
+# Only allocation and presentation are simulated. Exercise the real resize
+# transaction across inputs, presenter, target lease and camera history.
+const HD := Vector2i(1280,720)
+const QHD := Vector2i(2560,1440)
+const UHD := Vector2i(3840,2160)
+const LARGE := Vector2i(1920,1080)
+
+class SyntheticInputs extends Planner:
+    var connected := true
+    var allocate := true
+    var staged: Grid
+
+    func _can_stage(_device: RenderingDevice) -> bool:
+        return connected
+
+    func _stage(grid: Grid, size: Vector2i) -> bool:
+        staged = grid
+        grid._size = size
+        grid.clean = rid_from_int64(size.x)
+        grid._resources.append(grid.clean)
+        return allocate
+
+class SyntheticTargets extends "res://path_targets.gd":
+    func _device_current(_device: RenderingDevice) -> bool:
+        return true
+
+    func _live(handle: RID) -> bool:
+        return handle.is_valid()
+
+    func _release(_handle: RID) -> void:
+        pass
+
+class Provider extends RefCounted:
+    var requests: Array[Vector2i] = []
+    var fixed := false
+    var failed := false
+
+    func resize_sr(size: Vector2i) -> bool:
+        requests.append(size)
+        return not fixed and size.x >= 1280 and size.y >= 720
+
+    func previous_failed() -> bool:
+        return failed
+
+    func retire() -> void:
+        pass
+
+class Presenter extends "res://raster_present.gd":
+    func draw(_list: int, inputs: Inputs) -> bool:
+        _seq = inputs.seq
+        _epoch = inputs.epoch
+        return true
+
+func resize_check(target: Vector2i) -> String:
+    var route := SyntheticInputs.new()
+    var presenter := Presenter.new()
+    var provider := Provider.new()
+    provider.fixed = target == UHD
+    presenter.install(route, provider)
+    presenter._targets = SyntheticTargets.new()
+    var lease := presenter._targets
+    lease._negotiated = true
+    lease._input_extent = HD
+    lease._target = target
+    lease._exposure = rid_from_int64(5)
+    lease._output = rid_from_int64(6)
+    presenter._set = rid_from_int64(7)
+    presenter._word = rid_from_int64(8)
+    route.input_size = HD
+    route.output_size = target
+    var previous := route._grid
+    route._stage(previous, HD)
+    var frame := packet([[0,0],[2,0]])
+    for i in [0,1]:
+        frame.encode_u32(52,5+i)
+        frame.encode_u32(frame.size()-8,100+16*i)
+        if not route.prepare(frame,"rt"): return "prepare"
+        route._ready = true
+        if route.resize_sr(null,1,LARGE,target): return "pending resize"
+        if not route.draw(1): return "commit"
+    var saved := route.camera.params.duplicate()
+    if not route.resize_sr(null,1,HD,target) or route.resize_sr(null,2,LARGE,target): return "epoch"
+    if route.resize_sr(null,1,LARGE,HD) or route.resize_sr(null,1,target,target): return "output"
+    if route.resize_sr(null,1,Vector2i(1920,1079),target): return "aspect"
+    route.connected = false
+    if route.resize_sr(null,1,LARGE,target): return "device"
+    route.connected = true
+    route.allocate = false
+    if route.resize_sr(null,1,LARGE,target) or not route.staged._resources.is_empty(): return "staging"
+    route.allocate = true
+    provider.failed = true
+    if route.resize_sr(null,1,LARGE,target) or not provider.requests.is_empty(): return "failed provider"
+    provider.failed = false
+    var denied := LARGE if target == UHD else Vector2i(960,540)
+    if route.resize_sr(null,1,denied,target) or provider.requests != [denied]: return "runtime bounds"
+    if (route._grid != previous or previous._resources.size() != 1 or not route.staged._resources.is_empty()
+            or route.camera.params != saved or route.camera.reset or route.input_size != HD
+            or lease._input_extent != HD or presenter._word.get_id() != 8 or presenter._set.get_id() != 7):
+        return "rollback"
+    frame.encode_u32(52,7)
+    frame.encode_u32(frame.size()-8,132)
+    if not route.prepare(frame,"rt") or route.camera.reset: return "history after refusal"
+    route._ready = true
+    if not route.draw(1): return "draw after refusal"
+    if target == QHD:
+        if not route.resize_sr(null,1,LARGE,target): return "approval"
+        if (route._grid == previous or not previous._resources.is_empty() or route.clean.get_id() != LARGE.x
+                or route.input_size != LARGE or lease._input_extent != LARGE or route.output_size != target
+                or lease._exposure.get_id() != 5 or lease._output.get_id() != 6
+                or presenter._word.is_valid() or presenter._set.is_valid()
+                or not route.camera.reset or not route.camera.params.is_empty() or route.split != -1):
+            return "commit resize"
+        if route.resize_sr(null,1,HD,target): return "second resize before draw"
+        frame.encode_u32(52,8)
+        frame.encode_u32(frame.size()-8,148)
+        if not route.prepare(frame,"rt") or route.guide_params(true).decode_u32(144) != 1:
+            return "stale history"
+        route._ready = true
+        if not route.draw(1) or not route.resize_sr(null,1,HD,target): return "return to HD"
+        if route.prepare(frame,"rt"): return "lost sequence watermark"
+    route.close()
+    if route.resize_sr(null,1,LARGE,target): return "retired"
+    return ""
+
+func check() -> String:
+    if RenderingServer.get_rendering_device() != null: return "expected a dummy renderer"
+    for target in [QHD,UHD]:
+        var issue := resize_check(target)
+        if not issue.is_empty(): return issue
+    var world := [0, 0]
+    var model := [1, 0]
+    var flat := [2, 0]
+    var head := [1, 2]
+    var flare := [3, 0]
+    var entries := [world, model, [1, 1], flare, world, flat, head, [3, 2], flat]
+    var b := packet(entries)
+    var p := 64 + 96 * entries.size()
+    b.encode_float(p + 144 * 2 + 68, 0.3) # Weapon.
+    b.encode_u32(p + 144 * 3 + 132, 1) # Projected light.
+    b.encode_float(p + 144 * 4 + 64, 1.0) # Sky.
+    b.encode_u32(p + 144 * 5 + 140, 1) # Detached sight remains in output range.
+    var original := b.duplicate()
+    if Planner.world_draw_count(b) != 5 or b != original: return "world suffix"
+    if Planner.world_draw_count(packet([world, model, flare])) != 3: return "no HUD"
+    if Planner.world_draw_count(packet([world, head])) != 1: return "3D status"
+    if Planner.world_draw_count(packet([world, flat, model])) != -1: return "interleaved"
+    if Planner.world_draw_count(packet([world, head, flare])) != -1: return "late effect"
+    if Planner.world_draw_count(packet([flat, head])) != -1: return "menu"
+    if Planner.world_draw_count(packet([[4, 0]])) != -1: return "kind"
+    if Planner.world_draw_count(packet([[1, 3]])) != -1: return "overlay"
+    for pair in [[0, 0], [4, 4097], [8, 1], [12, 1], [16, 1], [48, 0], [52, 0],
+            [56, 0], [60, 0], [p + 72, 0x7fc00000], [p + 112, 6], [p + 124, 480],
+            [p + 140, 3], [b.size() - 24, 3]]:
+        var changed := b.duplicate()
+        changed.encode_u32(pair[0], pair[1])
+        if Planner.world_draw_count(changed) != -1: return "bad field %d" % pair[0]
+    for length in [0, 63, 64, p, b.size() - 1]:
+        if Planner.world_draw_count(b.slice(0, length)) != -1: return "truncated"
+    for tag in [0x51520402, 0x51520403]:
+        var legacy := b.duplicate()
+        legacy.encode_u32(60, tag)
+        if Planner.world_draw_count(legacy) >= 0: return "legacy"
+    var pc := Planner.world_push(b, p, Vector2(1,-2), false)
+    if pc.decode_u32(88) != 0 or pc.decode_float(100) != -2: return "world shift"
+    pc = Planner.world_push(b, p + 144, Vector2.ZERO, true)
+    if pc.decode_u32(88) != 5 or b != original: return "actor validity"
+    pc = Planner.world_push(b, p + 288, Vector2.ZERO, false)
+    if pc.decode_u32(88) != 4 or b != original: return "weapon validity"
+    if Renderer.new().raster_sr != null: return "default"
+    for mode in ["faithful","enhanced","rt"]:
+        for sizes in [[1280,2560],[1280,3840],[1920,2560],[2560,2560]]:
+            var route := Planner.new()
+            route.input_size = Vector2i(sizes[0],sizes[0] * 9 / 16)
+            route.output_size = Vector2i(sizes[1],sizes[1] * 9 / 16)
+            var frame := b.duplicate()
+            for i in [0,1,2,4,5]:
+                frame.encode_u32(52, 5 + i)
+                frame.encode_u32(frame.size() - 8, 100 + 16 * i)
+                frame.encode_u32(frame.size() - 4, 7 if i < 2 else 8)
+                frame.encode_float(frame.size() - 76, float(i))
+                if not route.prepare(frame,mode): return "camera"
+                if route.camera.reset != (i in [0,2,4]): return "reset"
+                if route.camera.jitter == Vector2.ZERO: return "phase"
+                if route.is_current(1,5+i): return "not dispatched"
+                var u := route.guide_params(mode == "rt")
+                if (u.size() != 240 or u.decode_u64(152) != 5+i or u.decode_u32(128) != 5
+                        or u.decode_float(216) != 4 or u.decode_float(220) != 1024
+                        or u.decode_u32(224) != int(mode != "faithful")
+                        or u.decode_u32(228) != int(mode == "rt")): return "guide layout"
+                # An object 64 units ahead moves left one unit in the previous view.
+                if i == 1:
+                    var previous_x := u.decode_float(64+16) + u.decode_float(64+48)
+                    if previous_x != -1.0: return "previous projection"
+                if not route.camera.commit(5 + i): return "commit"
+            if route.prepare(frame, mode): return "duplicate"
+            frame.encode_u32(52, 11)
+            frame.encode_float(frame.size()-16, 1024)
+            if route.prepare(frame,mode): return "planes"
+            if route.prepare(packet([world,flat,model]),mode): return "partial HUD"
+            var ray := Planner.shadow_camera(route.view, Vector2(0.25,-0.25),route.input_size)
+            if (not is_equal_approx(ray.decode_float(16), 0.5/route.input_size.x)
+                    or not is_equal_approx(ray.decode_float(20), -0.28125/route.input_size.y)):
+                return "shadow jitter"
+            route.close()
+    for size in [Vector2i(1280,720), Vector2i(1920,1080), Vector2i(2560,1440), Vector2i(853,480)]:
+        for j in [Vector2.ZERO, Vector2(0.25,-0.375), Vector2(-0.4,0.25)]:
+            var delta := Planner.viewport_shift(j, size)
+            var pixel_shift := delta / Vector2(960, 540) * Vector2(1, -1) * Vector2(size)
+            if not pixel_shift.is_equal_approx(j): return "jitter"
+    return ""
+
+func _initialize() -> void:
+    var issue := check()
+    if not issue.is_empty():
+        printerr(issue)
+        quit(1)
+        return
+    print("QR_RASTER_INPUTS_OK dummy")
+    quit()
+'''
+
+GPU = r'''# Read back the real SR inputs on the render thread without an SDK or a provider.
+class ReadGrid extends Planner.Grid:
+    func _texture(format: int, usage: int) -> RID:
+        return super._texture(format, usage | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT)
+
+func _initialize() -> void:
+    RenderingServer.call_on_render_thread(_run)
+
+func _run() -> void:
+    var renderer := Renderer.new()
+    var route := Planner.new()
+    renderer.init(func(_target, _frame): pass)
+    route.input_size = Vector2i(640, 360)
+    route.output_size = renderer.extent
+    route._grid = ReadGrid.new()
+    var issue := _exercise(renderer, route)
+    route.close()
+    renderer.close()
+    _finish.call_deferred(issue)
+
+func _finish(issue: String) -> void:
+    if issue.is_empty():
+        print("QR_EFFECT_COVERAGE_OK")
+        quit()
+    else:
+        printerr("QR_EFFECT_COVERAGE_FAIL ",issue)
+        quit(1)
+
+func _exercise(renderer: Renderer, route: Planner) -> String:
+    var rd := renderer.rd
+    if not renderer.register_image(1, PackedInt32Array([1,1,1,0,-1]).to_byte_array()): return "image"
+    if not route._allocate(rd, renderer.fb): return "grid"
+    # Wall, moving effect, hidden effect, static additive layer, opaque overwrite.
+    # Each entry specifies blend, W, clip Z/W, tint and motion ownership.
+    var wall := [0x100,64.0,0.5,0xff000040,1]
+    var glow := [0x22,32.0,0.1,0xff004000,2]
+    var hidden := [0x22,96.0,0.9,0xff004000,2]
+    var layer := [0x22,32.0,0.0,0xff400000,1]
+    var overwrite := [0x100,16.0,-0.5,0xff000040,1]
+    var invisible := [0x65,32.0,0.1,0x0000ff00,2]
+    var black := [0x22,32.0,0.1,0xff000000,2]
+    var alpha := [0x65,32.0,0.1,0x8000ff00,2]
+    var cutout := [0x40000022,32.0,0.1,0x0000ff00,2]
+    var cases := [[wall],[wall,glow],[wall,hidden],[wall,glow,layer],
+            [wall,glow,overwrite],[wall,invisible],[wall,black],[wall,glow,black],[wall],
+            [wall,alpha],[wall,cutout],[wall,glow,glow]]
+    for i in cases.size():
+        var draws: Array = cases[i]
+        var kinds := []
+        for draw in draws: kinds.append([draw[4] - 1,0])
+        var data := packet(kinds)
+        data.encode_u32(52, 5 + i)
+        data.encode_u32(data.size()-8, 100 + 16*i)
+        for j in draws.size():
+            var p := 64 + 96 * draws.size() + 144*j
+            var spec: Array = draws[j]
+            data.encode_float(p,spec[1])
+            data.encode_float(p+20,spec[1])
+            data.encode_float(p+56,spec[1]*spec[2])
+            data.encode_float(p+60,spec[1])
+            data.encode_u32(p+80,spec[0])
+            data.encode_u32(p+96,1)
+            for k in 3:
+                var pos := 64 + 96*j + 32*k
+                data.encode_float(pos, 3.0 if k == 1 else -1.0)
+                data.encode_float(pos+4, 3.0 if k == 2 else -1.0)
+                data.encode_u32(pos+28,spec[3])
+        if rd.buffer_update(renderer.mesh, 0, 64 + 96*draws.size(), data) != OK: return "mesh"
+        if not route.prepare(data,"faithful") or not route._world(renderer,data) or not route._guides(data):
+            return "dispatch"
+        var center := 180*640+320
+        var distance := rd.texture_get_data(route._grid._distance,0)
+        var stride := distance.size() / (640*360)
+        var depth := rd.texture_get_data(route.device_depth,0).decode_float(center*4)
+        var green := rd.texture_get_data(route.clean,0).decode_half(center*8+2)
+        var mask := rd.texture_get_data(route.fallback_mask,0)[center]
+        var valid := rd.texture_get_data(route.validity,0)[center]
+        var moving := i in [1,3,7,9,11]
+        print("QR_EFFECT ",i," green=",green," depth=",depth," mask=",mask," valid=",valid)
+        if not is_equal_approx(distance.decode_float(center*stride),16.0 if i == 4 else 64.0): return "distance"
+        if not is_equal_approx(depth,0.25 if i == 4 else 0.75): return "depth"
+        if (green > 0.01) != moving: return "color %d" % i
+        if mask != (255 if moving else 0): return "coverage %d" % i
+        if valid != (0 if moving or i == 0 else 255): return "validity %d" % i
+        if not route.camera.commit(5+i): return "commit"
+    return ""
+'''
+
+PREFIX = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#define QR_MAGIC 0x51520004u
+#define QR_BLOCK 2048
+typedef struct { int state; unsigned number,length; unsigned char data[QR_BLOCK]; } QRSlot;
+typedef struct { int width,height,connected,produced,epoch,skipped; QRSlot slots[2]; } QRBus;
+static QRBus bus, *stub=&bus;
+// This synthetic camera test owns no Windows mapping. Check the publication
+// boundary even when the optional timing sink is absent.
+typedef struct QRLatencyFrames QRLatencyFrames;
+static unsigned publications;
+static void UnmapViewOfFile(QRLatencyFrames *f) { (void)f; assert(0); }
+static void qr_cpu_publish(QRLatencyFrames *f,unsigned index,unsigned number,unsigned epoch) {
+    assert(!f && index==0 && number==1 && epoch==42);
+    assert(bus.slots[index].state==1 && bus.slots[index].number==number);
+    ++publications;
+}
+static struct { int vidWidth,vidHeight; } glConfig;
+static struct { struct { int time; unsigned qr_snapshot,qr_serial; } refdef; } backEnd;
+static struct { float camera[14]; int count,overflow; float xyz[9]; } qr_scene;
+static int qr_ready,qr_continuous,enabled;
+static int InterlockedCompareExchange(int *value,int next,int prior) {
+    int v=*value; if (v==prior) *value=next; return v;
+}
+#define InterlockedIncrement(x) (++*(x))
+#define InterlockedExchange(x,n) (*(x)=(n))
+#define QR_SubmitWorld() 0
+#define qr_frame_size(a) 0u
+#define qr_discard_frame() ((void)0)
+#define qr_write_frame(dst) ((void)0)
+#define connect_native() (shared=stub)
+static const char *getenv(const char *name) {
+    return (!strcmp(name,"QR_DESKTOP") || (enabled && !strcmp(name,"QR_RASTER_SR"))) ? "1" : NULL;
+}
+"""
+
+MAIN = r"""
+int main(void) {
+    assert(sizeof(QRHead)==64 && sizeof(QRDraw)==144);
+    for (int test=0; test<5; ++test) {
+        enabled=test!=0;
+        memset(&bus,0,sizeof(bus));
+        bus.connected=1;
+        bus.epoch=42;
+        QR_Start();
+        backEnd.refdef.time=555;
+        backEnd.refdef.qr_serial=9;
+        backEnd.refdef.qr_snapshot=test==3;
+        QR_RasterCamera(4,2048);
+        if (test==2) QR_RasterCamera(8,4096);
+        qr_ready=1;
+        qr_scene.count=3;
+        qr_scene.xyz[8]=21;
+        h.geometry=96;
+        h.draws=1;
+        if (test==4) h.geometry=QR_BLOCK-sizeof(h)-sizeof(QRDraw)-sizeof(qr_scene);
+        QR_Geometry();
+        assert(publications==(unsigned)test+1);
+        const QRSlot *slot=&bus.slots[0];
+        QRHead header;
+        memcpy(&header,slot->data,sizeof(header));
+        unsigned present=test==1 || test==3;
+        assert(slot->state==2 && slot->number==1 && header.unused[0]==42);
+        assert(header.unused[1]==(present ? 0x51520404u : 0x51520402u));
+        assert(header.scene_bytes==sizeof(qr_scene)+present*16);
+        assert(slot->length==64+144+h.geometry+header.scene_bytes);
+        assert(!memcmp(slot->data+64+144+h.geometry,&qr_scene,sizeof(qr_scene)));
+        if (present) {
+            memset(&qr_raster,0,sizeof(qr_raster));
+            memcpy(&qr_raster,slot->data+slot->length-16,16);
+            assert(qr_raster.near_plane==4 && qr_raster.far_plane==2048);
+            assert(qr_raster.time_ms==555 && qr_raster.continuity==(test==3 ? 0u : 9u));
+        }
+    }
+}
+"""
+
+
+@unittest.skipUnless(os.environ.get("QUADRAY_LAB"), "External lab required")
+class RasterInputsTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=prep.external("QUADRAY_LAB"), prefix="raster-sr-")
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name)
+        self.env = dict(os.environ, TEMP=temp.name, TMP=temp.name, TMPDIR=temp.name,
+                        HOME=temp.name, USERPROFILE=temp.name, APPDATA=temp.name, LOCALAPPDATA=temp.name,
+                        XDG_DATA_HOME=temp.name, XDG_CACHE_HOME=temp.name, XDG_CONFIG_HOME=temp.name)
+
+    @unittest.skipUnless(shutil.which("gcc"), "External C compiler required")
+    def test_raster_camera(self):
+        recipe = (INTEGRATION / "native.edits").read_text(encoding="utf-8")
+        block = recipe.split("@@ renderergl1/tr_shade.c 163 0\n")[1].split("\n@@", 1)[0]
+        code = "\n".join(line.removeprefix("+") for line in block.splitlines())
+        parts = [code[code.index("typedef struct {"):code.index("static unsigned ids")],
+                 code[code.index("static QRDraw calls"):code.index("static int qr_image")],
+                 code[code.index("// Desktop raster camera"):code.index("static void *QR_Proc")],
+                 code[code.index("void QR_Geometry(void)") :]]
+        (self.work / "check.c").write_text(PREFIX + "\n".join(parts) + MAIN, encoding="ascii")
+        exe = self.work / "check.exe"
+        subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "check.c", "-o", exe],
+                       cwd=self.work, env=self.env, check=True, timeout=30)
+        subprocess.run([exe], cwd=self.work, env=self.env, check=True, timeout=5)
+
+    @unittest.skipUnless(shutil.which("gcc"), "External C compiler required")
+    def test_current_frame_mask(self):
+        # Execute the actual scalar guide stores, including the early return.
+        # The mocks stand in only for texture reads and single-channel writes.
+        guides = (INTEGRATION / "raster_guides.glsl").read_text(encoding="utf-8")
+        inputs = (INTEGRATION / "raster_inputs.gd").read_text(encoding="utf-8")
+        fragment = (INTEGRATION / "scene.frag").read_text(encoding="utf-8")
+        rays = (INTEGRATION / "native_trace.glsl").read_text(encoding="utf-8")
+        self.assertIn("binding=9,r8) uniform writeonly image2D fallback_mask;", guides)
+        self.assertIn("fallback_mask = _texture(RenderingDevice.DATA_FORMAT_R8_UNORM, WRITE)", inputs)
+        self.assertIn("validity, _params, fallback_mask]", " ".join(inputs.split()))
+        self.assertIn("elif u.binding == 8:", inputs)
+        self.assertEqual(guides.count("imageStore(clean,"), 1)
+        self.assertEqual(guides.count("imageStore(fallback_mask,"), 1)
+        self.assertIn("imageStore(clean,px,vec4(to_linear(rgb),1.0));", guides)
+        self.assertIn("distance_out.r = -max(1.0,distance_out.r)", fragment)
+        code = guides[guides.index("float z = texelFetch(depth_buffer,px,0).r;"):
+                      guides.index("vec3 ray = view_ray(uv);")]
+        rt = rays[rays.index("if(z<0.)"):rays.index("if(z<=0.)return;")]
+        harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+typedef struct { float r,g; } Texel;
+static Texel depth_buffer = {0.375f,0}, distances;
+static struct { unsigned x; } history;
+static float device_depth, motion, validity, fallback_mask;
+static bool reproject;
+#define texelFetch(image,pixel,level) (image)
+#define vec4(value) (value)
+#define imageStore(image,pixel,colour) ((image)=(colour))
+static void emit(void) {
+""" + code + r"""
+    reproject=true;
+}
+static float shadow_depth(float z) {
+""" + rt + r"""
+    return z;
+}
+int main(void) {
+    // Gun, moving actor, ordinary surface, sky. Alternate states to catch
+    // stale mask pixels and verify the tag is independent of temporal reset.
+    const float samples[]={-1.0f,120.0f,-45.0f,0.0f,120.0f,120.0f};
+    const float shadow[]={0.0f,120.0f,45.0f,0.0f,120.0f,120.0f};
+    for (history.x=0;history.x<2;history.x++) for (int i=0;i<6;i++) {
+        distances.r=samples[i];
+        distances.g=i==4 ? 1.0f : 0.0f;
+        device_depth=motion=validity=fallback_mask=-9.0f;
+        reproject=false;
+        emit();
+        assert(fallback_mask==(i%2==0 ? 1.0f : 0.0f));
+        assert(reproject==(!history.x && i%2==1));
+        assert(device_depth==depth_buffer.r && motion==0 && validity==0);
+        assert(shadow_depth(distances.r)==shadow[i]);
+    }
+}
+"""
+        (self.work / "mask.c").write_text(harness, encoding="ascii")
+        exe = self.work / "mask.exe"
+        subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "mask.c", "-o", exe],
+                       cwd=self.work, env=self.env, check=True, timeout=30)
+        subprocess.run([exe], cwd=self.work, env=self.env, check=True, timeout=5)
+
+    def stage_scripts(self):
+        for name in ("raster_inputs.gd", "raster_present.gd", "path_targets.gd",
+                     "path_camera.gd", "reconstruction_images.gd",
+                     "motion_pass.gd", "path_scene.gd", "native_render.gd", "native_pipeline.gd",
+                     "native_trace.gd", "hud_layout.gd"):
+            shutil.copyfile(INTEGRATION / name, self.work / name)
+        (self.work / "project.godot").write_text("config_version=5\n", encoding="ascii")
+
+    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_RASTER_GPU") == "1",
+                         "Opt-in Vulkan raster coverage check")
+    def test_effect_coverage(self):
+        self.stage_scripts()
+        for name in ("scene.vert", "scene.frag", "raster_guides.glsl"):
+            shutil.copyfile(INTEGRATION / name, self.work / name)
+        script = CHECK[:CHECK.index("# Only allocation")] + GPU
+        (self.work / "effects.gd").write_text(script, encoding="ascii")
+        result = subprocess.run([self.env["QUADRAY_GODOT"], "--rendering-driver", "vulkan",
+                                 "--rendering-method", "forward_plus", "--minimized", "--audio-driver", "Dummy",
+                                 "--disable-crash-handler", "--path", self.work, "--script", "res://effects.gd",
+                                 "--log-file", self.work / "effects.log"], cwd=self.work, env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=120)
+        self.assertIn(b"QR_EFFECT_COVERAGE_OK", result.stdout)
+        self.assertNotIn(b"ERROR:", result.stdout)
+
+    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT"), "External Godot required")
+    def test_raster_split(self):
+        self.stage_scripts()
+        (self.work / "check.gd").write_text(CHECK, encoding="ascii")
+        result = subprocess.run([self.env["QUADRAY_GODOT"], "--headless", "--audio-driver", "Dummy",
+                                 "--disable-crash-handler", "--path", self.work, "--script", "res://check.gd",
+                                 "--log-file", self.work / "test.log"], cwd=self.work, env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=45)
+        self.assertIn(b"QR_RASTER_INPUTS_OK dummy", result.stdout)
+        self.assertNotIn(b"ERROR:", result.stdout)

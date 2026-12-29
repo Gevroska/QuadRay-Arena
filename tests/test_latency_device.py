@@ -100,7 +100,9 @@ static VKAPI_ATTR void VKAPI_CALL destroy(VkDevice d, VkSemaphore s, const VkAll
 static VKAPI_ATTR VkResult VKAPI_CALL configure(VkDevice d, VkSwapchainKHR s, const VkLatencySleepModeInfoNV *m) {
     ++dispatches;
     assert(d == device && s == swapchain);
-    if (!m) return disable_result;
+    assert(m && m->sType == VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV && !m->pNext);
+    assert(!m->minimumIntervalUs && !m->lowLatencyBoost);
+    if (!m->lowLatencyMode) return disable_result;
     return fail_open ? VK_ERROR_INITIALIZATION_FAILED : enable_result;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL pace(VkDevice, VkSwapchainKHR, const VkLatencySleepInfoNV *s) {

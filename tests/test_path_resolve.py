@@ -238,7 +238,8 @@ def plane_support(now: dict[tuple[int, int], Guide], old: dict[tuple[int, int], 
         return False
 
     def supported(sample: Guide, reference: float) -> bool:
-        return (sample.roughness >= .40 and abs(sample.depth / reference - 1) <= .03
+        return (sample.moving == center.moving and sample.roughness >= .40
+                and abs(sample.depth / reference - 1) <= .03
                 and compatible(center, replace(sample, depth=center.depth)))
 
     def coherent(key: tuple[int, int]) -> bool:
@@ -266,8 +267,7 @@ def plane_support(now: dict[tuple[int, int], Guide], old: dict[tuple[int, int], 
         return False
     for x, y in taps((0, 0), (0, 0), (0, 0), shift):
         here, before = now.get((x, y), SKY), old.get((x, y), SKY)
-        if (center.moving != before.moving or not supported(here, center.depth)
-                or not supported(before, target)):
+        if not supported(here, center.depth) or not supported(before, target):
             return False
         if x and y and (not coherent((x, y)) or abs(1 / here.depth - 1 / center.depth
                         - x * gradient[0] - y * gradient[1]) * center.depth > .0001):
@@ -355,7 +355,7 @@ class PathExposureTests(unittest.TestCase):
             "for image: RID in [color, depth, device_depth]",
             "storage.add_id(_exposure)",
             "storage.binding = 3 entries.append(storage)",
-            "for image: RID in [primary, radiance]: var item := RDUniform.new() "
+            "for image: RID in [primary, radiance, resolved, valid]: var item := RDUniform.new() "
             "item.binding = entries.size() item.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE "
             "item.add_id(_nearest) item.add_id(image) entries.append(item)",
             "meter_storage.binding = 1 meter_storage.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER "
@@ -468,6 +468,57 @@ class PathExposureTests(unittest.TestCase):
 
 
 class PathResolveTests(unittest.TestCase):
+    def test_unlit_pickup_uses_foreground_depth(self):
+        source = (SOURCE / "path_present.frag").read_text(encoding="utf-8")
+        compact = "".join(re.sub(r"//[^\n]*", "", source).split())
+        foreground = compact.split("vec3foreground_rgb(", 1)[1].split("returnsum/weight", 1)[0]
+        self.assertIn("if(abs(d-distance_out)>depth_tolerance(distance_out)"
+                      "&&!follows_plane(center,tap,size,distance_out,d,moving,identity))continue;", foreground)
+        self.assertIn("moving_hit(hit.x)==moving&&((hit.w&1u)!=0u)==identity;", compact)
+        self.assertIn("continues_at(a,z,d,moving,identity)", compact)
+        self.assertIn("continues_at(b,d,z,moving,identity)", compact)
+
+        # Both surfaces are unlit, with moving IDs. The far blue column
+        # would contribute up to half of the foreground color before encoding.
+        for shift in (-.375, .375, -.5):
+            weights = taps((32, 32), (0., 0.), (0., 0.), (shift, .25))
+            far = sum(w for (x, y), w in weights.items() if x != 32)
+            self.assertEqual(far, abs(shift))
+            # Constant-depth surfaces on either side cannot continue one plane.
+            for center, other in ((4., 8.), (8., 4.)):
+                self.assertGreater(abs(center - other), .005 * center)
+                self.assertGreater(abs(center * (other + center) - 2 * other * center),
+                                   .0002 * other * center)
+            near = [weights[32, y] for y in (32, 33)]
+            self.assertEqual([w / sum(near) for w in near], [.75, .25])
+
+    def test_sr_reveal_does_not_mix_adjacent_invalid_faces(self):
+        source = (SOURCE / "path_present.frag").read_text(encoding="utf-8")
+        compact = "".join(re.sub(r"//[^\n]*", "", source).split())
+        self.assertIn("if(!native_color&&sr&&moving&&distance_out>0.0&&texelFetch(motion_valid,center,0).r<0.5)"
+                      "hdr=current_actor(guide_px,size,center,distance_out,hit.x);", compact)
+        recovery = compact.split("vec3current_actor(", 1)[1].split("returnweight", 1)[0]
+        self.assertIn("uvec4hit=texelFetch(primary,tap,0);if(hit.x!=triangle||", recovery)
+        self.assertIn("texelFetch(motion_valid,tap,0).r>=0.5", recovery)
+        self.assertIn("sum+=w*texelFetch(resolved_input,tap,0).rgb", recovery)
+
+        # Two invalid opaque faces. The right face is bright and just 0.5% deeper.
+        # The left face has a vertical gradient that must still interpolate.
+        for scale in (2, 3):
+            x = (640 * scale - 0.5) / scale - 0.5
+            y = (360 * scale - 0.5) / scale - 0.5
+            weights = taps((639, 359), (x - 639, y - 359), (0., 0.), (0., 0.))
+            samples = [(w, i, 8. if i == 639 else 8.04, j - 359 if i == 639 else 4.)
+                       for (i, j), w in weights.items()]
+
+            def value(same_face):
+                kept = [(w, c) for w, face, z, c in samples
+                        if abs(z - 8.) <= .08 and (not same_face or face == 639)]
+                return sum(w * c for w, c in kept) / sum(w for w, c in kept)
+
+            self.assertGreater(value(False), 1.)
+            self.assertAlmostEqual(value(True), y - 359)
+
     def test_motion_depth_producer(self):
         self.assertEqual(descriptors(MOTION), [
             (5, "rg16f", "motion"), (6, "r8", "validity"),
@@ -740,7 +791,7 @@ class PathResolveTests(unittest.TestCase):
                          [.03, .0001, .40])
         for check in ("delta!=vec2(0.0)", "abs(target-z)>PLANE_ERROR*z",
                       "abs(front+back)>2.0*PLANE_ERROR", "abs(target/d-predicted)<=PLANE_ERROR",
-                      "!jitter_plane(p,size,old,z,target,n,a,delta)", "abs(offset),2.0*radius"):
+                      "!jitter_plane(p,size,old,z,target,n,a,delta,tag==2.0)", "abs(offset),2.0*radius"):
             self.assertIn(check, code)
         now = {(0, y): Guide(8 / (1 + .016 * (y + .25)), roughness=.45) for y in (-1, 0, 1)}
         old = {(0, y): Guide(8 / (1 + .016 * y), roughness=.45) for y in (0, 1)}
@@ -812,7 +863,7 @@ class PathResolveTests(unittest.TestCase):
         for check in ("length(delta)>PLANE_MAX_MOTION", "texelFetch(validity,q,0).r>0.5",
                       "abs(target-d)<=PLANE_ERROR*d", "length(v-delta*(z/d))<=PLANE_FLOW_ERROR*length(delta)",
                       "abs(dot(gradient,delta))>PLANE_TANGENT_ERROR*length(gradient)*length(delta)",
-                      "dir[axis]==0&&delta==vec2(0.0)", "!support(p+dir,z,n,a,delta,corner)"):
+                      "dir[axis]==0&&delta==vec2(0.0)", "!support(p+dir,z,n,a,delta,moving,corner)"):
             self.assertIn(check, code)
         now = {(x, y): Guide(8 / (1 + .016 * (y + .25))) for x in (-1, 0, 1) for y in (-1, 0, 1)}
         old = {(x, y): Guide(8 / (1 + .016 * y)) for x, y in now}
@@ -840,11 +891,16 @@ class PathResolveTests(unittest.TestCase):
 
     def test_slope_probe_independent_projected_depth(self):
         probe = (SOURCE / "path_check.gd").read_text(encoding="utf-8")
-        contrast = probe.split("func _contrast_probe()", 1)[1].split("func _contrast_frames(", 1)[0]
+        contrast = probe.split("func _contrast_probe()", 1)[1]
+        helper = (SOURCE / "path_contrast_check.gd").read_text(encoding="utf-8")
+        self.assertIn("source.check_jitter(rd, vectors, target)", contrast)
+        self.assertIn("source.check_halton(rd, PHASES, vectors, target)", contrast)
+        jitter = helper.split("func check_jitter(", 1)[1].split("func check_halton(", 1)[0]
+        halton = helper.split("func check_halton(", 1)[1].split("func check_frames(", 1)[0]
         self.assertIn("vectors.previous_depth = _contrast_input(distance, Scene.SCALAR)", contrast)
         self.assertIn("vectors.previous_depth", contrast.split("var inputs: Array[RID] = [", 1)[1].split("]", 1)[0])
-        self.assertIn("rd.texture_update(vectors.previous_depth, 0, projected)", contrast)
-        self.assertIn("rd.texture_update(vectors.previous_depth, 0, depth.get_data())", contrast)
+        self.assertIn("rd.texture_update(vectors.previous_depth, 0, projected)", jitter)
+        self.assertIn("rd.texture_update(vectors.previous_depth, 0, depth_image.get_data())", halton)
         # Probe x=129, row 32. The bad projection at x=128 is outside
         # the previous bilinear footprint and passes ordinary depth tolerance.
         now = {(x, y): Guide(8 / (1 + .016 * (y + .25))) for x in (-1, 0, 1) for y in (-1, 0, 1)}
@@ -894,6 +950,81 @@ class PathResolveTests(unittest.TestCase):
         self.assertEqual(history_age(WALL, 8, [(WALL, 5)], valid=False), 1)
         self.assertEqual(history_age(WALL, 0, [(SKY, 5)], valid=False), 1)
 
+    def test_moving_seams_and_continuous_flow(self):
+        # Current-frame evidence only. A shared triangle can have strong
+        # perspective variation and its index can be reassigned next frame.
+        def seam(a, v, b, same=(False, False)):
+            if not v[2]:
+                return any(q[2] and not own for q, own in zip((a, b), same))
+            if any(not q[2] and not own for q, own in zip((a, b), same)):
+                return True
+            for axis, center in enumerate(v):
+                limit = .005 * center if axis == 2 else .25 + .002*abs(center)
+                gap = max(abs(q[axis]-center) if not own else 0
+                          for q, own in zip((a, b), same))
+                residual = abs(a[axis] + b[axis] - 2*center)
+                if gap > limit and (not a[2] or not b[2] or residual > limit):
+                    return True
+            return False
+
+        base = (.25, 0., 1.)
+        self.assertFalse(seam(base, base, base))
+        for jump in ((-1., 0., 1.), (.25, .75, 1.), (.25, 0., 1.015625), (0., 0., 0.)):
+            self.assertTrue(seam(base, base, jump))
+            self.assertTrue(seam(jump, base, base))
+            self.assertTrue(seam(base, jump, base))
+            self.assertFalse(seam(base, base, jump, (True, True)))
+        self.assertFalse(seam(base, base, (.5, .25, 1.004)))
+        # Cover affine motion, half-float quantization and a projected ratio
+        # changing faster than the ordinary depth threshold across each tap.
+        fp16 = Struct("<e")
+        for speed in (-768., -3.1, 0., 4.3, 257.):
+            for slope in (-2., -.5, .5, 2.):
+                line = [(fp16.unpack(fp16.pack(speed + i*slope))[0], -i*slope, 1+i*.012)
+                        for i in (-1, 0, 1)]
+                self.assertFalse(seam(*line))
+        code = "".join(TEMPORAL.split())
+        self.assertIn("actor_axis(p,size,ivec2(1,0),z,id,flow)", code)
+        self.assertIn("actor_axis(p,size,ivec2(0,1),z,id,flow)", code)
+        self.assertIn("gap=min(gap,abs(da+db));", code)
+        self.assertIn("if(pc.reset!=0u||tag==3.0)returnfalse;", code)
+        self.assertIn("if(old_a.a!=tag)returnfalse;", code)
+        self.assertIn("albedo.a!=1.0&&albedo.a!=2.0", "".join(SPATIAL.split()))
+
+
+    def test_diagonal_pickup_rejects_stale_highlight(self):
+        # A rotating pickup has moved its bright face away. Another moving
+        # surface touches it at a single corner, with matching guides. That
+        # one bright sample expands the variance box enough to pass history.
+        center = .125
+        prior = 1.
+        def resolved(values, reset):
+            mean = sum(values) / len(values)
+            variance = sum((x-mean)**2 for x in values) / len(values)
+            radius = 2*sqrt(variance) + .125*mean + .01
+            if reset or abs(prior-mean) > 2*radius:
+                return center
+            return (7*min(prior, mean+radius) + center) / 8
+
+        samples = [center]*8 + [1.]
+        self.assertGreater(resolved(samples, False), .7)
+        self.assertEqual(resolved(samples[:-1], False), center)
+        code = "".join(TEMPORAL.split())
+        axes = [(int(x), int(y)) for x, y in re.findall(
+            r"actor_axis\(p,size,ivec2\((-?\d+),(-?\d+)\),z,id,flow\)", code)]
+        # A two-pixel jump with a stationary opposite tap exceeds both
+        # the absolute threshold and the affine-flow residual threshold.
+        for corner in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+            velocity = {corner: 2.}
+            reject = any(abs(velocity.get((x, y), 0.) + velocity.get((-x, -y), 0.)) > .25
+                         for x, y in axes)
+            self.assertEqual(resolved(samples, reject), center, corner)
+        self.assertIn("actor_axis(p,size,ivec2(1,-1),z,id,flow))tag=3.0;", code)
+        # An absent opposite sample must not borrow a different row or
+        # column at the screen boundary to cancel a real discontinuity.
+        self.assertIn("if(any(lessThan(l,ivec2(0)))||any(greaterThanEqual(l,size)))l=p;", code)
+        self.assertIn("if(any(lessThan(r,ivec2(0)))||any(greaterThanEqual(r,size)))r=p;", code)
+
     def test_actor_reveal_within_ordinary_depth_band(self):
         code = "".join(TEMPORAL.split())
         self.assertIn("uintid=texelFetch(primary,p,0).x;", code)
@@ -927,6 +1058,30 @@ class PathResolveTests(unittest.TestCase):
             self.assertTrue(plane_support(now, old, (0, .25)))
             old[0, 1] = replace(old[0, 1], moving=not moving)
             self.assertFalse(plane_support(now, old, (0, .25)))
+
+    def test_current_slope_support_cannot_cross_a_moving_brush(self):
+        # A flush brush differs only by class. Test the footprint corner
+        # and both sides of each slope, including taps outside old coverage.
+        for moving in (False, True):
+            now = {(x, y): Guide(8 / (1 + .016 * (y + .25)), moving=moving)
+                   for x in (-1, 0, 1) for y in (-1, 0, 1)}
+            old = {(x, y): Guide(8 / (1 + .016 * y), moving=moving) for x, y in now}
+            self.assertFalse(compatible(now[0, 0], old[0, 1]))
+            for translation in (0., 2.):
+                flow = {q: (translation / g.depth, 0., g.depth) for q, g in now.items()}
+                motion = (flow[0, 0][0], 0.)
+                shift = (motion[0] or .25, .25)
+                self.assertTrue(plane_support(now, old, shift, motion=motion, flow=flow))
+                for q in ((-1, 0), (1, 0), (0, -1), (0, 1), (1, 1)):
+                    mixed = now | {q: replace(now[q], moving=not moving)}
+                    with self.subTest(moving=moving, motion=motion, q=q):
+                        self.assertFalse(plane_support(mixed, old, shift, motion=motion, flow=flow))
+        code = "".join(TEMPORAL.split())
+        support = code.split("boolsupport(")[1].split("booljitter_plane(")[0]
+        self.assertIn("uintid=texelFetch(primary,q,0).x;"
+                      "if(id==0xffffffffu||(id>=pc.world_count)!=moving)returnfalse;", support)
+        for offset in ("+unit", "-unit", "+dir"):
+            self.assertIn(f"!support(p{offset},z,n,a,delta,moving,", code)
 
     def test_predicted_depth_and_disocclusion(self):
         self.assertRegex(TEMPORAL, r"(\w+)\s*=\s*texelFetch\s*\(\s*expected_depth\b[^;]*;"

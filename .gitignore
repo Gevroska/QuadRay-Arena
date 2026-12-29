@@ -73,6 +73,10 @@
 !/integration/native.gdextension
 !/integration/native_bus.h
 !/integration/native_pipeline.gd
+!/integration/raster_inputs.gd
+!/integration/raster_guides.glsl
+!/integration/raster_present.gd
+!/integration/raster_present.frag
 !/integration/native_render.gd
 !/integration/hud_layout.gd
 !/integration/hud_layout_check.gd
@@ -138,6 +142,8 @@
 !/integration/player.tscn
 !/integration/ui_check.gd
 !/integration/desktop_pack.gd
+!/integration/desktop_latency.gd
+!/tests/desktop_campaign_check.gd
 !/integration/catalog.hpp
 !/integration/standings.h
 !/integration/campaign.gd

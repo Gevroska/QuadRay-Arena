@@ -152,10 +152,10 @@ static bool timeout, reject, fail_sleep;
 static uint64_t signal_value;
 static VKAPI_ATTR VkResult VKAPI_CALL configure(VkDevice, VkSwapchainKHR,
                                                 const VkLatencySleepModeInfoNV *m) {
-    if (!m) { events.push_back(13); return VK_SUCCESS; }
+    assert(m && m->sType == VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV && !m->pNext);
     assert(!m->minimumIntervalUs && (!m->lowLatencyBoost || m->lowLatencyMode));
     events.push_back(10 + m->lowLatencyMode + m->lowLatencyBoost);
-    return reject ? VK_ERROR_INITIALIZATION_FAILED : VK_SUCCESS;
+    return reject && m->lowLatencyMode ? VK_ERROR_INITIALIZATION_FAILED : VK_SUCCESS;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL pace(VkDevice, VkSwapchainKHR, const VkLatencySleepInfoNV *s) {
     assert(s->signalSemaphore && s->value == ++signal_value);
@@ -275,6 +275,70 @@ static void diagnostics(Device d) {
     assert(!run.poll() && r.close_after_device_loss(d.device, Reflex::HostAccess::quiescent));
 }
 
+static void discard_simulation(Device d) {
+    RecoveryBudget budget;
+    for (unsigned i = 0; i < 2 * RecoveryBudget::interval; ++i) budget.presented();
+    for (unsigned i = 1; i <= 8; ++i) {
+        assert(budget.available() && budget.charge() == i);
+        const unsigned expected[] = {0, 0, 4, 8, 16, 32, 64, 64, 64};
+        for (unsigned n = 0; n < expected[i]; ++n) assert(!budget.ready_after_warmup());
+        assert(budget.ready_after_warmup() && budget.ready_after_warmup());
+    }
+    assert(!budget.available());
+    for (unsigned i = 0; i < 20; ++i) {
+        for (unsigned n = 1; n < RecoveryBudget::interval; ++n) budget.presented();
+        assert(!budget.available());
+        budget.presented();
+        assert(budget.available() && budget.charge() == 8 && !budget.available());
+    }
+    budget = {};
+    assert(budget.ready_after_warmup() && budget.available() && budget.charge() == 1);
+    for (Mode mode : {Mode::off, Mode::on}) {
+        signal_value = 0;
+        events.clear();
+        Reflex r;
+        Diagnostics run;
+        assert(r.open(d, mode) && run.reset(r, 4));
+        assert(r.begin(100, 1) && !r.discard_simulated(100));
+        assert(r.mark(100, Stage::simulation_start) && !r.discard_simulated(100));
+        assert(r.mark(100, Stage::input_sample) && !r.discard_simulated(100));
+        assert(r.mark(100, Stage::simulation_end) && !r.discard_simulated(101));
+        const auto emitted = events;
+        assert(r.discard_simulated(100) && !r.discard_simulated(100) && events == emitted);
+        Trace t{100, 4, {11,12,14,17,18,19,21}};
+        assert(!run.record(t) && !r.query(100) && run.summary().simulation.count == 0);
+        assert(r.begin(101, 1) && signal_value == 2 && !r.query(100));
+        for (unsigned i = 0; i < unsigned(Stage::count); ++i) {
+            assert(r.mark(101, Stage(i)));
+            if (i >= unsigned(Stage::submit_start)) assert(!r.discard_simulated(101));
+        }
+        t.frame_id = 101;
+        assert(run.record(t) && run.summary().simulation.count == 1 && !r.query(100));
+        assert(r.close());
+        signal_value = 0;
+        assert(r.open(d, mode) && r.begin(100, 1));
+        for (unsigned i = 0; i < unsigned(Stage::count); ++i) assert(r.mark(100, Stage(i)));
+        assert(r.query(100) && r.close());
+    }
+    // A discarded ID remains spent even when it never reached submission.
+    d.marker = ignore_marker;
+    Reflex r;
+    signal_value = 0;
+    assert(r.open(d, Mode::on) && r.begin(100, 1));
+    for (unsigned i = 0; i < unsigned(Stage::submit_start); ++i) assert(r.mark(100, Stage(i)));
+    assert(r.discard_simulated(100) && !r.begin(100, 1) && !r.available() && r.close());
+    signal_value = 0;
+    assert(r.open(d, Mode::off));
+    constexpr uint64_t full = 100 + RecoveryBudget::slots;
+    for (uint64_t id = 100; id <= full; ++id) {
+        assert(r.begin(id, 1));
+        for (unsigned i = 0; i < unsigned(Stage::submit_start); ++i) assert(r.mark(id, Stage(i)));
+        assert(r.discard_simulated(id) == (id < full));
+        assert(!r.query(100) && !r.query(id));
+    }
+    assert(!r.begin(full + 1, 1) && !r.available() && r.close());
+}
+
 static void vulkan() {
     Device d{reinterpret_cast<VkDevice>(1), reinterpret_cast<VkSwapchainKHR>(2),
              reinterpret_cast<VkSemaphore>(3), configure, pace, poll, mark, timings,
@@ -310,10 +374,10 @@ static void vulkan() {
     auto report = r.query(100);
     assert(report && report->gpu_render_us == 300 && !report->driver_us && !report->os_queue_us);
     assert(!r.query(99) && !r.query(101));
-    assert(!r.mark(101, Stage::present_start) && !r.available() && events.back() == 13);
+    assert(!r.mark(101, Stage::present_start) && !r.available() && events.back() == 10);
     assert(!r.set_mode(Mode::on) && r.close() && r.close());
     reject = true;
-    assert(!r.open(d, Mode::on) && r.close());
+    assert(!r.open(d, Mode::on) && r.close() && events.back() == 10);
     reject = false;
     signal_value = 0;
     timeout = true;
@@ -339,6 +403,7 @@ static void vulkan() {
     for (unsigned i = 0; i < unsigned(Stage::count); ++i) assert(r.mark(100, Stage(i)));
     assert(!r.begin(100, 1) && !r.available() && r.close());
     diagnostics(d);
+    discard_simulation(d);
 }
 #endif
 

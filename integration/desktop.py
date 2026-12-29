@@ -64,7 +64,7 @@ def bundle(folder, mode, lab, build):
 
 
 # Static closure of the path renderer. No editor tests or external plugins.
-PATH_FILES = ("path_targets.gd", "reconstruction_images.gd", "path_view.gd", "path_camera.gd",
+PATH_FILES = ("raster_inputs.gd", "raster_guides.glsl", "raster_present.gd", "raster_present.frag", "path_targets.gd", "reconstruction_images.gd", "path_view.gd", "path_camera.gd",
               "path_materials.gd", "path_present.gd", "path_present.vert", "path_present.frag",
               "motion_pass.gd", "motion.glsl", "path_resolve.gd", "path_temporal.glsl",
               "path_spatial.glsl", "world_atlas.gd", "world_trace.gd", "path_scene.gd",
@@ -82,15 +82,29 @@ def match_adapter(text):
     edit("    if OS.get_environment(\"QR_PATH_VIEW\") == \"1\":\n        var candidate: Variant = load(\"res://path_view.gd\").new()\n        if candidate.available(RenderingServer.get_rendering_device()):\n            renderer.path_view = candidate\n        else:\n            print(\"QR_PATH_FALLBACK unsupported\")\n    elif OS.get_environment(\"QR_TRACE_WORLD\") == \"1\":\n        world_probe = load(\"res://world_trace.gd\").new()\n", """    if selected == "path" and world_attached:
         var candidate := preload("res://path_view.gd").new()
         if candidate.available(RenderingServer.get_rendering_device()):
+            candidate.raw_path = raw_path
+            candidate.path_vertices = 1 + bounces
+            candidate.path_samples = path_samples
+            candidate.trace_limit = trace_limit
             candidate.desktop = true
+            candidate.bind_launch(reconstruction_plan, path_provider_factory)
             renderer.path_view = candidate
 """)
     edit("    if world_probe != null and has_camera:\n        world_probe.submit(b, end)\n", '')
     edit("extends SceneTree", """extends Node
 var root: Window
+const Latency := preload("res://desktop_latency.gd")
+var latency: Latency
 var suspended := false
 var automated := false
 var selected := "faithful"
+var reconstruction_plan: Dictionary = {}
+var path_provider_factory: Callable
+var raw_path := false
+var bounces := 3
+var path_samples := 1
+var trace_limit := Vector2i(1280, 720)
+var output_size := Vector2i.ZERO
 var world_attached := false
 var path_status := "WAITING"
 var traced_frames := 0
@@ -126,25 +140,115 @@ signal menu_requested()
 signal restart_requested()
 signal quit_requested()
 var training_test := false
+var training_match := false
+var training_eye := Vector2.ZERO
+var training_started_ms := 0
+var training_sample_ms := 0
+var training_turn_ms := 0
+var training_reported := false
+var training_cue_seen := false
+var training_stalls := 0
+var training_fire := false
+var training_jump := false
+
+# Full offline training checks only. Classic briefly draws a name at logical
+# y=170 when the crosshair passes over an opponent. Use this fading cue to
+# fire a burst. Never read the name, inspect entities or infer a hit.
+func training_cue(b: PackedByteArray, end: int) -> bool:
+    var start := 64 + b.decode_u32(8)
+    # Native draws append vertices in order. Never scan a vertex twice,
+    # even if a malformed draw repeats an earlier range. A busy scoreboard
+    # or chat window can precede the cue with hundreds of unrelated glyphs.
+    var next_vertex := 0
+    for p in range(start, end, 144):
+        if b.decode_u32(p + 92) != 2 or b.decode_u32(p + 140) != HudLayout.TEXT: continue
+        var offset := b.decode_float(p + 72)
+        var count := b.decode_u32(p + 112)
+        if (not is_finite(offset) or offset < next_vertex or offset != floorf(offset)
+                or not count or count % 6 or offset + count > (start - 64) / 32): continue
+        next_vertex = int(offset) + count
+        for first in range(int(offset), next_vertex, 6):
+            var alpha := b[64 + first * 32 + 31]
+            if alpha < 120 or alpha > 128: continue
+            var box := HudLayout._quad(b, first)
+            if (box.size.is_equal_approx(Vector2(24, 18))
+                    and absf(box.position.y - 191.25) < 0.1
+                    and absf(box.get_center().x - 480.0) <= 24.0):
+                return true
+    return false
+
+# One input decision per fresh camera. Use elapsed milliseconds, with no
+# catch-up turns after a slow frame. The host releases keys on death and
+# clears entered on respawn. The short verification route stays scripted.
+func training_frame(b: PackedByteArray, end: int, now: int) -> void:
+    if (not automated or not training_match or suspended or camera_epoch <= 0
+            or submitted_epoch != camera_epoch): return
+    var eye := Vector2(b.decode_float(end), b.decode_float(end + 4))
+    if not eye.is_finite(): return
+    if not entered:
+        entered = true
+        training_started_ms = now
+        training_sample_ms = now
+        training_turn_ms = now + 2500
+        training_stalls = 0
+        training_eye = eye
+        training_fire = false
+        training_jump = false
+        emit_packet(1, 1, 1)
+    var age := now - training_started_ms
+    var cue := training_cue(b, end)
+    if cue and not training_cue_seen:
+        training_cue_seen = true
+        print("QR_TRAINING_CUE_SEEN")
+    var fire := age < 350 or cue
+    if fire != training_fire:
+        training_fire = fire
+        emit_packet(1, 8, int(fire))
+        if fire and age >= 350 and not training_reported:
+            training_reported = true
+            print("QR_TRAINING_CUE_BURST")
+    var jump := not cue and age % 1400 >= 600 and age % 1400 < 820
+    if jump != training_jump:
+        training_jump = jump
+        emit_packet(1, 5, int(jump))
+    if now - training_sample_ms >= 450:
+        # Running covers about 144 units per interval. Ignore eye bob,
+        # vertical jumps and small lateral slides into a wall.
+        var blocked := now - training_sample_ms <= 900 and eye.distance_to(training_eye) < 32.0
+        training_eye = eye
+        training_sample_ms = now
+        training_stalls = training_stalls + 1 if blocked and not cue else 0
+        if training_stalls:
+            # At the disposable profile's default sensitivity, about 95
+            # degrees for a wall and 145 for a second obstruction.
+            emit_packet(2, 1440 if training_stalls == 1 else 2200, 0)
+            training_turn_ms = now + 900
+    if cue:
+        training_turn_ms = now + 200
+    elif now >= training_turn_ms:
+        emit_packet(2, 45, 0)
+        training_turn_ms = now + 100
 var binding_test := false
 var live_test := false
 var demo_input: Callable
 var camera_epoch := 0
 var submitted_epoch := 0
+var scaling_route := ""
+var scaling_sizes := Vector4i.ZERO
 func quit(code: int) -> void:
     set_process(false)
     call_deferred("emit_signal", "close_requested", code)
 """)
     edit("func _initialize() -> void:", "func _ready() -> void:\n    root = get_window()")
-    edit("func _finalize() -> void:", "func retire() -> void:\n    set_process(false)")
+    edit("func _finalize() -> void:", "func retire() -> void:\n    if latency: latency.close()\n    set_process(false)")
     edit("root.add_child(screen)", "add_child(screen)")
-    edit("renderer.init.bind(completed)", "renderer.init.bind(completed, root.size)")
+    edit("renderer.init.bind(completed)", "renderer.init.bind(completed, root.size if output_size == Vector2i.ZERO else output_size)")
     edit('if GDExtensionManager.load_extension("res://native.gdextension") != GDExtensionManager.LOAD_STATUS_OK or not ClassDB.class_exists("ArenaTransport"):',
          'if not ClassDB.class_exists("ArenaTransport"):')
     # A path match owns its view for the entire session. These diagnostic
     # hotkeys must not silently switch off the selected renderer mid-match.
     edit("and event.keycode in [KEY_F6, KEY_F7, KEY_F8]:",
-         'and selected != "path" and event.keycode in [KEY_F6, KEY_F7, KEY_F8]:')
+         'and renderer.raster_sr == null and selected != "path" and event.keycode in [KEY_F6, KEY_F7, KEY_F8]:')
     edit('set_mode(OS.get_environment("QR_PRESET"))', 'set_mode("faithful" if selected == "path" else selected)')
     edit('print("QR_PRESET ",mode)', 'print("QR_PRESET ", selected if selected == "path" else mode)')
     edit('validating = "--exercise" in OS.get_cmdline_user_args()', 'validating = false')
@@ -160,7 +264,22 @@ func quit(code: int) -> void:
          '        call_deferred("emit_signal", "quit_requested")\n        return\n    if validating:')
     edit("    if validating:\n        exercise()", "    if automated and not suspended:\n        exercise()")
     edit('if FileAccess.file_exists(OS.get_environment("QR_FINISH")):', 'if validating and FileAccess.file_exists(OS.get_environment("QR_FINISH")):')
-    edit('func _process(_delta: float) -> bool:', 'func _process(_delta: float) -> void:\n    step()\n\nfunc step() -> bool:')
+    edit('func _process(_delta: float) -> bool:', '''func _process(_delta: float) -> void:
+    if latency: latency.poll(frames, suspended, Time.get_ticks_msec())
+    step()
+
+func step() -> bool:''')
+    prepare = "        snapshot = renderer.path_view.prepare(b, end)"
+    edit(prepare, prepare + """
+        if latency and not snapshot.is_empty():
+            var previous := latency.previous_scene()
+            if previous > 0: snapshot.previous_presented = previous""")
+    draw = "    RenderingServer.call_on_render_thread(renderer.draw.bind(b,new_images,mode,snapshot))"
+    edit(draw, """    if latency: latency.before_draw()
+    var before: int = renderer.rendered if latency else 0
+""" + draw + """
+    if latency:
+        latency.submitted(frames, has_camera, b, renderer.rendered == before + 1 and not renderer.failed)""")
     edit('Escape releases mouse', 'Escape opens menu')
     edit('    if validating:\n        return', '    if automated:\n        return')
     edit("            emit_packet(3, 0, 0)\n            emit_packet(4, 0, 0)\n            return",
@@ -217,6 +336,8 @@ func handle(event: InputEvent) -> void:""")
     # Read the completed result before clearing pending for the next draw.
     edit("    frames = number", """    frames = number
     camera_epoch = submitted_epoch
+    scaling_route = renderer.frame_route if camera_epoch > 0 else ""
+    scaling_sizes = renderer.frame_sizes if not scaling_route.is_empty() else Vector4i.ZERO
     if selected == "path" and camera_epoch > 0:
         path_status = renderer.path_view.desktop_status() if renderer.path_view != null else "FALLBACK"
         if path_status == "TRACED":
@@ -227,14 +348,18 @@ func handle(event: InputEvent) -> void:""")
             fallback_run += 1
             peak_fallback = maxi(peak_fallback, fallback_run)""")
     edit("    pending = true", """    var tag := b.decode_u32(60)
-    if tag != 0x51520402 and not (world_attached and tag == 0x51520403):
+    var raster_camera := tag == 0x51520404 and not world_attached and selected != "path" and has_camera
+    if not raster_camera and tag != 0x51520402 and not (world_attached and tag == 0x51520403):
         quit(10)
         return false
     submitted_epoch = b.decode_u32(56) if has_camera else 0
+    if training_match and has_camera:
+        training_frame(b, end, Time.get_ticks_msec())
     pending = true""")
     # Desktop verification stays in memory. Never open a marker from an inherited environment.
     for entry, end, body in [
             ("func exercise() -> void:", "    var due :=",
+             "    if training_match: return\n"
              "    if binding_test:\n        check_controls()\n        return\n"
              "    if live_test:\n        live_input()\n        return\n"),
             ("func live_input() -> void:", "    var due :=", "")]:
@@ -249,6 +374,9 @@ func handle(event: InputEvent) -> void:""")
         if tick == 0:
             emit_packet(1, 1, 1)
             emit_packet(1, 8, 1)
+        # Stop the initial burst before the Gauntlet binding check. Holding
+        # fire across both phases can exhaust the Machinegun and auto-switch.
+        if tick == 16: emit_packet(1, 8, 0)
         if tick in [6, 18, 30]: emit_packet(1, 5, 1)
         if tick in [9, 21, 33]: emit_packet(1, 5, 0)
         if tick == 79: emit_packet(3, 0, 0)
@@ -261,7 +389,9 @@ func handle(event: InputEvent) -> void:""")
     return text
 
 
-def project(work, free_only=False):
+def project(work, free_only=False, *, latency_session=False):
+    require(not (free_only and latency_session), "Embedded sessions currently require Classic.")
+    shutil.copyfile(HERE / "desktop_latency.gd", work / "desktop_latency.gd")
     for name in project_files("native", "native.gd") + list(PATH_FILES):
         if name not in ("project.godot", "native.gd"):
             shutil.copyfile(HERE / name, work / name)
@@ -273,6 +403,7 @@ def project(work, free_only=False):
     (work/"project.godot").write_text(f"""config_version=5
 [quadray]
 free_only={str(free_only).lower()}
+latency_session={str(latency_session).lower()}
 [application]
 config/name="QuadRay Arena"
 run/main_scene="res://player.tscn"

@@ -44,6 +44,8 @@ var normals: RID
 var diffuse: RID
 var specular: RID
 var hit_distance: RID
+# A skipped guide is zeroed for this frame and cannot be submitted to RR.
+var mirror_guide_skipped := false
 var primary: RID
 var world_vertices: RID
 var moving_vertices: RID
@@ -56,6 +58,7 @@ var _resources: Array[RID] = []
 var _extent := Vector2i.ZERO
 var _generation := 0
 var _last_frame := 0
+var _awaiting_cast := false
 var _capacity := 0
 var _material_count := 0
 var _world_blas: RID
@@ -78,6 +81,13 @@ const STATIC_ONLY := 3 # Covered, transformed or separately composited map textu
 var _material_kind := PackedByteArray()
 var _pipeline: RID
 var _bindings: RID
+# The atlas is borrowed from the view. Other immutable dependencies are
+# owned by _resources. Size-specific RIDs are retired as a separate group.
+var _atlas: RID
+var _shader: RID
+var _surfaces: RID
+var _sampler: RID
+var _attachments: Array[RID] = []
 
 # A failed or closed pass exposes no consumable frame. Keep the sequence
 # watermark private so a retry cannot reissue an older accepted frame.
@@ -85,7 +95,7 @@ func generation() -> int:
     return _generation
 
 func frame_id() -> int:
-    return _last_frame if last_error.is_empty() else 0
+    return _last_frame if last_error.is_empty() and not _awaiting_cast else 0
 
 func capacity() -> int:
     return _capacity
@@ -103,6 +113,11 @@ func _own(handle: RID) -> RID:
     return handle
 
 func close() -> void:
+    _free_outputs(_attachments)
+    _atlas = RID()
+    _shader = RID()
+    _surfaces = RID()
+    _sampler = RID()
     _resources.reverse()
     for handle in _resources:
         # Retire TLAS before its hit record, and bindings before all inputs.
@@ -115,6 +130,7 @@ func close() -> void:
     _extent = Vector2i.ZERO
     _generation = 0
     _last_frame = 0
+    _awaiting_cast = false
     _capacity = 0
     _material_count = 0
     _hit_range = 0
@@ -128,6 +144,7 @@ func close() -> void:
     diffuse = RID()
     specular = RID()
     hit_distance = RID()
+    mirror_guide_skipped = false
     primary = RID()
     _sbt = RID()
     _bindings = RID()
@@ -331,15 +348,17 @@ static func _valid_uv(materials: PackedByteArray, uv: PackedByteArray) -> bool:
     return true
 
 # Keep transport depth fixed over the scene lifetime. Shorter paths isolate
-# light contributions in matched diagnostic scenes. Play uses all four.
+# light contributions in matched diagnostic scenes. Play defaults to all four.
 func start(generation: int, extent: Vector2i, world: PackedByteArray, dynamic_capacity: int,
         materials: PackedByteArray, atlas: RID, uv := PackedByteArray(),
-        path_vertices: int = MAX_PATH_VERTICES) -> bool:
+        path_vertices: int = MAX_PATH_VERTICES, path_samples: int = 1) -> bool:
     if _rd != null:
         return _fail("already_started")
     last_error = ""
     if path_vertices < 1 or path_vertices > MAX_PATH_VERTICES:
         return _fail("path_vertices")
+    if path_samples not in [1, 2, 4]:
+        return _fail("path_samples")
     if (generation <= 0 or extent.x <= 0 or extent.y <= 0 or extent.x > 3840 or extent.y > 2160
             or world.is_empty() or world.size() > MAX_TRIANGLES * TRIANGLE_BYTES
             or dynamic_capacity < 0 or dynamic_capacity > MAX_TRIANGLES
@@ -368,7 +387,7 @@ func start(generation: int, extent: Vector2i, world: PackedByteArray, dynamic_ca
     _material_count = materials.size()/MATERIAL_BYTES
     world_count = world.size()/TRIANGLE_BYTES
     _capacity = dynamic_capacity
-    if not _setup(world,materials,atlas,uv,path_vertices):
+    if not _setup(world,materials,atlas,uv,path_vertices,path_samples):
         close()
         return false
     return true
@@ -416,13 +435,13 @@ func _blas(buffer: RID, triangles: int) -> RID:
     var geometries: Array[RDAccelerationStructureGeometry] = [geometry]
     return _own(_rd.blas_create(geometries,0))
 
-func _output(format_id: RenderingDevice.DataFormat) -> RID:
+func _output(size: Vector2i, format_id: RenderingDevice.DataFormat) -> RID:
     var fmt := RDTextureFormat.new()
-    fmt.width = _extent.x
-    fmt.height = _extent.y
+    fmt.width = size.x
+    fmt.height = size.y
     fmt.format = format_id
     fmt.usage_bits = OUTPUT_USAGE
-    return _own(_rd.texture_create(fmt,RDTextureView.new()))
+    return _rd.texture_create(fmt,RDTextureView.new())
 
 static func _uniform(slot: int, kind: RenderingDevice.UniformType, handle: RID) -> RDUniform:
     var u := RDUniform.new()
@@ -476,7 +495,7 @@ static func _emitters(world: PackedByteArray, materials: PackedByteArray) -> Pac
     return table.to_byte_array()
 
 func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID,
-        uv: PackedByteArray, path_vertices: int) -> bool:
+        uv: PackedByteArray, path_vertices: int, path_samples: int) -> bool:
     var source := RDShaderSource.new()
     source.source_compute = FileAccess.get_file_as_string("res://path_trace.glsl")
     if source.source_compute.is_empty():
@@ -490,7 +509,10 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID,
     var limit := RDPipelineSpecializationConstant.new()
     limit.constant_id = 0
     limit.value = path_vertices
-    _pipeline = _own(_rd.compute_pipeline_create(shader, [limit]))
+    var samples := RDPipelineSpecializationConstant.new()
+    samples.constant_id = 1
+    samples.value = path_samples
+    _pipeline = _own(_rd.compute_pipeline_create(shader, [limit, samples]))
     if not _pipeline.is_valid():
         return _fail("compute_pipeline")
     if not _setup_hit_range():
@@ -547,28 +569,81 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID,
     _tlas = _own(_rd.tlas_create(2,0))
     if not _tlas.is_valid():
         return _fail("tlas")
-    radiance = _output(HDR)
-    depth = _output(SCALAR)
-    normals = _output(HDR)
-    diffuse = _output(HDR)
-    specular = _output(HDR)
-    hit_distance = _output(SCALAR)
-    primary = _output(IDS)
-    var uniforms: Array[RDUniform] = [_uniform(0,RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE,_tlas)]
-    for buffer: RID in [world_vertices,moving_vertices,surfaces,_lights]:
-        uniforms.append(_uniform(uniforms.size(),RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER,buffer))
-    var texture := _uniform(5,RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE,sampler)
-    texture.add_id(atlas)
+    _atlas = atlas
+    _shader = shader
+    _surfaces = surfaces
+    _sampler = sampler
+    var initial := _make_outputs(_extent)
+    if initial.is_empty(): return _fail("outputs")
+    _use_outputs(initial, _extent)
+    return true
+
+# Free the uniform set before any image it references. Also accepts the
+# partial prefix left by an allocation failure.
+func _free_outputs(group: Array[RID]) -> void:
+    while not group.is_empty():
+        _rd.free_rid(group.pop_back())
+
+func _make_outputs(size: Vector2i) -> Array[RID]:
+    var group: Array[RID] = []
+    var uniforms: Array[RDUniform] = [_uniform(0, RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE, _tlas)]
+    for buffer: RID in [world_vertices, moving_vertices, _surfaces, _lights]:
+        uniforms.append(_uniform(uniforms.size(), RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, buffer))
+    var texture := _uniform(5, RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, _sampler)
+    texture.add_id(_atlas)
     uniforms.append(texture)
-    for image: RID in [radiance,depth,normals,diffuse,specular,hit_distance,primary]:
+    for format_id in [HDR, SCALAR, HDR, HDR, HDR, SCALAR, IDS]:
+        var image := _output(size, format_id)
         if not image.is_valid():
-            return _fail("outputs")
-        uniforms.append(_uniform(uniforms.size(),RenderingDevice.UNIFORM_TYPE_IMAGE,image))
-    uniforms.append(_uniform(13, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, emitters))
-    uniforms.append(_uniform(14, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, transforms))
-    _bindings = _own(_rd.uniform_set_create(uniforms,shader,0))
-    if not _bindings.is_valid():
-        return _fail("bindings")
+            _free_outputs(group)
+            return group
+        group.append(image)
+        uniforms.append(_uniform(uniforms.size(), RenderingDevice.UNIFORM_TYPE_IMAGE, image))
+    uniforms.append(_uniform(13, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, _source_buffer))
+    uniforms.append(_uniform(14, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, _uv_buffer))
+    var bindings := _rd.uniform_set_create(uniforms, _shader, 0)
+    if bindings.is_valid(): group.append(bindings)
+    else: _free_outputs(group)
+    return group
+
+func _use_outputs(group: Array[RID], size: Vector2i) -> void:
+    _attachments = group
+    _extent = size
+    radiance = group[0]
+    depth = group[1]
+    normals = group[2]
+    diffuse = group[3]
+    specular = group[4]
+    hit_distance = group[5]
+    primary = group[6]
+    _bindings = group[7]
+
+# Render owner only, outside command lists. The callback sees the staged
+# outputs and must close all dependants of the losing set before returning.
+# Neither the sequence watermark nor scene acceleration structures change.
+func resize_outputs(size: Vector2i, commit: Callable) -> bool:
+    if (not _rd or _rd != RenderingServer.get_rendering_device() or _attachments.size() != 8
+            or not last_error.is_empty() or not commit.is_valid() or size == _extent
+            or size.x < 1 or size.y < 1 or size.x > 3840 or size.y > 2160): return false
+    var staged := _make_outputs(size)
+    if staged.is_empty(): return false
+    return _swap_outputs(size, staged, commit)
+
+func _swap_outputs(size: Vector2i, staged: Array[RID], commit: Callable) -> bool:
+    var previous := _attachments
+    var pending := _awaiting_cast
+    # Fresh images cannot publish the last frame's guides. Keep its ID
+    # privately so that cast_frame still rejects a duplicate sequence.
+    _awaiting_cast = true
+    var old_size := _extent
+    _use_outputs(staged, size)
+    var accepted: Variant = commit.call(size)
+    if not accepted is bool or not accepted:
+        _use_outputs(previous, old_size)
+        _awaiting_cast = pending
+        _free_outputs(staged)
+        return false
+    _free_outputs(previous)
     return true
 
 func _instance(blas: RID, offset: int) -> RDAccelerationStructureInstance:
@@ -652,7 +727,8 @@ func _update_uv(time_ms: int) -> bool:
 # reflected objects, even outside the camera frustum. Never truncate a scene.
 func cast_frame(generation: int, frame_id: int, camera: PackedByteArray, moving: PackedByteArray,
         lights: PackedByteArray, sky: Vector3, jitter: Vector2, planes: Vector2,
-        time_ms: int = 0, eye_light: bool = false, dynamic_count: int = 0) -> bool:
+        time_ms: int = 0, eye_light: bool = false, dynamic_count: int = 0,
+        range_lights: bool = false, raster_sky: bool = false, skip_mirror_guide := false) -> bool:
     if _rd == null or generation != _generation or frame_id <= _last_frame:
         return _fail("stale_frame")
     var sources := PackedInt32Array()
@@ -682,7 +758,8 @@ func cast_frame(generation: int, frame_id: int, camera: PackedByteArray, moving:
     pc.encode_u64(88,frame_id)
     # MAX_TRIANGLES is below the exact integer limit of float32.
     pc.append_array(PackedFloat32Array([planes.x, planes.y, sources.size(), sun_count]).to_byte_array())
-    pc.append_array(PackedInt32Array([dynamic_count, 0, 0, 0]).to_byte_array())
+    pc.append_array(PackedInt32Array([dynamic_count, int(range_lights), int(raster_sky),
+            int(skip_mirror_guide)]).to_byte_array())
     if not sources.is_empty():
         var ids := sources.to_byte_array()
         if ids.size() != sources.size() * 4 or _rd.buffer_update(
@@ -712,7 +789,9 @@ func cast_frame(generation: int, frame_id: int, camera: PackedByteArray, moving:
     _rd.compute_list_set_push_constant(commands,pc,pc.size())
     _rd.compute_list_dispatch(commands,(_extent.x+7)/8,(_extent.y+7)/8,1)
     _rd.compute_list_end()
+    mirror_guide_skipped = skip_mirror_guide
     moving_count = moving.size()/TRIANGLE_BYTES
     _last_frame = frame_id
+    _awaiting_cast = false
     last_error = ""
     return true

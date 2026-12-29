@@ -21,6 +21,11 @@ with patch.object(sys, "path", sys.path.copy()), patch.dict(sys.modules):
     import avatars
 
 
+def editor_env(tmp, **overrides):
+    return dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
+                TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp, **overrides)
+
+
 class DesktopTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -33,7 +38,9 @@ class DesktopTests(unittest.TestCase):
         pack = (desktop.HERE/"desktop_pack.gd").read_text(encoding="utf-8")
         for name in files:
             self.assertIn('"' + name + '"', pack)
-        self.assertEqual(len(files), 42 + len(desktop.PATH_FILES))
+        self.assertEqual(len(files), 43 + len(desktop.PATH_FILES))
+        self.assertIn("desktop_latency.gd", files)
+        self.assertIn("latency_session=false", (self.work/"project.godot").read_text())
         self.assertIn("hud_layout.gd", files)
         self.assertIn("lan.gd", files)
         self.assertTrue({"players.gd", "appearance.gd", "pose_mesh.gd", "pose_config.gd", "pose_view.gd", "slots.gd", "setup.gd", "commands.gd", "console.gd", "preferences.gd", "bindings.gd", "controls.gd", "display.gd", "video_session.gd", "video_platform.gd", "sound.gd", "content.gd", "video.gd", "dlss_model.gd", "dlss_page.gd", "calibration.gd", "arena_menu.gd", "preview.gd"}.issubset(files))
@@ -51,6 +58,10 @@ class DesktopTests(unittest.TestCase):
         self.assertNotIn("QR_PATH_VIEW", match)
         self.assertIn('if selected == "path" and world_attached:', match)
         self.assertIn("candidate.desktop = true", match)
+        handoff = match.index("candidate.bind_launch(reconstruction_plan, path_provider_factory)")
+        self.assertLess(match.index("candidate.desktop = true"), handoff)
+        self.assertLess(handoff, match.index("renderer.path_view = candidate"))
+        self.assertLess(handoff, match.index("renderer.init.bind(completed,"))
         self.assertIn("renderer.path_view.prepare(b, end)", match)
         self.assertIn("world_attached and tag == 0x51520403", match)
         project = (self.work/"project.godot").read_text(encoding="utf-8")
@@ -64,6 +75,142 @@ class DesktopTests(unittest.TestCase):
         self.assertLess(boot.index("for (int attempt ="), prepare)
         self.assertLess(prepare, boot.index("CreateProcessW("))
         self.assertIn('run/main_scene="res://player.tscn"', project)
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("g++"), "Needs Windows and g++")
+    def test_save_writer_handoff(self):
+        # Exercise the production engine handoff with this same test executable.
+        # No game inputs, graphics device, match directory or simulation needed.
+        host = (desktop.HERE/"desktop.hpp").read_text(encoding="utf-8")
+        first = host.index("    session->job = CreateJobObjectW(")
+        block = host[first:host.index("    return session;", first)]
+        self.assertIn("CREATE_SUSPENDED", block)
+        self.assertNotIn("BREAKAWAY", block)
+        self.assertLess(block.index("AssignProcessToJobObject("), block.index("ResumeThread("))
+        (self.work/"engine_job.inc").write_text(block, encoding="utf-8", newline="\n")
+        (self.work/"player_hashes.h").write_text(
+            'constexpr char player_exe[] = "", player_pck[] = "", player_dll[] = "";\n',
+            encoding="ascii", newline="\n")
+        (self.work/"handoff.cpp").write_text(r"""
+#include "desktop_boot.cpp"
+#include <cassert>
+
+bool busy(const fs::path &file) {
+    try { SaveWriter second(file); }
+    catch (const Fault &error) { return std::string(error.what()) == "STATE_BUSY"; }
+    return false;
+}
+
+// Check both sides of the handoff. A parent-job failure must never
+// turn into an uncontained engine launch.
+void job_policy(HANDLE job, bool kill) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    assert(QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits), nullptr));
+    DWORD flags = limits.BasicLimitInformation.LimitFlags;
+    assert(!(flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)));
+    assert(bool(flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) == kill);
+}
+
+void nested_match(int round) {
+    BOOL contained = FALSE;
+    assert(IsProcessInJob(GetCurrentProcess(), nullptr, &contained) && contained);
+    const auto work = fs::current_path();
+    const auto ready_name = L"Local\\QuadRayMatch" + std::to_wstring(GetCurrentProcessId()) +
+                            L"-" + std::to_wstring(round);
+    Handle ready(CreateEventW(nullptr, TRUE, FALSE, ready_name.c_str()));
+    assert(ready.value && GetLastError() != ERROR_ALREADY_EXISTS);
+    const wchar_t *files[] = {L"handoff.exe"};
+    auto cmd = L"handoff.exe --engine " + ready_name;
+    wchar_t win[MAX_PATH]{};
+    DWORD size = GetWindowsDirectoryW(win, MAX_PATH);
+    assert(size && size < MAX_PATH);
+    std::wstring env = L"SYSTEMROOT=";
+    env += win;
+    env.push_back(0);
+    for (auto variable : {L"TEMP=", L"TMP="}) {
+        env += variable + work.wstring();
+        env.push_back(0);
+    }
+    struct { HANDLE process = nullptr, job = nullptr; } child;
+    auto *session = &child;
+    // Real suspended process creation, job assignment and resume.
+    #include "engine_job.inc"
+    Handle engine(child.process);
+    {
+        Handle match(child.job);
+        job_policy(match.value, true);
+        BOOL inside = FALSE;
+        assert(IsProcessInJob(engine.value, match.value, &inside) && inside);
+        HANDLE wait[] = {engine.value, ready.value};
+        assert(WaitForMultipleObjects(2, wait, FALSE, 5000) == WAIT_OBJECT_0 + 1);
+        assert(WaitForSingleObject(engine.value, 0) == WAIT_TIMEOUT);
+    } // Simulate the window losing its last engine-job handle.
+    assert(WaitForSingleObject(engine.value, 5000) == WAIT_OBJECT_0);
+    DWORD code = 0;
+    assert(GetExitCodeProcess(engine.value, &code) && code != 31);
+    assert(busy(work / "player.lock"));
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && std::string(argv[1]) == "--engine") {
+        Handle ready(OpenEventA(EVENT_MODIFY_STATE, FALSE, argv[2]));
+        if (!ready.value || !SetEvent(ready.value)) return 3;
+        Sleep(15000); // A broken job must fail the check without leaking a long-lived child.
+        return 31;
+    }
+    if (argc == 2) {
+        Handle finish(OpenEventA(SYNCHRONIZE, FALSE, argv[1]));
+        if (!finish.value || WaitForSingleObject(finish.value, 15000) != WAIT_OBJECT_0) return 2;
+        // The launcher has released both handles. A window remains in its
+        // startup job and must be able to start and retire successive matches.
+        nested_match(1);
+        nested_match(2);
+        return 0;
+    }
+    const auto root = fs::current_path();
+    const auto file = root / "player.lock";
+    const auto name = L"Local\\QuadRayHandoff" + std::to_wstring(GetCurrentProcessId());
+    Handle finish(CreateEventW(nullptr, TRUE, FALSE, name.c_str()));
+    assert(finish.value && GetLastError() != ERROR_ALREADY_EXISTS);
+    fs::create_directory(root / "other");
+    for (bool resume : {false, true}) {
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        auto command = L"handoff.exe " + name;
+        assert(CreateProcessW((root / "handoff.exe").c_str(), command.data(), nullptr, nullptr, FALSE,
+                              CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi));
+        Handle process(pi.hProcess), thread(pi.hThread);
+        {
+            SaveWriter writer(file);
+            assert(busy(file) && !busy(root / "other" / "player.lock"));
+            WindowStartup startup;
+            const bool attached = startup.attach(process.value, writer);
+            if (!attached) TerminateProcess(process.value, 1);
+            assert(attached);
+            job_policy(startup.job.value, true);
+            BOOL inside = FALSE;
+            assert(IsProcessInJob(process.value, startup.job.value, &inside) && inside);
+            if (resume) {
+                assert(startup.resume(thread.value));
+                job_policy(startup.job.value, false);
+            }
+        } // Drop all launcher references, including the job and local writer.
+        if (resume) {
+            assert(WaitForSingleObject(process.value, 0) == WAIT_TIMEOUT && busy(file));
+            assert(SetEvent(finish.value));
+        }
+        DWORD status = WaitForSingleObject(process.value, resume ? 25000 : 5000);
+        if (status != WAIT_OBJECT_0) TerminateProcess(process.value, 1);
+        assert(status == WAIT_OBJECT_0 && fs::exists(file) && !busy(file));
+        DWORD code = 1;
+        if (resume) assert(GetExitCodeProcess(process.value, &code) && code == 0);
+    }
+}
+""", encoding="ascii", newline="\n")
+        subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-static", "-O0",
+                        "-I.", "-I", desktop.HERE, "handoff.cpp", "-o", "handoff.exe",
+                        "-lole32", "-lshell32", "-lbcrypt", "-lz"], check=True, cwd=self.work, timeout=90)
+        subprocess.run([self.work/"handoff.exe"], check=True, cwd=self.work, timeout=40)
 
     @unittest.skipUnless(os.name == "nt" and os.environ.get("QUADRAY_LAB") and shutil.which("g++"),
                          "Needs Windows, the pinned external SDL source tree and g++")
@@ -147,9 +294,7 @@ int main() {
             work = Path(tmp)
             desktop.project(work)
             (work / "saves").mkdir()
-            env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
-                       TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp,
-                       QR_SLOT_TEST=str(work / "saves"))
+            env = editor_env(tmp, QR_SLOT_TEST=str(work / "saves"))
             for name, data in avatars.resources().items():
                 (work / Path(name).name).write_bytes(data)
             for check in ("hud_layout", "lan", "players", "appearance", "pose_mesh", "pose_config", "pose_view", "slots", "campaign", "ui", "skirmish", "rotation", "setup", "commands", "console", "bindings", "controls", "calibration", "preview", "display", "video", "dlss_model", "dlss_page", "sound", "content"):
@@ -164,196 +309,292 @@ int main() {
 
     @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
                          "Needs the external Godot editor and lab")
+    def test_desktop_storage_recovery(self):
+        lab = desktop.external("QUADRAY_LAB")
+        with tempfile.TemporaryDirectory(dir=lab, prefix="startup-") as tmp:
+            work = Path(tmp)
+            desktop.project(work)
+            state = work / "State été"
+            state.mkdir()
+            (work / "recovery.gd").write_text("""# SPDX-License-Identifier: GPL-2.0-or-later
+extends SceneTree
+
+# Use the desktop's real startup and menu connections with disposable banks.
+# Only the native control channel and display adapter are replaced.
+class Screen extends RefCounted:
+    var transport: Callable
+
+    func screens() -> Array:
+        return [{"size": Vector2i(1920,1080), "usable": Vector2i(1920,1040), "primary": true, "hz": 120}]
+
+class Host extends "res://desktop.gd":
+    var denied := true
+    var checks := 0
+    var windows := 0
+    var checking := 0
+    var adopted := 0
+    var requests: Array[String] = []
+
+    func control(request: String) -> String:
+        if request == "WINDOW":
+            windows += 1
+            return "READY"
+        if request == "ROOT " + state:
+            checks += 1
+            return "ROOT_UNSAFE" if denied else "READY"
+        if request.begins_with("CONTENT "):
+            checking = int(request.substr(8, 1))
+            return "CHECKING"
+        if request == "CONTENT_STATUS": return "VERIFIED %d" % checking
+        if request == "CONTENT_USE %d" % checking:
+            adopted = checking
+            return "READY"
+        if request == "STOP": return "IDLE"
+        if request.begins_with("START "):
+            requests.append(request)
+            return "CHECKING"
+        return "READY"
+
+func _initialize() -> void:
+    _exercise.call_deferred()
+
+func _exercise() -> void:
+    var folder := OS.get_environment("QUADRAY_STATE")
+    var dir := DirAccess.open(folder)
+    if dir == null or not dir.get_files().is_empty() or not dir.get_directories().is_empty():
+        quit(2)
+        return
+    var host := Host.new()
+    host.loaded = true
+    host.display_session.platform = Screen.new()
+    root.add_child(host)
+    host.set_process(false)
+    if OS.get_cmdline_user_args() == PackedStringArray(["--menu-test"]):
+        # A failed unattended launch must exit without any interaction.
+        return
+    var menu := host.menu
+    for attempt in 2:
+        menu._activate("back")
+        if (menu._actions != ["retry_storage", "quit"] or menu._focus != "retry_storage"
+                or host.checks != attempt + 1 or host.windows != 1 or host.save_folder != ""
+                or host.display_session._started or not dir.get_files().is_empty()):
+            quit(3)
+            return
+        host.denied = attempt == 0
+        menu._activate(menu._focus)
+    if (host.windows != 1 or host.checks != 3 or host.save_folder != folder
+            or not host.display_session._started or not host.content.visible
+            or not host.content_first or not host.requests.is_empty()):
+        quit(4)
+        return
+    host.content._activate("back")
+    for mode: String in ["free", "live", "classic"]:
+        var bad := "profile-%s-0.a.json" % mode
+        var file := FileAccess.open(folder.path_join(bad), FileAccess.WRITE)
+        if file == null:
+            quit(5)
+            return
+        file.store_string("{")
+        file.close()
+        menu._activate(mode)
+        menu._activate("play")
+        if (menu._actions != ["players", "retry", "back"] or menu._focus != "players"
+                or not host.requests.is_empty() or host.connecting):
+            quit(6)
+            return
+        menu._activate(menu._focus)
+        if (not host.players.visible or host.players._available(0) or not host.players._available(1)
+                or host.players._mode != mode.to_upper() or host.player_slots[mode] != 0):
+            quit(7)
+            return
+        host.players._activate(1)
+        host.players._activate(host.players.APPLY)
+        if (host.player_slots[mode] != 1 or not menu.visible or host.players.visible
+                or FileAccess.get_file_as_string(folder.path_join(bad)) != "{"
+                or dir.file_exists("profile-%s-0.b.json" % mode)):
+            quit(8)
+            return
+        menu._activate("play")
+        if not host.connecting or host.requests != ["START %d " % (host.MODES.find(mode) + 1)]:
+            quit(9)
+            return
+        host.requests.clear()
+        await host.release_match()
+        host.home()
+        var returning := Host.new()
+        returning.loaded = true
+        returning.display_session.platform = Screen.new()
+        root.add_child(returning)
+        returning.set_process(false)
+        returning.denied = false
+        returning.menu._activate("retry_storage")
+        if (returning.selected != mode or returning.player_slots[mode] != 1
+                or not returning.checking_content or returning.checking != host.MODES.find(mode) + 1):
+            quit(10)
+            return
+        returning.poll_content()
+        if (returning.adopted != returning.checking or returning.content.visible
+                or not returning.menu.visible or returning.menu._profile != mode
+                or returning.windows != 1 or not returning.requests.is_empty()):
+            quit(11)
+            return
+        returning.free()
+    print("QR_DESKTOP_RECOVERY_OK modes=3 returning=3")
+    quit(0)
+""", encoding="utf-8")
+            env = editor_env(tmp, QUADRAY_STATE=str(state))
+            run = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
+                                  "--path", ".", "--script", "recovery.gd", "--log-file", "startup.log"],
+                                 cwd=work, env=env, capture_output=True, timeout=30)
+            log = (work / "startup.log").read_text(encoding="utf-8")
+            self.assertEqual(run.returncode, 0)
+            self.assertNotIn("ERROR:", log)
+            self.assertIn("QR_DESKTOP_RECOVERY_OK modes=3 returning=3", log)
+            denied = work / "denied"
+            denied.mkdir()
+            env["QUADRAY_STATE"] = str(denied)
+            run = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
+                                  "--path", ".", "--script", "recovery.gd", "--log-file", "denied.log",
+                                  "--", "--menu-test"], cwd=work, env=env, capture_output=True, timeout=30)
+            log = (work / "denied.log").read_text(encoding="utf-8")
+            self.assertEqual(run.returncode, 1)
+            self.assertNotIn("ERROR:", log)
+            self.assertIn("QR_DESKTOP_FAIL ROOT_UNSAFE stage=storage", log)
+            self.assertFalse(any(denied.iterdir()))
+
+    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
+                         "Needs the external Godot editor and lab")
     def test_campaign_final_replay(self):
         lab = desktop.external("QUADRAY_LAB")
         with tempfile.TemporaryDirectory(dir=lab, prefix="final-") as tmp:
             work = Path(tmp)
             desktop.project(work)
             (work / "saves").mkdir()
-            (work / "final.gd").write_text("""# SPDX-License-Identifier: GPL-2.0-or-later
-extends SceneTree
-
-# The normal desktop owns all menu wiring and persistence. Replace only the
-# native boundary. No game, renderer or real player bank participates.
-class Career extends "res://profile.gd":
-    var fail_next := false
-
-    func _write_new(file_name: String, text: String) -> Error:
-        if fail_next:
-            fail_next = false
-            return ERR_FILE_CANT_WRITE
-        return super._write_new(file_name, text)
-
-class Host extends "res://desktop.gd":
-    var bank := Career.new()
-    var launches: Array[String] = []
-    var outcome := ""
-    var catalog := []
-
-    func initialize_storage() -> String:
-        set_process(false)
-        loaded = true
-        profile = bank
-        for index in 26:
-            catalog.append({"index": index, "title": "Arena %d" % index, "map": "fixture%d" % index,
-                    "opponents": ["Opponent"], "fraglimit": 2, "timelimit": 0})
-        return "READY"
-
-    func arena_texture(_index: int, _roster: bool) -> Texture2D:
-        return null
-
-    func control(request: String) -> String:
-        if request in ["WINDOW", "CLEAR_CATALOG", "PLAYER Pilot"] or request.begins_with("SETUP "):
-            return "READY"
-        if request == "CATALOG ": return "CHECKING"
-        if request == "CATALOG_STATUS": return "CATALOG " + JSON.stringify(catalog)
-        if request == "CATALOG_KEY": return "a".repeat(64)
-        if request == "PATH 0" or request.begins_with("STAGE "):
-            launches.append(request)
-            return "READY" if request == "PATH 0" else "CHECKING"
-        if request == "RESULT":
-            var reply := outcome
-            outcome = ""
-            return reply
-        if request == "STOP": return "IDLE"
-        push_error("Unexpected host request")
-        return "UNEXPECTED"
-
-    func finish(arena: int, level: int, rank: int) -> bool:
-        if (not connecting or active or campaign.visible
-                or launches != ["PATH 0", "STAGE %d %d" % [arena, level]]):
-            return false
-        launches.clear()
-        var score := 3 - rank
-        var board := [{"slot": 0, "place": rank, "score": score, "player": true},
-                      {"slot": 1, "place": 3 - rank, "score": rank, "player": false}]
-        if rank == 2: board.reverse()
-        outcome = "RESULT " + JSON.stringify({"index": arena, "skill": level, "rank": rank,
-                "score": score, "awards": [0,0,0,0,score,0], "board": board})
-        ready_for_play = true
-        return result_pending() and campaign.visible and not connecting and outcome.is_empty()
-
-func _initialize() -> void:
-    _run.call_deferred()
-
-func _key(code: Key) -> void:
-    for down in [true, false]:
-        var event := InputEventKey.new()
-        event.keycode = code
-        event.pressed = down
-        root.push_input(event, true)
-
-func _run() -> void:
-    var folder := OS.get_environment("QUADRAY_STATE")
-    var seed := preload("res://profile.gd").new()
-    if (preload("res://slots.gd").choose(folder, "classic", 3, "Pilot", "faithful") != OK
-            or seed.open_profile(folder, "classic", 3, "a".repeat(64)) != OK):
-        quit(2)
-        return
-    for arena in 24:
-        if seed.record(arena, 4, 1, seed.EMPTY) != OK:
-            quit(3)
-            return
-    # Recreate the desktop at each launch to require disk-backed selection.
-    for visit in 4:
-        var host := Host.new()
-        root.add_child(host)
-        await process_frame
-        if host.testing or host.menu._focus != "play" or host.player_slots.classic != 3:
-            quit(4)
-            return
-        _key(KEY_TAB)
-        _key(KEY_ENTER)
-        if not host.reading_catalog:
-            quit(5)
-            return
-        host.poll_catalog()
-        var panel := host.campaign
-        if (not panel.visible or panel._focus != "play" or not host.launches.is_empty()
-                or panel._stage != (24 if visit == 0 else 25) or panel._skill != (5 if visit >= 2 else 4)
-                or host.profile.is_complete() != (visit > 0) or host.profile.recovered):
-            quit(6)
-            return
-        if visit == 0:
-            _key(KEY_ENTER)
-            if (not host.finish(24, 4, 1) or panel._focus != "next" or panel._unlock_notice() != "Final unlocked"):
-                quit(7)
-                return
-            _key(KEY_ENTER)
-            if panel._stage != 25 or not host.launches.is_empty():
-                quit(8)
-                return
-            _key(KEY_ENTER)
-            if not host.finish(25, 4, 2) or panel._focus != "play" or host.profile.is_complete():
-                quit(9)
-                return
-            _key(KEY_ENTER)
-            host.bank.fail_next = true
-            if (not host.finish(25, 4, 1) or panel._actions != ["retry"] or not host.saving
-                    or not panel._save_notice().is_empty()
-                    or host.profile.is_complete() or host.profile.medal_totals()[4] != 3):
-                quit(10)
-                return
-            _key(KEY_ENTER)
-            if (host.saving or panel._save_notice() != "Campaign complete"
-                    or not host.profile.is_complete() or host.profile.medal_totals()[4] != 5
-                    or panel._focus != "back" or "next" in panel._actions or not panel._unlock_notice().is_empty()):
-                quit(11)
-                return
-            _key(KEY_ENTER)
-            if not panel._result.is_empty() or panel._stage != 25 or panel._skill != 4:
-                quit(12)
-                return
-        elif visit == 1:
-            # From Play, move up to difficulty four, then right to five.
-            _key(KEY_UP)
-            _key(KEY_RIGHT)
-            _key(KEY_ENTER)
-            if panel._skill != 5 or host.profile.best_rank(25, 5) != 0 or not host.launches.is_empty():
-                quit(13)
-                return
-            _key(KEY_TAB)
-            _key(KEY_ENTER)
-            if (not host.finish(25, 5, 2) or panel._focus != "play" or "next" in panel._actions
-                    or panel._save_notice() != "Progress saved"):
-                quit(14)
-                return
-            _key(KEY_ESCAPE)
-        elif visit == 2:
-            if (host.profile.best_rank(25, 4) != 1 or host.profile.best_rank(25, 5) != 2
-                    or host.profile.medal_totals()[4] != 6):
-                quit(15)
-                return
-            # A win on another skill improves its own rank without completing the career again.
-            _key(KEY_ENTER)
-            if (not host.finish(25, 5, 1) or panel._focus != "back" or "next" in panel._actions
-                    or panel._save_notice() != "Progress saved" or not panel._unlock_notice().is_empty()):
-                quit(17)
-                return
-            _key(KEY_ENTER)
-        elif (host.profile.best_rank(25, 4) != 1 or host.profile.best_rank(25, 5) != 1
-                or host.profile.best_awards(25, 4)[4] != 2 or host.profile.best_awards(25, 5)[4] != 2
-                or host.profile.medal_totals()[4] != 8):
-            quit(18)
-            return
-        _key(KEY_ESCAPE)
-        if panel.visible or not host.menu.visible or host.connecting or not host.launches.is_empty():
-            quit(16)
-            return
-        host.free()
-    print("QR_FINAL_OK")
-    quit(0)
-""", encoding="ascii", newline="\n")
-            env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
-                       TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp,
-                       QUADRAY_STATE=str(work / "saves"))
+            shutil.copyfile(Path(__file__).with_name("desktop_campaign_check.gd"), work / "final.gd")
+            env = editor_env(tmp, QUADRAY_STATE=str(work / "saves"))
             # A user argument skips hardware setup and installation discovery.
             result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
                                      "--path", ".", "--script", "final.gd", "--log-file", "test.log",
                                      "--", "--synthetic-final"], cwd=work, env=env, capture_output=True, timeout=60)
             log = (work / "test.log").read_text(encoding="utf-8")
             self.assertEqual(result.returncode, 0, "campaign final replay")
-            self.assertTrue("ERROR:" not in log and "QR_FINAL_OK" in log, "campaign final replay")
+            self.assertTrue("ERROR:" not in log and "QR_FINAL_OK" in log and "QR_MATRIX_OK 130" in log,
+                            "campaign final replay and stage progression")
+
+    @unittest.skipUnless(os.name == "nt" and os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
+                         "Needs Windows process exit codes and the external Godot editor and lab")
+    def test_embedded_career_handoff(self):
+        lab = desktop.external("QUADRAY_LAB")
+        with tempfile.TemporaryDirectory(dir=lab, prefix="handoff-") as tmp:
+            work = Path(tmp)
+            desktop.project(work, latency_session=True)
+            saves = work / "saves"
+            saves.mkdir()
+            shutil.copyfile(Path(__file__).with_name("desktop_campaign_check.gd"), work / "career.gd")
+            env = editor_env(tmp, QUADRAY_STATE=str(saves))
+            for key in ("QR_CAREER_NEXT", "QR_PATH_VIEW", "QR_DESKTOP_WORLD"):
+                env.pop(key, None)
+            base = 0x51520000
+            # Stage one, skill four, slot seven, Reflex On, RT renderer, raw requested.
+            expected = 8320 + 1 + 26 * (3 + 5 * (7 + 8 * (1 + 2 * 2)))
+            resume = None
+            for visit in ("win", "restart", "loss", "reopen", "locked", "foreign", "path"):
+                with self.subTest(visit=visit):
+                    env["QR_FIXTURE_VISIT"] = visit
+                    env["QR_CAREER_KEY"] = ("b" if visit == "foreign" else "a") * 64
+                    env.pop("QR_CAREER_NEXT", None)
+                    if visit in ("restart", "loss"):
+                        env["QR_CAREER_NEXT"] = str(resume)
+                    elif visit == "path":
+                        env.update(QR_CAREER_NEXT=str(expected + 2080), QR_PATH_VIEW="1", QR_DESKTOP_WORLD="1")
+                    elif visit in ("locked", "foreign"):
+                        env["QR_CAREER_NEXT"] = str(expected + (4 if visit == "locked" else 0))
+                    logfile = visit + ".log"
+                    run = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
+                                          "--path", ".", "--script", "career.gd", "--log-file", logfile,
+                                          "--", "--synthetic-career"], cwd=work, env=env,
+                                         capture_output=True, timeout=30)
+                    log = (work / logfile).read_text(encoding="utf-8")
+                    if visit in ("win", "restart"):
+                        self.assertEqual(run.returncode, base + expected)
+                        resume = run.returncode - base
+                    else:
+                        self.assertEqual(run.returncode, 0)
+                    self.assertNotIn("ERROR:", log)
+                    self.assertIn("QR_HANDOFF_OK " + visit, log)
+            self.assertFalse(any(("b" * 64) in item.name for item in saves.iterdir()))
+
+    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
+                         "Needs the external Godot editor and lab")
+    def test_desktop_latency(self):
+        lab = desktop.external("QUADRAY_LAB")
+        with tempfile.TemporaryDirectory(dir=lab, prefix="cadence-") as tmp:
+            work = Path(tmp)
+            desktop.project(work, latency_session=True)
+            (work / "status.gd").write_text("""# SPDX-License-Identifier: GPL-2.0-or-later
+extends SceneTree
+
+var response := "0 0 0 1"
+func transport(command: String) -> String:
+    if command == "REFLEX POLL": return response
+    return "OK" if command == "REFLEX 111 2 1" else "FAULT"
+
+func _initialize() -> void:
+    var status := preload("res://desktop_latency.gd").new()
+    status.setup(transport, true)
+    var packet := PackedByteArray()
+    packet.resize(64)
+    packet.encode_u32(52,111)
+    packet.encode_u32(56,2)
+    var saved := Engine.max_fps
+    Engine.max_fps = 0
+    var code := check(status, packet)
+    status.close()
+    status.free()
+    Engine.max_fps = saved
+    if code == 0: print("QR_CADENCE_OK")
+    quit(code)
+
+func check(s, packet: PackedByteArray) -> int:
+    s.poll(46,false,100)
+    if s.status != "Warming up" or RenderingServer.render_loop_enabled: return 1
+    s.before_draw()
+    if not RenderingServer.render_loop_enabled: return 2
+    s.submitted(110,true,packet,true)
+    response = "1 1 1 1"
+    s.poll(110,false,200)
+    if s.status != "On": return 3
+    s.poll(110,false,950)
+    if s.status != "Tracking lost" or not RenderingServer.render_loop_enabled: return 4
+    s.poll(110,false,960)
+    if RenderingServer.render_loop_enabled: return 5
+    s.poll(110,true,970)
+    if s.visible or Engine.max_fps != 60 or not RenderingServer.render_loop_enabled: return 6
+    s.poll(111,false,1050)
+    if s.status != "Waiting" or Engine.max_fps != 1000: return 7
+    s.before_draw()
+    s.submitted(111,true,packet,true)
+    response = "2 1 0 1"
+    s.poll(112,false,1060)
+    if s.status == "On": return 8
+    response = "3 1 1 1"
+    s.poll(113,false,1070)
+    if s.status != "On": return 9
+    Engine.max_fps = 144
+    s.poll(114,true,1080)
+    if Engine.max_fps != 144: return 10
+    response = "FAULT"
+    s.poll(115,false,1090)
+    if s.status != "Unavailable" or Engine.max_fps != 144 or not RenderingServer.render_loop_enabled: return 11
+    return 0
+""", encoding="ascii", newline="\n")
+            env = editor_env(tmp)
+            result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
+                                     "--path", ".", "--script", "status.gd", "--log-file", "test.log"],
+                                    cwd=work, env=env, capture_output=True, timeout=30)
+            log = (work / "test.log").read_text(encoding="utf-8")
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue("ERROR:" not in log and "QR_CADENCE_OK" in log)
 
     @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
                          "Needs the external Godot editor and lab")
@@ -440,6 +681,7 @@ class Host:
         setup.controls_requested.connect(show_controls)
         controls.apply.connect(apply_controls)
         controls.back.connect(return_to_setup)
+        menu.resume.connect(resume_match)
         menu.match_controls_requested.connect(show_match_controls)
         menu.side_requested.connect(request_side)
         menu.order_requested.connect(request_order)
@@ -540,6 +782,54 @@ class Host:
             simulated_close = true
         else:
             super.shutdown()
+
+class QuickHost:
+    extends Host
+    var failures: Array[String] = []
+
+    func fault(code: String, already_stopped := false) -> void:
+        failures.append(code if already_stopped else "SECOND_STOP")
+
+class EntryHost:
+    extends Host
+
+    func control(request: String) -> String:
+        if request == "STATUS": return "ACTIVE 7 0 0 0 0 0 0 0 0 0"
+        if request == "ACCEPT": return "READY"
+        return super.control(request)
+
+    func check_entry(folder: String, sample: TrainingPlayer, carried: bool) -> int:
+        save_folder = folder
+        active = sample
+        sample.frames = 1
+        sample.camera_epoch = 7
+        sample.suspended = true
+        sample.released = false
+        ready_for_play = false
+        deadline = Time.get_ticks_msec() + 10000
+        _process(0.0)
+        if not ready_for_play or sample.suspended or not sample.captured: return 229
+        var click := InputEventMouseButton.new()
+        click.button_index = MOUSE_BUTTON_LEFT
+        if carried:
+            for down in [true, false]:
+                click.pressed = down
+                click.double_click = down
+                sample.handle(click)
+            if not sample.packets.is_empty(): return 230
+        # A normal hold and a second deliberate shot must both reach the game.
+        for twice in [false, true]:
+            click.double_click = twice
+            click.pressed = true
+            sample.handle(click)
+            if sample.packets != [[1, 8, 1]]: return 231
+            click.double_click = false
+            click.pressed = false
+            sample.handle(click)
+            if sample.packets != [[1, 8, 1], [1, 8, 0]]: return 232
+            sample.packets.clear()
+        active = null
+        return 0
 
 class PeerHost:
     extends Host
@@ -755,6 +1045,37 @@ func double_click(page: Control, at: Vector2) -> void:
             click.double_click = double and down
             root.push_input(click, true)
 
+# The first release hands input back to the match. The next click in the
+# same double-click must not fire, but the following deliberate click must.
+func check_resume(probe: Host, session: TrainingPlayer) -> int:
+    probe.stage = 0
+    for action in ["resume", "restart", "leave", "quit"]:
+        session.packets.clear()
+        session.captured = false
+        session.suspended = true
+        probe.pause_requested = true
+        probe.menu.show_pause()
+        probe.menu.show()
+        probe.menu.set_paused(true)
+        if action != "resume": probe.menu.show_confirmation(action)
+        var page := probe.menu
+        var click := InputEventMouseButton.new()
+        click.button_index = MOUSE_BUTTON_LEFT
+        click.position = page._origin() + page._bounds["resume"].get_center() * page._zoom()
+        for down in [true, false]:
+            click.pressed = down
+            page._gui_input(click)
+        if page.visible or session.suspended or not session.captured or probe.pause_requested: return 226
+        for double in [true, false]:
+            for down in [true, false]:
+                click.pressed = down
+                click.double_click = double and down
+                session.handle(click)
+            if double and not session.packets.is_empty(): return 227
+        if session.packets != [[1, 8, 1], [1, 8, 0]]: return 228
+    probe.stage = -1
+    return 0
+
 func command_line(input: String) -> void:
     for position in range(input.length() + 1):
         var key := InputEventKey.new()
@@ -777,6 +1098,20 @@ func run() -> void:
     if peer_failure:
         quit(peer_failure)
         return
+    var entry_folder := folder.path_join("stage-entry")
+    if DirAccess.make_dir_absolute(entry_folder) != OK:
+        quit(233)
+        return
+    for carried in [false, true]:
+        var entering := EntryHost.new()
+        root.add_child(entering)
+        var incoming := TrainingPlayer.new()
+        var entry_error := entering.check_entry(entry_folder, incoming, carried)
+        incoming.free()
+        entering.free()
+        if entry_error:
+            quit(entry_error)
+            return
     var demos := DemoHost.new()
     root.add_child(demos)
     var sample := TrainingPlayer.new()
@@ -1096,6 +1431,34 @@ func run() -> void:
             quit(200)
             return
         pending.free()
+    # A quick check can lose the FINALIZE race while closing. Wait for STOP
+    # once, preserve retirement errors and leave the career untouched.
+    for retirement in ["IDLE", "DEMO_WRITE", "STOP_FAILED"]:
+        var early := QuickHost.new()
+        root.add_child(early)
+        early.loaded = true
+        early.testing = true
+        early.test_campaign = true
+        early.quick_campaign = true
+        early.stop_busy = true
+        early.stop_status = retirement
+        var location := folder.path_join("early-" + retirement.to_lower())
+        if (DirAccess.make_dir_absolute(location) != OK
+                or early.profile.open_profile(location, "classic", 0, early.catalog_key) != OK
+                or not early.result_pending(true, true) or not early.result_pending(true)
+                or not early.retiring or not early.saving or not early.failures.is_empty()):
+            quit(234)
+            return
+        early.stop_busy = false
+        await process_frame
+        await process_frame
+        var expected: String = "EARLY_RESULT" if retirement == "IDLE" else retirement
+        if (early.failures != [expected] or early.finalized != 1 or early.simulated_close
+                or early.retiring or early.saving or early.close_after_save or early.connecting
+                or early.profile.has_career_results() or not DirAccess.get_files_at(location).is_empty()):
+            quit(235)
+            return
+        early.free()
     # Drive real result processing and reopen the same slot after every save.
     # This synthetic fixture never launches or awards an engine match.
     # Close tier one out of order. Lose, win and replay each boundary.
@@ -1465,33 +1828,32 @@ func run() -> void:
         quit(42)
         return
     probe.video._activate("mode")
-    probe.video._activate("dlss")
-    if not probe.dlss_page.visible or probe.video.visible or not probe.dlss_writable:
+    probe.video._activate("jump")
+    if probe.dlss_page.visible or not probe.video.visible or not probe.dlss_writable:
         quit(150)
         return
-    probe.dlss_page._activate("mode")
-    probe.dlss_page._activate("target")
+    probe.video._change("upscale", 1)
+    probe.video._change("output", -1)
+    probe.video._change("quality", 1)
     if (probe.dlss_page._available() or not probe.dlss_page._choices.is_empty()
             or probe.dlss_page._result.effective != "unconfirmed"
             or not probe.dlss_page._result.requested.is_empty()):
         quit(154)
         return
-    probe.dlss_page._activate("apply")
+    probe.video._activate("dlss")
     if not probe.video.visible or probe.video._draft.mode != 1 or probe.dlss_page.visible:
         quit(151)
         return
-    probe.video._activate("dlss")
-    if probe.dlss_page._draft.mode != "sr" or probe.dlss_page._draft.target != "4k":
+    probe.load_graphics()
+    if (probe.dlss_page._draft.mode != "sr" or probe.dlss_page._draft.target != "4k"
+            or probe.dlss_page._draft.quality != "ultra_performance"):
         quit(152)
         return
-    probe.dlss_page._activate("back")
     probe.video._draft.fps = 137
-    probe.video._activate("dlss")
     probe.display_session._checking = true
     probe.display_session._settle = 0
     output.actual.fps = 111
     probe.update_video()
-    probe.dlss_page._activate("back")
     if probe.video._draft != probe.display_session.current or probe.video._message.is_empty():
         quit(153)
         return
@@ -1955,6 +2317,10 @@ func run() -> void:
         quit(127)
         return
     probe.selecting_roster = false
+    var resume_check := check_resume(probe, session)
+    if resume_check:
+        quit(resume_check)
+        return
     probe.active = null
     probe.connecting = false
     probe.ready_for_play = false
@@ -2033,19 +2399,274 @@ func run() -> void:
     if not player.entered or player.tick != 10 or player.packets != [[1, 1, 1], [1, 8, 1], [1, 5, 1], [1, 5, 0]]:
         quit(6)
         return
+    player.origin = Time.get_ticks_usec() - 1800000
+    for i in 7:
+        player.exercise()
+    if player.tick != 17 or player.packets.size() != 5 or player.packets.back() != [1, 8, 0]:
+        quit(207)
+        return
+    # The long campaign test reads only the displayed camera and HUD.
+    # A one-glyph name centered on the crosshair row, initially transparent.
+    var frame := PackedByteArray()
+    var draw := 64 + 6 * 32
+    var end := draw + 144
+    frame.resize(end + 64)
+    frame.encode_u32(4, 1)
+    frame.encode_u32(8, 6 * 32)
+    frame.encode_u32(draw + 92, 2)
+    frame.encode_u32(draw + 112, 6)
+    frame.encode_u32(draw + 140, 3)
+    for i in 6:
+        frame.encode_float(64 + i * 32, 468.0 if i % 2 else 492.0)
+        frame.encode_float(68 + i * 32, 191.25 if i < 3 else 209.25)
+    player.packets.clear()
+    player.entered = false
+    player.camera_epoch = 1
+    player.submitted_epoch = 1
+    player.automated = true
+    player.training_frame(frame, end, 0)
+    player.training_match = true
+    player.exercise()
+    player.automated = false
+    player.training_frame(frame, end, 0)
+    player.automated = true
+    player.submitted_epoch = 2
+    player.training_frame(frame, end, 0)
+    if player.entered or not player.packets.is_empty():
+        quit(101)
+        return
+    player.submitted_epoch = 1
+    player.training_frame(frame, end, 0)
+    frame.encode_float(end, 120.0)
+    player.training_frame(frame, end, 450)
+    if player.packets != [[1, 1, 1], [1, 8, 1], [1, 8, 0]]:
+        quit(102)
+        return
+    player.packets.clear()
+    frame.encode_float(end + 8, 60.0)
+    player.training_frame(frame, end, 900)
+    player.training_frame(frame, end, 1350)
+    if player.packets != [[2, 1440, 0], [2, 2200, 0]]:
+        quit(103)
+        return
+    player.packets.clear()
+    frame[95] = 127
+    player.training_frame(frame, end, 2200)
+    frame.encode_float(draw + 72, 1.0)
+    player.training_frame(frame, end, 2300)
+    player.training_frame(frame, end, 8000)
+    if not player.training_reported or player.packets != [[1, 8, 1], [1, 8, 0], [2, 45, 0]]:
+        quit(104)
+        return
+    player.packets.clear()
+    probe.life = "DEAD"
+    probe.training_input()
+    player.training_frame(frame, end, 8100)
+    probe.life = "ALIVE"
+    probe.training_input()
+    player.training_frame(frame, end, 8200)
+    player.training_frame(frame, end, 8900)
+    player.training_frame(frame, end, 9100)
+    if player.packets != [[3, 0, 0], [3, 0, 0], [1, 1, 1], [1, 8, 1],
+            [1, 8, 0], [1, 5, 1], [2, 1440, 0], [1, 5, 0]]:
+        quit(105)
+        return
     player.free()
     probe.free()
     print("QR_TRANSITIONS_OK")
     quit(0)
 """, encoding="ascii", newline="\n")
-            env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
-                       TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp)
+            env = editor_env(tmp)
             result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
                                      "--path", ".", "--script", "transitions.gd", "--log-file", "test.log"],
                                     cwd=work, env=env, capture_output=True, timeout=30)
             log = (work / "test.log").read_text(encoding="utf-8")
             self.assertEqual(result.returncode, 0, "transition check")
             self.assertTrue("ERROR:" not in log and "QR_TRANSITIONS_OK" in log, "transition check")
+
+    @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
+                         "Needs the external Godot editor and lab")
+    def test_training_camera_packets(self):
+        lab = desktop.external("QUADRAY_LAB")
+        with tempfile.TemporaryDirectory(dir=lab, prefix="training-") as tmp:
+            work = Path(tmp)
+            desktop.project(work)
+            # Stub only the native receive and render boundaries in the disposable
+            # copy. Keep the desktop adapter's frame validation and input dispatch.
+            script = work / "match.gd"
+            source = script.read_text(encoding="utf-8")
+            receive = 'ClassDB.class_call_static("ArenaTransport", "receive", PackedByteArray())'
+            draw = 'RenderingServer.call_on_render_thread(renderer.draw.bind(b,new_images,mode,snapshot))'
+            self.assertEqual(source.count(receive), 1)
+            self.assertEqual(source.count(draw), 1)
+            source = source.replace(receive, "incoming").replace(draw, "pass")
+            script.write_text(source + "\nvar incoming: Variant\n", encoding="utf-8", newline="\n")
+            (work / "training.gd").write_text("""# SPDX-License-Identifier: GPL-2.0-or-later
+extends SceneTree
+
+class Player:
+    extends "res://match.gd"
+    var packets := []
+    var clock_ms := 0
+    func training_frame(b: PackedByteArray, end: int, _now: int) -> void:
+        super.training_frame(b, end, clock_ms)
+    func emit_packet(kind: int, a: int, b: int) -> void:
+        packets.append([kind, a, b])
+
+# The renderer expands two triangles per glyph in index order. All shadows
+# precede the foreground in the same draw. Geometry before it is unrelated.
+func packet(width: int, alpha: int = 127, x: int = 320, y: int = 170,
+        preceding: int = 0) -> PackedByteArray:
+    var b := PackedByteArray()
+    var prefix := 6 * maxi(1, preceding)
+    var start := 64 + (prefix + 12 * width) * 32
+    var end := start + 2 * 144
+    b.resize(end + 64)
+    b.encode_u32(0, 0x51520004)
+    b.encode_u32(4, 2)
+    b.encode_u32(8, start - 64)
+    b.encode_u32(48, 64)
+    b.encode_u32(56, 7)
+    b.encode_u32(60, 0x51520402)
+    b.encode_float(end, 160.0)
+    b.encode_u32(start + 112, prefix)
+    if preceding:
+        b.encode_u32(start + 92, 2)
+        b.encode_u32(start + 140, 3)
+        for i in prefix:
+            b.encode_u32(64 + i * 32 + 28, 0xffffffff)
+    var draw := start + 144
+    b.encode_float(draw + 72, float(prefix))
+    b.encode_u32(draw + 92, 2)
+    b.encode_u32(draw + 112, 12 * width)
+    b.encode_u32(draw + 124, 960)
+    b.encode_u32(draw + 128, 540)
+    b.encode_u32(draw + 140, 3)
+    var vertex := 64 + prefix * 32
+    for offset in [2, 0]:
+        for glyph in width:
+            for corner in [3, 0, 2, 2, 0, 1]:
+                var left: int = x - width * 8 + glyph * 16 + offset
+                b.encode_float(vertex, (left + (16 if corner in [1, 2] else 0)) * 1.5)
+                b.encode_float(vertex + 4, (y + offset + (16 if corner >= 2 else 0)) * 1.125)
+                b.encode_u32(vertex + 28, (alpha << 24) | (0 if offset else 0xffffff))
+                vertex += 32
+    return b
+
+func check(p: Player) -> int:
+    # The first centered foreground glyph is number 257.
+    var busy := packet(6, 127, 320, 170, 248)
+    if not p.training_cue(busy, busy.size() - 64): return 20
+    var faded := packet(6, 119, 320, 170, 248)
+    if p.training_cue(faded, faded.size() - 64): return 21
+    busy.encode_u32(busy.size() - 64 - 2 * 144 + 112, 6 * 249)
+    if p.training_cue(busy, busy.size() - 64): return 22
+    for width in [3, 6, 11]:
+        var row := packet(width)
+        if not p.training_cue(row, row.size() - 64): return 1
+        var draw := row.size() - 64 - 144
+        var layout := preload("res://hud_layout.gd").plan(row)
+        if (not layout.has(draw) or layout[draw].size() != 1
+                or layout[draw][0].first != 6 or layout[draw][0].count != width * 12): return 15
+        row.encode_u32(draw + 112, width * 6)
+        if p.training_cue(row, row.size() - 64): return 2
+        row.encode_float(draw + 72, 6.0 + width * 6)
+        if not p.training_cue(row, row.size() - 64): return 3
+        for bad in [-1.0, 6.5, NAN, INF, 6.0 + width * 6 + 1]:
+            row.encode_float(draw + 72, bad)
+            if p.training_cue(row, row.size() - 64): return 4
+    for row in [packet(6, 119), packet(6, 255), packet(6, 127, 80), packet(6, 127, 320, 190)]:
+        if p.training_cue(row, row.size() - 64): return 5
+    var other := packet(6)
+    other.encode_u32(other.size() - 64 - 144 + 140, 1)
+    if p.training_cue(other, other.size() - 64): return 6
+    other.encode_u32(other.size() - 64 - 144 + 140, 3)
+    other.encode_u32(other.size() - 64 - 144 + 92, 0)
+    if p.training_cue(other, other.size() - 64): return 7
+
+    p.automated = true
+    p.training_match = true
+    p.initialized = true
+    p.incoming = packet(6)
+    p.step()
+    if not p.pending or p.submitted_epoch != 7 or p.entered or p.packets: return 8
+    p.completed(RID(), 1)
+    p.step()
+    if not p.pending or not p.entered or p.packets != [[1, 1, 1], [1, 8, 1]]: return 9
+    p.completed(RID(), 2)
+    p.packets.clear()
+    # An opening cue keeps attack pressed through the usual 350 ms release.
+    p.clock_ms = 400
+    p.step()
+    if (p.packets or not p.training_fire or p.training_turn_ms != 600
+            or p.training_reported or not p.training_cue_seen): return 10
+    p.completed(RID(), 3)
+    p.clock_ms = 420
+    p.incoming = packet(6, 80)
+    p.step()
+    if p.packets != [[1, 8, 0]]: return 11
+    p.incoming = packet(6)
+    p.step()
+    if p.packets.size() != 1: return 12
+    p.completed(RID(), 4)
+    p.clock_ms = 440
+    p.step()
+    if p.packets != [[1, 8, 0], [1, 8, 1]] or not p.training_reported: return 13
+    p.completed(RID(), 5)
+    var empty := packet(6, 80)
+    empty.resize(empty.size() - 64)
+    empty.encode_u32(48, 0)
+    p.incoming = empty
+    p.step()
+    if p.has_camera or p.submitted_epoch or p.packets.size() != 2: return 14
+    p.completed(RID(), 6)
+    p.incoming = null
+    p.step()
+    if p.pending or p.camera_epoch or p.packets.size() != 2: return 16
+    return 0
+
+func check_scaling(p: Player) -> int:
+    # Simulate the handoff from the render thread, including a fallback
+    # followed by a packet with no camera. No GPU is involved.
+    p.initialized = true
+    p.submitted_epoch = 8
+    p.renderer.frame_route = "DLSS SR"
+    p.renderer.frame_sizes = Vector4i(1408, 792, 2560, 1440)
+    p.completed(RID(), 1)
+    p.renderer.frame_route = ""
+    p.renderer.frame_sizes = Vector4i.ZERO
+    if p.scaling_route != "DLSS SR" or p.scaling_sizes != Vector4i(1408, 792, 2560, 1440): return 17
+    p.completed(RID(), 2)
+    if not p.scaling_route.is_empty() or p.scaling_sizes != Vector4i.ZERO: return 18
+    p.submitted_epoch = 0
+    p.renderer.frame_route = "DLSS RR"
+    p.renderer.frame_sizes = Vector4i(1280, 720, 3840, 2160)
+    p.completed(RID(), 3)
+    if not p.scaling_route.is_empty() or p.scaling_sizes != Vector4i.ZERO: return 19
+    return 0
+
+func _initialize() -> void:
+    var player := Player.new()
+    player.screen = TextureRect.new()
+    player.add_child(player.screen)
+    var result := check(player)
+    player.free()
+    if result == 0:
+        var display := Player.new()
+        result = check_scaling(display)
+        display.free()
+    if result == 0: print("QR_TRAINING_PACKETS_OK")
+    quit(result)
+""", encoding="ascii", newline="\n")
+            env = editor_env(tmp)
+            result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
+                                     "--path", ".", "--script", "training.gd", "--log-file", "test.log"],
+                                    cwd=work, env=env, capture_output=True, timeout=30)
+            log = (work / "test.log").read_text(encoding="utf-8")
+            self.assertEqual(result.returncode, 0, "training camera check")
+            self.assertTrue("ERROR:" not in log and "QR_TRAINING_PACKETS_OK" in log, "training camera check")
+            self.assertEqual(log.splitlines().count("QR_TRAINING_CUE_SEEN"), 1)
+            self.assertEqual(log.splitlines().count("QR_TRAINING_CUE_BURST"), 1)
 
     @unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
                          "Needs the external Godot editor and lab")
@@ -2077,7 +2698,9 @@ func _initialize() -> void:
         [Vector2i(2560, 1440), [160, 120, 80, 60]],
         [Vector2i(3440, 1440), [160, 120, 80, 60]],
         [Vector2i(3840, 2160), [240, 160, 120, 80, 60]],
-        [Vector2i(7680, 4320), [240, 160, 120, 80, 60]],
+        [Vector2i(5120, 2880), [320, 240, 160, 120, 80, 60]],
+        [Vector2i(7680, 4320), [480, 240, 160, 120, 80, 60]],
+        [Vector2i(15360, 8640), [480, 240, 160, 120, 80, 60]],
     ]
     for i in cases.size():
         var pixels: Vector2i = cases[i][0]
@@ -2090,8 +2713,7 @@ func _initialize() -> void:
     print("QR_EXTENTS_OK")
     quit(0)
 """, encoding="ascii", newline="\n")
-            env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, USERPROFILE=tmp, HOME=tmp,
-                       TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp)
+            env = editor_env(tmp)
             result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
                                      "--path", ".", "--script", "extents.gd", "--log-file", "test.log"],
                                     cwd=work, env=env, capture_output=True, timeout=30)
@@ -2103,7 +2725,7 @@ func _initialize() -> void:
         text = (desktop.HERE/"native.gd").read_text(encoding="utf-8")
         adapted = desktop.match_adapter(text)
         self.assertIn("renderer.init.bind(completed)", text)
-        self.assertIn("renderer.init.bind(completed, root.size)", adapted)
+        self.assertIn("renderer.init.bind(completed, root.size if output_size == Vector2i.ZERO else output_size)", adapted)
         for marker in ("extends Node", "menu_requested", "restart_requested",
                        "func retire()", "live_test", "step()", "router.route(event)", "router.reset()"):
             self.assertIn(marker, adapted)
@@ -2227,6 +2849,15 @@ int main(int argc, char **) {
             parent.rmdir()
             self.assertEqual(run("cache").returncode, 0)
             self.assertTrue(child.is_dir())
+            shaders = private/"Godot"/"app_userdata"/"QuadRay Arena"/"shader_cache"
+            self.assertTrue(shaders.is_dir())
+            shaders.rmdir()
+            shaders.write_bytes(b"fixture")
+            self.assertEqual(run("cache").stdout, b"ROOT_UNSAFE")
+            self.assertEqual(shaders.read_bytes(), b"fixture")
+            shaders.unlink()
+            self.assertEqual(run("cache").returncode, 0)
+            self.assertTrue(shaders.is_dir())
             existing = child/"keep"
             existing.write_bytes(b"unchanged")
             self.assertEqual(run("cache").returncode, 0)

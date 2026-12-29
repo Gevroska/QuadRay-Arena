@@ -47,7 +47,7 @@ enum { GLS_ATEST_GT_0 = 0x10000000, GLS_ATEST_LT_80 = 0x20000000, GLS_ATEST_GE_8
        GLS_SRCBLEND_SRC_ALPHA = 0x05, GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA = 0x60 };
 enum { IMGFLAG_CLAMPTOEDGE = 0x40 };
 typedef struct { unsigned texnum, flags; } image_t;
-enum { GF_SIN = 1 };
+enum { GF_SIN = 1, GF_SQUARE };
 enum { TMOD_SCROLL = 1, TMOD_TURBULENT, TMOD_SCALE, TMOD_ROTATE, TMOD_STRETCH,
        TMOD_TRANSFORM, TMOD_ENTITY_TRANSLATE };
 typedef struct {
@@ -61,7 +61,7 @@ typedef struct {
     texModInfo_t *texMods;
 } textureBundle_t;
 typedef struct { float base, amplitude, phase, frequency; int func; } waveForm_t;
-enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, CGEN_WAVEFORM = 2, CGEN_IDENTITY_LIGHTING = 3,
+enum { CGEN_IDENTITY = 0, CGEN_VERTEX = 1, CGEN_WAVEFORM = 2, CGEN_IDENTITY_LIGHTING = 3, CGEN_LIGHTING_DIFFUSE = 4,
        AGEN_IDENTITY = 0, AGEN_SKIP = 1, AGEN_VERTEX = 2, AGEN_LIGHTING_SPECULAR = 3 };
 typedef struct {
     unsigned stateBits;
@@ -142,6 +142,7 @@ static struct {
     int numShaders, numSkins;
     shader_t *shaders[5], *defaultShader;
     skin_t *skins[2];
+    image_t *whiteImage;
     float sinTable[FUNCTABLE_SIZE];
 } tr;
 #include "world_models.h"
@@ -296,6 +297,48 @@ static void materials(void) {
     shaders[1].numDeforms = 1;
     assert(append() && world.surfaces == 2 && world.omitted == 2 && !world.triangles);
     shaders[1].numDeforms = 0;
+}
+
+static void lit_skin(void) {
+    // The paint is the second pass. Its generated specular alpha is not
+    // a hole in the mesh, even when the underlying image has transparency.
+    shaderStage_t light = stages[1], paint = stages[2];
+    light.active = paint.active = 1;
+    light.stateBits = GLS_DEPTHMASK_TRUE;
+    light.rgbGen = CGEN_LIGHTING_DIFFUSE;
+    light.alphaGen = AGEN_SKIP;
+    paint.stateBits = GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_SRC_ALPHA;
+    paint.rgbGen = CGEN_IDENTITY;
+    paint.alphaGen = AGEN_LIGHTING_SPECULAR;
+    shader_t active = {.sort = SS_OPAQUE, .numUnfoggedPasses = 2, .stages = {&light, &paint}};
+    shaders[3].remappedShader = &active;
+    tr.whiteImage = &images[1];
+    reset();
+    entity.customSkin = 1;
+    model.numLods = 2;
+    model.md3[1] = model.md3[0];
+    lookup.actor_flags = QR_ACTOR_NO_SHADOW;
+    assert(append() && world.table[0].texture == 12 && !world.table[0].cutoff);
+    assert(world.table[0].flags == (1u | QR_ACTOR_NO_SHADOW) && world.approximate == 1);
+    assert(world.vertices[0].uv[0] == -0.5f && world.vertices[0].uv[1] == 1.25f);
+    light.alphaGen = AGEN_IDENTITY;
+    entity.backlerp = 0.75f;
+    assert(append() && world.materials == 1 && world.vertices[3].material == 0);
+    // Keep an unrelated mesh with an ordinary base on the original path.
+    entity.customSkin = 0;
+    assert(append() && world.table[1].texture == 11 && world.vertices[6].material == 1);
+    reset();
+    entity.customSkin = 1;
+    paint.alphaGen = AGEN_IDENTITY;
+    assert(append() && world.table[0].texture == 11);
+    paint.alphaGen = AGEN_LIGHTING_SPECULAR;
+    tr.whiteImage = &images[4];
+    assert(append() && world.materials == 1);
+    tr.whiteImage = &images[1];
+    paint.bundle[0].numTexMods = 1;
+    assert(append() && world.materials == 1);
+    tr.whiteImage = NULL;
+    shaders[3].remappedShader = NULL;
 }
 
 static void unlit_identity(void) {
@@ -472,7 +515,7 @@ static void malformed(void) {
 
 #ifdef _WIN32
 enum { MAX_MOD_KNOWN = 4, MAX_MAP_MODELS = 1024, MOD_BRUSH = 2, MAX_REFENTITIES = 1023, RT_MODEL = 1,
-       RF_FIRST_PERSON = 4, RF_THIRD_PERSON = 8, RF_DEPTHHACK = 16, RF_NOSHADOW = 32, RF_CROSSHAIR = 64 };
+       RF_FIRST_PERSON = 4, RF_THIRD_PERSON = 8, RF_DEPTHHACK = 16, RF_NOSHADOW = 32, RF_CROSSHAIR = 64, RF_MINLIGHT = 128 };
 typedef struct { refEntity_t e; } wrapped_t;
 typedef struct { float origin[3], color[3], radius; int additive; } dlight_t;
 typedef struct {
@@ -621,6 +664,50 @@ static void check_ranges(unsigned version, unsigned triangles, unsigned lamps,
     }
 }
 
+static void pickup_ranges(void) {
+    trRefdef_t *view = &backEnd.refdef;
+    trRefdef_t saved = *view;
+    wrapped_t items[2] = {{entity}, {entity}};
+    *view = (trRefdef_t){.time = 2048, .num_entities = 1, .entities = items,
+                         .qr_serial = 1, .qr_snapshot = 40};
+    for (unsigned frame = 0; frame < 9; ++frame) {
+        double yaw = (view->time & 2047) * (6.283185307179586 / 2048.0);
+        float x = 1.5 * cos(yaw), y = 1.5 * sin(yaw);
+        items[0].e = (refEntity_t){.renderfx = RF_MINLIGHT, .hModel = 1, .reType = RT_MODEL,
+            .nonNormalizedAxes = 1, .axis = {{x,y,0},{-y,x,0},{0,0,1.5f}},
+            .origin = {10,20,30 + (float)frame}};
+        items[1] = items[0];
+        view->num_entities = frame == 3 ? 2 : 1;
+        if (frame == 5) items[0].e.axis[2][2] = 1.4f;
+        if (frame == 7) items[0].e.renderfx = 0;
+        if (frame == 2) view->qr_serial++;
+        QR_CaptureActors(4, 2048);
+        assert(!qr_frame.failed && qr_actors->triangles == (unsigned)view->num_entities);
+        if (frame == 5 || frame == 7) assert(!qr_ranges.count);
+        else {
+            const unsigned keys[] = {256,256,257,258,260,0,261,0,262};
+            assert(qr_ranges.count == (unsigned)view->num_entities && qr_ranges.magic == 0x51525002u);
+            assert(qr_ranges.ranges[0][0] == keys[frame] && qr_ranges.ranges[0][1] == 0 &&
+                   qr_ranges.ranges[0][2] == 1);
+            if (frame == 3) assert(qr_ranges.ranges[1][0] == 259);
+            static unsigned char packet[48 + QR_ACTOR_PREFIX + 240 + 40];
+            unsigned size = qr_frame_size(sizeof(packet));
+            assert(size == 48 + QR_ACTOR_PREFIX + qr_ranges.count * 120 + 16 + qr_ranges.count * 12);
+            qr_write_frame(packet);
+            QRActorHeader header;
+            memcpy(&header, packet, sizeof(header));
+            assert(header.version == 0x51524605u && !header.count);
+            uint32_t expected[] = {0x51525002u, view->qr_serial, view->qr_snapshot, qr_ranges.count,
+                                   keys[frame], 0, 1, 259, 1, 1};
+            assert(!memcmp(packet + 48 + header.bytes, expected, 16 + qr_ranges.count * 12));
+        }
+        view->qr_serial++;
+        view->qr_snapshot++;
+        view->time += 16;
+    }
+    *view = saved;
+}
+
 static void brush_ranges(QRWorld *section) {
     int indices[] = {0, 1, 2};
     drawVert_t verts[3] = {{.xyz = {0, 0, 0}}, {.xyz = {1, 0, 0}}, {.xyz = {0, 1, 0}}};
@@ -647,6 +734,7 @@ static void brush_ranges(QRWorld *section) {
                          .qr_serial = 17, .qr_snapshot = 53, .qr_brush = {2u, [7] = 1u << 31}};
     section->generation = (unsigned)++shared->epoch;
     const uint32_t initial[] = {255, 0, 1, 1, 2, 1}, reordered[] = {1, 0, 1, 255, 2, 1};
+    pickup_ranges();
     // Two tracked movers surround an untracked MD3 with handle 1.
     check_ranges(5, 3, 0, 40, 2, initial);
     check_ranges(2, 3, 0, 39, 0, NULL);
@@ -995,6 +1083,7 @@ int main(void) {
     tr.defaultShader->defaultShader = 1;
     motion();
     materials();
+    lit_skin();
     unlit_identity();
     native_environment();
     malformed();

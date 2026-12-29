@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Private to the GL1 renderer translation unit. See NOTICE.md and COPYING.
 #pragma once
+#include <float.h>
 #include <math.h>
 #include <stddef.h>
 
@@ -68,15 +69,15 @@ static int qr_world_light_only(const shader_t *shader, const unsigned *texture_i
     return 1;
 }
 
-// A still texture can pulse through vertex color. Require a bounded sine
+// A still texture can pulse through vertex color. Require a bounded wave
 // and no shader time clamp. GL1 supplies the tint on the additive draw.
-static int qr_world_pulse(const shader_t *shader, const shaderStage_t *stage, float max_hz) {
+static int qr_world_pulse(const shader_t *shader, const shaderStage_t *stage, int shape, float max_hz) {
     if (stage->rgbGen != CGEN_WAVEFORM ||
         (stage->alphaGen != AGEN_IDENTITY && stage->alphaGen != AGEN_SKIP) ||
         !qr_world_uv_value(shader->clampTime) || shader->clampTime != 0 ||
         !qr_world_uv_value(shader->timeOffset)) return 0;
     const waveForm_t *wave = &stage->rgbWave;
-    return wave->func == GF_SIN &&
+    return (int)wave->func == shape &&
            qr_world_finite(wave->base) && wave->base >= 0 && wave->base <= 1 &&
            qr_world_finite(wave->amplitude) && wave->amplitude > 0 && wave->amplitude <= 1 &&
            qr_world_finite(wave->phase) && fabsf(wave->phase) <= 1 &&
@@ -93,7 +94,7 @@ static int qr_world_split_lamp(const shader_t *shader, const textureBundle_t *ba
         shader->stages[0]->stateBits != GLS_DEPTHMASK_TRUE ||
         shader->stages[1]->stateBits != (GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_SRC_ALPHA) ||
         shader->stages[2]->stateBits != (GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE) ||
-        !qr_world_pulse(shader, shader->stages[2], 16.0f)) return 0;
+        !qr_world_pulse(shader, shader->stages[2], GF_SIN, 16.0f)) return 0;
 
     unsigned ids[3];
     for (int i = 0; i < 3; ++i) {
@@ -142,7 +143,7 @@ static int qr_world_composited(const shader_t *shader, const textureBundle_t *ba
     if (glow->numImageAnimations >= 2) return 1;
     if (glow->numImageAnimations != 0) return 0;
     const shaderStage_t *stage = shader->stages[1];
-    if (qr_world_pulse(shader, stage, 8.0f)) return 1;
+    if (qr_world_pulse(shader, stage, GF_SIN, 8.0f)) return 1;
 
     // A constant glow already supplies the visible lamp detail. Keep the
     // area source for other rays without lighting the entire camera tile.
@@ -179,6 +180,102 @@ static int qr_world_valid_mods(const textureBundle_t *bundle, int stationary_bas
         } else if (!stationary_base || mod->type != TMOD_ENTITY_TRANSLATE) return 0;
     }
     return 1;
+}
+
+// These layers use one registered image and an exact modifier chain.
+static unsigned qr_world_layer_image(const textureBundle_t *map, int baked, int mods,
+                                     const unsigned *ids) {
+    if (!!map->isLightmap != baked || map->tcGen != (baked ? TCGEN_LIGHTMAP : TCGEN_TEXTURE) ||
+        map->isVideoMap || map->numImageAnimations || map->numTexMods != mods ||
+        (mods && !qr_world_valid_mods(map, 0))) return 0;
+    for (size_t j = 1; j < sizeof(map->image) / sizeof(map->image[0]); ++j)
+        if (map->image[j]) return 0;
+    unsigned image = qr_world_texture_id(map->image[0], ids);
+    return image < QR_TEXTURES ? image : 0;
+}
+
+static int qr_world_single_layer(const shaderStage_t *stage) {
+    const textureBundle_t *extra = stage->bundle + 1;
+    if (extra->isLightmap || extra->isVideoMap || extra->numImageAnimations || extra->numTexMods)
+        return 0;
+    for (size_t j = 0; j < sizeof(extra->image) / sizeof(extra->image[0]); ++j)
+        if (extra->image[j]) return 0;
+    return 1;
+}
+
+// GL1 divides by the stretch wave. Keep the denominator clear of zero.
+static int qr_world_stretch(const texModInfo_t *mod) {
+    return mod->type == TMOD_STRETCH && mod->wave.func == GF_SIN &&
+           mod->wave.base - fabs(mod->wave.amplitude) >= 0.125;
+}
+
+// A lightmapped surface can carry one moving pulse, or a stationary pulse
+// followed by a moving glow. GL1 may fold just the lightmap into the base.
+// Both additive draws already reach the camera with the original vertex
+// colors and UVs. Keep the compiler light for secondary rays only.
+static int qr_world_moving_glow(const shader_t *shader, const textureBundle_t *base,
+                                const unsigned *ids) {
+    int folded = shader->multitextureEnv == GL_MODULATE;
+    int layers = shader->numUnfoggedPasses + folded;
+    if ((layers != 3 && layers != 4) || (!folded && shader->multitextureEnv) ||
+        shader->sort != SS_OPAQUE || shader->defaultShader || shader->numDeforms ||
+        shader->polygonOffset || base != shader->stages[0]->bundle) return 0;
+    const unsigned add = GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE;
+    const unsigned states[] = {GLS_DEPTHMASK_TRUE, GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ZERO, add, add};
+    for (int i = 0; i < shader->numUnfoggedPasses; ++i) {
+        const shaderStage_t *stage = shader->stages[i];
+        if (!stage->active || stage->isDetail || stage->stateBits != states[i ? i + folded : 0] ||
+            (stage->alphaGen != AGEN_IDENTITY && stage->alphaGen != AGEN_SKIP) ||
+            (i < 2 - folded && stage->rgbGen != CGEN_IDENTITY) ||
+            ((i || !folded) && !qr_world_single_layer(stage))) return 0;
+    }
+    const shaderStage_t *pulse = shader->stages[2 - folded];
+    const shaderStage_t *moving = shader->stages[layers - 1 - folded];
+    if (!qr_world_pulse(shader, pulse, GF_SIN, 16.0f)) return 0;
+    int stretch = layers == 4 && moving->rgbGen == CGEN_WAVEFORM;
+    unsigned diffuse = qr_world_layer_image(base, 0, 0, ids);
+    unsigned light = qr_world_layer_image(folded ? base + 1 : shader->stages[1]->bundle, 1, 0, ids);
+    unsigned glow = qr_world_layer_image(moving->bundle, 0, stretch ? 1 : 2, ids);
+    if (!diffuse || !light || !glow || diffuse == light || glow == diffuse || glow == light) return 0;
+    if (layers == 4) {
+        unsigned still = qr_world_layer_image(pulse->bundle, 0, 0, ids);
+        if (!still || still == diffuse || still == light) return 0;
+    }
+    const texModInfo_t *mods = moving->bundle[0].texMods;
+    if (stretch) return qr_world_pulse(shader, moving, GF_SQUARE, 16.0f) && qr_world_stretch(mods);
+    return (layers == 3 || moving->rgbGen == CGEN_IDENTITY || moving->rgbGen == CGEN_IDENTITY_LIGHTING) &&
+           mods[0].type == TMOD_SCALE && mods[0].scale[0] > 0 && mods[0].scale[1] > 0 &&
+           mods[1].type == TMOD_SCROLL;
+}
+
+// The static atlas cannot express stretch before rotation. Keep the base
+// stationary and identify the outer cover for native replay of both inner
+// alpha layers. Never set the paired-rotation bit for this five-pass layout.
+static unsigned qr_world_moving_cover(const shader_t *shader, const unsigned *ids) {
+    if (shader->numUnfoggedPasses != 5 || shader->multitextureEnv || shader->sort != SS_OPAQUE ||
+        shader->defaultShader || shader->numDeforms || shader->polygonOffset || shader->qr_surface_light ||
+        !qr_world_uv_value(shader->clampTime) || shader->clampTime != 0 ||
+        !qr_world_uv_value(shader->timeOffset)) return 0;
+    const unsigned alpha = GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+    const unsigned states[] = {GLS_DEPTHMASK_TRUE, alpha, alpha, alpha,
+                               GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE_MINUS_DST_ALPHA};
+    unsigned images[5];
+    for (int i = 0; i < 5; ++i) {
+        const shaderStage_t *stage = shader->stages[i];
+        if (!stage->active || stage->isDetail || stage->stateBits != states[i] ||
+            stage->rgbGen != CGEN_IDENTITY ||
+            (stage->alphaGen != AGEN_IDENTITY && stage->alphaGen != AGEN_SKIP) ||
+            !qr_world_single_layer(stage)) return 0;
+        images[i] = qr_world_layer_image(stage->bundle, i == 4, i < 3 ? 2 : 0, ids);
+        if (!images[i]) return 0;
+        if (i < 3) {
+            const texModInfo_t *mods = stage->bundle[0].texMods;
+            if (mods[i ? 0 : 1].type != TMOD_ROTATE || !qr_world_stretch(&mods[i ? 1 : 0])) return 0;
+        }
+    }
+    for (int i = 0; i < 4; ++i)
+        if (images[i] == images[4]) return 0;
+    return images[0] == images[3] ? 0 : images[3];
 }
 
 // Paired rotation v1 uses the two atlas rectangles three times. The
@@ -355,7 +452,10 @@ static int qr_world_material(const shader_t *shader, const unsigned *texture_ids
     if (!mask && (blend || shader->sort == SS_SEE_THROUGH)) return 0;
     if (mask == GLS_ATEST_LT_80) return 0;
     if (mask && mask != GLS_ATEST_GE_80 && mask != GLS_ATEST_GT_0) return -1;
-    material->cutoff = mask == GLS_ATEST_GE_80 ? 0.5f : mask ? 1.0f / 255.0f : 0.0f;
+    // GT_0 compares filtered alpha. A partly covered tap can be positive
+    // but below one byte step. The ray test is inclusive and zero disables
+    // it, so use the smallest positive normal float as its lower bound.
+    material->cutoff = mask == GLS_ATEST_GE_80 ? 0.5f : mask ? FLT_MIN : 0.0f;
     material->roughness = 0.7f;
     material->texture = 0;
     material->flags = shader->defaultShader || shader->numDeforms || blend;
@@ -405,6 +505,7 @@ static int qr_world_material(const shader_t *shader, const unsigned *texture_ids
     if (static_uv && !mask && passes > 1 && selected == shader->stages[0]->bundle) {
         if (!shader->multitextureEnv)
             cover = qr_world_cover(shader, texture_ids, !selected->numTexMods || has_uv);
+        if (!cover && !has_uv) cover = qr_world_moving_cover(shader, texture_ids);
         if (!cover) cover = qr_world_environment_cover(shader, texture_ids, static_uv);
     }
     if (!cover && !has_uv && static_uv && !mask && selected == shader->stages[0]->bundle) {
@@ -416,7 +517,8 @@ static int qr_world_material(const shader_t *shader, const unsigned *texture_ids
     if (shader->qr_surface_light) {
         material->flags |= 1u | (shader->qr_surface_light << 16);
         if (static_uv && selected && !mask && !cover &&
-            shader->qr_surface_light <= 65535u && qr_world_composited(shader, selected, texture_ids))
+            shader->qr_surface_light <= 65535u && (qr_world_composited(shader, selected, texture_ids) ||
+            qr_world_moving_glow(shader, selected, texture_ids)))
             material->flags |= QR_WORLD_COMPOSITED;
     }
     return 1;

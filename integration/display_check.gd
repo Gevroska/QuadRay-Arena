@@ -7,6 +7,7 @@ const Platform := preload("res://video_platform.gd")
 const Profile := preload("res://profile.gd")
 const SMALL := {"primary": false, "size": Vector2i(1280, 720), "usable": Vector2i(1280, 680), "hz": 60}
 const BIG := {"primary": true, "size": Vector2i(2560, 1440), "usable": Vector2i(2560, 1400), "hz": 144}
+const ODD := {"primary": true, "size": Vector2i(1919, 1079), "usable": Vector2i(1880, 1040), "hz": 75}
 const REQUEST := {"monitor": 1, "mode": 2, "width": 1280, "height": 720, "fps": 137, "sync": 0}
 var failed := false
 
@@ -28,16 +29,236 @@ class Adapter:
     func matches(values: Dictionary) -> bool:
         return shown == values
 
+# Exercise the real protocol and lease code without a window or OS calls.
+class TimingAdapter extends "res://video_platform.gd":
+    var original := [Vector3i(1280, 720, 60), Vector3i(2560, 1440, 144)]
+    var live := original.duplicate()
+    var commands: Array[String] = []
+    var deny_restore := false
+    var deny_set := false
+    var ignore_set := false
+    var shown := Display.DEFAULTS.duplicate()
+
+    func _init() -> void:
+        transport = command
+
+    func command(text: String) -> String:
+        if text == "DISPLAY_RELEASE":
+            commands.append(text)
+            if deny_restore: return "DISPLAY_RESTORE"
+            live = original.duplicate()
+            return "READY"
+        var args := text.split(" ")
+        var i := 0 if args[1] == "0" else 1
+        var mode: Vector3i = live[i]
+        if args[3].to_int() != mode.x or args[4].to_int() != mode.y:
+            return "DISPLAY_UNAVAILABLE"
+        if args[0] == "DISPLAY_MODES":
+            return "MODES %d 1280 720 60 1280 720 120 2560 1440 144" % mode.z
+        commands.append(text)
+        if deny_set: return "DISPLAY_UNAVAILABLE"
+        if not ignore_set:
+            live[i] = Vector3i(args[5].to_int(), args[6].to_int(), args[7].to_int())
+        return "READY"
+
+    func screens() -> Array:
+        var result := []
+        for i in live.size():
+            var mode: Vector3i = live[i]
+            var size := Vector2i(mode.x, mode.y)
+            result.append(_describe({"size": size, "usable": size - Vector2i(0, 40),
+                    "position": Vector2i(1280 * i, 0), "hz": mode.z, "primary": i == 1}, i))
+        return result
+
+    func apply(values: Dictionary) -> bool:
+        var i := Display.index(values, screens())
+        if i < 0 or not _switch(values, i):
+            release()
+            return false
+        shown = values.duplicate()
+        return true
+
+    func matches(values: Dictionary) -> bool:
+        var current := screens()
+        var i := Display.index(values, current)
+        return i >= 0 and shown == values and _timing_matches(values, i, current[i])
+
 func check(condition: bool, label: String) -> void:
     if not condition:
         failed = true
         push_error("Display check failed: " + label)
+
+class StageProbe:
+    extends Platform
+    var moves: Array = []
+
+    func _finish_move(monitor: int, rect: Rect2i) -> void:
+        moves.append([monitor, rect])
+
+func _window_choices() -> void:
+    for screen: Dictionary in [SMALL, BIG, ODD]:
+        var choices := Display.window_sizes(screen)
+        check(choices.back() == screen.size and choices.count(screen.size) == 1, "one native size")
+        for size: Vector2i in choices:
+            check(size == screen.size or (size in Display.SIZES and size.x + 32 <= screen.usable.x
+                    and size.y + 64 <= screen.usable.y), "smaller windows leave room for decorations")
+    check(Display.window_sizes({}).is_empty()
+            and Display.window_sizes({"size": Vector2i(640, 360), "usable": Vector2i(641, 360)}).is_empty(),
+            "exclude impossible screen geometry")
+    var screen := Rect2i(Vector2i(-1919, 12), ODD.size)
+    var usable := Rect2i(screen.position + Vector2i(39, 39), ODD.usable)
+    var offset := Rect2i(screen.position + Vector2i.ONE, screen.size)
+    var probe := StageProbe.new()
+    probe._stage_move(0, screen, 10)
+    probe.settle_window(13)
+    check(probe.moves.is_empty(), "wait for style and size notifications")
+    probe._stage_move(1, usable, 13)
+    probe.settle_window(14)
+    check(probe.moves.is_empty(), "superseded move cannot run after revert")
+    probe.settle_window(17)
+    probe.settle_window(18)
+    check(probe.moves == [[1, usable]], "one final move for the current placement")
+    probe._stage_move(0, screen, 20)
+    probe.release()
+    probe.settle_window(50)
+    check(probe.moves.size() == 1, "shutdown cancels pending placement")
+    check(Platform.window_fits(ODD.size, true, screen, screen, usable)
+            and not Platform.window_fits(ODD.size, false, screen, screen, usable)
+            and not Platform.window_fits(ODD.size, true, offset, screen, usable),
+            "native window must be frameless and aligned to the monitor")
+    var client := Vector2i(1280, 720)
+    var frame := Rect2i(usable.position, client + Vector2i(32, 64))
+    check(Platform.window_fits(client, false, frame, screen, usable)
+            and not Platform.window_fits(client, true, frame, screen, usable), "restore decorations")
+    frame.position.y -= 1
+    check(not Platform.window_fits(client, false, frame, screen, usable), "clipped title bar")
+
+func _native_restore(dir: String) -> void:
+    var adapter := Adapter.new()
+    adapter.live = [SMALL, ODD]
+    var full := REQUEST.duplicate()
+    full.width = ODD.size.x
+    full.height = ODD.size.y
+    var session := Session.new(adapter)
+    session.open(dir, false, 0)
+    session.begin(full, 100)
+    adapter.shown.mode = 1
+    session.keep(200)
+    check(adapter.shown == Display.DEFAULTS and session.trial.is_empty()
+            and DirAccess.get_files_at(dir).is_empty(), "reject promotion to exclusive fullscreen")
+    session.begin(full, 300)
+    session.keep(400)
+    var restored := Session.new(adapter)
+    restored.open(dir, false, 500)
+    check(restored.current == full and adapter.shown == full, "restore odd monitor size from disk")
+    restored.begin(REQUEST, 3000)
+    restored.cancel(3100)
+    check(adapter.shown == full, "revert smaller window to full-size window")
+    adapter.live = [SMALL, BIG]
+    var moved := Session.new(adapter)
+    moved.open(dir, false, 4000)
+    check(moved.current == Display.safe(adapter.live) and moved.writable,
+            "unsupported saved native size falls back without invalidating the bank")
+    adapter.live = [SMALL, ODD]
+    var reconnected := Session.new(adapter)
+    reconnected.open(dir, false, 5000)
+    check(reconnected.current == full, "reconnect retains the original native size")
+
+func _exclusive(dir: String) -> void:
+    var backend := TimingAdapter.new()
+    var choice := REQUEST.duplicate()
+    choice.mode = 1
+    choice.hz = 120
+    for bad in [true, -1, 1, 1001, 120.0, "120", 1 << 32]:
+        var invalid := choice.duplicate()
+        invalid.hz = bad
+        check(not Display.valid(invalid), "strict optional timing")
+    for reply in ["", "DISPLAY_UNAVAILABLE", "MODES 60", "MODES 60 1280 720",
+            "MODES 60 1280 720 120", "MODES 60 1280 720 60 1280 720 60",
+            "MODES 60 1280 720 120 1280 720 60", "MODES 60 1280 720 +60",
+            "MODES 60 1280 720 60 4294968576 720 120"]:
+        check(Platform.timings(reply, SMALL.size).is_empty(), "invalid timing table")
+    check(not Display.supports(choice, [SMALL, BIG]), "no transport cannot request timings")
+    var system := choice.duplicate()
+    system.hz = 0
+    check(backend.apply(system) and backend.commands.is_empty(), "system timing leaves desktop alone")
+    var session := Session.new(backend)
+    session.open(dir, false, 0)
+    session.begin(choice, 100)
+    var screen: Dictionary = backend.screens()[1]
+    check(screen.active_mode == Vector3i(1280, 720, 120) and screen.size == BIG.size
+            and screen.hz == BIG.hz and not session.poll(2100), "verify new timing against live mode")
+    session.keep(2200)
+    check(session.current == choice and backend.commands.size() == 1, "keep explicit refresh")
+    var next := choice.duplicate()
+    next.hz = 60
+    session.begin(next, 3000)
+    check(backend.commands.back() == "DISPLAY_SET 1280 0 1280 720 1280 720 60",
+            "same monitor uses new live dimensions")
+    check(session.poll(18000) and backend.matches(choice), "timeout restores old exclusive timing")
+    next.monitor = 0
+    session.begin(next, 19000)
+    check(backend.commands[-2] == "DISPLAY_RELEASE" and backend.matches(next), "release before move")
+    session.focus_changed(false, 19500)
+    check(session.poll(19500) and session.trial.is_empty() and backend.live == backend.original,
+            "focus loss releases trial without reapplying in background")
+    session.focus_changed(true, 20000)
+    session.poll(20000)
+    check(session.poll(22000) and session.available() and backend.matches(choice),
+            "resume confirmed timing after focus returns")
+    backend.deny_restore = true
+    session.focus_changed(false, 23000)
+    session.poll(23000)
+    session.focus_changed(true, 23100)
+    session.poll(23100)
+    check(not session.available() and backend.commands.back() == "DISPLAY_RELEASE",
+            "failed restore blocks new sets")
+    backend.deny_restore = false
+    session.poll(24100)
+    session.poll(26100)
+    check(backend.matches(choice) and session.shutdown() and backend.live == backend.original,
+            "release kept lease at shutdown")
+    var reopened := Session.new(backend)
+    reopened.open(dir, false, 27000)
+    check(reopened.current == choice and backend.matches(choice), "reopen explicit timing")
+    reopened.begin(system, 30000)
+    check(backend.live == backend.original and backend.matches(system), "return to desktop timing")
+    reopened.cancel(31000)
+    check(backend.matches(choice) and reopened.shutdown(), "cancel system timing")
+    backend.ignore_set = true
+    check(not backend.apply(choice) and backend.commands.back() == "DISPLAY_RELEASE",
+            "reject false successful set")
+    backend.ignore_set = false
+    backend.deny_set = true
+    check(not backend.apply(choice) and backend.commands.back() == "DISPLAY_RELEASE",
+            "release after a failed set")
+    backend.deny_set = false
+    var changed := Session.new(backend)
+    changed.open(dir, false, 32000)
+    changed.focus_changed(false, 32100)
+    changed.poll(32100)
+    backend.live[1] = Vector3i(1280, 720, 60)
+    changed.focus_changed(true, 33000)
+    changed.poll(33000)
+    check(changed.current == Display.safe(backend.screens()) and backend.commands.back() == "DISPLAY_RELEASE",
+            "do not override a changed desktop on focus regain")
 
 func _initialize() -> void:
     var dir := OS.get_environment("QR_SLOT_TEST").path_join("display-check")
     if not Profile._valid_root(dir) or DirAccess.make_dir_absolute(dir) != OK:
         quit(2)
         return
+    _window_choices()
+    var native_dir := dir.path_join("native")
+    if DirAccess.make_dir_absolute(native_dir) != OK:
+        quit(2)
+        return
+    _native_restore(native_dir)
+    var timing_dir := dir.path_join("timing")
+    if DirAccess.make_dir_absolute(timing_dir) != OK:
+        quit(2)
+        return
+    _exclusive(timing_dir)
     check(Platform.window_mode(Display.DEFAULTS.mode) == DisplayServer.WINDOW_MODE_FULLSCREEN
             and Platform.window_mode(1) == DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN
             and Platform.window_mode(2) == DisplayServer.WINDOW_MODE_WINDOWED,
@@ -53,7 +274,14 @@ func _initialize() -> void:
             and not Display.valid_screens([{}]) and not Display.valid_screens([]), "bad enumeration")
     var invalid := REQUEST.duplicate()
     invalid.monitor = 0
-    check(not Display.supports(invalid, adapter.live), "decorations need space")
+    check(Display.supports(invalid, adapter.live), "full-size window on a standard monitor")
+    invalid.height = 719
+    check(not Display.supports(invalid, adapter.live), "reject unlisted size short of native")
+    invalid.height = 800
+    check(not Display.supports(invalid, adapter.live), "reject oversized preset")
+    for value in [-1, 0, 2147483648]:
+        invalid.width = value
+        check(not Display.valid(invalid), "reject invalid dimensions before Vector2i conversion")
     for field in REQUEST:
         invalid = REQUEST.duplicate()
         invalid[field] = float(invalid[field])

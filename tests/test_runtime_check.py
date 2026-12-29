@@ -12,6 +12,149 @@ import zipfile
 from tools import prep
 
 
+# Compile the production helper in isolation. Redirect all screen APIs to
+# synthetic monitors so no test queries or changes an operator display.
+DISPLAY_TEST = r"""// SPDX-License-Identifier: GPL-2.0-or-later
+#define NOMINMAX
+#include <windows.h>
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <charconv>
+#include <cstdint>
+#include <cwchar>
+#include <set>
+#include <string>
+#include <string_view>
+
+static DEVMODEW mode(DWORD w, DWORD h, DWORD hz, DWORD flags = 0, DWORD orientation = 0) {
+    DEVMODEW m{};
+    m.dmSize = sizeof(m);
+    m.dmPelsWidth = w;
+    m.dmPelsHeight = h;
+    m.dmDisplayFrequency = hz;
+    m.dmBitsPerPel = 32;
+    m.dmDisplayFlags = flags;
+    m.dmDisplayOrientation = orientation;
+    return m;
+}
+static DEVMODEW live = mode(1920, 1080, 60);
+static int writes, tests;
+static bool duplicate, clone_panel, replaced, reject, fail_release, wrong_rate, query_failed;
+static BOOL monitors(HDC, LPCRECT, MONITORENUMPROC visit, LPARAM data) {
+    RECT left{-800, -100, 0, 500}, main{0, 0, LONG(live.dmPelsWidth), LONG(live.dmPelsHeight)};
+    if (!visit(HMONITOR(1), nullptr, &left, data) || !visit(HMONITOR(2), nullptr, &main, data)) return FALSE;
+    return !duplicate || visit(HMONITOR(3), nullptr, &main, data);
+}
+static BOOL mock_info(HMONITOR h, MONITORINFO *result) {
+    assert(result->cbSize == sizeof(MONITORINFOEXW));
+    auto *details = reinterpret_cast<MONITORINFOEXW *>(result);
+    std::wcscpy(details->szDevice, h == HMONITOR(2) ? L"main" : L"left");
+    return TRUE;
+}
+static BOOL devices(const wchar_t *, DWORD i, DISPLAY_DEVICEW *panel, DWORD flags) {
+    assert(panel->cb == sizeof(*panel) && flags == EDD_GET_DEVICE_INTERFACE_NAME);
+    if (i > DWORD(clone_panel)) return FALSE;
+    panel->StateFlags = DISPLAY_DEVICE_ACTIVE;
+    std::wcscpy(panel->DeviceID, replaced ? L"changed" : L"panel");
+    return TRUE;
+}
+static BOOL settings(const wchar_t *name, DWORD index, DEVMODEW *result) {
+    assert(result->dmSize == sizeof(*result));
+    if (query_failed) return FALSE;
+    const DEVMODEW choices[]{mode(1920,1080,60), mode(1280,720,120), mode(1280,720,120),
+        mode(1280,720,60), mode(1920,1080,144,DM_INTERLACED), mode(800,600,60),
+        mode(1920,1080,1), mode(1920,1080,75,0,1)};
+    if (index == ENUM_CURRENT_SETTINGS) *result = !std::wcscmp(name, L"main") ? live : choices[5];
+    else if (index < std::size(choices)) *result = choices[index];
+    else return FALSE;
+    return TRUE;
+}
+static LONG change_mode(const wchar_t *name, DEVMODEW *m, HWND window, DWORD flags, void *extra) {
+    assert(!std::wcscmp(name, L"main") && !window && !extra);
+    assert(m->dmSize == sizeof(*m) && m->dmFields == (DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY));
+    assert((flags & ~(CDS_TEST | CDS_FULLSCREEN)) == 0);
+    if (flags & CDS_TEST) {
+        ++tests;
+        return reject ? DISP_CHANGE_BADMODE : DISP_CHANGE_SUCCESSFUL;
+    }
+    ++writes;
+    if (!flags && fail_release) return DISP_CHANGE_FAILED;
+    live = mode(m->dmPelsWidth, m->dmPelsHeight, flags && wrong_rate ? 61 : m->dmDisplayFrequency);
+    return DISP_CHANGE_SUCCESSFUL;
+}
+#define EnumDisplayMonitors monitors
+#define GetMonitorInfoW mock_info
+#define EnumDisplayDevicesW devices
+#define EnumDisplaySettingsW settings
+#define ChangeDisplaySettingsExW change_mode
+// DISPLAY_HELPER
+int main() {
+    using screen_mode::command;
+    const auto *list = "DISPLAY_MODES 800 100 1920 1080";
+    const auto *request = "DISPLAY_SET 800 100 1920 1080 1280 720 120";
+    assert(command(list) == "MODES 60 800 600 60 1280 720 60 1280 720 120 1920 1080 60");
+    assert(command("DISPLAY_MODES 0 0 1920 1080") == "DISPLAY_UNAVAILABLE");
+    duplicate = true;
+    assert(command(list) == "DISPLAY_UNAVAILABLE");
+    duplicate = false;
+    clone_panel = true;
+    assert(command(request) == "DISPLAY_UNAVAILABLE");
+    clone_panel = false;
+    for (auto *bad : {"DISPLAY_SET 800 100 1920 1080 1920 1080 144", "DISPLAY_SET 800 100 1920 1080 1280 720 120 ",
+                      "DISPLAY_SET 800 100 1920 1080 1280 720", "DISPLAY_SET 800 100 1920 1080 1280 720 4294967416",
+                      "DISPLAY_SET 800 100 1920 1080 1920 1080 75", "DISPLAY_SET 800 100 1920 1080 1280 720 -1"})
+        assert(command(bad) == "DISPLAY_UNAVAILABLE");
+    assert(command("DISPLAY_SET 800 100 1920 1080 1920 1080 60") == "READY");
+    assert(!tests && !writes);
+    reject = true;
+    assert(command(request) == "DISPLAY_UNAVAILABLE" && tests == 1 && !writes);
+    reject = false;
+    assert(command(request) == "READY" && live.dmDisplayFrequency == 120);
+    assert(command(request) == "DISPLAY_UNAVAILABLE");
+    assert(command("DISPLAY_SET 0 0 800 600 1280 720 60") == "DISPLAY_UNAVAILABLE");
+    assert(command("DISPLAY_SET 800 100 1280 720 1280 720 60") == "READY");
+    assert(live.dmDisplayFrequency == 60 && live.dmPelsWidth == 1280);
+    fail_release = true;
+    assert(command("DISPLAY_RELEASE") == "DISPLAY_RESTORE");
+    fail_release = false;
+    query_failed = true;
+    assert(command("DISPLAY_RELEASE") == "DISPLAY_RESTORE" && writes == 3);
+    query_failed = false;
+    assert(command("DISPLAY_RELEASE") == "READY" && live.dmPelsWidth == 1920);
+    assert(command("DISPLAY_RELEASE") == "READY" && writes == 4);
+    wrong_rate = true;
+    assert(command(request) == "DISPLAY_UNAVAILABLE" && writes == 6 && live.dmDisplayFrequency == 60);
+    wrong_rate = false;
+    assert(command(request) == "READY");
+    live = mode(800, 600, 60);
+    assert(command("DISPLAY_RELEASE") == "READY" && writes == 7);
+    live = mode(1920, 1080, 60);
+    assert(command(request) == "READY");
+    replaced = true;
+    assert(command("DISPLAY_RELEASE") == "DISPLAY_RESTORE" && writes == 8);
+}
+"""
+
+
+@unittest.skipUnless(os.name == "nt" and os.environ.get("QUADRAY_LAB") and shutil.which("g++"),
+                     "Needs Windows, an external lab and g++")
+class DisplayModeTests(unittest.TestCase):
+    def test_scoped_exclusive(self):
+        source = (Path(__file__).resolve().parents[1] / "integration" / "native.cpp").read_text(encoding="utf-8")
+        start = source.index("namespace screen_mode {")
+        end = source.index("} // namespace screen_mode", start)
+        harness = DISPLAY_TEST.replace("// DISPLAY_HELPER", source[start:end] + "}")
+        with tempfile.TemporaryDirectory(dir=prep.external("QUADRAY_LAB"), prefix="modes-") as work:
+            folder = Path(work)
+            (folder/"modes.cpp").write_text(harness, encoding="ascii", newline="\n")
+            env = dict(os.environ, TEMP=work, TMP=work, TMPDIR=work)
+            subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-static", "-O2",
+                            "modes.cpp", "-o", "modes.exe"], cwd=folder, env=env, check=True, timeout=90)
+            subprocess.run([folder/"modes.exe"], cwd=folder, env=env, check=True, timeout=10)
+
+
+
 HARNESS = r"""// SPDX-License-Identifier: GPL-2.0-or-later
 #include "runtime_check.hpp"
 #include <iostream>

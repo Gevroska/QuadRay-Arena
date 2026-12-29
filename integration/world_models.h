@@ -150,6 +150,31 @@ static int qr_md3_pose(QRWorld *out, const md3Surface_t *s, const refEntity_t *e
     return 1;
 }
 
+// Some skins light white first and multiply the actual paint into it.
+// The second pass weights the lit destination by a generated specular
+// alpha. Trace the paint with our own lighting and keep opaque coverage.
+static unsigned qr_md3_skin_paint(const shader_t *active, const unsigned *texture_ids) {
+    if (active->numUnfoggedPasses != 2 || active->sort != SS_OPAQUE || active->defaultShader ||
+        active->multitextureEnv || active->polygonOffset || active->qr_surface_light) return 0;
+    const shaderStage_t *light = active->stages[0], *paint = active->stages[1];
+    if (!light || !paint || light->stateBits != GLS_DEPTHMASK_TRUE ||
+        light->rgbGen != CGEN_LIGHTING_DIFFUSE || !tr.whiteImage ||
+        light->bundle[0].image[0] != tr.whiteImage ||
+        (light->alphaGen != AGEN_SKIP && light->alphaGen != AGEN_IDENTITY) ||
+        paint->stateBits != (GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_SRC_ALPHA) ||
+        paint->rgbGen != CGEN_IDENTITY || paint->alphaGen != AGEN_LIGHTING_SPECULAR) return 0;
+    for (int i = 0; i < 2; ++i) {
+        const shaderStage_t *stage = active->stages[i];
+        const textureBundle_t *base = stage->bundle, *extra = base + 1;
+        if (!stage->active || stage->isDetail || base->tcGen != TCGEN_TEXTURE ||
+            base->isLightmap || base->isVideoMap || base->numTexMods || base->numImageAnimations ||
+            extra->image[0] || extra->isLightmap || extra->isVideoMap ||
+            extra->numTexMods || extra->numImageAnimations) return 0;
+    }
+    unsigned id = qr_world_texture_id(paint->bundle[0].image[0], texture_ids);
+    return id < QR_TEXTURES ? id : 0;
+}
+
 // A single identity pass uses the texture's own color. Keep the opaque
 // geometry and the entity's visibility policy for every ray and LOD.
 static int qr_md3_unlit(const shader_t *active, const unsigned *texture_ids) {
@@ -262,7 +287,9 @@ static int qr_world_md3(QRWorld *out, QRWorldLookup *lookup, const model_t *mode
             ++out->omitted;
             continue;
         }
-        if (qr_md3_unlit(active, texture_ids))
+        unsigned paint = qr_md3_skin_paint(active, texture_ids);
+        if (paint) material.texture = paint;
+        else if (qr_md3_unlit(active, texture_ids))
             material.flags = QR_ACTOR_UNLIT;
         // Hide only this surface from primary rays. Keep the entity's shadow
         // policy and leave the lookup flags unchanged for adjacent surfaces.

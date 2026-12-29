@@ -123,8 +123,90 @@ static int qr_collapsed_mesh(const refEntity_t *entity) {
     return forward ? (entity->renderfx & RF_NOSHADOW) != 0 : entity->nonNormalizedAxes != 0;
 }
 
+// Only complete, full-size, rotating weapon submissions qualify. Track
+// geometric correspondence, never a game entity, a handle or a score.
+// Tokens are local to adjacent main views. No pointers leave this owner.
+typedef struct {
+    int model, skin, shader, variant;
+    float origin[3];
+    unsigned key, range;
+} QRPickup;
+typedef struct {
+    unsigned epoch, serial, snapshot, count;
+    int time;
+    QRPickup entries[255];
+} QRPickupView;
+static QRPickupView qr_prior_pickups, qr_current_pickups;
+static unsigned qr_pickup_key = 255;
+
+static int qr_pickup_pose(const refEntity_t *e, int time) {
+    if (time < 0 || e->renderfx != RF_MINLIGHT || !e->nonNormalizedAxes ||
+        e->frame || e->oldframe || e->backlerp != 0.0f) return 0;
+    // The pinned weapon pickup rotates once per 2048 ms around its up
+    // axis. Do not assign weapon history to a held weapon or a respawn.
+    double yaw = (time & 2047) * (6.283185307179586 / 2048.0);
+    double x = cos(yaw) * 1.5, y = sin(yaw) * 1.5;
+    const double axes[3][3] = {{x,y,0}, {-y,x,0}, {0,0,1.5}};
+    for (int i = 0; i < 3; ++i) {
+        if (!qr_world_finite(e->origin[i]) || fabsf(e->origin[i]) > 131072) return 0;
+        for (int j = 0; j < 3; ++j)
+            if (!qr_world_finite(e->axis[i][j]) || fabs(e->axis[i][j] - axes[i][j]) > 0.001) return 0;
+    }
+    return 1;
+}
+
+static int qr_near_pickup(const QRPickup *a, const QRPickup *b) {
+    if (a->model != b->model || a->skin != b->skin || a->shader != b->shader ||
+        a->variant != b->variant) return 0;
+    double d = 0;
+    for (int j = 0; j < 3; ++j) {
+        double delta = (double)a->origin[j] - b->origin[j];
+        d += delta * delta;
+    }
+    return d <= 144.0;
+}
+
+static void qr_match_pickups(const trRefdef_t *view) {
+    QRPickupView *cur = &qr_current_pickups, *old = &qr_prior_pickups;
+    cur->epoch = qr_frame.generation;
+    cur->time = view->time;
+    cur->serial = view->qr_serial;
+    cur->snapshot = view->qr_snapshot;
+    int adjacent = cur->epoch == old->epoch && cur->serial == old->serial + 1 &&
+        old->time >= 0 && cur->time > old->time && cur->time - old->time <= 100 &&
+        cur->snapshot >= old->snapshot && cur->snapshot - old->snapshot <= 1;
+    unsigned links[255] = {0}, from[255] = {0}, uses[255] = {0};
+    if (adjacent) {
+        for (unsigned i = 0; i < cur->count; ++i) {
+            for (unsigned j = 0; j < old->count; ++j) {
+                if (!qr_near_pickup(&cur->entries[i], &old->entries[j])) continue;
+                from[i] = j;
+                ++links[i];
+                ++uses[j];
+            }
+        }
+    }
+    for (unsigned i = 0; i < cur->count; ++i) {
+        QRPickup *item = &cur->entries[i];
+        // Require one-to-one pairing even when the draw order changes.
+        if (links[i] == 1 && uses[from[i]] == 1) item->key = old->entries[from[i]].key;
+        else {
+            if (qr_pickup_key == 0x7fffffffu) {
+                qr_clear_ranges();
+                old->count = 0;
+                return;
+            }
+            item->key = ++qr_pickup_key;
+        }
+        qr_ranges.ranges[item->range][0] = item->key;
+    }
+    *old = *cur;
+}
+
 static int qr_collect_actors(QRWorld *out, const trRefdef_t *view) {
     QRWorldLookup lookup = {0};
+    qr_current_pickups.count = 0;
+    int overflow = 0;
     if (view->num_entities < 0 || view->num_entities > MAX_REFENTITIES ||
         (view->num_entities && !view->entities)) return 0;
     // Count aliases before filtering. Even a skipped weapon submission
@@ -154,7 +236,23 @@ static int qr_collect_actors(QRWorld *out, const trRefdef_t *view) {
                 ++qr_frame.skipped;
                 continue;
             }
+            unsigned first = out->triangles, omitted = out->omitted;
             if (!qr_world_md3(out, &lookup, model, entity, ids)) return 0;
+            if (qr_continuous && view->qr_serial && view->qr_snapshot &&
+                omitted == out->omitted && first < out->triangles &&
+                qr_pickup_pose(entity, view->time)) {
+                if (qr_ranges.count == 255) { overflow = 1; continue; }
+                unsigned index = qr_current_pickups.count++;
+                QRPickup *item = &qr_current_pickups.entries[index];
+                item->range = qr_ranges.count++;
+                item->model = entity->hModel;
+                item->skin = entity->customSkin;
+                item->shader = entity->customShader;
+                item->variant = entity->skinNum;
+                memcpy(item->origin, entity->origin, sizeof(item->origin));
+                qr_ranges.ranges[item->range][1] = first;
+                qr_ranges.ranges[item->range][2] = out->triangles - first;
+            }
         } else if (model->type == MOD_BRUSH && tr.world && model->bmodel != tr.world->bmodels) {
             qr_scene_issue = QR_SCENE_BRUSH;
             const bmodel_t *brush = model->bmodel;
@@ -179,7 +277,7 @@ static int qr_collect_actors(QRWorld *out, const trRefdef_t *view) {
             for (unsigned j = first * 3; j < out->triangles * 3; ++j)
                 if (!qr_actor_transform(&out->vertices[j], entity)) return 0;
             if (track && qr_brush_triangles(out, first)) {
-                // At most one range per nonzero mask bit, in append order.
+                if (qr_ranges.count == 255) { overflow = 1; continue; }
                 uint32_t *range = qr_ranges.ranges[qr_ranges.count++];
                 range[0] = (unsigned)index;
                 range[1] = first;
@@ -189,6 +287,10 @@ static int qr_collect_actors(QRWorld *out, const trRefdef_t *view) {
             ++qr_frame.skipped;
         }
     }
+    if (overflow) {
+        qr_clear_ranges();
+        qr_prior_pickups.count = 0;
+    } else qr_match_pickups(view);
     return 1;
 }
 
@@ -233,6 +335,7 @@ static void qr_append_sun(const world_t *world) {
 
 static QRWorld *qr_stream_world;
 void QR_EndCapture(void) {
+    qr_prior_pickups.count = qr_current_pickups.count = 0;
     qr_clear_ranges();
     if (qr_stream_world) UnmapViewOfFile(qr_stream_world);
     qr_stream_world = NULL;
@@ -307,7 +410,7 @@ void QR_CaptureActors(float near_plane, float far_plane) {
         return;
     }
     if (qr_ranges.count) {
-        qr_ranges.magic = 0x51525001u;
+        qr_ranges.magic = qr_current_pickups.count ? 0x51525002u : 0x51525001u;
         qr_ranges.serial = backEnd.refdef.qr_serial;
         qr_ranges.snapshot = backEnd.refdef.qr_snapshot;
     }

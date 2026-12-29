@@ -36,6 +36,9 @@ inline std::atomic_bool exit_uncertain{false};
 struct Match {
     HANDLE mapping = nullptr, process = nullptr, job = nullptr;
     QRBus *data = nullptr;
+    HANDLE timing_handle = nullptr;
+    QRLatencyFrames *frames = nullptr;
+    QRFrameReader reader{};
     HANDLE world_handle = nullptr;
     QRWorld *world = nullptr;
     fs::path work;
@@ -53,6 +56,11 @@ struct Match {
     std::future<bool> archiving;
 
     void release_transport() noexcept {
+        if (frames) UnmapViewOfFile(frames);
+        if (timing_handle) CloseHandle(timing_handle);
+        frames = nullptr;
+        timing_handle = nullptr;
+        reader = {};
         if (world) UnmapViewOfFile(world);
         if (world_handle) CloseHandle(world_handle);
         world = nullptr;
@@ -572,6 +580,7 @@ inline std::string standings(bool finish) {
 struct StageRequest {
     int index = -1, skill = 0;
     bool path_view = false;
+    bool raster_sr = false;
     std::string map, verified, player, setup, look;
     std::string output, demo_id;
     LONG demo_target = 0, demo_rate = 4;
@@ -649,6 +658,13 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     qr::check_cancel();
     auto name = L"Local\\QRArena"+id;
     session->map_transport(name, stage.path_view);
+    // Optional CPU correlation only. A missing section never changes play.
+    // The launcher grants this to a diagnostic run before any session starts.
+    const char *timing = std::getenv("QR_FRAME_TIMING");
+    if (timing && !std::strcmp(timing, "1") && !session->replay) {
+        const std::string key(name.begin(), name.end());
+        session->frames = qr_cpu_section(key.c_str(), &session->timing_handle, 0);
+    }
     auto &controls = *reinterpret_cast<QRDesktopBus *>(session->data);
     if (custom) controls.lineup_revision = 1;
     if (session->replay) {
@@ -692,9 +708,12 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
     if (single) vars[L"QR_CAMPAIGN"] = L"2";
     if (custom) vars[L"QR_SKIRMISH"] = L"1";
     if (session->replay) vars[L"QR_DEMO_PLAY"] = L"1";
+    if (session->frames) vars[L"QR_FRAME_TIMING"] = L"1";
     if (session->world) {
         vars[L"QR_DESKTOP_WORLD"] = L"1";
         vars[L"QR_PATH_VIEW"] = L"1";
+    } else if (stage.raster_sr) {
+        vars[L"QR_RASTER_SR"] = L"1";
     }
     std::wstring env;
     for (const auto &item : vars) {

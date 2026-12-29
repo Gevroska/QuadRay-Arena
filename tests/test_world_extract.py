@@ -41,7 +41,7 @@ enum { IMGFLAG_CLAMPTOEDGE = 0x40 };
 typedef struct { unsigned texnum, flags; } image_t;
 enum { TMOD_SCROLL = 1, TMOD_TURBULENT, TMOD_SCALE, TMOD_ROTATE, TMOD_STRETCH,
        TMOD_TRANSFORM, TMOD_ENTITY_TRANSLATE };
-enum { GF_SIN = 1 };
+enum { GF_SIN = 1, GF_SQUARE };
 typedef struct {
     int type;
     float scroll[2], scale[2], rotateSpeed, matrix[2][2], translate[2];
@@ -381,10 +381,17 @@ static void check_selected_uv(surfaceType_t *face) {
     combined.stateBits = GLS_ATEST_GT_0;
     a.sort = SS_SEE_THROUGH;
     assert(extract(&model) && world.table[0].flags == (1u | QR_WORLD_BASE_UV));
-    assert(world.table[0].cutoff == 1.0f / 255.0f);
+    assert(world.table[0].cutoff == FLT_MIN);
     assert(!memcmp(&world.uv[0], &scrolling, sizeof(scrolling)));
     QRWorldMaterial actor;
     assert(qr_world_source(&a, texture_ids, &actor) == 1 && actor.flags == 1u);
+    assert(actor.cutoff == world.table[0].cutoff && actor.cutoff > 0.0f);
+    // Motion shifts the ray between transparent padding and alpha byte 1.
+    // Even the first quarter of the bilinear footprint passes GT_0.
+    for (int step = 0; step <= 4; ++step) {
+        float alpha = (float)step / (4.0f * 255.0f);
+        assert((alpha >= actor.cutoff) == (alpha > 0.0f));
+    }
     QRWorldLookup lookup = {0};
     world.materials = world.surfaces = world.triangles = world.approximate = 0;
     assert(qr_world_brush(&world, &lookup, &model, texture_ids));
@@ -788,6 +795,142 @@ static void check_split_pulse(surfaceType_t *face) {
     }
     #undef REJECT_SPLIT
     check_lamp(&shader, composite);
+}
+
+static void check_animated_glow(surfaceType_t *face) {
+    image_t diffuse = {7, 0}, baked = {8, 0}, pulse = {65535, 0}, ring = {9, IMGFLAG_CLAMPTOEDGE};
+    texture_ids[9] = 23;
+    const unsigned add = GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE;
+    const unsigned filter = GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ZERO;
+    const unsigned plain = (100u << 16) | 1u, composite = plain | QR_WORLD_COMPOSITED;
+    texModInfo_t stretch = {.type = TMOD_STRETCH, .wave = {1.2f, 0.8f, 0, 1.5f, GF_SIN}};
+    texModInfo_t moving[] = {{.type = TMOD_SCALE, .scale = {2, 0.5f}},
+                             {.type = TMOD_SCROLL, .scroll = {0, -0.75f}}};
+    shaderStage_t passes[] = {
+        {.active = 1, .stateBits = GLS_DEPTHMASK_TRUE, .rgbGen = CGEN_IDENTITY, .alphaGen = AGEN_SKIP,
+         .bundle = {{.image = {&diffuse}, .tcGen = TCGEN_TEXTURE}}},
+        {.active = 1, .stateBits = filter, .rgbGen = CGEN_IDENTITY, .alphaGen = AGEN_SKIP,
+         .bundle = {{.image = {&baked}, .tcGen = TCGEN_LIGHTMAP, .isLightmap = 1}}},
+        {.active = 1, .stateBits = add, .rgbGen = CGEN_WAVEFORM, .alphaGen = AGEN_IDENTITY,
+         .rgbWave = {0.5f, 0.5f, 0, 1.5f, GF_SIN},
+         .bundle = {{.image = {&pulse}, .tcGen = TCGEN_TEXTURE}}},
+        {.active = 1, .stateBits = add, .rgbGen = CGEN_WAVEFORM, .alphaGen = AGEN_SKIP,
+         .rgbWave = {0.5f, 0.5f, 0.25f, 1.5f, GF_SQUARE},
+         .bundle = {{.image = {&ring}, .tcGen = TCGEN_TEXTURE, .numTexMods = 1, .texMods = &stretch}}}
+    };
+    for (int folded = 0; folded < 2; ++folded) {
+        shader_t shader = {.sort = SS_OPAQUE, .qr_surface_light = 100, .numUnfoggedPasses = 4 - folded,
+                           .multitextureEnv = folded ? GL_MODULATE : 0};
+        shader.stages[0] = passes;
+        if (folded) passes[0].bundle[1] = passes[1].bundle[0];
+        for (int i = 1 + folded; i < 4; ++i) shader.stages[i - folded] = passes + i;
+        check_lamp(&shader, composite);
+        shader_t remapped = {.remappedShader = &shader};
+        msurface_t surface = {face, &remapped};
+        bmodel_t model = {&surface, 1};
+        assert(extract(&model) && world.materials == 1 && world.triangles == 1);
+        assert(world.table[0].texture == 12 && world.table[0].flags == composite && !world.table[0].cutoff);
+        assert(!qr_world_traced_environment(&remapped, texture_ids, 31, add));
+        assert(!qr_world_traced_environment(&remapped, texture_ids, 23, add));
+
+        #define DENY_GLOW(field, value) do { field = (value); check_lamp(&shader, plain); } while (0)
+        DENY_GLOW(shader.polygonOffset, 1); shader.polygonOffset = 0;
+        DENY_GLOW(shader.numDeforms, 1); shader.numDeforms = 0;
+        DENY_GLOW(shader.clampTime, 1); shader.clampTime = 0;
+        DENY_GLOW(passes[0].stateBits, 0); passes[0].stateBits = GLS_DEPTHMASK_TRUE;
+        if (!folded) {
+            DENY_GLOW(passes[1].stateBits, filter | GLS_DEPTHFUNC_EQUAL); passes[1].stateBits = filter;
+        }
+        DENY_GLOW(passes[2].stateBits, add | GLS_DEPTHMASK_TRUE); passes[2].stateBits = add;
+        DENY_GLOW(passes[3].stateBits, add | GLS_ATEST_GT_0); passes[3].stateBits = add;
+        DENY_GLOW(passes[3].alphaGen, AGEN_VERTEX); passes[3].alphaGen = AGEN_SKIP;
+        DENY_GLOW(passes[3].rgbWave.func, GF_SIN); passes[3].rgbWave.func = GF_SQUARE;
+        DENY_GLOW(passes[2].rgbWave.func, GF_SQUARE); passes[2].rgbWave.func = GF_SIN;
+        DENY_GLOW(passes[3].bundle[0].texMods, NULL); passes[3].bundle[0].texMods = &stretch;
+        DENY_GLOW(stretch.wave.func, GF_SQUARE); stretch.wave.func = GF_SIN;
+        DENY_GLOW(stretch.wave.base, 0.8f); stretch.wave.base = 1.2f;
+        DENY_GLOW(stretch.wave.frequency, NAN); stretch.wave.frequency = 1.5f;
+        DENY_GLOW(texture_ids[9], 0); texture_ids[9] = 23;
+        DENY_GLOW(passes[3].bundle[1].image[1], &pulse); passes[3].bundle[1].image[1] = NULL;
+        check_lamp(&shader, composite);
+
+        const shaderStage_t saved = passes[3];
+        passes[2].rgbWave = (waveForm_t){1, 0.1f, 0, 0.5f, GF_SIN};
+        passes[3].rgbGen = CGEN_IDENTITY;
+        passes[3].bundle[0].numTexMods = 2;
+        passes[3].bundle[0].texMods = moving;
+        check_lamp(&shader, composite);
+        passes[3].rgbGen = CGEN_IDENTITY_LIGHTING;
+        check_lamp(&shader, composite);
+        DENY_GLOW(moving[0].scale[0], -2); moving[0].scale[0] = 2;
+        DENY_GLOW(passes[3].rgbGen, CGEN_VERTEX);
+        passes[3] = saved;
+
+        shader.numUnfoggedPasses--;
+        passes[2].bundle[0].numTexMods = 2;
+        passes[2].bundle[0].texMods = moving;
+        check_lamp(&shader, composite);
+        DENY_GLOW(moving[0].type, TMOD_SCROLL); moving[0].type = TMOD_SCALE;
+        DENY_GLOW(moving[1].scroll[0], INFINITY); moving[1].scroll[0] = 0;
+        DENY_GLOW(passes[2].bundle[0].numTexMods, 1);
+        passes[2].bundle[0].numTexMods = 0;
+        passes[2].bundle[0].texMods = NULL;
+        #undef DENY_GLOW
+    }
+    texture_ids[9] = 0;
+}
+
+static void check_moving_cover(surfaceType_t *face) {
+    image_t base = {7, 0}, inner = {9, 0}, outer = {65535, 0}, light = {8, 0};
+    texture_ids[9] = 23;
+    texModInfo_t ground[] = {{.type = TMOD_STRETCH, .wave = {1, 0.2f, 0, 1, GF_SIN}},
+                             {.type = TMOD_ROTATE, .rotateSpeed = 35}};
+    texModInfo_t move[] = {{.type = TMOD_ROTATE, .rotateSpeed = -45},
+                           {.type = TMOD_STRETCH, .wave = {1, -0.5f, 0.25f, 2, GF_SIN}}};
+    const unsigned alpha = GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+    shaderStage_t passes[] = {
+        {.active = 1, .stateBits = GLS_DEPTHMASK_TRUE,
+         .bundle = {{.image = {&base}, .tcGen = TCGEN_TEXTURE, .numTexMods = 2, .texMods = ground}}},
+        {.active = 1, .stateBits = alpha, .alphaGen = AGEN_SKIP,
+         .bundle = {{.image = {&inner}, .tcGen = TCGEN_TEXTURE, .numTexMods = 2, .texMods = move}}},
+        {.active = 1, .stateBits = alpha,
+         .bundle = {{.image = {&outer}, .tcGen = TCGEN_TEXTURE, .numTexMods = 2, .texMods = move}}},
+        {.active = 1, .stateBits = alpha, .bundle = {{.image = {&outer}, .tcGen = TCGEN_TEXTURE}}},
+        {.active = 1, .stateBits = GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE_MINUS_DST_ALPHA,
+         .bundle = {{.image = {&light}, .tcGen = TCGEN_LIGHTMAP, .isLightmap = 1}}}
+    };
+    shader_t shader = {.sort = SS_OPAQUE, .numUnfoggedPasses = 5,
+                       .stages = {passes, passes + 1, passes + 2, passes + 3, passes + 4}};
+    msurface_t surface = {face, &shader};
+    bmodel_t model = {&surface, 1};
+    assert(extract(&model) && world.materials == 1 && world.triangles == 1);
+    assert(world.table[0].texture == 12 && world.table[0].flags == (1u | (31u << 2)));
+    assert(!memcmp(&world.uv[0], &(QRWorldUV){0}, sizeof(QRWorldUV)));
+    QRWorldMaterial actor;
+    assert(qr_world_source(&shader, texture_ids, &actor) == 1 && actor.flags == 1 && actor.texture == 12);
+    #define DENY_COVER(field, value) do { \
+        unsigned char previous[sizeof(field)]; \
+        memcpy(previous, &(field), sizeof(previous)); \
+        (field) = (value); \
+        assert(extract(&model) && world.table[0].flags == (1u | (shader.qr_surface_light << 16))); \
+        memcpy(&(field), previous, sizeof(previous)); \
+    } while (0)
+    DENY_COVER(shader.qr_surface_light, 1);
+    DENY_COVER(shader.polygonOffset, 1);
+    DENY_COVER(shader.numDeforms, 1);
+    DENY_COVER(ground[0].wave.func, GF_SQUARE);
+    DENY_COVER(ground[1].type, TMOD_SCROLL);
+    DENY_COVER(move[1].wave.amplitude, 1.0f);
+    DENY_COVER(move[0].rotateSpeed, NAN);
+    DENY_COVER(passes[1].stateBits, alpha | GLS_DEPTHMASK_TRUE);
+    DENY_COVER(passes[2].bundle[0].texMods, NULL);
+    DENY_COVER(passes[2].alphaGen, AGEN_VERTEX);
+    DENY_COVER(passes[3].bundle[0].numTexMods, 1);
+    DENY_COVER(passes[3].bundle[1].image[0], &inner);
+    DENY_COVER(passes[4].stateBits, GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ZERO);
+    DENY_COVER(passes[4].bundle[0].isLightmap, 0);
+    #undef DENY_COVER
+    texture_ids[9] = 0;
 }
 
 static void check_proxy(const shader_t *shader, unsigned expected) {
@@ -1371,6 +1514,8 @@ int main(void) {
     check_selected_uv(&face.surfaceType);
     check_composited(&face.surfaceType);
     check_split_pulse(&face.surfaceType);
+    check_animated_glow(&face.surfaceType);
+    check_moving_cover(&face.surfaceType);
     check_light_only(&face.surfaceType);
     check_outer_cover(&face.surfaceType);
     check_spin_cover(&face.surfaceType);
@@ -1484,7 +1629,7 @@ int main(void) {
     mask.stateBits = GLS_ATEST_LT_80;
     assert(extract(&model) && world.omitted == 1 && world.triangles == 1);
     mask.stateBits = GLS_ATEST_GT_0;
-    assert(extract(&model) && world.table[1].cutoff == 1.0f / 255.0f);
+    assert(extract(&model) && world.table[1].cutoff == FLT_MIN);
     texture_ids[65535] = texture_ids[7];
     assert(extract(&model) && world.materials == 2 && v[3].material != v[0].material);
     texture_ids[65535] = QR_TEXTURES;

@@ -31,9 +31,24 @@ const DEVICE_FORMAT := {
 var textures: Array[RID] = []
 var manifest := PackedByteArray()
 
+# Only an extent-aware provider may negotiate a different pair. These bounds
+# do not replace the provider's feature-specific runtime limits.
+static func valid_extents(input_extent: Vector2i, target: Vector2i, negotiated := false) -> bool:
+    if not negotiated: return input_extent == INPUT and target in TARGETS
+    if (target.x < 960 or target.x > 3840 or target.y < 540 or target.y > 2160
+            or 9 * target.x != 16 * target.y):
+        return false
+    if (input_extent.x < roundi(target.x / 3.0) or input_extent.y < roundi(target.y / 3.0)
+            or input_extent.x > target.x or input_extent.y > target.y):
+        return false
+    # One common scale rounded independently to the nearest pixel on each
+    # axis allows a cross-product error of at most (9 + 16) / 2.
+    return absi(9 * input_extent.x - 16 * input_extent.y) <= 12
+
 static func _select(scene: Scene, motion: Motion, generation: int, frame: int,
-        mode: int, exposure: RID, output: RID, clean_color: RID) -> Array[RID]:
-    if (not scene or not motion or scene.extent() != INPUT
+        mode: int, exposure: RID, output: RID, clean_color: RID,
+        input_extent: Vector2i = INPUT) -> Array[RID]:
+    if (not scene or not motion or scene.extent() != input_extent
             or not motion.is_current(scene, generation, frame)):
         return []
     if mode == SR:
@@ -41,7 +56,7 @@ static func _select(scene: Scene, motion: Motion, generation: int, frame: int,
         if not clean_color.is_valid() or clean_color in [
                 scene.radiance, scene.diffuse, scene.specular, scene.normals]:
             return []
-    elif mode != RR or clean_color.is_valid():
+    elif mode != RR or clean_color.is_valid() or scene.mirror_guide_skipped:
         return []
     var selected: Array[RID] = [scene.radiance if mode == RR else clean_color,
             motion.device_depth, motion.motion, motion.validity, exposure, output]
@@ -50,8 +65,10 @@ static func _select(scene: Scene, motion: Motion, generation: int, frame: int,
     return selected
 
 static func _encode(mode: int, target: Vector2i, frame: int, generation: int,
-        ids: PackedInt64Array, formats: Array[RDTextureFormat]) -> PackedByteArray:
-    if (mode not in [SR, RR] or target not in TARGETS or frame <= 0 or generation <= 0
+        ids: PackedInt64Array, formats: Array[RDTextureFormat],
+        input_extent: Vector2i = INPUT, negotiated := false) -> PackedByteArray:
+    if (mode not in [SR, RR] or not valid_extents(input_extent, target, negotiated)
+            or frame <= 0 or generation <= 0
             or ids.size() != (10 if mode == RR else 6) or formats.size() != ids.size()):
         return PackedByteArray()
     var data := PackedByteArray()
@@ -60,13 +77,13 @@ static func _encode(mode: int, target: Vector2i, frame: int, generation: int,
     data.encode_u32(4, mode)
     data.encode_u64(8, frame)
     data.encode_u64(16, generation)
-    data.encode_u32(24, INPUT.x)
-    data.encode_u32(28, INPUT.y)
+    data.encode_u32(24, input_extent.x)
+    data.encode_u32(28, input_extent.y)
     data.encode_u32(32, target.x)
     data.encode_u32(36, target.y)
     for i in ids.size():
         var fmt := formats[i]
-        var extent := Vector2i.ONE if i == 4 else (target if i == 5 else INPUT)
+        var extent := Vector2i.ONE if i == 4 else (target if i == 5 else input_extent)
         var usage := (RenderingDevice.TEXTURE_USAGE_STORAGE_BIT if i == 5
                 else RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT)
         # Preserve all 64 opaque ID bits. Only zero denotes an empty RID.
@@ -88,10 +105,13 @@ static func _encode(mode: int, target: Vector2i, frame: int, generation: int,
 # A failed attempt invalidates both fields. Consume success synchronously
 # before the next dispatch, close or collect. No provider evaluation here.
 func collect(scene: Scene, motion: Motion, generation: int, frame: int, mode: int,
-        target: Vector2i, exposure: RID, output: RID, clean_color: RID = RID()) -> bool:
+        target: Vector2i, exposure: RID, output: RID, clean_color: RID = RID(),
+        input_extent: Vector2i = INPUT, negotiated := false) -> bool:
     textures.clear()
     manifest.clear()
-    var selected := _select(scene, motion, generation, frame, mode, exposure, output, clean_color)
+    if not valid_extents(input_extent, target, negotiated): return false
+    var selected := _select(scene, motion, generation, frame, mode, exposure, output, clean_color,
+            input_extent)
     if selected.is_empty(): return false
     var rd := RenderingServer.get_rendering_device()
     if not rd: return false
@@ -103,7 +123,7 @@ func collect(scene: Scene, motion: Motion, generation: int, frame: int, mode: in
             return false
         ids.append(handle.get_id())
         formats.append(rd.texture_get_format(handle))
-    manifest = _encode(mode, target, frame, generation, ids, formats)
+    manifest = _encode(mode, target, frame, generation, ids, formats, input_extent, negotiated)
     if manifest.is_empty(): return false
     textures = selected
     return true

@@ -6,7 +6,8 @@ layout(push_constant,std430,column_major) uniform Draw {
     uvec4 flags;
     vec4 viewport;
 } pc;
-layout(set=2,binding=0,std430) readonly buffer Mesh { uint words[]; } mesh;
+// Keep the packet's 64-byte header ahead of vertex zero on upload.
+layout(set=2,binding=0,std430) readonly buffer Mesh { uvec4 header[4]; uint words[]; } mesh;
 layout(location=0) out vec2 tex0;
 layout(location=1) out vec2 tex1;
 layout(location=2) out vec4 tint;
@@ -18,7 +19,9 @@ void main() {
     vec4 p=pc.mvp*vec4(f(i),f(i+1u),f(i+2u),1.0);
     clip_margin=vec2(p.w+p.z,p.w-p.z);
     subview_margin=p.wwww+vec4(p.xy,-p.xy);
-    p.xy=((p.xy+p.ww)*pc.viewport.zw+2.0*p.w*pc.viewport.xy)/vec2(960,540)-p.ww;
+    // Mode five is restricted to the full world viewport.
+    vec4 viewport = pc.flags.y == 5u ? vec4(0,0,960,540) : pc.viewport;
+    p.xy=((p.xy+p.ww)*viewport.zw+2.0*p.w*viewport.xy)/vec2(960,540)-p.ww;
     p.y=-p.y;
     p.z=pc.depth.x*p.w+0.5*(pc.depth.y-pc.depth.x)*clip_margin.x;
     gl_Position=p;

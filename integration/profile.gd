@@ -5,6 +5,7 @@ extends RefCounted
 # content directory. No path or command is ever constructed from saved values.
 const Preferences := preload("res://preferences.gd")
 const VERSION := 1
+const ATTEMPT_HEADER := "QR_ATTEMPT_1 "
 const STAGES := 26
 const SKILLS := 5
 const LIMIT := 2147483647
@@ -20,6 +21,10 @@ var last_stage: int:
     get: return _progress.get("last_stage", 0)
 var last_skill: int:
     get: return _progress.get("last_skill", 1)
+# Zero means no verified last-attempt metadata. Best ranks remain authoritative.
+var _last_rank := 0
+var last_rank: int:
+    get: return _last_rank
 var recovered: bool:
     get: return _damaged != ""
 
@@ -28,6 +33,8 @@ const Display := preload("res://display.gd")
 enum Bank { PROFILE, SETUP, BINDINGS, DISPLAY, AUDIO, APPEARANCE, CONFIGS, DLSS }
 var _bank := Bank.PROFILE
 var _career_slot := -1
+# The last validated inactive bank can belong to a different play history.
+var _career_backup := {}
 var career_slot: int:
     get: return _career_slot
 var _dir: DirAccess
@@ -226,15 +233,48 @@ static func _valid_progress(data: Dictionary) -> bool:
 
 # Global preferences only. Support, resolution and effective presets originate
 # from the current device and are never restored from a save.
-const DLSS_DEFAULTS := {"mode": "off", "target": "1440p", "sr_manual": false,
+const DLSS_DEFAULTS := {"mode": "off", "target": "auto", "sr_manual": false,
         "rr_manual": false, "sr_preferred": "", "rr_preferred": ""}
 
+const FPS_TARGETS := [0, 30, 45, 60, 72, 90, 100, 120, 144, 165, 180, 240]
+
 static func valid_dlss(values: Dictionary) -> bool:
-    if values.size() != DLSS_DEFAULTS.size() or not values.has_all(DLSS_DEFAULTS.keys()):
-        return false
+    if not values.has_all(DLSS_DEFAULTS.keys()): return false
+    # Keep the original bank byte-for-byte valid. Only an explicit save
+    # adds the independent output, scaling and reconstruction preferences.
+    if values.size() != DLSS_DEFAULTS.size():
+        var extra := 4
+        for key in ["scale_floor", "scale_ceiling"]:
+            if not values.has(key): continue
+            if (not values.has("target_fps") or not values[key] is int
+                    or values[key] < 33 or values[key] > 100): return false
+            extra += 1
+        if values.get("scale_floor", 33) > values.get("scale_ceiling", 100): return false
+        if values.has("target_fps"):
+            if not values.target_fps is int or values.target_fps not in FPS_TARGETS: return false
+            extra += 1
+        if values.has("output_percent"):
+            if (values.target != "auto" or not values.output_percent is int
+                    or values.output_percent < 50 or values.output_percent > 200): return false
+            extra += 1
+        if values.has("trace"):
+            if values.trace not in ["720p", "1080p", "1440p", "output"]: return false
+            extra += 1
+        if values.has("samples"):
+            if not values.samples is int or values.samples not in [1, 2, 4]: return false
+            extra += 1
+        if (values.size() != DLSS_DEFAULTS.size() + extra or not values.get("upscale") is bool
+                or not values.get("bounces") is int or values.bounces < 0 or values.bounces > 3
+                or not values.get("percent") is int or values.percent < 34 or values.percent > 100
+                or values.get("quality") not in ["dlaa", "ultra_quality", "quality", "balanced",
+                        "performance", "ultra_performance", "custom"]
+                or (values.mode != "rr" and values.upscale != (values.mode == "sr"))
+                or values.target not in ["auto", "720p", "1080p", "1440p", "4k"]):
+            return false
+    elif values.target not in ["1440p", "4k"] and values != DLSS_DEFAULTS: return false
     for key in DLSS_DEFAULTS:
         if typeof(values[key]) != typeof(DLSS_DEFAULTS[key]): return false
-    if values.mode not in ["off", "sr", "rr"] or values.target not in ["1440p", "4k"]:
+    if values.mode not in ["off", "sr", "rr"]:
         return false
     for feature in ["sr", "rr"]:
         var letter: String = values[feature + "_preferred"]
@@ -263,8 +303,31 @@ func _valid_setup(data: Dictionary) -> bool:
             if not _integer(codes[i], -LIMIT, LIMIT): return false
             codes[i] = int(codes[i])
         return Bindings.valid(codes)
-    if _bank == Bank.DLSS: return valid_dlss(values)
+    if _bank == Bank.DLSS:
+        for key in ["scale_floor", "scale_ceiling"]:
+            if not values.has(key): continue
+            if not _integer(values[key], 33, 100): return false
+            values[key] = int(values[key])
+        if values.has("target_fps"):
+            if not _integer(values.target_fps, 0, FPS_TARGETS.back()): return false
+            values.target_fps = int(values.target_fps)
+        if values.has("output_percent"):
+            if not _integer(values.output_percent, 50, 200): return false
+            values.output_percent = int(values.output_percent)
+        if values.has("samples"):
+            if not _integer(values.samples, 1, 4): return false
+            values.samples = int(values.samples)
+        if values.has("bounces"):
+            if not _integer(values.bounces, 0, 3): return false
+            values.bounces = int(values.bounces)
+        if values.has("percent"):
+            if not _integer(values.percent, 34, 100): return false
+            values.percent = int(values.percent)
+        return valid_dlss(values)
     if _bank == Bank.DISPLAY:
+        if values.has("hz"):
+            if not _integer(values.hz, 0, 1000): return false
+            values.hz = int(values.hz)
         for key in Display.DEFAULTS:
             if not _integer(values.get(key), -1, LIMIT): return false
             values[key] = int(values[key])
@@ -364,6 +427,8 @@ func open_audio(folder: String) -> Error:
 func _open(folder: String, mode: String, slot: int, version_key: String, bank: Bank) -> Error:
     _bank = bank
     _career_slot = -1
+    _career_backup = {}
+    _last_rank = 0
     _dir = null
     _progress = {}
     match _bank:
@@ -404,13 +469,15 @@ func _open(folder: String, mode: String, slot: int, version_key: String, bank: B
         _prefix = "%s-%s-%d" % [["profile", "setup", "bindings"][bank], mode, slot]
         if version_key != "":
             _prefix += "-" + version_key
-    var status := _load_banks()
+    var career := bank == Bank.PROFILE and mode == "classic" and version_key != ""
+    var status := _load_banks(career)
     if status != OK:
         _dir = null
         _progress = {}
         _damaged = ""
-    elif bank == Bank.PROFILE and mode == "classic" and version_key != "":
+    elif career:
         _career_slot = slot
+        if has_career_results(): _last_rank = _read_attempt(_current, _progress)
     return status
 
 static func _empty_profile(generation: int) -> Dictionary:
@@ -420,7 +487,7 @@ static func _empty_profile(generation: int) -> Dictionary:
     return {"generation": generation, "rows": rows, "medals": EMPTY.duplicate(),
             "last_stage": 0, "last_skill": 1, "settings": DEFAULTS.duplicate()}
 
-func _load_banks() -> Error:
+func _load_banks(career: bool) -> Error:
     for suffix in [".a.json", ".b.json"]:
         var file_name: String = _prefix + suffix
         var state := {}
@@ -435,8 +502,11 @@ func _load_banks() -> Error:
         if not _progress.is_empty() and state.generation == _progress.generation and state != _progress:
             return ERR_FILE_CORRUPT
         if _progress.is_empty() or state.generation > _progress.generation:
+            if career: _career_backup = _progress
             _progress = state
             _current = file_name
+        elif career:
+            _career_backup = state
     if _progress.is_empty():
         if _damaged != "":
             return ERR_FILE_CORRUPT
@@ -468,7 +538,7 @@ func _write_new(file_name: String, text: String) -> Error:
 
 # Fail closed if the on-disk profile changed since open. This also catches
 # sequential use of stale handles. The host must still serialize writers.
-func _check_banks(target: String) -> Error:
+func _check_banks(target: String, require_missing := false) -> Error:
     var state := {}
     if _current == "":
         # The first commit targets A. A restored B can supersede that write
@@ -484,10 +554,17 @@ func _check_banks(target: String) -> Error:
             return ERR_BUSY
         state.clear()
     var status := _read(target, state)
+    # Once archived, even a corrupt file here is a different recovery candidate.
+    if require_missing and status in [OK, ERR_FILE_CORRUPT]:
+        return ERR_BUSY
     if status == ERR_FILE_NOT_FOUND or (status == ERR_FILE_CORRUPT and target == _damaged):
         return OK
     if status != OK:
         return status
+    # A restored bank can contain wins absent from the current career even
+    # when its generation is lower. The player can move it aside and retry.
+    if _career_slot >= 0 and state != _career_backup:
+        return ERR_BUSY
     if target == _damaged or state.generation > _progress.generation:
         return ERR_BUSY
     if state.generation == _progress.generation and state != _progress:
@@ -507,9 +584,55 @@ func _preserve_damaged(target: String) -> Error:
         return ERR_ALREADY_EXISTS
     return _dir.rename(target, backup)
 
+# Older previews require the exact v1 bank shape. Keep one advisory record per
+# bank. Bind the rank to the complete canonical bank, including its identity,
+# generation, stage and skill. A missing or stale hint never changes progress.
+func _attempt_text(rank: int, progress: Dictionary) -> String:
+    var tag := ATTEMPT_HEADER + "%02d " % rank
+    return tag + (tag + _encode(progress)).sha256_text()
+
+func _attempt_line(name: String) -> String:
+    if _dir.is_link(name) or _dir.dir_exists(name) or not _dir.file_exists(name): return ""
+    var file := FileAccess.open(_dir.get_current_dir().path_join(name), FileAccess.READ)
+    if file == null: return ""
+    var length := ATTEMPT_HEADER.length() + 3 + 64
+    var bytes := file.get_buffer(length + 1)
+    file.close()
+    if bytes.size() != length: return ""
+    var line := bytes.get_string_from_ascii()
+    if not line.begins_with(ATTEMPT_HEADER) or not line.right(64).is_valid_hex_number(): return ""
+    var rank := line.substr(ATTEMPT_HEADER.length(), 2).to_int()
+    if rank < 1 or rank > 64 or not line.begins_with(ATTEMPT_HEADER + "%02d " % rank): return ""
+    return line
+
+func _read_attempt(bank: String, progress: Dictionary) -> int:
+    var line := _attempt_line(bank + ".attempt")
+    if line.is_empty(): return 0
+    var rank := line.substr(ATTEMPT_HEADER.length(), 2).to_int()
+    var row: Array = progress.rows[_index(progress.last_stage, progress.last_skill)]
+    if row.is_empty() or rank < row[0] or rank > 64: return 0
+    return rank if line == _attempt_text(rank, progress) else 0
+
+func _write_attempt() -> bool:
+    var name := _current + ".attempt"
+    if _dir.is_link(name) or _dir.dir_exists(name): return false
+    # Do not replace an unrecognized file or newer metadata format.
+    var previous := _attempt_line(name)
+    if _dir.file_exists(name) and previous.is_empty(): return false
+    var scratch := name + ".tmp-" + str(Time.get_ticks_usec())
+    if _write_new(scratch, _attempt_text(_last_rank, _progress)) != OK: return false
+    # A backup can arrive while the hint is staged. The match is already
+    # committed, so preserve the restored file without retrying its awards.
+    if _dir.is_link(name) or _dir.dir_exists(name): return false
+    if _dir.file_exists(name):
+        if previous.is_empty() or _attempt_line(name) != previous: return false
+    elif not previous.is_empty():
+        return false
+    return _dir.rename(scratch, name) == OK
+
 # Only publish validated bytes. A same-directory rename replaces the inactive
 # bank. Interruption leaves the active bank intact. Preserve corrupt files.
-func _commit(next: Dictionary) -> Error:
+func _commit(next: Dictionary, attempt := 0) -> Error:
     var valid := false
     match _bank:
         Bank.PROFILE: valid = _valid_settings(settings)
@@ -530,6 +653,11 @@ func _commit(next: Dictionary) -> Error:
     var status := _check_banks(target)
     if status != OK:
         return status
+    # A recovered win or plain save can recreate a lost bank byte for byte.
+    # Skip a generation only if it would resurrect a matching defeat.
+    if _career_slot >= 0 and attempt <= 1 and _read_attempt(target, next) > 1:
+        if next.generation >= LIMIT: return ERR_INVALID_DATA
+        next.generation += 1
     var scratch := target + ".tmp-" + str(Time.get_ticks_usec())
     status = _write_new(scratch, _encode(next))
     if status != OK:
@@ -538,21 +666,38 @@ func _commit(next: Dictionary) -> Error:
     status = _read(scratch, check)
     if status != OK or check != next:
         return ERR_FILE_CANT_WRITE
-    # A backup restored during the scratch write can replace either bank,
-    # even when both were healthy at open. Reject the stale result before
-    # renaming anything. The host must still serialize writers.
-    status = _check_banks(target)
-    if status != OK:
-        return status
-    if _damaged == target:
+    var archive := _damaged == target
+    if archive:
+        # A restore during the scratch write must stop archival.
+        status = _check_banks(target)
+        if status != OK:
+            return status
         status = _preserve_damaged(target)
         if status != OK:
             return status
+    # A missing bank's loss hint can return independently during the write
+    # or archival. Retry skips its generation without overwriting the hint.
+    if _career_slot >= 0 and attempt <= 1 and _read_attempt(target, next) > 1:
+        return ERR_BUSY
+    # Recheck both banks after the last hint read. A restore during that
+    # read can replace either bank, including a newly archived target.
+    # The host must still serialize writers.
+    status = _check_banks(target, archive)
+    if status != OK:
+        return status
     status = _dir.rename(scratch, target)
     if status == OK:
         _damaged = ""
+        if _career_slot >= 0 and _current != "": _career_backup = _progress
         _current = target
         _progress = next
+        if _career_slot >= 0:
+            _last_rank = attempt
+            # The award is already committed. Retrying it would double-count.
+            # Best rank already selects the right stage except after a
+            # repeat loss on a previously won difficulty.
+            if attempt > 1 and best_rank(last_stage, last_skill) == 1 and not _write_attempt():
+                push_warning("Progress saved. Retry selection may not survive reopening.")
         if _bank == Bank.CONFIGS:
             settings = _progress.settings.duplicate(true)
     return status
@@ -562,7 +707,7 @@ func save() -> Error:
         return ERR_UNCONFIGURED
     if _bank == Bank.CONFIGS:
         return ERR_UNAVAILABLE
-    return _commit(_progress.duplicate())
+    return _commit(_progress.duplicate(), _last_rank)
 
 # Expand verified snapshots on a detached copy for display or a new write.
 # Stale checks still compare the original fields until the commit succeeds.
@@ -634,7 +779,7 @@ func record(stage: int, skill: int, rank: int, awards: Array) -> Error:
         next.medals[i] = total
     next.last_stage = stage
     next.last_skill = skill
-    return _commit(next)
+    return _commit(next, rank)
 
 # The caller supplies and disposes of a dedicated empty temporary directory.
 static func self_test(folder: String) -> Error:

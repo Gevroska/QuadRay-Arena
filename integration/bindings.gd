@@ -5,9 +5,9 @@ extends RefCounted
 # one QR key ID. The host owns focus, capture and transport release packets.
 const TITLES := [
     "", "Forward", "Strafe left", "Back", "Strafe right", "Jump", "Crouch",
-    "Walk", "Attack", "Zoom", "Next weapon", "Previous weapon", "Weapon 1",
-    "Weapon 2", "Weapon 3", "Weapon 4", "Weapon 5", "Weapon 6", "Weapon 7",
-    "Weapon 8", "Weapon 9", "Scores", "Engine Enter", "Use item"
+    "Walk", "Attack", "Zoom", "Next weapon", "Previous weapon", "Gauntlet",
+    "Machinegun", "Shotgun", "Grenade Launcher", "Rocket Launcher", "Lightning Gun",
+    "Railgun", "Plasma Gun", "BFG10K", "Scores", "Engine Enter", "Use item"
 ]
 const WHEEL := [-MOUSE_BUTTON_WHEEL_UP, -MOUSE_BUTTON_WHEEL_DOWN]
 const NAMES := {

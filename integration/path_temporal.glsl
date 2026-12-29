@@ -89,7 +89,11 @@ bool matches(float target, vec4 n, vec4 a, float z, vec4 other_n, vec4 other_a) 
 
 // Fit normalized reciprocal depth to the current frame only. A matching
 // material on the other side of a step must not define the slope by itself.
-bool support(ivec2 q, float z, vec4 n, vec4 a, vec2 delta, out float slope) {
+bool support(ivec2 q, float z, vec4 n, vec4 a, vec2 delta, bool moving, out float slope) {
+    // A brush flush with the wall can share its material, depth and camera
+    // motion. Do not let either surface validate the other's slope.
+    uint id = texelFetch(primary,q,0).x;
+    if (id == 0xffffffffu || (id >= pc.world_count) != moving) return false;
     float d = texelFetch(depth,q,0).r;
     vec4 m = texelFetch(normals,q,0);
     vec4 b = texelFetch(diffuse,q,0);
@@ -107,7 +111,8 @@ bool support(ivec2 q, float z, vec4 n, vec4 a, vec2 delta, out float slope) {
     return true;
 }
 
-bool jitter_plane(ivec2 p, ivec2 size, vec2 old, float z, float target, vec4 n, vec4 a, vec2 delta) {
+bool jitter_plane(ivec2 p, ivec2 size, vec2 old, float z, float target, vec4 n, vec4 a,
+                  vec2 delta, bool moving) {
     vec2 shift = old-vec2(p);
     if (z <= 0.0 || abs(target-z) > PLANE_ERROR*z || shift == vec2(0.0)
         || any(greaterThanEqual(abs(shift),vec2(1.0)))) return false;
@@ -118,7 +123,7 @@ bool jitter_plane(ivec2 p, ivec2 size, vec2 old, float z, float target, vec4 n, 
         if (p[axis] == 0 || p[axis] == size[axis]-1) return false;
         ivec2 unit = axis == 0 ? ivec2(1,0) : ivec2(0,1);
         float front, back;
-        if (!support(p+unit,z,n,a,delta,front) || !support(p-unit,z,n,a,delta,back)
+        if (!support(p+unit,z,n,a,delta,moving,front) || !support(p-unit,z,n,a,delta,moving,back)
             || abs(front+back) > 2.0*PLANE_ERROR) return false;
         gradient[axis] = 0.5*(front-back);
     }
@@ -127,7 +132,7 @@ bool jitter_plane(ivec2 p, ivec2 size, vec2 old, float z, float target, vec4 n, 
     if (abs(dot(gradient,delta)) > PLANE_TANGENT_ERROR*length(gradient)*length(delta)) return false;
     if (dir.x != 0 && dir.y != 0) {
         float corner;
-        if (!support(p+dir,z,n,a,delta,corner)
+        if (!support(p+dir,z,n,a,delta,moving,corner)
             || abs(corner-dot(gradient,vec2(dir))) > PLANE_ERROR) return false;
     }
     // Recheck even the taps inside the ordinary depth tolerance. A single
@@ -162,11 +167,57 @@ bool flat_flow(ivec2 p, ivec2 base, vec2 f, vec2 delta, float z, vec4 n) {
     return true;
 }
 
+// Primary triangle indices are local to this frame. Only compare adjacent
+// moving hits, with a second sample on the opposite side to distinguish a
+// jump from a smooth velocity gradient across triangles. Projected depth
+// divided by current depth also varies smoothly on a moving plane.
+vec3 actor_flow(ivec2 p, float z) {
+    if (!(texelFetch(validity,p,0).r > 0.5)) return vec3(0.0);
+    vec3 v = vec3(texelFetch(motion,p,0).rg,texelFetch(expected_depth,p,0).r/z);
+    return v.z > 0.0 && finite4(vec4(v,0.0)) ? v : vec3(0.0);
+}
+
+bool actor_axis(ivec2 p, ivec2 size, ivec2 axis, float z, uint id, vec3 center) {
+    // At an image boundary a missing diagonal has no opposite sample.
+    // Clamping one coordinate would measure curvature on another line.
+    ivec2 l = p-axis;
+    ivec2 r = p+axis;
+    if (any(lessThan(l,ivec2(0))) || any(greaterThanEqual(l,size))) l = p;
+    if (any(lessThan(r,ivec2(0))) || any(greaterThanEqual(r,size))) r = p;
+    uint li = texelFetch(primary,l,0).x;
+    uint ri = texelFetch(primary,r,0).x;
+    bool left = li >= pc.world_count && li != 0xffffffffu;
+    bool right = ri >= pc.world_count && ri != 0xffffffffu;
+    if ((!left || li == id) && (!right || ri == id)) return false;
+    float lz = texelFetch(depth,l,0).r;
+    float rz = texelFetch(depth,r,0).r;
+    left = left && abs(lz-z) <= PLANE_LIMIT*z;
+    right = right && abs(rz-z) <= PLANE_LIMIT*z;
+    vec3 a = left ? actor_flow(l,lz) : center;
+    vec3 b = right ? actor_flow(r,rz) : center;
+    bool test_a = left && li != id;
+    bool test_b = right && ri != id;
+    if ((test_a && (a.z == 0.0) != (center.z == 0.0))
+        || (test_b && (b.z == 0.0) != (center.z == 0.0))) return true;
+    if (center.z == 0.0) return false;
+    // Allow a quarter pixel, plus room for half-precision motion at high
+    // speed. Without two valid samples there is no measured curvature.
+    vec2 tolerance = vec2(0.25)+0.002*abs(center.xy);
+    vec3 limit = vec3(tolerance,DEPTH_SCALE*center.z);
+    vec3 da = a-center;
+    vec3 db = b-center;
+    vec3 gap = max(test_a ? abs(da) : vec3(0.0),test_b ? abs(db) : vec3(0.0));
+    if (left && right && a.z > 0.0 && b.z > 0.0)
+        gap = min(gap,abs(da+db));
+    return any(greaterThan(gap,limit));
+}
+
+
 // Reject the whole bilinear footprint at a silhouette. Only a diffuse
 // discontinuity on a constant-depth world surface may drop individual taps.
 bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag,
                vec3 current, out vec4 history) {
-    if (pc.reset != 0u) return false;
+    if (pc.reset != 0u || tag == 3.0) return false;
     if (!(texelFetch(validity,p,0).r > 0.5)) return false;
     vec2 delta = texelFetch(motion,p,0).rg;
     vec2 old = vec2(p) + delta + pc.previous_jitter_minus_current;
@@ -177,6 +228,7 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag,
     ivec2 base = ivec2(floor(old));
     vec2 f = fract(old);
     vec3 rgb = vec3(0.0);
+    vec3 prior_normal = vec3(0.0);
     float age = MAX_HISTORY;
     bool check_plane = false;
     bool texture_edge = false;
@@ -214,6 +266,7 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag,
                 || !same_material(n,a,old_n,old_a)) return false;
             check_plane = true;
         }
+        if (tag == 2.0) prior_normal += weight*old_n.xyz;
         coverage += weight;
         projected_diffuse += weight*at_center(old_a.rgb,a.rgb,old_a.rgb,min(n.w,old_n.w));
         rgb += weight*at_center(tap.rgb,a.rgb,old_a.rgb,min(n.w,old_n.w));
@@ -240,9 +293,21 @@ bool reproject(ivec2 p, ivec2 size, float z, vec4 n, vec4 a, float tag,
         }
     }
     if (check_plane && (roughness < PLANE_ROUGHNESS
-        || !jitter_plane(p,size,old,z,target,n,a,delta))) return false;
+        || !jitter_plane(p,size,old,z,target,n,a,delta,tag == 2.0))) return false;
     // Primary motion cannot track reflected objects or moving illumination.
     float limit = (z > 0.0 && n.w < 0.1) || dot(delta,delta) > 64.0 ? 4.0 : MAX_HISTORY;
+    if (tag == 2.0) {
+        // A rotating pickup can keep its pivot at the same screen pixel.
+        // Estimate the turn at the reprojected point, not at each corner.
+        // For constant motion, an EMA of age N lags by N-1 steps on average.
+        // Keep that lag within the existing normal gate in chord distance.
+        vec3 change = normalize(n.xyz) - normalize(prior_normal);
+        float step2 = dot(change,change);
+        float budget2 = 2.0*(1.0-NORMAL_MIN);
+        float lag = min(age+1.0,limit)-1.0;
+        if (step2*lag*lag > budget2)
+            limit = max(2.0,1.0+floor(sqrt(budget2/step2)));
+    }
     history = vec4(rgb,min(age+1.0,limit));
     return true;
 }
@@ -259,10 +324,20 @@ void main() {
     // A negative sentinel invalidates this pixel next frame, including for sky.
     imageStore(saved_depth,p,vec4(sane ? z : -1.0));
     imageStore(saved_normals,p,sane ? n : vec4(0.0));
-    // Only the private history distinguishes filterable world (1) from
-    // moving geometry (2). Triangle indices can change between frames.
+    // Private diffuse tags 1 and 2 allow filtering inside the world and
+    // moving geometry respectively. Tag 3 excludes both sides of a motion
+    // discontinuity from spatial taps and current and next-frame reuse.
     uint id = texelFetch(primary,p,0).x;
     float tag = a.a == 1.0 && id >= pc.world_count && id != 0xffffffffu ? 2.0 : a.a;
+    if (sane && tag == 2.0 && z > 0.0) {
+        vec3 flow = actor_flow(p,z);
+        // The variance box includes all eight neighbors. A moving highlight
+        // touching only a corner can also keep stale history inside that box.
+        if (actor_axis(p,size,ivec2(1,0),z,id,flow)
+            || actor_axis(p,size,ivec2(0,1),z,id,flow)
+            || actor_axis(p,size,ivec2(1,1),z,id,flow)
+            || actor_axis(p,size,ivec2(1,-1),z,id,flow)) tag = 3.0;
+    }
     imageStore(saved_diffuse,p,sane ? vec4(a.rgb,tag) : vec4(0.0));
     if (!sane) {
         imageStore(accumulated,p,vec4(0.0,0.0,0.0,1.0));
@@ -282,6 +357,10 @@ void main() {
             vec4 other_n = texelFetch(normals,q,0);
             vec4 other_a = texelFetch(diffuse,q,0);
             if (!matches(z,n,a,texelFetch(depth,q,0).r,other_n,other_a)) continue;
+            // Compatible guides alone can mix a pickup with a nearby wall,
+            // widening the variance box enough to retain a stale highlight.
+            // Both are positive-depth hits. Compare classes, never mesh IDs.
+            if ((texelFetch(primary,q,0).x >= pc.world_count) != (id >= pc.world_count)) continue;
             vec3 c = texelFetch(radiance,q,0).rgb;
             if (!finite4(vec4(c,0.0))) continue;
             c = at_center(max(c,vec3(0.0)),a.rgb,other_a.rgb,min(n.w,other_n.w));

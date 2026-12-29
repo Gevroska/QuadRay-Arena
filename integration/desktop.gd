@@ -30,6 +30,10 @@ var dlss_page := preload("res://dlss_page.gd").new()
 var dlss_bank := Profile.new()
 var dlss_writable := false
 var dlss_root := ""
+# Optional main-thread callbacks installed by the rendering host before launch.
+# The factory creates a CPU-side adapter only. Device work starts in configure().
+var reconstruction_snapshot: Callable
+var path_provider_factory: Callable
 var display_changed := false
 var display_session := preload("res://video_session.gd").new(preload("res://video_platform.gd").new())
 var video_focus_lost := false
@@ -68,6 +72,12 @@ var expected_passes := 0
 var passed := 0
 var verified := false
 var supported := MODES
+# Only enabled by the paired career launcher. The simulation DLL owns
+# process-lifetime state. Never start a second simulation in that process.
+const CAREER_EXIT := 0x51520000
+const CAREER_RAW := 26 * 5 * 8 * 2 * 4
+var host_spent := false
+var pending_career := -1
 var epoch := 0
 var after_epoch := 0
 var minimum_frame := 0
@@ -107,6 +117,7 @@ var result := {}
 var saving := false
 var test_campaign := false
 var quick_campaign := false
+var test_first_tier := false
 var test_path := false
 var path_restarted := false
 var preserve_path := false
@@ -135,6 +146,11 @@ var pause_check := PauseCheck.START
 var pause_clock := 0
 var pause_until := 0
 var pause_epoch := 0
+var weapon_folder := ""
+var weapon_step := 0
+var weapon_prompt_count := 0
+var weapon_before := 0
+var weapon_until := 0
 
 # Only the owner thread may read a completed catalog and create its texture.
 # Byte arrays are short-lived. The menu holds just the current preview.
@@ -420,6 +436,30 @@ func poll_catalog() -> void:
         fault("CATALOG_INVALID")
         return
     version_key = control("CATALOG_KEY")
+    if menu.career_only and (version_key.length() != 64 or version_key != OS.get_environment("QR_CAREER_KEY")):
+        fault("INPUT_CHANGED")
+        return
+    if test_first_tier:
+        # Fixed, automated map check. No career, unlock, menu selection or result credit.
+        if (version_key.length() != 64 or not items[1] is Dictionary or items[1].get("index") != 1
+                or control("PLAYER Test Pilot") != "READY"
+                or control(Preferences.request(Preferences.DEFAULTS)) != "READY"):
+            fault("TIER_SETUP")
+            return
+        reading_catalog = false
+        if not check_previews(items.size()): return
+        stage = 1
+        skill = 1
+        player_name = "Test Pilot"
+        if not route_sound(): return
+        menu.show_loading("Checking the first Tier 1 arena…")
+        var launched := launch_match("STAGE 1 1")
+        if launched != "CHECKING":
+            fault(launched)
+            return
+        connecting = true
+        deadline = Time.get_ticks_msec() + 180000
+        return
     if not prepare_player(): return
     if version_key.length() != 64 or profile.open_profile(save_folder, selected, player_slots[selected], version_key) != OK:
         fault("PROFILE_READ")
@@ -442,11 +482,21 @@ func poll_catalog() -> void:
         campaign.resume_catalog(records, profile)
     clear_stage_retry()
     campaign.show()
+    if pending_career >= 0:
+        var transition := pending_career
+        pending_career = -1
+        var next_stage := transition % 26
+        var level := floori(transition / 26.0) % 5 + 1
+        if (not now_closing and not retiring and not saving and profile.is_unlocked(next_stage)
+                and profile.matches_career(save_folder, player_slots.classic, version_key)
+                and control("CATALOG_KEY") == version_key):
+            play_stage(next_stage, level)
+        return
     if test_campaign:
         if not check_previews(records.size()): return
         print("QR_CAMPAIGN_CATALOG ", records.size())
-        if test_path:
-            check_path_play.call_deferred()
+        if test_path or not weapon_folder.is_empty():
+            check_campaign_play.call_deferred()
         else:
             play_stage.call_deferred(0, 1 if quick_campaign else 5)
 
@@ -508,12 +558,31 @@ func reset_campaign() -> void:
     campaign.resume_catalog(records, profile)
 
 func play_stage(index: int, difficulty: int) -> void:
-    if active or retiring or connecting or reading_catalog or saving: return
+    if active or retiring or connecting or reading_catalog or saving or now_closing: return
     if index < 0 or index >= records.size() or not profile.is_unlocked(index) or difficulty not in range(1, 6):
         fault("STAGE_INVALID")
         return
     stage = index
     skill = difficulty
+    if menu.career_only:
+        var renderer: int = menu.PRESETS.find(preset)
+        var slot := int(player_slots.classic)
+        if (renderer < 0 or slot < 0 or slot >= Slots.COUNT or not profile.matches_career(save_folder, slot, version_key)
+                or control("CATALOG_KEY") != version_key):
+            fault("STAGE_INVALID")
+            return
+        if host_spent or (preset == "path") != (OS.get_environment("QR_PATH_VIEW") == "1"):
+            # Called only after FINALIZE, any pending profile write and STOP.
+            # Keep the exclusive writer in the parent across the clean exit.
+            var transition := index + 26 * (difficulty - 1 + 5 * (slot + 8 * (
+                    int(video.reflex_requested) + 2 * renderer)))
+            if video.raw_path: transition += CAREER_RAW
+            if not display_session.shutdown():
+                fault("DISPLAY_RESTORE")
+                return
+            now_closing = true
+            get_tree().quit(CAREER_EXIT + transition)
+            return
     if not route_sound(): return
     close_after_save = false
     result.clear()
@@ -524,6 +593,9 @@ func play_stage(index: int, difficulty: int) -> void:
     campaign.hide()
     menu.show_loading("Loading " + str(records[stage].title) + "…")
     menu.show()
+    if menu.career_only:
+        host_spent = true
+        print("QR_CAREER_STAGE ", stage, " skill=", skill, " reflex=", int(video.reflex_requested))
     var reply := launch_match("STAGE %d %d" % [stage, skill])
     if reply != "CHECKING":
         fault(reply)
@@ -571,12 +643,18 @@ func consume_result(reply: String) -> void:
     for i in result.awards.size():
         result.awards[i] = int(result.awards[i])
     saving = true
-    menu.show_loading("Saving the result…", false)
+    menu.show_loading("Closing the match…" if quick_campaign else "Saving the result…", false)
     menu.show()
     # The result belongs to the player even if recording or shutdown failed.
     # Retain this outcome through any retries of the independent profile save.
     var stopped := await release_match()
     result.retirement = stopped if stopped in ["IDLE", "DEMO_WRITE"] else "STOP_FAILED"
+    if quick_campaign:
+        # A quick check must retire the match but never credit an early result.
+        saving = false
+        close_after_save = false
+        fault("EARLY_RESULT" if stopped == "IDLE" else result.retirement, true)
+        return
     save_result()
 
 func save_result() -> void:
@@ -584,7 +662,9 @@ func save_result() -> void:
     var following := 1 if stage == 0 else 5 + 4 * floori((stage - 1) / 4.0)
     var was_open := profile.is_unlocked(following)
     var was_complete := profile.is_complete()
-    var saved := profile.record(stage, skill, result.rank, result.awards) == OK
+    var status := profile.record(stage, skill, result.rank, result.awards)
+    var saved := status == OK
+    result.save_error = status
     result.new_completion = saved and not was_complete and profile.is_complete()
     result.new_tier = 0
     if saved and not was_open and profile.is_unlocked(following):
@@ -600,10 +680,6 @@ func save_result() -> void:
             return
     if testing and result.get("retirement", "IDLE") != "IDLE":
         fault(result.retirement, true)
-        return
-    if quick_campaign:
-        # A real result cannot stand in for the short menu and input exercise.
-        fault("EARLY_RESULT")
         return
     if test_campaign:
         if not saved or profile.open_profile(save_folder, selected, player_slots[selected], version_key) != OK or profile.best_rank(stage, skill) != result.rank:
@@ -631,6 +707,10 @@ func _ready() -> void:
     get_tree().auto_accept_quit = false
     menu.path_supported = preload("res://path_scene.gd").supported(RenderingServer.get_rendering_device())
     menu.preset_chosen.connect(func(): preserve_path = false)
+    if ProjectSettings.get_setting("quadray/embedded_career", false):
+        supported = ["classic"]
+        menu.career_only = true
+        menu.show_home("classic", preset)
     if ProjectSettings.get_setting("quadray/free_only", false):
         supported = ["free"]
         selected = "free"
@@ -680,6 +760,7 @@ func _ready() -> void:
     menu.skirmish_requested.connect(func(graphics: String): request_catalog(graphics, "", true))
     menu.single_player.connect(request_catalog)
     menu.launch.connect(start)
+    menu.retry_storage.connect(retry_startup)
     menu.demos_requested.connect(browse_demos)
     menu.demo_requested.connect(play_demo)
     menu.demo_back.connect(home)
@@ -699,8 +780,9 @@ func _ready() -> void:
     testing = args.size() == 2 and args[0] in ["--verify", "--match-test"]
     full_match = testing and args[0] == "--match-test"
     test_path = args.size() == 1 and args[0] in ["--path-quick", "--path-campaign"]
-    test_campaign = test_path or (args.size() == 1 and args[0] in ["--campaign-test", "--campaign-quick"])
-    quick_campaign = test_campaign and args[0] in ["--campaign-quick", "--path-quick"]
+    test_first_tier = args == PackedStringArray(["--campaign-tier-quick"])
+    test_campaign = test_first_tier or test_path or (args.size() == 1 and args[0] in ["--campaign-test", "--campaign-quick"])
+    quick_campaign = test_campaign and args[0] in ["--campaign-quick", "--campaign-tier-quick", "--path-quick"]
     test_skirmish = args == PackedStringArray(["--skirmish-test"])
     testing = testing or test_campaign or test_skirmish
     state = OS.get_environment("QUADRAY_STATE")
@@ -709,17 +791,47 @@ func _ready() -> void:
         print("QR_DESKTOP_FAIL WINDOW_INIT")
         get_tree().quit(1)
         return
+    finish_startup(startup, args)
+
+# The window handshake and menu wiring run only once. A failed root
+# validation must never enter a match or expose uninitialized save paths.
+func retry_startup() -> void:
+    if testing or now_closing or not loaded or not save_folder.is_empty(): return
+    finish_startup(initialize_storage(), OS.get_cmdline_user_args())
+
+func finish_startup(startup: String, args: PackedStringArray) -> void:
     if startup != "READY":
-        fault(startup)
+        if testing:
+            fault(startup)
+            return
+        print("QR_DESKTOP_FAIL ", startup, " stage=storage")
+        if args == PackedStringArray(["--menu-test"]):
+            get_tree().quit(1)
+            return
+        menu.show_fault("STORAGE_INIT", "The save folder is unavailable. Check access to your private local folder and retry, or exit and choose another folder on launch.")
         return
     save_folder = state
+    menu.show_home(selected, preset)
+    if args == PackedStringArray(["--verify", "classic"]):
+        # Keep the verified content record at ROOT. Only the test's key bank
+        # lives in a new directory, never in the player's active profile.
+        weapon_folder = state.path_join("check-keys-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()])
+        if DirAccess.make_dir_absolute(weapon_folder) != OK:
+            fault("STATE_WRITE")
+            return
     if test_campaign or test_skirmish:
         expected_passes = 4 if test_skirmish else 1
         save_folder = state.path_join("check-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()])
         if "classic" not in supported or DirAccess.make_dir_absolute(save_folder) != OK:
             get_tree().quit(2)
             return
+        if test_first_tier:
+            request_catalog.call_deferred("faithful")
+            return
         player_slots.classic = 3
+        # The single Training check owns a fresh Test Pilot slot. Path checks restart.
+        if args == PackedStringArray(["--campaign-quick"]):
+            weapon_folder = save_folder
         if test_path and not menu.path_supported:
             fault("VIEW_UNSUPPORTED")
             return
@@ -747,6 +859,7 @@ func _ready() -> void:
         return
     if not testing:
         if args.is_empty() or args == PackedStringArray(["--safe-video"]):
+            display_session.platform.transport = control
             display_session.open(state, not args.is_empty(), Time.get_ticks_msec())
         open_startup(args)
     if testing:
@@ -766,7 +879,7 @@ func _ready() -> void:
 # Desktop campaign checks use only this process's viewport and disposable slot.
 # Exercise pointer hit testing at the current display size through the normal UI.
 func check_click(panel: Variant, action: String) -> void:
-    if not test_path or not panel.is_visible_in_tree() or action not in panel._actions: return
+    if (not test_path and weapon_folder.is_empty()) or not panel.is_visible_in_tree() or action not in panel._actions: return
     var centre: Vector2 = panel._bounds[action].get_center()
     var point: Vector2 = panel.get_global_transform_with_canvas() * (panel._origin() + centre * panel._zoom())
     for down: bool in [true, false]:
@@ -790,7 +903,7 @@ func check_path_choice() -> void:
         return
     print("QR_PATH_MENU_OK")
 
-func check_path_play() -> void:
+func check_campaign_play() -> void:
     await RenderingServer.frame_post_draw
     if now_closing or retiring: return
     var level := 1 if quick_campaign else 5
@@ -799,9 +912,11 @@ func check_path_play() -> void:
     if stage != 0 or skill != level or not connecting:
         fault("VIEW_CAMPAIGN")
         return
-    print("QR_PATH_PLAY_OK")
+    print("QR_PATH_PLAY_OK" if test_path else "QR_WEAPON_TRAINING_OK")
 
 func _notification(what: int) -> void:
+    if what in [NOTIFICATION_APPLICATION_FOCUS_IN, NOTIFICATION_APPLICATION_FOCUS_OUT]:
+        display_session.focus_changed(what == NOTIFICATION_APPLICATION_FOCUS_IN, Time.get_ticks_msec())
     if what == NOTIFICATION_WM_CLOSE_REQUEST:
         request_action("quit")
 
@@ -816,7 +931,23 @@ func initialize_storage() -> String:
 
 func open_startup(args: PackedStringArray) -> void:
     var returning := restore_selection()
-    if not args.is_empty() or testing: return
+    if testing: return
+    if not args.is_empty() and not (menu.career_only and args == PackedStringArray(["--safe-video"])): return
+    if menu.career_only:
+        # A fresh process rechecks the actual catalog, slot and unlocks.
+        # Never resume from disk, including after a crash or a manual launch.
+        var encoded := OS.get_environment("QR_CAREER_NEXT")
+        if encoded.is_empty(): return
+        if not encoded.is_valid_int() or encoded.to_int() < 0 or encoded.to_int() >= 2 * CAREER_RAW: return
+        var transition := encoded.to_int() % CAREER_RAW
+        var renderer := floori(transition / 2080.0)
+        if renderer == 3 and not menu.path_supported: return
+        player_slots.classic = floori(transition / 130.0) % Slots.COUNT
+        video.reflex_requested = (floori(transition / 1040.0) % 2) != 0
+        video.raw_path = encoded.to_int() >= CAREER_RAW
+        pending_career = transition
+        request_catalog(menu.PRESETS[renderer])
+        return
     if Slots.is_fresh(state, supported):
         show_content(selected, preset, true)
     elif returning:
@@ -1016,6 +1147,7 @@ func request_appearance(slot: int) -> void:
     menu.show()
 
 func cancel_loading() -> void:
+    pending_career = -1
     if checking_lan:
         menu.show_loading("Closing the local file check…", false)
         await release_match()
@@ -1361,9 +1493,7 @@ func attach_video() -> void:
     video.back.connect(close_video)
     add_child(dlss_page)
     dlss_page.hide()
-    video.dlss_requested.connect(show_dlss)
-    dlss_page.back.connect(leave_dlss)
-    dlss_page.apply.connect(save_dlss)
+    video.dlss_requested.connect(save_graphics)
     video.preview.connect(preview_video)
     video.keep.connect(keep_video)
     video.revert.connect(revert_video)
@@ -1371,47 +1501,63 @@ func attach_video() -> void:
 
 # Main thread. No support is inferred from the GPU name or a saved letter.
 func dlss_context() -> Dictionary:
-    return {"gpu": RenderingServer.get_video_adapter_name()}
+    var context := {"gpu": RenderingServer.get_video_adapter_name()}
+    if reconstruction_snapshot.is_valid():
+        var snapshot: Variant = reconstruction_snapshot.call()
+        if snapshot is Dictionary: context.merge(snapshot.duplicate(true))
+    return context
 
-func show_dlss() -> void:
-    if not video.visible or not display_session.trial.is_empty(): return
-    display_changed = false
+func load_graphics() -> void:
     dlss_root = save_folder
     dlss_bank = Profile.new()
     dlss_writable = (not dlss_root.is_empty() and dlss_root == state
             and initialize_storage() == "READY" and dlss_bank.open_dlss(dlss_root) == OK)
-    video.hide()
-    dlss_page.show()
-    dlss_page.show_dlss(dlss_bank.settings if dlss_writable else Profile.DLSS_DEFAULTS, dlss_context(), ModelPolicy.evaluate,
-            "" if dlss_writable else "Preferences unavailable. Cancel to return to Video.", dlss_writable)
+    var values := dlss_bank.settings if dlss_writable else Profile.DLSS_DEFAULTS
+    dlss_page.show_dlss(dlss_page.upgrade(values), dlss_context(), ModelPolicy.evaluate, "", dlss_writable)
+    video.graphics = dlss_page
+    video.remember_rr = false
+    video.raster_supported = selected == "classic" and ClassDB.class_exists(&"QRRenderSession")
+    video.reflex_available = selected == "classic" and ProjectSettings.get_setting("quadray/latency_session", false)
+    video.renderer_choice = preset
+    video.path_supported = menu.path_supported
 
-func leave_dlss(message := "") -> void:
-    if not dlss_page.visible: return
-    dlss_page.hide()
-    dlss_writable = false
-    dlss_root = ""
-    video.show()
-    if display_changed or video_screens != display_session.platform.screens() or not display_session.available():
-        refresh_video()
-    else:
-        video.resume_display(message)
-
-func save_dlss(values: Dictionary) -> void:
-    if not dlss_page.visible: return
+func save_graphics() -> void:
+    if not video.visible or not display_session.trial.is_empty(): return
+    var values := video.graphics_to_save()
     if (dlss_writable and not active and not connecting and not retiring
             and dlss_root == state and dlss_root == save_folder and Profile.valid_dlss(values)
             and initialize_storage() == "READY"):
         var previous := dlss_bank.settings
         dlss_bank.settings = values.duplicate()
         if dlss_bank.save() == OK:
-            leave_dlss("Preferences saved. DLSS is inactive." if values.mode != "off" else "DLSS off.")
+            dlss_page._saved = values.duplicate()
+            if preset != video.renderer_choice:
+                # Save only the active player's renderer. The graphics bank
+                # above is independent of the selected campaign and slot.
+                var player := Profile.new()
+                var session_only := (player.open_profile(save_folder, selected, player_slots[selected]) != OK
+                        or player.recovered or player._current.is_empty())
+                if not session_only:
+                    player.settings.preset = video.renderer_choice
+                    if player.save() != OK:
+                        video.resume_display("Graphics saved. Could not save the renderer in this profile.")
+                        return
+                preset = video.renderer_choice
+                menu._preset = preset
+                preserve_path = false
+                if session_only:
+                    video.resume_display("Graphics saved. Renderer selection applies to this session.")
+                    return
+            video.resume_display("Graphics saved. DLSS unavailable for this selection." if
+                    dlss_page._draft.mode != "off" and not dlss_page._available() else "Graphics saved for the next match.")
             return
         dlss_bank.settings = previous
-    dlss_page.save_failed("Could not save DLSS preferences. Cancel to return to Video.")
+    video.resume_display("Could not save graphics. Reopen Video to check the save folder.")
 
 func show_video(first_run := false) -> void:
     if not setup.visible or active or retiring or connecting or reading_catalog or testing: return
     video_welcome = first_run
+    load_graphics()
     setup.hide()
     video.show()
     refresh_video()
@@ -1457,11 +1603,14 @@ func revert_video() -> void:
     refresh_video()
 
 func close_video() -> void:
-    if dlss_page.visible: leave_dlss()
     if not video.visible: return
+    if menu.career_only: print("QR_CAREER_VIDEO reflex=", int(video.reflex_requested))
     display_session.cancel(Time.get_ticks_msec())
     video_focus_lost = false
     video_welcome = false
+    video.graphics = null
+    dlss_root = ""
+    dlss_writable = false
     video.hide()
     setup.show()
 
@@ -1471,10 +1620,9 @@ func update_video() -> void:
         return
     var now := Time.get_ticks_msec()
     if display_session.poll(now):
-        if dlss_page.visible:
-            display_changed = true
+        if video.visible:
             dlss_page.refresh_context(dlss_context())
-        elif video.visible: refresh_video()
+            refresh_video()
     elif video.visible and not display_session.trial.is_empty():
         video.countdown(display_session.seconds(now))
 
@@ -1534,7 +1682,7 @@ func show_controls() -> void:
 func show_match_controls() -> void:
     if (not active or not active.suspended or not ready_for_play or not connecting or retiring
             or not menu.visible or menu.is_confirming() or menu.is_ordering() or menu.is_managing_bots()
-            or controls.visible or testing
+            or controls.visible or (testing and weapon_folder.is_empty())
             or not pause_requested or epoch <= 0 or active.camera_epoch != epoch
             or not control("PAUSE_STATUS").begins_with("PAUSED ") or result_pending()): return
     editing_epoch = epoch
@@ -1546,7 +1694,8 @@ func show_match_controls() -> void:
     if access in ["BUSY", "ENGINE_EXIT"]:
         return_to_setup()
         return
-    if access != "READY" or bindings.open_bindings(state, selected, editing_slot) != OK:
+    var bank := weapon_folder if testing else state
+    if access != "READY" or bindings.open_bindings(bank, selected, editing_slot) != OK:
         controls.show_controls(selected, player_name, [], true)
         controls.show_error("Cannot read controls. Cancel to keep playing with your current bindings.")
         return
@@ -1559,7 +1708,10 @@ func match_storage() -> String:
             or editing_epoch != epoch or active.camera_epoch != epoch or editing_mode != selected
             or editing_slot != player_slots[selected] or saving or not connecting):
         return "BUSY"
-    if state.is_empty() or state != save_folder: return "ROOT_UNSAFE"
+    # Validate the native root and held epoch even when Training uses its own key bank.
+    var training_bank := (testing and quick_campaign and not test_path and selected == "classic"
+            and stage == 0 and editing_slot == 3 and not weapon_folder.is_empty() and weapon_folder == save_folder)
+    if state.is_empty() or (state != save_folder and not training_bank): return "ROOT_UNSAFE"
     return control("MATCH_STORAGE %d " % editing_epoch + state)
 
 func end_match_controls() -> void:
@@ -1580,7 +1732,8 @@ func return_to_setup() -> void:
     setup.show()
 
 func apply_controls(values: Array) -> void:
-    if not controls.visible or retiring or reading_catalog or testing: return
+    if not controls.visible or retiring or reading_catalog: return
+    if testing and (weapon_folder.is_empty() or editing_epoch < 0): return
     if editing_epoch >= 0:
         if result_pending(): return
         var access := match_storage()
@@ -1857,13 +2010,18 @@ func request_record(start_recording: bool) -> void:
     var command := "RECORD_START" if start_recording else "RECORD_STOP"
     if control("%s %d" % [command, epoch]) != "QUEUED": return
     if start_recording:
-        active.discard_menu_double = true
         resume_match()
     else:
         menu.set_demo_recording("SAVING")
 
 func start(mode: String, graphics: String, folder := "") -> void:
     if active or retiring or connecting or mode not in supported: return
+    if menu.career_only:
+        if initialize_storage() != "READY":
+            fault("ROOT_UNSAFE")
+            return
+        request_catalog(graphics)
+        return
     stage = -1
     selecting_roster = false
     selected = mode
@@ -1887,10 +2045,24 @@ func start(mode: String, graphics: String, folder := "") -> void:
     if testing:
         print("QR_DESKTOP_CHECK ", mode)
 
+func graphics_plan() -> Dictionary:
+    var bank := Profile.new()
+    if save_folder.is_empty() or bank.open_dlss(save_folder) != OK: return {}
+    var pixels := preload("res://native_render.gd").scene_extent(get_window().size)
+    var raster := selected == "classic" and ClassDB.class_exists(&"QRRenderSession")
+    return dlss_page.launch_plan(bank.settings, pixels, preset, video.raw_path, dlss_context(), raster)
+
 # Send the one-shot selection immediately before each launch on the owner thread.
 func launch_match(request: String) -> String:
+    if menu.career_only and (selected != "classic" or not request.begins_with("STAGE ")):
+        return "STAGE_INVALID"
     var want_path: bool = preset == "path" and menu.path_supported
-    if control("PATH 1" if want_path else "PATH 0") != "READY": return "VIEW_ROUTE"
+    var route := "PATH 1" if want_path else "PATH 0"
+    if (not want_path and selected == "classic" and preset in ["faithful", "enhanced", "rt"]
+            and ClassDB.class_exists(&"QRRenderSession") and not save_folder.is_empty()):
+        if graphics_plan().get("requested", "off") == "sr":
+            route = "RASTER_SR 1"
+    if control(route) != "READY": return "VIEW_ROUTE"
     return control(request)
 
 func open_match() -> void:
@@ -1902,6 +2074,15 @@ func open_match() -> void:
         return
     if playing_demo: active.demo_input = demo_input
     active.renderer.hud_scale = match_hud_scale
+    active.raw_path = video.raw_path and preset == "path"
+    var plan := graphics_plan()
+    if not plan.is_empty():
+        active.reconstruction_plan = plan
+        active.path_provider_factory = path_provider_factory
+        active.output_size = plan.output
+        active.bounces = plan.settings.bounces
+        active.path_samples = plan.settings.samples
+        active.trace_limit = plan.trace_limit
     active.selected = preset
     active.world_attached = preset == "path" and control("PATH_STATUS") == "READY"
     active.suspended = true
@@ -1910,6 +2091,11 @@ func open_match() -> void:
     active.quit_requested.connect(func(): request_action("quit"))
     active.close_requested.connect(match_closed)
     add_child(active)
+    if (selected == "classic" and stage >= 0 and not playing_demo
+            and ProjectSettings.get_setting("quadray/latency_session", false)):
+        active.latency = preload("res://desktop_latency.gd").new()
+        active.latency.setup(control, video.reflex_requested)
+        active.add_child(active.latency)
     move_child(active, 0)
     if playing_demo and demo_target >= 0:
         menu.show_loading("Rebuilding the demo from the first snapshot…")
@@ -1976,7 +2162,7 @@ func _process(_delta: float) -> void:
     if not connecting: return
     if pause_requested:
         var held := control("PAUSE_STATUS").begins_with("PAUSED ")
-        menu.set_paused(held)
+        update_pause_status(held)
         update_sides(held)
         if editing_epoch >= 0 and not held: return_to_setup()
     var status := control("STATUS")
@@ -2037,7 +2223,8 @@ func _process(_delta: float) -> void:
         active.suspended = false
         if testing:
             print("QR_DESKTOP_AUDIO ", control("SOUND_STATUS"))
-            active.training_test = test_campaign
+            active.training_test = test_campaign and not test_first_tier
+            active.training_match = test_campaign and not quick_campaign
             active.binding_test = test_skirmish
             active.live_test = selected == "live"
             active.automated = true
@@ -2045,6 +2232,8 @@ func _process(_delta: float) -> void:
             active.tick = 0
             deadline = Time.get_ticks_msec() + (900000 if test_campaign and not quick_campaign else (450000 if full_match else 45000))
         else:
+            # A fast launch or restart can finish between the two menu clicks.
+            if not playing_demo: active.discard_menu_double = true
             active.capture()
         print("QR_DESKTOP_READY ", selected)
     if preset == "path":
@@ -2085,6 +2274,8 @@ func _process(_delta: float) -> void:
                 restart()
                 return
             if active.frames <= minimum_frame + 95: return
+            if test_first_tier:
+                print("QR_TIER_PLAY_OK stage=", stage, " skill=", skill, " epoch=", epoch)
             print("QR_DESKTOP_PASS ", selected, " ", status, " frames=", active.frames)
             passed += 1
             leave(true)
@@ -2164,8 +2355,14 @@ func request_pause() -> void:
     if active and active.camera_epoch == epoch: update_server_panel(epoch)
     pause_requested = control("PAUSE 1") == "READY"
     var held := pause_requested and control("PAUSE_STATUS").begins_with("PAUSED ")
-    menu.set_paused(held)
+    update_pause_status(held)
     update_sides(held)
+
+func update_pause_status(held: bool) -> void:
+    if held and active and epoch > 0 and active.camera_epoch == epoch:
+        menu.set_paused(true, active.scaling_route, active.scaling_sizes)
+    else:
+        menu.set_paused(held)
 
 # Use the synchronized camera epoch and a fresh authoritative roster.
 # A followed player's snapshot does not identify the local spectator.
@@ -2280,7 +2477,6 @@ func request_bot_drop(slot: int) -> void:
 # revalidates the live slots. Leave the launch request intact for Restart.
 func finish_bot_change(reply: String) -> void:
     if reply == "QUEUED":
-        active.discard_menu_double = true
         resume_match()
     else:
         menu.lineup_busy()
@@ -2295,7 +2491,6 @@ func request_order(order: int) -> void:
     if available_orders(snapshot) != order_context: return
     if order < 0 or order > 7 or (order == 5 and snapshot.x != 3) or (order >= 6 and snapshot.x != 4): return
     if control("ORDER %s %d" % [order_context, order]) == "QUEUED":
-        active.discard_menu_double = true
         resume_match()
 
 func request_side(side: int) -> void:
@@ -2306,7 +2501,6 @@ func request_side(side: int) -> void:
     if snapshot.x < 0 or side == snapshot.y or side not in [0, 1, 2, 3]: return
     if side != 3 and ((snapshot.x < 3) != (side == 0)): return
     if control("SIDE %d %d" % [epoch, side]) == "QUEUED":
-        active.discard_menu_double = true
         resume_match()
 
 func clear_pause() -> void:
@@ -2321,6 +2515,114 @@ func clear_pause() -> void:
     panel_epoch = -1
     panel_valid = false
     menu.set_match_info([])
+
+func weapon_key(code: Key, in_play := false) -> void:
+    for down: bool in [true, false]:
+        var event := InputEventKey.new()
+        event.keycode = code
+        event.physical_keycode = code
+        event.pressed = down
+        if in_play: active.route_control(event)
+        else: get_viewport().push_input(event, true)
+
+# Keep each real capture prompt open for one menu step. Cancel without changing
+# either slot, then return to the Gauntlet row for the actual reassignment.
+func verify_weapon_prompts() -> bool:
+    const NAMES := ["Gauntlet", "Machinegun", "Shotgun", "Grenade Launcher", "Rocket Launcher",
+            "Lightning Gun", "Railgun", "Plasma Gun", "BFG10K"]
+    if weapon_prompt_count:
+        weapon_key(KEY_ESCAPE)
+        if controls._target != -1 or controls._draft != Bindings.defaults():
+            fault("WEAPON_CANCEL")
+            return false
+    if weapon_prompt_count == NAMES.size() * 2:
+        check_click(controls, "prev")
+        print("QR_WEAPON_PROMPTS_OK count=", weapon_prompt_count, " epoch=", epoch)
+        return true
+    var slot := 22 + weapon_prompt_count
+    if slot in [22, 32]:
+        check_click(controls, "next")
+    check_click(controls, "set%d" % slot)
+    var name_text: String = NAMES[weapon_prompt_count >> 1]
+    var label := name_text + ("  /  Primary" if slot % 2 == 0 else "  /  Alternate")
+    if (controls._target != slot or Bindings.title((slot >> 1) + 1) != name_text
+            or not controls._error.is_empty() or not controls._binding_prompt(slot).begins_with(label)):
+        fault("WEAPON_PROMPT")
+        return false
+    print("QR_WEAPON_PROMPT ", label)
+    weapon_prompt_count += 1
+    return false
+
+# Advance through the live menu over multiple draws so the prompt and
+# rejection are each visible. Both keys use the viewport's capture path.
+func verify_weapon_menu() -> bool:
+    var now := Time.get_ticks_msec()
+    if now < weapon_until: return false
+    weapon_until = now + 300
+    var label := "Gauntlet  /  Alternate"
+    match weapon_step:
+        0:
+            check_click(menu, "match_controls")
+            if not controls.visible or editing_epoch != epoch:
+                fault("WEAPON_MENU")
+                return false
+        1:
+            if quick_campaign:
+                if not verify_weapon_prompts(): return false
+            else:
+                check_click(controls, "next")
+            check_click(controls, "set23")
+            if controls._target != 23 or not controls._binding_prompt(23).begins_with(label):
+                fault("WEAPON_PROMPT")
+                return false
+        2:
+            weapon_key(KEY_F6)
+            if (controls._target != 23 or controls._draft != Bindings.defaults()
+                    or not controls._error.begins_with(label) or "Try" not in controls._error):
+                fault("WEAPON_RETRY")
+                return false
+            print("QR_WEAPON_RETRY ", controls._error)
+        3:
+            weapon_key(KEY_K)
+            var expected := Bindings.defaults()
+            expected[23] = KEY_K
+            if controls._target != -1 or controls._draft != expected or not controls._error.is_empty():
+                fault("WEAPON_ACCEPT")
+                return false
+            check_click(controls, "apply")
+            var saved := Profile.new()
+            if (controls.visible or not menu.visible or match_keys != expected
+                    or saved.open_bindings(weapon_folder, selected, player_slots[selected]) != OK
+                    or saved.settings["keys"] != expected):
+                fault("WEAPON_APPLY")
+                return false
+            return true
+    weapon_step += 1
+    return false
+
+# The regular exercise sends movement, jump and attack only. Require a
+# newly observed Gauntlet after the alternate key, not just a router edge.
+func verify_weapon_play() -> bool:
+    var reply := control("WEAPON_BITS %d" % pause_epoch)
+    if not reply.is_valid_int():
+        fault("WEAPON_STATUS")
+        return false
+    var bits := int(reply)
+    if weapon_step == 3:
+        if (bits & 4) == 0 or (bits & 2) != 0:
+            print("QR_WEAPON_BASELINE bits=", bits)
+            fault("WEAPON_BASELINE")
+            return false
+        weapon_before = bits
+        weapon_until = Time.get_ticks_msec() + 4000
+        weapon_step += 1
+        weapon_key(KEY_K, true)
+        return false
+    if (bits & 2) == 0:
+        if Time.get_ticks_msec() >= weapon_until: fault("WEAPON_SWITCH")
+        return false
+    print("QR_WEAPON_OK Gauntlet alternate=K epoch=", epoch, " before=", weapon_before, " after=", bits)
+    return true
 
 # Automated offline launch checks use the same path as the player's menu.
 # Require an acknowledged hold and at least two fresh server ticks on resume.
@@ -2346,12 +2648,14 @@ func verify_pause() -> bool:
         pause_until = Time.get_ticks_msec() + 750
         pause_check = PauseCheck.HELD
     elif pause_check == PauseCheck.HELD:
-        if not paused or clock != pause_clock or not menu.visible:
+        if not paused or clock != pause_clock or (not menu.visible and (weapon_folder.is_empty() or not controls.visible)):
             fault("PAUSE_DRIFT")
         elif Time.get_ticks_msec() >= pause_until:
+            if not weapon_folder.is_empty() and not verify_weapon_menu(): return false
             resume_match()
             pause_check = PauseCheck.RESUMING
     elif pause_check == PauseCheck.RESUMING and not paused and clock >= pause_clock + 100:
+        if not weapon_folder.is_empty() and not verify_weapon_play(): return false
         pause_check = PauseCheck.DONE
         print("QR_PAUSE_OK ", selected)
         return true
@@ -2392,6 +2696,8 @@ func resume_match() -> void:
     if retiring or not ready_for_play or editing_epoch >= 0: return
     clear_pause()
     menu.hide()
+    # The next press may still belong to the double-click that closed the menu.
+    active.discard_menu_double = true
     active.suspended = false
     if not testing: active.capture()
 
@@ -2416,6 +2722,7 @@ func restart() -> void:
     menu.show()
 
 func locate(mode: String) -> void:
+    if menu.career_only: return
     if picker or mode == "free": return
     pick_installation(mode, false)
 
@@ -2452,6 +2759,7 @@ func match_closed(code: int) -> void:
     elif not result_pending(true): fault("VIEW_" + str(code))
 
 func fault(code: String, already_stopped := false) -> void:
+    pending_career = -1
     if retiring: return
     if playing_demo:
         finish_demo(code)
@@ -2459,7 +2767,10 @@ func fault(code: String, already_stopped := false) -> void:
     var message := "Check that all player files are present and match this version. Restore a clean copy if needed."
     if code.begins_with("INPUT_") and code != "INPUT_DELIVERY":
         message = "Select your trusted local installation. Check the original files before accepting a new selection."
-    elif code in ["STATE_WRITE", "PROFILE_READ", "ROOT_UNSAFE"]:
+        if menu.career_only: message = "Check your Classic installation and reopen the campaign launcher."
+    elif code == "PROFILE_READ":
+        message = "Could not read the selected player or campaign. Choose another player slot, or restore a backup and retry."
+    elif code in ["STATE_WRITE", "ROOT_UNSAFE"]:
         message = "Check your save directory, free space and write permissions. Preserve any damaged profiles for recovery."
     elif code in ["APPEARANCE_INVALID", "APPEARANCE_MISSING"]:
         message = "This model or skin is unavailable. Open Players, choose Model and skin and select the mode default."
@@ -2519,6 +2830,7 @@ func release_match() -> String:
     if active:
         active.suspended = true
         active.release_cursor()
+        if active.latency: active.latency.close()
         active.set_process(false)
         await RenderingServer.frame_post_draw
         active.retire()
@@ -2539,6 +2851,7 @@ func release_match() -> String:
     return stopped
 
 func finish_shutdown() -> void:
+    if not display_session.shutdown(): print("QR_DISPLAY_RESTORE_FAILED")
     get_tree().quit(1 if testing and not verified else 0)
 
 func leave(success := false) -> void:

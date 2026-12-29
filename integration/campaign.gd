@@ -20,6 +20,7 @@ var _progress: Profile
 var _stage := 0
 var _skill := 1
 var _tier := 0
+var _tier_stages: Dictionary[int, int] = {}
 var _next_stage := -1
 var _result: Dictionary = {}
 var _pending := false
@@ -40,7 +41,11 @@ func resume_catalog(records: Array, progress: RefCounted) -> void:
         show_catalog(records, null, 0, 1)
         return
     var stage := career.last_stage
-    if _won(career, stage):
+    # Keep a lost replay selected even after a personal best. Older saves
+    # only report a best rank for the selected stage and difficulty.
+    var rank := career.last_rank
+    if not rank: rank = career.best_rank(stage, career.last_skill)
+    if rank == 1:
         var upcoming := _first_unwon(career)
         if upcoming >= 0:
             stage = upcoming
@@ -55,6 +60,8 @@ func show_catalog(records: Array, progress: RefCounted, stage: int, skill: int) 
     _result = {}
     _stage = clampi(stage, 0, Profile.STAGES - 1)
     _skill = clampi(skill, 1, Profile.SKILLS)
+    # Browsing history belongs to this visit, never to another slot or result.
+    _tier_stages.clear()
     _tier = TIERS.bsearch(_stage, false) - 1
     _catalog()
 
@@ -122,8 +129,9 @@ func show_result(result: Dictionary, progress: RefCounted, saved: bool) -> void:
 func confirm_unsaved_exit() -> void:
     if not _pending or "retry" not in _actions: return
     _begin(Page.HOME)
-    _add("keep", 52, 420, 176, 46)
-    _add("discard", 236, 420, 188, 46)
+    # A click intended for Retry save must never land on Discard and quit.
+    _add("keep", 52, 420, 372, 46)
+    _add("discard", 704, 420, 204, 46)
     _focus = "keep"
 
 func _confirm_reset() -> void:
@@ -198,11 +206,12 @@ func _activate(action: String) -> void:
         if _progress.is_unlocked(_stage):
             play.emit(_stage, _skill)
     elif action.begins_with("tier"):
-        # Reselecting the current tier must keep the next arena or retry.
+        # A detour through another tier must not replace the retry or next arena.
         var tier := action.trim_prefix("tier").to_int()
         if tier != _tier:
+            _tier_stages[_tier] = _stage
             _tier = tier
-            _stage = TIERS[_tier]
+            _stage = _tier_stages.get(_tier, TIERS[_tier])
             _catalog()
         _focus = action
     elif action.begins_with("stage"):
@@ -376,6 +385,9 @@ func _draw_details() -> void:
     var tip := "Win every arena in a tier to advance."
     if not _progress.is_unlocked(_stage):
         tip = "Win training first." if _tier == 1 else "Win every arena in the previous tier."
+    elif (best == 1 and _progress.last_rank > 1 and _stage == _progress.last_stage
+            and _skill == _progress.last_skill):
+        tip = "You placed #%d on your last replay. Play to try again." % _progress.last_rank
     elif _won(_progress, _stage):
         tip = "Arena won. Replay at any difficulty to improve your bests."
     elif _stage == 0:
@@ -442,7 +454,15 @@ func _draw_result() -> void:
         elif "retry" in _actions:
             _button("retry", "Retry save")
             _text(Vector2(458, 380), "PROGRESS NOT SAVED", 18, FIRE, 450, false, true)
-            _text(Vector2(458, 410), "Check disk space and permissions, then retry.", 16, BONE, 450)
+            var hint := "Check disk space and permissions, then retry."
+            match _result.get("save_error", OK):
+                ERR_BUSY:
+                    hint = "Save changed on disk. Check backups before retrying."
+                ERR_FILE_UNRECOGNIZED:
+                    hint = "Unknown save format. Keep the file and check versions."
+                ERR_FILE_NOT_FOUND, ERR_FILE_CORRUPT:
+                    hint = "Check for missing or damaged saves before retrying."
+            _text(Vector2(458, 410), hint, 16, BONE, 450)
     else:
         if "exit_game" in _actions:
             _text(Vector2(458, 380), "Could not confirm the match closed.", 17, FIRE, 450)

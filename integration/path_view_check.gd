@@ -12,11 +12,15 @@ var requested: Array[int] = []
 class MockPresent extends "res://path_present.gd":
     var events: Array[int] = []
     var rejected: RID
+    var split := -1
 
     func start(_device: RenderingDevice, _fb: RID, color: RID, depth: RID, device_depth: RID,
-            primary: RID, radiance: RID) -> bool:
+            primary: RID, radiance: RID, sr_world_count := 0, resolved := RID(), valid := RID()) -> bool:
         last_error = ""
         events.append(color.get_id())
+        if color.get_id() == 22:
+            if sr_world_count != 1 or resolved.get_id() != 1 or valid.get_id() != 4: return false
+        elif sr_world_count or resolved.is_valid() or valid.is_valid(): return false
         if color == rejected:
             last_error = "inputs"
             return false
@@ -29,7 +33,8 @@ class MockPresent extends "res://path_present.gd":
     func close() -> void:
         events.append(-2)
 
-    func draw(_list: int, _jitter: Vector2) -> void:
+    func draw(_list: int, _jitter: Vector2, world_count := 0) -> void:
+        split = world_count
         if _list == RenderingDevice.INVALID_ID: last_error = "draw_inputs"
 
 # Reuse the synthetic manifest encoder, but give each new target a distinct RID.
@@ -44,6 +49,7 @@ class MockMotion extends "res://motion_pass.gd":
 
 class MockProvider extends View.ReconstructionProvider:
     var mode := 0
+    var accepted := HD
     var configured := 0
     var retired := 0
     var evaluated := 0
@@ -56,6 +62,10 @@ class MockProvider extends View.ReconstructionProvider:
     var retiring_motion: MockMotion
     var retain := false
     var drains: Array[int] = []
+    var pending: RID
+    var orders := 0
+    var cancelled := 0
+    var freed_early := false
 
     func release_inputs() -> bool:
         drains.append(retiring_motion._last)
@@ -64,7 +74,7 @@ class MockProvider extends View.ReconstructionProvider:
     func configure(_rd: RenderingDevice, input: Vector2i, output: Vector2i) -> int:
         configured += 1
         target = output
-        return mode if input == HD else 0
+        return mode if input == accepted else 0
 
     func evaluate(manifest: PackedByteArray, textures: Array[RID], params: PackedByteArray,
             camera: PackedByteArray, planes: Vector2, history_epoch: int) -> View.Submission:
@@ -77,6 +87,7 @@ class MockProvider extends View.ReconstructionProvider:
                 or planes != packet.planes or params != expected_params):
             return null
         history = history_epoch
+        pending = textures[5]
         var receipt := View.Submission.new(textures[5], manifest.decode_u64(8),
                 manifest.decode_u64(16), history)
         match fault:
@@ -88,8 +99,104 @@ class MockProvider extends View.ReconstructionProvider:
             "history": receipt.history -= 1
         return receipt
 
+    func order_for_sampling(_rd: RenderingDevice, output: RID, seq: int,
+            epoch: int, reset_id: int) -> bool:
+        orders += 1
+        if (output != pending or seq != packet.seq or epoch != packet.epoch
+                or reset_id != history or fault == "queued"): return false
+        if fault == "lost_on_order": targets.lost = output
+        pending = RID()
+        return true
+
     func retire() -> void:
+        if pending.is_valid():
+            if pending in targets.freed or targets._output != pending: freed_early = true
+            pending = RID()
+            cancelled += 1
         retired += 1
+
+func _check_launch() -> String:
+    for dst: Vector2i in [QHD, UHD]:
+        var other := UHD if dst == QHD else QHD
+        for feature: String in ["sr", "rr"]:
+            var quality := "performance" if dst == QHD else "ultra_performance"
+            var expected := View.Images.SR if feature == "sr" else View.Images.RR
+            var request := {"feature": feature, "quality": quality, "input": HD, "output": dst,
+                    "runtime": "test", "preset": "K" if feature == "sr" else "F",
+                    "target_fps": 0, "levels": [HD]}
+            var plan := {"renderer": "path", "raw_path": false, "requested": feature,
+                    "quality": quality, "output": dst, "supported": request}
+            var provider := MockProvider.new()
+            var calls: Array[Dictionary] = []
+            var factory := func(snapshot: Dictionary) -> MockProvider:
+                calls.append(snapshot)
+                return provider
+            var view := View.new()
+            view.desktop = true
+            view._targets = MockTargets.new()
+            for bad: Dictionary in [{"renderer": "rt"}, {"raw_path": true}, {"requested": "off"},
+                    {"supported": {}}, {"output": other}, {"quality": "custom"}]:
+                if view.bind_launch(plan.merged(bad, true), factory): return "launch_guard"
+            view.raw_path = true
+            if view.bind_launch(plan, factory): return "launch_raw"
+            view.raw_path = false
+            if feature == "rr":
+                var dynamic := request.merged({"levels": [HD, Vector2i(1536, 864)], "target_fps": 60}, true)
+                if view.bind_launch(plan.merged({"supported": dynamic}, true), factory): return "launch_rr_resize"
+            if (not calls.is_empty() or view.bind_launch(plan, Callable())
+                    or not view.bind_launch(plan, factory) or calls.size() != 1
+                    or calls[0] != plan or provider.configured or not view.presented_route().is_empty()):
+                return "launch_factory"
+            request.levels.clear()
+            request.preset = ""
+            if (calls[0].supported.preset.is_empty() or calls[0].supported.levels != [HD]
+                    or view._launch_levels != [HD] or view._camera_output(null, HD, other) != HD
+                    or provider.configured): return "launch_snapshot"
+            provider.mode = View.Images.RR if feature == "sr" else View.Images.SR
+            if (view._camera_output(null, HD, dst) != HD or provider.configured != 1
+                    or provider.retired != 1 or view._route_mode or view._targets.created):
+                return "launch_wrong_mode"
+            view.set_provider(provider)
+            provider.mode = expected
+            if (view._camera_output(null, HD, dst) != dst or view._route_mode != expected
+                    or not view.presented_route().is_empty()): return "launch_configure"
+            view.set_provider(null)
+            if provider.retired != 2: return "launch_retire"
+    return ""
+
+func _check_failed_grid() -> String:
+    for source: Vector2i in [Vector2i(1920, 1080), UHD]:
+        for reject: bool in [true, false]:
+            var view := View.new()
+            var provider := MockProvider.new()
+            view.desktop = true
+            view._generation = 7
+            view.agreed_input = source
+            view.agreed_output = UHD
+            view._targets = MockTargets.new()
+            provider.accepted = source
+            provider.mode = 0 if reject else View.Images.SR
+            view.set_provider(provider)
+            if view._trace_extent(UHD, 7) != source: return "provider_agreed_grid"
+            var output := view._camera_output(null, source, UHD)
+            if output != (source if reject else UHD) or bool(view._route_mode) == reject:
+                return "provider_grid_setup"
+            if not reject:
+                # Missing current parameters must fail before provider evaluation.
+                var clean := rid_from_int64(1)
+                if view._frame_color({"epoch": 7, "seq": 1}, clean) != clean or provider.evaluated:
+                    return "provider_grid_prepare"
+            if view._trace_extent(UHD, 7) != HD: return "provider_grid_cap"
+            view._release(false)
+            if (view._trace_extent(UHD, 7) != HD or view._camera_output(null, HD, UHD) != HD
+                    or provider.configured != 1 or provider.retired != 1):
+                return "provider_grid_retry"
+            if view._trace_extent(UHD, 8) != source or view._trace_extent(UHD, 7) != HD:
+                return "provider_grid_prepass"
+            view.set_provider(provider)
+            if view._trace_extent(UHD, 7) != source: return "provider_grid_reinstall"
+            view.set_provider(null)
+    return ""
 
 func _check_reconstruction() -> String:
     var view := View.new()
@@ -101,6 +208,7 @@ func _check_reconstruction() -> String:
     view._targets = provider.targets
     view._present = present
     view._scene._extent = HD
+    view._scene.world_count = 1
     view._scene.depth = rid_from_int64(12)
     view._scene.primary = rid_from_int64(13)
     view._scene.radiance = rid_from_int64(11)
@@ -118,6 +226,13 @@ func _check_reconstruction() -> String:
     if (view._camera_output(null, HD, UHD) != HD or view._frame_color({}, clean) != clean
             or provider.targets.created): return "provider_absent"
     view.set_provider(provider)
+    view.raw_path = true
+    for target: Vector2i in [QHD, UHD]:
+        provider.mode = View.Images.SR if target == QHD else View.Images.RR
+        if (view._camera_output(null, HD, target) != HD or provider.configured
+                or provider.evaluated or view._route_mode): return "raw_provider"
+    view.raw_path = false
+    provider.mode = 0
     if (view._camera_output(null, HD, Vector2i(1920, 1080)) != HD
             or view._camera_output(null, QHD, UHD) != QHD or provider.configured):
         return "provider_extent"
@@ -146,8 +261,9 @@ func _check_reconstruction() -> String:
             provider.expected_params = view._camera.params
             var color := view._frame_color(packet, clean)
             if (color != provider.targets._output or not color.is_valid() or provider.target != target
+                    or provider.orders != packet.seq or provider.pending.is_valid()
                     or provider.evaluated != packet.seq or not provider.targets.manifest.is_empty()
-                    or not view._bind_color(null, fb, color) or not view._camera.commit(packet.seq)):
+                    or not view._bind_frame(null, fb, color, clean) or not view._camera.commit(packet.seq)):
                 return "provider_submit"
             if (provider.history <= history if i == 0 else provider.history != history):
                 return "provider_history"
@@ -161,10 +277,12 @@ func _check_reconstruction() -> String:
     if (view.draw(RenderingDevice.INVALID_ID, packet) or present.events.size() != event_count
             or not view._bind_color(null, bound, clean) or not present.last_error.is_empty()
             or present.events.slice(event_count) != [-1, 1]): return "provider_rebind"
-    for fault in ["old", "failed", "lost", "frame", "map", "history"]:
+    for fault in ["old", "failed", "lost", "frame", "map", "history", "queued", "lost_on_order"]:
         provider.fault = fault
         var attempts := provider.configured
         var calls := provider.evaluated
+        var ordered := provider.orders
+        var cancelled := provider.cancelled
         for fallback in [false, true]:
             packet.seq += 1
             view._motion._last = packet.seq
@@ -177,6 +295,10 @@ func _check_reconstruction() -> String:
             if (view._frame_color(packet, clean) != clean or provider.retired != attempts
                     or provider.configured != attempts or provider.evaluated != calls + 1
                     or not view._camera.commit(packet.seq)): return "provider_fallback_" + fault
+        if (provider.pending.is_valid() or provider.freed_early or view._route_mode
+                or provider.orders != ordered + int(fault in ["queued", "lost_on_order"])
+                or provider.cancelled != cancelled + int(fault != "lost_on_order")
+                or not view.presented_route().is_empty()): return "provider_order_" + fault
         view.set_provider(provider)
         if view._camera_output(null, HD, UHD) != UHD: return "provider_retry"
     present.rejected = provider.targets._output
@@ -250,16 +372,33 @@ func _check_desktop() -> String:
     for scale in range(60, 241):
         var size := Vector2i(16, 9) * scale
         if view._trace_extent(size) != (size if scale <= 80 else cap): return "desktop_extent"
+    view.trace_limit = Vector2i(2560, 1440)
+    if view._trace_extent(full) != full: return "small_framebuffer"
+    if view._trace_extent(Vector2i(3840, 2160)) != view.trace_limit: return "trace_limit"
+    view.trace_limit = cap
     if view.desktop_status() != "WAITING": return "desktop_initial"
     # Exercise commit and discard with a real camera and no GPU submission.
     var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 2,1]).to_byte_array()
     var extent := view._trace_extent(full)
     if not view._camera.prepare(1, 1, 100, camera, Vector2(4, 256), 1, 0, extent, extent):
         return "desktop_camera"
-    view._present = MockPresent.new()
+    var display := MockPresent.new()
+    view._present = display
+    view._scene.world_count = 1
     view._submitted = 1 # Suppress first-frame diagnostics for a synthetic draw.
     if not view.draw(1, {"seq": 1}) or view.desktop_status() != "TRACED": return "desktop_draw"
-    if view.draw(1, {"seq": 1}) or view.desktop_status() != "FALLBACK": return "desktop_commit"
+    if display.split != 0: return "desktop_static"
+    view._scene.moving_count = 1
+    if (not view._camera.prepare(1, 2, 116, camera, Vector2(4, 256), 1, 1, extent, extent)
+            or not view.draw(1, {"seq": 2, "continuity": 1}) or display.split != 1):
+        return "desktop_moving"
+    if (view.skip_sky() or view.desktop_status() != "FALLBACK" or view._disabled
+            or not view._camera._clip.is_empty()): return "desktop_sky_skip"
+    if (not view._camera.prepare(1, 3, 132, camera, Vector2(4, 256), 1, 1, extent, extent)
+            or not view._camera.reset or view._camera.history_reason != &"discard"
+            or not view.draw(1, {"seq": 3, "continuity": 1}) or view.desktop_status() != "TRACED"):
+        return "desktop_sky_recover"
+    if view.draw(1, {"seq": 3}) or view.desktop_status() != "FALLBACK": return "desktop_commit"
     if view.begin(null, RID(), full, {}) or view.desktop_status() != "WAITING": return "desktop_empty"
     if (view.begin(null, RID(), full, {"epoch": 2, "error": "packet"})
             or view.desktop_status() != "FALLBACK"): return "desktop_packet"
@@ -383,11 +522,51 @@ func _check_daylight(rgb: Vector3, tint: Vector3, weight: float) -> String:
     if not sky.is_equal_approx(diffuse.lerp(Vector3.ONE * diffuse.dot(luma), weight)): return "sky"
     return ""
 
+class ResizeScene extends "res://path_scene.gd":
+    var released: Array[RID] = []
+    var published := -1
+
+    func _free_outputs(group: Array[RID]) -> void:
+        released.append(group[0])
+        group.clear()
+
+    func stage(_size: Vector2i, accept: bool) -> bool:
+        published = frame_id()
+        return accept
+
+    func group(first: int) -> Array[RID]:
+        var handles: Array[RID] = []
+        for i in 8: handles.append(rid_from_int64(first + i))
+        return handles
+
+func _check_resize() -> String:
+    var scene := ResizeScene.new()
+    scene._use_outputs(scene.group(20), HD)
+    scene._last_frame = 41
+    if scene._swap_outputs(QHD, scene.group(30), scene.stage.bind(false)): return "resize_refusal"
+    if (scene.published != 0 or scene.frame_id() != 41 or scene.extent() != HD
+            or scene.primary != rid_from_int64(26) or scene.released != [rid_from_int64(30)]):
+        return "resize_restore"
+    scene.published = -1
+    if not scene._swap_outputs(QHD, scene.group(40), scene.stage.bind(true)): return "resize_accept"
+    if (scene.published != 0 or scene.frame_id() != 0 or scene._last_frame != 41
+            or scene.primary != rid_from_int64(46) or scene.extent() != QHD
+            or scene.released != [rid_from_int64(30), rid_from_int64(20)]):
+        return "resize_unwritten"
+    scene.close()
+    return ""
+
 func _run() -> String:
+    var resize_error := _check_resize()
+    if not resize_error.is_empty(): return resize_error
     var spin_error := _check_spin_clock()
     if not spin_error.is_empty(): return spin_error
     var desktop_error := _check_desktop()
     if not desktop_error.is_empty(): return desktop_error
+    var launch_error := _check_launch()
+    if not launch_error.is_empty(): return launch_error
+    var grid_error := _check_failed_grid()
+    if not grid_error.is_empty(): return grid_error
     var provider_error := _check_reconstruction()
     if not provider_error.is_empty(): return provider_error
     var timing_error := _check_times()
@@ -738,6 +917,14 @@ func _run() -> String:
         if (sample.get("brushes") != ranges or sample.actors != combined.actors
                 or sample.sun != has_sun or sample.lights != (four.lights if has_sun else three.lights)):
             return "brush_split"
+        var rotating := extended.duplicate()
+        rotating.encode_u32(base.size(), 0x51525002)
+        rotating.encode_u32(base.size() + 16, 256)
+        var pickup := view.prepare(rotating, 64, _fetch)
+        if (pickup.get("brushes") != rotating.slice(base.size()) or pickup.actors != combined.actors
+                or pickup.lights != sample.lights): return "pickup_split"
+        rotating.encode_u32(base.size(), 0x51525003)
+        if View.Probe.valid_frame(rotating, 128, 8): return "unknown_range_version"
         if View.Probe.valid_frame(extended.slice(0, -1), 128, 8): return "short_ranges"
         for damage in [[128, 0x51524604], [128, 0x51524607], [160, 0], [start + 4, Atlas.VERSION],
                 [base.size(), 0], [base.size() + 12, 0], [base.size() + 12, 2], [base.size() + 12, 256]]:

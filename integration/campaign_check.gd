@@ -9,6 +9,7 @@ const PREVIEW_TITLE := "Windward Observatory Deck"
 
 class RecoveryProfile extends "res://profile.gd":
     var restore_on_write := false
+    var restore_after_archive := ""
     var interrupt_after_archive := false
     var staged := ""
     var interrupted := false
@@ -27,6 +28,16 @@ class RecoveryProfile extends "res://profile.gd":
 
     func _preserve_damaged(target: String) -> Error:
         var status := super._preserve_damaged(target)
+        if status == OK and not restore_after_archive.is_empty():
+            var kind := restore_after_archive
+            restore_after_archive = ""
+            if kind == "damaged":
+                return _write_new(target, "{")
+            if kind == "active":
+                status = _dir.rename(_current, _current + ".held")
+                if status != OK: return status
+                return _dir.rename(target + ".saved", _current)
+            return _dir.rename(target + ".saved", target)
         if status == OK and interrupt_after_archive:
             # Move only the verified scratch file so the real final rename fails.
             interrupt_after_archive = false
@@ -37,13 +48,26 @@ class RecoveryProfile extends "res://profile.gd":
 class RestoreProfile extends "res://profile.gd":
     var backup := ""
     var restore_to := ""
+    var during_hint := false
+    var during_attempt_write := false
+    var staged := false
 
     func _write_new(file_name: String, text: String) -> Error:
         var status := super._write_new(file_name, text)
         if status == OK and not backup.is_empty():
-            status = _dir.rename(backup, restore_to)
-            if status == OK:
-                backup = ""
+            if during_attempt_write and not file_name.begins_with(restore_to + ".tmp-"): return status
+            staged = true
+            if not during_hint: return _restore()
+        return status
+
+    func _read_attempt(bank: String, progress: Dictionary) -> int:
+        var rank := super._read_attempt(bank, progress)
+        if during_hint and staged and not backup.is_empty(): _restore()
+        return rank
+
+    func _restore() -> Error:
+        var status := _dir.rename(backup, restore_to)
+        if status == OK: backup = ""
         return status
 
 # Observe the menu's own font, available width and placement even in headless runs.
@@ -262,6 +286,201 @@ func _check_standings() -> void:
                 and menu.cells.get(Vector2(314, y)) == str(board[i].score),
                 "standing, name and score at row %d" % i)
 
+func _check_replay_retry() -> void:
+    # One arena can be a win on one difficulty and an unfinished retry on another.
+    var key := "f".repeat(64)
+    var career := Profile.new()
+    _check(career.open_profile(folder, "classic", 0, key) == OK, "open replay slot")
+    _check(career.record(0, 1, 1, Profile.EMPTY) == OK and career.record(1, 2, 1, Profile.EMPTY) == OK,
+            "win training and first arena")
+    _check(career.record(1, 5, 2, Profile.EMPTY) == OK, "lose first attempt on Nightmare")
+    menu.show_result({"index": 1, "skill": 5, "rank": 2, "score": 0, "board": [],
+            "awards": Profile.EMPTY}, career, true)
+    _check(menu._focus == "play", "defeat offers retry")
+    menu._activate("play")
+    _expect("1/5")
+    _check(career.open_profile(folder, "classic", 1, key) == OK, "switch to another slot")
+    menu.resume_catalog(records, career)
+    _selection(0, 1, "new slot starts at training")
+    _check(career.open_profile(folder, "classic", 0, key) == OK, "restore replay slot")
+    menu.resume_catalog(records, career)
+    _selection(1, 5, "restore the failed difficulty even after an easier victory")
+    menu._activate("play")
+    _expect("1/5")
+    _check(career.best_rank(1, 2) == 1 and career.best_rank(1, 5) == 2 and career.is_unlocked(2),
+            "retry retains the earlier victory and unlocked arenas")
+    _check(career.record(1, 5, 1, Profile.EMPTY) == OK
+            and career.open_profile(folder, "classic", 0, key) == OK, "reopen after winning the retry")
+    menu.resume_catalog(records, career)
+    _selection(2, 5, "victory still resumes at the first unwon arena")
+
+func _check_same_skill_retry() -> void:
+    var key := "f".repeat(64)
+    var career := Profile.new()
+    var awards := [1, 0, 0, 0, 3, 0]
+    _check(career.open_profile(folder, "classic", 2, key) == OK and not career.last_rank,
+            "new career has no last attempt")
+    _check(career.record(0, 5, 1, Profile.EMPTY) == OK and career.record(0, 5, 2, awards) == OK,
+            "win then lose the same difficulty")
+    _check(career.open_profile(folder, "classic", 3, key) == OK and not career.last_rank
+            and career.open_profile(folder, "classic", 2, "e".repeat(64)) == OK and not career.last_rank,
+            "slot and content changes clear the last attempt")
+    _check(career.open_profile(folder, "classic", 2, key) == OK and career.last_rank == 2
+            and career.best_rank(0, 5) == 1 and career.is_unlocked(1) and career.medal_totals() == awards,
+            "last attempt cannot replace bests, awards or unlocks")
+    menu.resume_catalog(records, career)
+    _selection(0, 5, "same-difficulty loss restores the retry")
+    const RETRY := "You placed #2 on your last replay. Play to try again."
+    await process_frame
+    _check(RETRY in menu.fitted and "DIFFICULTY / NIGHTMARE! / Best rank #1" in menu.fitted,
+            "restored loss and personal best both fit")
+    _click(145, 390)
+    await process_frame
+    _check(menu._skill == 4 and RETRY not in menu.fitted, "loss belongs to one difficulty")
+    _click(330, 390)
+    _click(205, 95)
+    await process_frame
+    _check(menu._stage == 1 and menu._skill == 5 and RETRY not in menu.fitted,
+            "loss belongs to one arena")
+    _click(100, 95)
+    await process_frame
+    _check(RETRY in menu.fitted, "returning to the replay restores its placement")
+    _click(145, 445)
+    _expect("0/5")
+    var bank: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(folder.path_join(career._current)))
+    _check(bank.version == 1 and bank.size() == 9 and not bank.has("last_rank"),
+            "older previews can still read the v1 career")
+    var hint := career._current + ".attempt"
+    _check(career._dir.rename(hint, hint + ".held") == OK and career._write_new(hint, "bad") == OK
+            and career.open_profile(folder, "classic", 2, key) == OK and not career.last_rank
+            and not career.recovered and career.medal_totals() == awards, "invalid hint cannot damage the bank")
+    menu.resume_catalog(records, career)
+    _selection(1, 5, "a missing attempt falls back to original personal-best behavior")
+    _click(100, 95)
+    await process_frame
+    _check(menu._stage == 0 and RETRY not in menu.fitted, "invalid hint cannot supply a placement")
+    _check(career._dir.rename(hint, hint + ".bad") == OK and career._dir.rename(hint + ".held", hint) == OK
+            and career.open_profile(folder, "classic", 2, key) == OK and career.last_rank == 2,
+            "matching metadata restores the retry")
+    var stale := Profile.new()
+    _check(stale.open_profile(folder, "classic", 2, key) == OK and career.record(0, 5, 1, Profile.EMPTY) == OK
+            and stale.record(0, 5, 3, awards) == ERR_BUSY and stale.last_rank == 2,
+            "failed save does not publish an attempt")
+    _check(career.open_profile(folder, "classic", 2, key) == OK and not career.last_rank
+            and career.best_rank(0, 5) == 1 and career.medal_totals() == awards, "new victory supersedes retry")
+    menu.resume_catalog(records, career)
+    _selection(1, 5, "fresh win advances")
+    _click(100, 95)
+    await process_frame
+    _check(menu._stage == 0 and RETRY not in menu.fitted, "fresh win clears the previous loss")
+    _check(career.reset_career() == OK and not career.last_rank
+            and career.open_profile(folder, "classic", 2, key) == OK and not career.last_rank,
+            "reset clears the attempt across reopen")
+    menu.resume_catalog(records, career)
+    _selection(0, 1, "reset restores default selection")
+
+func _check_recovered_win() -> void:
+    # Best rank is already one. Matching awards mean either outcome can
+    # produce identical bank bytes when the same generation is recreated.
+    var key := "f".repeat(64)
+    var awards := [1, 0, 0, 0, 3, 0]
+    for slot in [4, 5, 6, 7]:
+        var career := Profile.new()
+        var skill := 1 if slot == 4 else 5
+        if (career.open_profile(folder, "classic", slot, key) != OK
+                or career.record(0, skill, 1, Profile.EMPTY) != OK
+                or career.record(0, skill, 2, Profile.EMPTY if slot == 7 else awards) != OK
+                or career.open_profile(folder, "classic", slot, key) != OK or career.last_rank != 2):
+            _check(false, "create a repeat defeat and retry hint")
+            return
+        var target := career._current
+        var hint := folder.path_join(target + ".attempt")
+        var original := FileAccess.get_file_as_string(hint)
+        if (career._dir.rename(target, target + ".held") != OK
+                or (slot == 4 and career._write_new(target, "{}") != OK)
+                or career.open_profile(folder, "classic", slot, key) != OK or career.recovered != (slot == 4)):
+            _check(false, "recover from a missing or damaged loss bank")
+            return
+        var win := awards if slot != 6 else [1, 0, 0, 0, 4, 0]
+        if slot == 7:
+            win = Profile.EMPTY
+            _check(career.save() == OK and career._current == target, "plain save after recovery")
+        else:
+            _check(career.record(0, skill, 1, win) == OK and career._current == target,
+                    "replace the old defeat with a victory")
+        menu.resume_catalog(records, career)
+        _selection(1, skill, "victory advances immediately")
+        _check(career.open_profile(folder, "classic", slot, key) == OK and not career.recovered
+                and not career.last_rank and career.medal_totals() == win
+                and career._progress.generation == (2 if slot == 6 else 3)
+                and FileAccess.get_file_as_string(hint) == original, "stale defeat cannot revive after recovery")
+        menu.resume_catalog(records, career)
+        _selection(1, skill, "reopened victory advances on the saved difficulty")
+
+func _check_restored_attempt() -> void:
+    # Only the advisory loss file returns while an otherwise identical
+    # replacement victory is in flight. Its bank is still missing.
+    var key := "7".repeat(64)
+    var awards := [1, 0, 0, 0, 3, 0]
+    for slot in [0, 1]:
+        var career := RestoreProfile.new()
+        if (career.open_profile(folder, "classic", slot, key) != OK
+                or (slot == 1 and career.save() != OK)
+                or career.record(0, 3, 1, Profile.EMPTY) != OK
+                or career.record(0, 3, 2, awards) != OK):
+            _check(false, "create a repeat defeat before restoring the hint")
+            return
+        var target := career._current
+        var hint := target + ".attempt"
+        var original := FileAccess.get_file_as_bytes(folder.path_join(hint))
+        if (original.is_empty() or career._dir.rename(target, target + ".held") != OK
+                or career._dir.rename(hint, hint + ".held") != OK
+                or career.open_profile(folder, "classic", slot, key) != OK):
+            _check(false, "open a previous victory without a defeat hint")
+            return
+        career.backup = hint + ".held"
+        career.restore_to = hint
+        var outcome := career.record(0, 3, 1, awards)
+        _check(outcome == ERR_BUSY and career.backup.is_empty()
+                and not career._dir.file_exists(target) and career.medal_totals() == Profile.EMPTY,
+                "a late restored hint must not attach to an in-flight victory")
+        _check(career.record(0, 3, 1, awards) == OK, "retry the victory once")
+        _check(career.open_profile(folder, "classic", slot, key) == OK
+                and career.last_rank == 0 and career.medal_totals() == awards
+                and FileAccess.get_file_as_bytes(folder.path_join(hint)) == original,
+                "preserve the restored hint without reviving the loss")
+        menu.resume_catalog(records, career)
+        _selection(1, 3, "reopen the victory on the next arena")
+
+func _check_replay_restore() -> void:
+    var key := "6".repeat(64)
+    var awards := [0, 0, 0, 0, 3, 0]
+    for slot in [0, 1]:
+        var career := RestoreProfile.new()
+        if (career.open_profile(folder, "classic", slot, key) != OK
+                or career.record(0, 4, 1, Profile.EMPTY) != OK):
+            _check(false, "unlock tier one for the replay restore")
+            return
+        var hint := career._current + ".attempt"
+        if (career.record(4, 4, 1, Profile.EMPTY) != OK
+                or (slot == 1 and (career.record(4, 4, 2, Profile.EMPTY) != OK
+                or career.record(4, 4, 1, Profile.EMPTY) != OK))):
+            _check(false, "prepare a won arena with or without an older retry")
+            return
+        var restored := "QR_ATTEMPT_2 future" if slot == 0 else career._attempt_text(3, career._progress)
+        _check(career._write_new(hint + ".saved", restored) == OK, "stage a separate retry backup")
+        career.backup = hint + ".saved"
+        career.restore_to = hint
+        career.during_attempt_write = true
+        _check(career.record(4, 4, 2, awards) == OK and career.backup.is_empty()
+                and career.last_rank == 2 and FileAccess.get_file_as_string(folder.path_join(hint)) == restored,
+                "preserve a late retry restore without rejecting the saved loss")
+        menu.resume_catalog(records, career)
+        _selection(4, 4, "keep the immediate replay on the selected arena")
+        _check(career.open_profile(folder, "classic", slot, key) == OK and not career.last_rank
+                and career.best_rank(4, 4) == 1 and career.medal_totals() == awards,
+                "restored metadata cannot supply a stale rank or duplicate awards")
+
 func _check_recovery() -> void:
     # A separate synthetic content version keeps this damaged bank out of other careers.
     const NOTICE := "Recovered a backup. Recent progress may be missing."
@@ -354,8 +573,29 @@ func _check_recovery_publication() -> void:
             return
         if (directory.rename(target, target + ".saved") != OK
                 or directory.rename(target + ".broken", target) != OK):
-            _check(false, "restore corrupt fixture before interrupted publication")
+            _check(false, "restore corrupt fixture before archival")
             return
+        for kind in ["backup", "active", "damaged"]:
+            career.restore_after_archive = kind
+            if (career.record(0, skill, 1, awards) != ERR_BUSY or not career.restore_after_archive.is_empty()
+                    or not career.recovered or career.medal_totals() != Profile.EMPTY or career.is_unlocked(1)
+                    or FileAccess.get_file_as_bytes(active_path) != (restored if kind == "active" else original)):
+                _check(false, "reject a late %s restore during archival" % kind)
+                return
+            var preserved := false
+            if kind == "active":
+                preserved = (not directory.file_exists(target)
+                        and directory.rename(career._current, target + ".saved") == OK
+                        and directory.rename(career._current + ".held", career._current) == OK)
+            elif kind == "damaged":
+                preserved = (FileAccess.get_file_as_string(folder.path_join(target)) == "{"
+                        and directory.rename(target, target + ".second") == OK)
+            else:
+                preserved = (FileAccess.get_file_as_bytes(folder.path_join(target)) == restored
+                        and directory.rename(target, target + ".saved") == OK)
+            if not preserved or career._write_new(target, "{}") != OK:
+                _check(false, "preserve the restored %s file before retrying" % kind)
+                return
         career.interrupt_after_archive = true
         if (career.record(0, skill, 1, awards) == OK or not career.interrupted or not career.recovered
                 or directory.file_exists(target) or FileAccess.get_file_as_bytes(active_path) != original
@@ -376,10 +616,53 @@ func _check_recovery_publication() -> void:
         menu.resume_catalog(records, career)
         _selection(1, skill, "retry after interrupted publication at skill %d" % skill)
 
+func _check_older_restore() -> void:
+    # A different history can have fewer matches but the only victory on
+    # another difficulty. Never replace a bank restored after opening.
+    var key := "9".repeat(64)
+    var awards := [1, 0, 0, 0, 6, 0]
+    for slot in [0, 1, 2, 3]:
+        var career := RestoreProfile.new()
+        var stage: int = slot % 2
+        if (career.open_profile(folder, "classic", slot, key) != OK
+                or (stage == 1 and career.record(0, 2, 1, Profile.EMPTY) != OK)
+                or career.record(stage, 5, 1, awards) != OK):
+            _check(false, "create the other difficulty's victory")
+            return
+        var target := career._current
+        var original := FileAccess.get_file_as_bytes(folder.path_join(target))
+        if (career._dir.rename(target, target + ".saved") != OK
+                or career.open_profile(folder, "classic", slot, key) != OK
+                or career.record(stage, 2, 1, Profile.EMPTY) != OK
+                or career.record(stage, 2, 2, Profile.EMPTY) != OK
+                or career.open_profile(folder, "classic", 7, key) != OK
+                or career.open_profile(folder, "classic", slot, key) != OK or career.last_rank != 2):
+            _check(false, "reopen the lost replay after a slot switch")
+            return
+        if slot < 2:
+            _check(career._dir.rename(target + ".saved", target) == OK, "restore before saving")
+        else:
+            career.backup = target + ".saved"
+            career.restore_to = target
+        var status := career.save() if stage == 1 else career.record(stage, 2, 1, awards)
+        if (status != ERR_BUSY or not career.backup.is_empty() or career.last_rank != 2
+                or career.medal_totals() != Profile.EMPTY
+                or FileAccess.get_file_as_bytes(folder.path_join(target)) != original):
+            _check(false, "preserve a different older victory in slot %d" % slot)
+            continue
+        if (career._dir.rename(target, target + ".held") != OK
+                or career.record(stage, 2, 1, awards) != OK or career.save() != OK
+                or career.open_profile(folder, "classic", slot, key) != OK
+                or career.best_rank(stage, 2) != 1 or career.medal_totals() != awards):
+            _check(false, "retry credits the victory once after moving the backup aside")
+            return
+        menu.resume_catalog(records, career)
+        _selection(stage + 1, 2, "resume on the next arena after the retry")
+
 func _check_final_restore() -> void:
     var key := "e".repeat(64)
     var awards := [1, 0, 0, 0, 7, 0]
-    for slot in [0, 1]:
+    for slot in [0, 1, 2, 3]:
         var career := RestoreProfile.new()
         if career.open_profile(folder, "classic", slot, key) != OK:
             _check(false, "open final restore fixture")
@@ -391,8 +674,8 @@ func _check_final_restore() -> void:
         if career.record(25, 4, 1, awards) != OK:
             _check(false, "complete restore fixture")
             return
-        # Remove the final win, then restore it to either bank while a loss
-        # is being saved against the older, still healthy tier-six victory.
+        # Restore the final win during the scratch write for a loss or
+        # during the last hint read for a win on a different difficulty.
         var target := career._current
         var original := FileAccess.get_file_as_bytes(folder.path_join(target))
         career.backup = target + ".saved"
@@ -401,11 +684,14 @@ func _check_final_restore() -> void:
                 or career.recovered or not career.is_unlocked(25) or career.is_complete()):
             _check(false, "resume before the final")
             return
-        career.restore_to = target if slot == 0 else career._current
-        if (career.record(25, 4, 2, Profile.EMPTY) != ERR_BUSY or not career.backup.is_empty()
-                or career.last_stage != 24 or career.best_rank(25, 4) != 0
+        career.restore_to = target if slot % 2 == 0 else career._current
+        career.during_hint = slot >= 2
+        var skill := 5 if career.during_hint else 4
+        var rank := 1 if career.during_hint else 2
+        if (career.record(25, skill, rank, Profile.EMPTY) != ERR_BUSY or not career.backup.is_empty()
+                or career.last_stage != 24 or career.best_rank(25, skill) != 0
                 or FileAccess.get_file_as_bytes(folder.path_join(career.restore_to)) != original):
-            _check(false, "stale loss must preserve the restored final victory")
+            _check(false, "stale result must preserve the restored final victory in slot %d" % slot)
             return
         if (career.open_profile(folder, "classic", slot, key) != OK or career.recovered
                 or not career.is_complete() or career.medal_totals() != awards):
@@ -606,9 +892,15 @@ func _run() -> void:
     await process_frame
     await process_frame
     _check(menu.size == Vector2(960, 540), "fill host")
+    _check_replay_retry()
+    await _check_same_skill_retry()
+    _check_recovered_win()
+    _check_restored_attempt()
+    _check_replay_restore()
     await _check_recovery()
     _check_recovery_retry()
     _check_recovery_publication()
+    _check_older_restore()
     _check_final_restore()
     await _check_reset()
     _reopen(0, 1, "fresh career begins with training")
@@ -639,6 +931,19 @@ func _run() -> void:
     _mouse(145, 445, false)
     await process_frame
     _check("Difficulty / NIGHTMARE!" in menu.fitted, "unsaved result difficulty")
+    _check("Check disk space and permissions, then retry." in menu.fitted, "write failure advice")
+    result.save_error = ERR_FILE_CORRUPT
+    menu.show_result(result, progress, false)
+    await process_frame
+    _check("Check for missing or damaged saves before retrying." in menu.fitted, "damaged save advice")
+    result.save_error = ERR_FILE_UNRECOGNIZED
+    menu.show_result(result, progress, false)
+    await process_frame
+    _check("Unknown save format. Keep the file and check versions." in menu.fitted, "save format advice")
+    result.save_error = ERR_BUSY
+    menu.show_result(result, progress, false)
+    await process_frame
+    _check("Save changed on disk. Check backups before retrying." in menu.fitted, "save conflict advice")
     menu.show_catalog(records, progress, 0, 1)
     menu.resume_catalog(records, progress)
     _key(KEY_ESCAPE)
@@ -650,12 +955,19 @@ func _run() -> void:
     _key(KEY_TAB)
     _key(KEY_ENTER, true)
     _check(menu._focus == "discard" and events.is_empty(), "held Enter cannot discard")
-    _mouse(320, 445, true)
+    _mouse(800, 445, true)
+    _check(menu._held == "discard", "pointer can deliberately select discard")
     menu.get_window().focus_exited.emit()
-    _mouse(320, 445, false)
+    _mouse(800, 445, false)
     _check(menu._focus == "keep" and events.is_empty(), "focus loss cancels discard press")
     _key(KEY_ENTER)
     _check(menu._actions == ["retry"], "default retains unsaved result")
+    menu.confirm_unsaved_exit()
+    _click(320, 445)
+    _check(events.is_empty() and menu._result == result and menu._actions == ["retry"],
+            "a click at the previous retry position keeps the unsaved result")
+    await process_frame
+    _check("Save changed on disk. Check backups before retrying." in menu.fitted, "keep conflict advice")
     menu.confirm_unsaved_exit()
     _key(KEY_TAB)
     _key(KEY_ESCAPE)
@@ -770,8 +1082,17 @@ func _run() -> void:
     _key(KEY_ENTER)
     _check(menu._focus == "tier1" and menu._stage == 4 and menu._skill == 2 and events.is_empty(),
             "reselecting the active tier keeps the restored retry")
+    _click(318, 95)
+    _click(145, 445)
+    _check(menu._stage == 5 and "play" not in menu._actions and events.is_empty(),
+            "a locked tier cannot launch while browsing away from a retry")
+    _click(205, 95)
     _click(145, 445)
     _expect("4/2")
+    _click(100, 95)
+    menu.show_catalog(records, progress, 0, 2)
+    _click(205, 95)
+    _check(menu._stage == 1 and events.is_empty(), "a fresh catalog clears tier selections")
     _win(1, 1)
     _win(4, 5)
     _win(2, 4)
@@ -781,8 +1102,9 @@ func _run() -> void:
     _check(menu._unlock_notice().is_empty(), "no unlock for replaying a won arena")
     _key(KEY_ENTER)
     _check(menu._stage == 3 and menu._skill == 4, "replay skips wins at other difficulties")
-    _click(205, 95)
+    _click(100, 95)
     _click(385, 383)
+    _click(205, 95)
     _click(145, 445)
     _expect("3/5")
     _reopen(3, 4, "reopen skips wins at other difficulties")

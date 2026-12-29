@@ -24,6 +24,8 @@ var textures: Array[RID]:
 var _images := Images.new()
 var _rd: RenderingDevice
 var _target := Vector2i.ZERO
+var _input_extent := Images.INPUT
+var _negotiated := false
 var _exposure: RID
 var _output: RID
 var _scene: Scene
@@ -32,6 +34,21 @@ var _generation := 0
 var _frame := 0
 var _mode := 0
 var _clean: RID
+
+# Between SR submissions only. The output and exposure remain live.
+# A declined resize keeps the old manifest dimensions usable.
+func resize_sr(rd: RenderingDevice, source: Vector2i, next: Vector2i,
+        target: Vector2i, accept: Callable) -> bool:
+    if (not _negotiated or _rd != rd or not _device_current(rd)
+            or _target != target or _input_extent != source or source == target or next == target
+            or not Images.valid_extents(next, target, true) or not accept.is_valid()
+            or _scene != null or _mode or not _images.textures.is_empty() or not _images.manifest.is_empty()
+            or not _live(_output) or not _live(_exposure)): return false
+    if next == source: return true
+    var approved: Variant = accept.call(next)
+    if not approved is bool or not approved: return false
+    _input_extent = next
+    return true
 
 func clear() -> void:
     _images.manifest.clear()
@@ -66,6 +83,8 @@ func close() -> void:
     _output = RID()
     _exposure = RID()
     _target = Vector2i.ZERO
+    _input_extent = Images.INPUT
+    _negotiated = false
     _rd = null
 
 func _create(fmt: RDTextureFormat, data: Array[PackedByteArray]) -> RID:
@@ -73,12 +92,17 @@ func _create(fmt: RDTextureFormat, data: Array[PackedByteArray]) -> RID:
         return RID()
     return _rd.texture_create(fmt, RDTextureView.new(), data)
 
-func start(rd: RenderingDevice, target: Vector2i) -> bool:
+# The caller confirms provider negotiation for this exact pair before start.
+# Only resize_sr can change the input in place. Drain and close for other changes.
+func start(rd: RenderingDevice, target: Vector2i, input_extent: Vector2i = Images.INPUT,
+        negotiated := false) -> bool:
     if _target != Vector2i.ZERO: return _fail("already_started")
-    if target not in Images.TARGETS: return _fail("target")
+    if not Images.valid_extents(input_extent, target, negotiated): return _fail("target")
     if not _device_current(rd): return _fail("device")
     _rd = rd
     _target = target
+    _input_extent = input_extent
+    _negotiated = negotiated
     var scalar := RDTextureFormat.new()
     scalar.format = RenderingDevice.DATA_FORMAT_R32_SFLOAT
     scalar.width = 1
@@ -107,7 +131,7 @@ func prepare(scene: Scene, motion: Motion, generation: int, frame: int,
     clear()
     if _target == Vector2i.ZERO or not _device_current(_rd): return _fail("device")
     if not _images.collect(scene, motion, generation, frame, mode, _target,
-            _exposure, _output, clean_color):
+            _exposure, _output, clean_color, _input_extent, _negotiated):
         return _fail("inputs")
     _scene = scene
     _motion = motion
@@ -124,7 +148,7 @@ func _current() -> bool:
     if _images.manifest.is_empty(): return false
     if not _device_current(_rd): return _fail("device")
     if Images._select(_scene, _motion, _generation, _frame, _mode,
-            _exposure, _output, _clean) != _images.textures:
+            _exposure, _output, _clean, _input_extent) != _images.textures:
         return _fail("stale")
     for handle in _images.textures:
         if not _live(handle): return _fail("released")

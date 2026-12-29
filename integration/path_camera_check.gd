@@ -29,6 +29,34 @@ static func _clip(data: PackedByteArray, offset: int, point: Vector4) -> Vector4
             result[row] += data.decode_float(offset + 16 * column + 4 * row) * point[column]
     return result
 
+func _resize_continuity() -> void:
+    var view := Camera.new()
+    var camera := _camera()
+    _check(view.prepare(1, 1, 100, camera, PLANES, 1, 0, INPUT_SIZE, PERFORMANCE, 9),
+            "SR preflight first frame")
+    _check(not view.continues_sr(1, 2, 116, camera, PLANES, 9, INPUT_SIZE, PERFORMANCE),
+            "pending camera cannot authorize a resize")
+    _check(view.commit(1), "SR preflight commit")
+    var saved := view.params.duplicate()
+    for fields: Array in [[2, 2, 116, 9], [1, 3, 116, 9], [1, 2, 100, 9],
+            [1, 2, 351, 9], [1, 2, 116, 0], [1, 2, 116, 10]]:
+        _check(not view.continues_sr(fields[0], fields[1], fields[2], camera, PLANES,
+                fields[3], INPUT_SIZE, PERFORMANCE), "reject discontinuous SR camera")
+    var cut := camera.duplicate()
+    cut.encode_float(0, 129.0)
+    _check(not view.continues_sr(1, 2, 116, cut, PLANES, 9, INPUT_SIZE, PERFORMANCE)
+            and not view.continues_sr(1, 2, 116, camera, PLANES, 9, INPUT_SIZE, ULTRA_PERFORMANCE)
+            and not view.continues_sr(1, 2, 116, camera, Vector2.ZERO, 9, INPUT_SIZE, PERFORMANCE),
+            "reject teleport, output change and invalid planes")
+    _check(view.continues_sr(1, 2, 116, camera, Vector2(1, 48), 9, INPUT_SIZE, PERFORMANCE)
+            and view.params == saved and view.jitter.is_equal_approx(FIRST), "read-only SR preflight")
+    _check(view.prepare(1, 2, 116, camera, PLANES, 1, 0, INPUT_SIZE, PERFORMANCE, 9)
+            and not view.reset and view.jitter.is_equal_approx(SECOND) and view.commit(2),
+            "preflight does not consume history or jitter")
+    view.discard()
+    _check(not view.continues_sr(1, 3, 132, camera, PLANES, 9, INPUT_SIZE, PERFORMANCE),
+            "discarded SR history")
+
 func _motion() -> void:
     var view := Camera.new()
     var camera := _camera()
@@ -95,6 +123,105 @@ func _cuts() -> void:
                 and view.commit(frame), "time discontinuity %d" % stamp)
         frame += 1
     _check(view.prepare(2, frame, 948, camera, planes, 10, 0) and not view.reset, "time recovery")
+
+# The local client can resubmit a frozen snapshot during a solo pause.
+# Render IDs still advance, and each eligible frame needs fresh jitter.
+func _sampled_frames() -> void:
+    # Only a complete skip record from this same view permits a native
+    # gap. Changing time, identity or projection must still cut history.
+    for row in [[4, 1, 150, 7, "reuse"], [10, 1, 150, 7, "reuse"],
+            [11, 1, 150, 7, "frame_gap"], [4, 2, 150, 7, "frame_gap"],
+            [4, 0, 150, 7, "frame_gap"], [4, 1, 150, 8, "identity"],
+            [4, 1, 450, 7, "time_gap"], [4, 1, 150, 0, "frame_gap"]]:
+        var view := Camera.new()
+        var camera := _camera()
+        _check(view.prepare(1, 1, 100, camera, PLANES, 10, 0,
+                PERFORMANCE, PERFORMANCE, 7) and view.commit(1), "sampled initial")
+        var ready := view.prepare(1, row[0], row[2], camera, PLANES, 10, 0,
+                PERFORMANCE, PERFORMANCE, row[3], PackedByteArray(), PackedByteArray(),
+                false, false, row[1])
+        _check(ready and str(view.history_reason) == row[4] and view.reset == (row[4] != "reuse"),
+                "sampled " + str(row))
+
+func _held_native() -> void:
+    var view := Camera.new()
+    var camera := _camera()
+    var resets := 0
+    var first := Vector2.ZERO
+    var stamp := 100
+    for frame in range(1, 353):
+        if frame > 206: stamp += 16
+        var ready := view.prepare(1, frame, stamp, camera, PLANES, 10, 0,
+                PERFORMANCE, PERFORMANCE, 7)
+        _check(ready, "held camera accepted")
+        if not ready: return
+        if view.reset: resets += 1
+        var expected := &"first" if frame == 1 else (&"held" if frame <= 206 else &"reuse")
+        _check(view.history_reason == expected, "held decision")
+        if frame == 1: first = view.jitter
+        if frame == 2:
+            _check(view.jitter.is_equal_approx(SECOND) and view.jitter != first
+                    and view.params.decode_u32(144) == 0
+                    and view.params.slice(0, 64) == view.params.slice(64, 128),
+                    "held native advances sampling")
+        _check(view.commit(frame), "held camera commit")
+    print("SYNTHETIC_HELD first_and_repeats=206 frames=352 resets=", resets)
+    _check(resets == 1, "stable positive identity preserves held native history")
+
+func _held_cuts() -> void:
+    var cases := {
+        "no_identity": "repeat", "no_size": "repeat", "unknown": "unknown", "changed": "identity",
+        "raw": "repeat", "negotiated": "repeat", "upscaled": "repeat", "eye": "repeat",
+        "axes": "repeat", "fov": "repeat", "near": "repeat", "far": "repeat", "zero": "repeat",
+        "rewind": "clock", "gap": "frame_gap", "pause": "time_gap", "map": "generation",
+        "abandon": "discard", "resize": "extent"}
+    for kind: String in cases:
+        var view := Camera.new()
+        var camera := _camera()
+        var planes := PLANES
+        var extent := Vector2i.ZERO if kind == "no_size" else INPUT_SIZE
+        var output := PERFORMANCE if kind == "upscaled" else extent
+        var stamp := 0 if kind == "zero" else 100
+        var id := -1 if kind == "no_identity" else (0 if kind == "unknown" else 11)
+        var fixed := kind == "raw"
+        var negotiated := kind == "negotiated"
+        _check(view.prepare(1, 1, stamp, camera, planes, 10, 0, extent, output, id,
+                PackedByteArray(), PackedByteArray(), fixed, negotiated)
+                and view.commit(1), "held seed " + kind)
+        match kind:
+            "changed": id += 1
+            "eye": camera.encode_float(0, 0.001)
+            "axes":
+                var a := 0.001
+                camera.encode_float(12, cos(a))
+                camera.encode_float(16, sin(a))
+                camera.encode_float(24, -sin(a))
+                camera.encode_float(28, cos(a))
+            "fov": camera.encode_float(52, 1.001)
+            "near": planes.x = 2.0
+            "far": planes.y = 48.0
+            "rewind": stamp -= 1
+            "pause": stamp += 251
+            "abandon": view.discard()
+            "resize":
+                extent = PERFORMANCE
+                output = PERFORMANCE
+        var frame := 3 if kind == "gap" else 2
+        _check(view.prepare(2 if kind == "map" else 1, frame, stamp, camera, planes, 10, 0,
+                extent, output, id, PackedByteArray(), PackedByteArray(), fixed, negotiated)
+                and view.reset and view.history_reason == cases[kind] and view.params.decode_u32(144) == 1
+                and view.commit(frame), "held cut " + kind)
+
+    var pair := Camera.new()
+    var door := _triangle(Vector3(8, 0, 0))
+    var lifted := _triangle(Vector3(8, 0, 1))
+    for frame in range(1, 4):
+        _check(pair.prepare(1, frame, 116 if frame == 3 else 100, _camera(), PLANES, 10, 1,
+                INPUT_SIZE, INPUT_SIZE, 11, door if frame == 1 else lifted,
+                _ranges(frame, 5, [1,0,1])) and pair.reset == (frame == 1) and pair.commit(frame),
+                "held native brush")
+        _check(pair.poses == _poses(lifted) if frame == 3 else pair.poses.count(0) == 48,
+                "no inferred brush velocity on held tick")
 
 func _continuity() -> void:
     var view := Camera.new()
@@ -294,6 +421,26 @@ func _brush_gaps() -> void:
     _check(_stage(view, 1, actors, seed) and view.commit(1) and _stage(view, 3, actors, next)
             and view.reset and view.poses.count(0) == 96, "camera cut overrides brush continuity")
 
+func _pickup_motion() -> void:
+    var triangle := _triangle(Vector3(4, 1, 0))
+    var turned := _triangle(Vector3(4, 2, 0), true)
+    var pair := Camera.new()
+    var seed := _ranges(40, 17, [1,0,1, 256,1,1])
+    seed.encode_u32(0, 0x51525002)
+    var moved := _ranges(41, 18, [256,0,1, 1,1,1])
+    moved.encode_u32(0, 0x51525002)
+    var invalid := PackedByteArray()
+    invalid.resize(48)
+    invalid.fill(0)
+    _check(_stage(pair, 1, triangle + triangle, seed) and pair.commit(1)
+            and _stage(pair, 2, turned + triangle, moved)
+            and pair.poses == _poses(triangle) + invalid and pair.commit(2),
+            "pickup survives a snapshot boundary while the inline model resets")
+    moved.encode_u32(4, 42)
+    moved.encode_u32(8, 20)
+    _check(_stage(pair, 3, turned + triangle, moved) and pair.poses.count(0) == 96,
+            "pickup rejects a skipped snapshot")
+
 func _invalid_brushes() -> void:
     var view := Camera.new()
     var triangle := _triangle(Vector3(4, 1, 0))
@@ -370,6 +517,23 @@ func _resize() -> void:
                     and view.reset == first and view.jitter.is_equal_approx(FIRST if first else SECOND),
                     "resize history %d" % frame)
 
+func _same_size_routes() -> void:
+    var view := Camera.new()
+    var camera := _camera()
+    var frame := 0
+    for route: String in ["dlaa", "native", "raw", "native", "dlaa"]:
+        for first: bool in [true, false]:
+            frame += 1
+            camera.encode_float(0, frame)
+            var prepared := view.prepare(1, frame, frame * 16, camera, PLANES, 10, 0,
+                    INPUT_SIZE, INPUT_SIZE, 11, PackedByteArray(), PackedByteArray(),
+                    route == "raw", route == "dlaa")
+            var expected := Vector2.ZERO if route == "raw" else (FIRST if first else SECOND)
+            _check(prepared and view.reset == first and view.params.decode_u32(144) == int(first)
+                    and (view.params.slice(0, 64) == view.params.slice(64, 128)) == first
+                    and view.jitter.is_equal_approx(expected) and view.commit(frame),
+                    "same-size %s frame %d" % [route, frame])
+
 func _invalid_sizes() -> void:
     var view := Camera.new()
     var camera := _camera()
@@ -419,9 +583,19 @@ func _failures() -> void:
     _check(not view.prepare(2, 7, 7, camera, PLANES, 10, 0), "nonfinite projection")
 
 func _initialize() -> void:
+    var debug := Camera.new()
+    for frame in range(1, 10):
+        _check(debug.prepare(1, frame, frame * 16, _camera(), PLANES, 10, 0,
+                INPUT_SIZE, INPUT_SIZE, 1, PackedByteArray(), PackedByteArray(), true)
+                and debug.jitter == Vector2.ZERO and debug.params.decode_float(136) == 0.0
+                and debug.params.decode_float(140) == 0.0 and debug.commit(frame), "raw stable grid")
+    _resize_continuity()
     _motion()
     _cuts()
     _continuity()
+    _sampled_frames()
+    _held_native()
+    _held_cuts()
     _wave_run(INPUT_SIZE, 8, 50, 90.0)
     _wave_run(PERFORMANCE, 32, 1300, 90.0)
     _wave_run(ULTRA_PERFORMANCE, 72, 50, 105.0)
@@ -429,11 +603,13 @@ func _initialize() -> void:
     _wave_cuts()
     _brush_motion()
     _brush_gaps()
+    _pickup_motion()
     _invalid_brushes()
     _cycle(INPUT_SIZE, 8, Vector2(1.0 / 16.0, 8.0 / 9.0) - Vector2(0.5, 0.5))
     _cycle(PERFORMANCE, 32, Vector2(1.0 / 64.0, 64.0 / 81.0) - Vector2(0.5, 0.5))
     _cycle(ULTRA_PERFORMANCE, 72, Vector2(9.0 / 128.0, 8.0 / 81.0) - Vector2(0.5, 0.5))
     _resize()
+    _same_size_routes()
     _invalid_sizes()
     _failures()
     if not _failed: print("QR_PATH_CAMERA_OK")

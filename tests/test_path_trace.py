@@ -272,7 +272,8 @@ class PathTraceTests(unittest.TestCase):
                     self.assertEqual(output.count("QR_" + name.upper() + "_OK"), 1)
 
     def test_emitter_sampling_contract(self):
-        self.assertIn("_uniform(13, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, emitters)", SCENE)
+        self.assertIn("_source_buffer = emitters", SCENE)
+        self.assertIn("_uniform(13, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, _source_buffer)", SCENE)
         self.assertIn("binding=13, std430) readonly buffer Emitters", SHADER)
         self.assertIn("visible.id != id", SHADER)
         self.assertNotIn("hit.id < view.counts.x", SHADER)
@@ -337,7 +338,9 @@ class PathTraceTests(unittest.TestCase):
         self.assertEqual(unpack_from("<4I", view, 112), (1, 0, 0, 0))
         self.assertRegex(SHADER, r"vec4 planes;.*\s+uvec4 groups;")
         self.assertIn("sources.size(), sun_count]).to_byte_array())\n"
-                      "    pc.append_array(PackedInt32Array([dynamic_count, 0, 0, 0]).to_byte_array())", SCENE)
+                      "    pc.append_array(PackedInt32Array([dynamic_count, int(range_lights), int(raster_sky),\n"
+                      "            int(skip_mirror_guide)]).to_byte_array())", SCENE)
+        self.assertIn("if (view.groups.w == 0u && !s.absorber && dot(reflection,s.geometric) > 0.0)", SHADER)
         self.assertEqual(unpack_from("<2f", view, 96), (1, 32))
         self.assertEqual(unpack_from("<4I", view, 80), (2, 1, 99, 1 << 30))
         self.assertIn("pc.encode_u64(88,frame_id)", SCENE)
@@ -346,7 +349,8 @@ class PathTraceTests(unittest.TestCase):
     def test_layer_uv_binding(self):
         self.assertIn("LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 6", SCENE)
         self.assertIn(f"const UV_BYTES := {LAYER_UV.size}", SCENE)
-        self.assertIn("_uniform(14, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, transforms)", SCENE)
+        self.assertIn("_uv_buffer = transforms", SCENE)
+        self.assertIn("_uniform(14, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, _uv_buffer)", SCENE)
         self.assertIn("if not _update_uv(time_ms): return false", SCENE)
         self.assertIn("binding=14, std430) readonly buffer Transforms { LayerUV transforms[];", SHADER)
 
@@ -398,7 +402,7 @@ class PathTraceTests(unittest.TestCase):
         hit = nearest(mesh, EYE, direction, 9 / scale_z, minimum=1 / scale_z)
         self.assertAlmostEqual(hit[3] * scale_z, 8)
         self.assertIsNone(nearest(mesh, EYE, direction, 7 / scale_z, minimum=1 / scale_z))
-        self.assertIn("bounce == 0 ? view.planes.xy / dot(ray,view.forward_tan_y.xyz)", SHADER)
+        self.assertIn("vec2 bounds = view.planes.xy / dot(ray,view.forward_tan_y.xyz);", SHADER)
 
     def test_output_order_format_and_every_miss(self):
         expected = [("rgba16f", "radiance"), ("r32f", "depth"), ("rgba16f", "normals"),
@@ -406,11 +410,18 @@ class PathTraceTests(unittest.TestCase):
                     ("rgba32ui", "primary")]
         outputs = re.findall(r"binding=(\d+), (\w+)\) uniform writeonly u?image2D (\w+);", SHADER)
         self.assertEqual(outputs, [(str(i), fmt, name) for i, (fmt, name) in enumerate(expected, 6)])
-        self.assertIn("for image: RID in [" + ",".join(name for _, name in expected) + "]", SCENE)
+        allocation = SCENE.split("func _make_outputs(")[1].split("func _use_outputs(")[0]
+        kinds = {"rgba16f": "HDR", "r32f": "SCALAR", "rgba32ui": "IDS"}
+        self.assertIn("for format_id in [" + ", ".join(kinds[fmt] for fmt, _ in expected) + "]", allocation)
+        self.assertIn("var image := _output(size, format_id)", allocation)
+        self.assertIn("group.append(image)", allocation)
+        self.assertIn("_uniform(uniforms.size(), RenderingDevice.UNIFORM_TYPE_IMAGE, image)", allocation)
+        assigned = SCENE.split("func _use_outputs(")[1].split("func resize_outputs(")[0]
+        for index, (_, name) in enumerate(expected):
+            self.assertIn(f"{name} = group[{index}]", assigned)
+        self.assertIn(f"_bindings = group[{len(expected)}]", assigned)
         miss = SHADER.split("void sky_guides")[1].split("void main")[0]
-        for fmt, name in expected:
-            kind = {"rgba16f": "HDR", "r32f": "SCALAR", "rgba32ui": "IDS"}[fmt]
-            self.assertIn(f"{name} = _output({kind})", SCENE)
+        for _, name in expected:
             if name != "radiance":
                 self.assertIn("imageStore(" + name, miss)
         self.assertIn("uvec4(SKY,0u,0u,0u)", miss)
@@ -491,7 +502,8 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("any_hit ? gl_RayFlagsTerminateOnFirstHitEXT : gl_RayFlagsNoneEXT", query)
         self.assertLess(query.index("id >= view.counts.x && id != target && (m.rect.x & skip_mask) != 0u"),
                         query.index("if (m.tint_cutoff.a > 0.0)"))
-        self.assertIn("bounds.x, bounds.y, bounce == 0 ? CAMERA_HIDDEN : 0u, SKY, false", SHADER)
+        self.assertIn("bounds.x, bounds.y, CAMERA_HIDDEN, SKY, false", SHADER)
+        self.assertIn("trace_scene(origin, ray, 0.001, MAX_DISTANCE, 0u, SKY, false)", SHADER)
         self.assertIn("trace_scene(origin, reflection, 0.001, MAX_DISTANCE, 0u, SKY, false)", SHADER)
         # A moving square in front of a static wall. Sample off the diagonal
         # so each hit has a unique triangle ID. Preserve the atlas offset.
@@ -641,9 +653,22 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("materials[material].rect.w & 0x80000000u", SHADER)
         self.assertLess(SHADER.index("packed_rect & 0x3fffu"), SHADER.index("vec2(r.zw)"))
         self.assertRegex(SHADER, r"if \(hit.id == SKY \|\| sky_aperture\(hit.id\)\) \{\s+"
-                                 r"if \(bounce == 0\) sky_guides\(p\);\s+"
-                                 r"result \+= throughput \* view.sky.rgb;\s+break;")
+                                 r"sky_guides\(p\);")
+        self.assertIn("result = view.groups.z != 0u ? vec3(0.0) : view.sky.rgb;", SHADER)
+        self.assertIn("result += throughput * view.sky.rgb;", SHADER.split("void main()")[0])
         self.assertIn("if (!sky_aperture(reflected.id)) length_spec = reflected.distance;", SHADER)
+
+    def test_path_sampling_keeps_single_guides_and_linear_average(self):
+        main = SHADER.split("void main()")[1]
+        self.assertEqual(main.count("write_guides("), 1)
+        self.assertLess(main.index("write_guides("), main.index("path < PATH_SAMPLES"))
+        self.assertIn("layout(constant_id = 1) const int PATH_SAMPLES = 1;", SHADER)
+        self.assertIn("seed = scramble(key ^ (uint(path) << 30))", main)
+        self.assertLess(main.index("result /= float(PATH_SAMPLES)"), main.index("clamp(result"))
+        self.assertIn("path_samples not in [1, 2, 4]", SCENE)
+        self.assertIn("samples.constant_id = 1", SCENE)
+        self.assertIn("samples.value = path_samples", SCENE)
+        self.assertIn("compute_pipeline_create(shader, [limit, samples])", SCENE)
 
     def test_sun_normal_incidence_reference(self):
         # White receiver under black sky. At normal incidence the Smith factors
@@ -786,11 +811,15 @@ class PathTraceTests(unittest.TestCase):
         view = (SOURCE / "path_view.gd").read_text(encoding="utf-8")
         probe = (SOURCE / "world_trace.gd").read_text(encoding="utf-8")
         self.assertIn('"dynamic_count": counts & 0xffff', view)
-        self.assertIn("lights.size() > packet.lights.size(), packet.dynamic_count)", view)
+        self.assertIn("lights.size() > packet.lights.size(), packet.dynamic_count, true, raster_sky,\n"
+                      "            _route_mode != Images.RR and not _check_targets)", view)
         self.assertIn("frame.decode_u32(tail+8), counts & 0xffff)", probe)
-        self.assertIn("exposed.size() > lights.size(), dynamic_count)", probe)
+        self.assertIn("exposed.size() > lights.size(), dynamic_count, true)", probe)
         self.assertIn("const MAX_DYNAMIC_LIGHTS := 32", SCENE)
-        self.assertIn("eye_light: bool = false, dynamic_count: int = 0) -> bool:", SCENE)
+        self.assertIn("range_lights: bool = false, raster_sky: bool = false, skip_mirror_guide := false)", SCENE)
+        self.assertIn("view.groups.y != 0u && index < view.groups.x && source.center_radius.w == 0.0", SHADER)
+        self.assertIn("inverse_area(source,index,d2)", SHADER)
+        self.assertIn("inverse_area(source,selected_index,d2)", SHADER)
         self.assertIn("if not _valid_lights(lights, dynamic_count, eye_light):", SCENE)
         self.assertIn("local_count := data.size() / LIGHT_BYTES - _sun_count(data)", SCENE)
         self.assertIn("local_count > MAX_LIGHTS or dynamic_count < 0 or dynamic_count > MAX_DYNAMIC_LIGHTS", SCENE)
@@ -882,7 +911,10 @@ class PathTraceTests(unittest.TestCase):
         for name, result in [("generation", "int"), ("frame_id", "int"),
                              ("capacity", "int"), ("extent", "Vector2i")]:
             self.assertIn(f"func {name}() -> {result}:", SCENE)
-        self.assertIn("return _last_frame if last_error.is_empty() else 0", SCENE)
+        self.assertIn("return _last_frame if last_error.is_empty() and not _awaiting_cast else 0", SCENE)
+        self.assertLess(SCENE.index("_awaiting_cast = true"), SCENE.index("_use_outputs(staged, size)"))
+        self.assertIn("_awaiting_cast = pending", SCENE)
+        self.assertIn("_last_frame = frame_id\n    _awaiting_cast = false", SCENE)
         self.assertLess(SCENE.index("_rd.compute_list_end()"), SCENE.index("_last_frame = frame_id"))
         close = SCENE.split("func close()")[1].split("static func supported")[0]
         for field in ("_last_frame", "_generation", "_capacity", "world_count", "moving_count"):

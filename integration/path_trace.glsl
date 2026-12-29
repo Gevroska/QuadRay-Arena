@@ -42,7 +42,7 @@ layout(push_constant, std430) uniform View {
     vec4 sky; // environment RGB, one-based eye light index or zero
     uvec4 counts; // world triangles, local light count, low and high frame words
     vec4 planes; // forward near/far distances, moving emitter count, sun present
-    uvec4 groups; // dynamic light prefix, three reserved zeros
+    uvec4 groups; // dynamic light prefix, range attenuation, opaque raster sky, skip mirror guide
 } view;
 
 const float PI = 3.14159265359;
@@ -51,6 +51,7 @@ const float MAX_DISTANCE = 524288.0;
 // Specialization 0 counts surface interactions including the visible receiver.
 // Diagnostics use the same limit for continuation and emitter MIS.
 layout(constant_id = 0) const int MAX_BOUNCES = 4;
+layout(constant_id = 1) const int PATH_SAMPLES = 1;
 const uint SKY = 0xffffffffu;
 // Dynamic material rect.x reserves these bits above both atlas coordinates.
 const uint CAMERA_HIDDEN = 0x40000000u;
@@ -113,20 +114,25 @@ vec3 linear_rgb(vec3 c) {
     return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
 }
 
-vec4 texel(ivec2 position, ivec4 rect, bool edge) {
+vec4 texel(ivec2 position, ivec4 rect, bool edge, bool cutout) {
     // Filter only within the selected tile, including the alpha cutout.
     ivec2 uv = edge ? clamp(position, ivec2(0), rect.zw - 1) : (position + rect.zw) % rect.zw;
     vec4 s = texelFetch(atlas, rect.xy + uv, 0);
-    return vec4(linear_rgb(s.rgb), s.a);
+    return vec4(linear_rgb(s.rgb) * (cutout ? s.a : 1.0), s.a);
 }
 
-vec4 atlas_layer(vec2 st, uvec4 packed_rect, bool edge) {
+vec4 atlas_layer(vec2 st, uvec4 packed_rect, bool edge, bool cutout) {
     ivec4 r = ivec4(packed_rect & 0x3fffu);
     vec2 uv = (edge ? clamp(st, 0.0, 1.0) : fract(st)) * vec2(r.zw) - 0.5;
     ivec2 p = ivec2(floor(uv));
     vec2 f = fract(uv);
-    return mix(mix(texel(p,r,edge), texel(p+ivec2(1,0),r,edge), f.x),
-               mix(texel(p+ivec2(0,1),r,edge), texel(p+ivec2(1,1),r,edge), f.x), f.y);
+    // Transparent padding can be white. For cutouts, filter linear RGB
+    // weighted by coverage, then recover straight color for the BSDF.
+    vec4 lo = mix(texel(p,r,edge,cutout), texel(p+ivec2(1,0),r,edge,cutout), f.x);
+    vec4 hi = mix(texel(p+ivec2(0,1),r,edge,cutout), texel(p+ivec2(1,1),r,edge,cutout), f.x);
+    vec4 color = mix(lo,hi,f.y);
+    if (cutout && color.a > 0.0) color.rgb /= color.a;
+    return color;
 }
 
 vec2 background_uv(Vertex v, LayerUV uv, vec2 scroll, float phase) {
@@ -169,16 +175,16 @@ vec4 surface_color(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
                  + w.z * background_uv(c,uv,scroll,phase);
         }
     }
-    vec4 color = atlas_layer(base,m.rect,(m.rect.z & 0x80000000u) != 0u);
+    vec4 color = atlas_layer(base,m.rect,(m.rect.z & 0x80000000u) != 0u,m.tint_cutoff.a > 0.0);
     if (layered) {
         // Blend straight coverage in linear space before any lighting, for
         // camera, reflection and indirect hits alike. The base is opaque.
         bool clamp_cover = (m.rect.w & 0x40000000u) != 0u;
         if (spin) {
-            vec4 detail = atlas_layer(inner, m.rect >> 16u, clamp_cover);
+            vec4 detail = atlas_layer(inner, m.rect >> 16u, clamp_cover, false);
             color.rgb = mix(color.rgb, detail.rgb, detail.a);
         }
-        vec4 cover = atlas_layer(st,m.rect >> 16u,clamp_cover);
+        vec4 cover = atlas_layer(st,m.rect >> 16u,clamp_cover,false);
         color = vec4(mix(color.rgb,cover.rgb,cover.a),1.0);
     }
     return color * (a.tint*w.x + b.tint*w.y + c.tint*w.z) * vec4(m.tint_cutoff.rgb,1.0);
@@ -363,9 +369,20 @@ float spot_factor(uint tag, vec3 from_light, float tangent) {
     return 1.0-smoothstep(0.9,1.0,lateral/(projection*tangent));
 }
 
+float inverse_area(Light source, uint index, float d2) {
+    // Game ranges give the reach of a bounded additive light. The engine
+    // encodes color * (range / 2)^2 for gameplay flashes.
+    // Keep the far field and color ratios, cap peak incident light at one.
+    if (view.groups.y != 0u && index < view.groups.x && source.center_radius.w == 0.0) {
+        vec3 power = source.intensity.rgb;
+        d2 += max(power.r,max(power.g,power.b));
+    }
+    return 1.0 / d2;
+}
+
 // Approximate incident irradiance only for choosing a light. Allow spheres
 // crossing either horizon and the full two-sided distribution inside one.
-float light_importance(Surface s, vec3 origin, Light source) {
+float light_importance(Surface s, vec3 origin, Light source, uint index) {
     vec3 offset = source.center_radius.xyz - origin;
     float d2 = dot(offset,offset);
     if (d2 <= 4.0*BIAS*BIAS) return 0.0;
@@ -379,7 +396,7 @@ float light_importance(Surface s, vec3 origin, Light source) {
     }
     if (d2 <= r*r) return peak / (r*r);
     float height = min(dot(s.normal,offset),dot(s.geometric,offset)) + r;
-    return peak * clamp(height * inversesqrt(d2),0.0,1.0) / d2;
+    return peak * clamp(height * inversesqrt(d2),0.0,1.0) * inverse_area(source,index,d2);
 }
 
 // Draw one candidate per nonempty stratum, then resample one for visibility.
@@ -413,7 +430,7 @@ float choose_light(Surface s, vec3 origin, uint base, uint count, uint key,
         if (slot >= width) slot -= width;
         float mass = float(span) * (slot < span-width ? 0.5 : 1.0);
         Light candidate = lights[first+slot];
-        float weight = mass * light_importance(s,origin,candidate);
+        float weight = mass * light_importance(s,origin,candidate,first+slot);
         total += weight;
         float u = float(word >> 9) * (1.0 / 8388608.0);
         if (uniform_slot == i || (uniform_slot >= strata && u*total < weight)) {
@@ -447,7 +464,7 @@ vec3 light_group(Surface s, vec3 origin, vec3 wo, uint base, uint count, uint ke
     if (d <= 2.0*BIAS) return vec3(0.0);
     vec3 wi = offset / d;
     float distance_to_light = d;
-    float falloff = 1.0 / d2;
+    float falloff = inverse_area(source,selected_index,d2);
     uint tag = floatBitsToUint(source.intensity.w);
     if ((tag & SPOT) != 0u) {
         falloff *= spot_factor(tag,-offset,r);
@@ -578,7 +595,7 @@ void write_guides(ivec2 p, Hit hit, vec3 ray, vec3 origin, Surface s) {
     // random lobe selected for the continuation ray. Misses have zero length.
     vec3 reflection = reflect(ray,s.normal);
     float length_spec = 0.0;
-    if (!s.absorber && dot(reflection,s.geometric) > 0.0) {
+    if (view.groups.w == 0u && !s.absorber && dot(reflection,s.geometric) > 0.0) {
         Hit reflected = trace_scene(origin, reflection, 0.001, MAX_DISTANCE, 0u, SKY, false);
         if (!sky_aperture(reflected.id)) length_spec = reflected.distance;
     }
@@ -601,42 +618,14 @@ void sky_guides(ivec2 p) {
     imageStore(primary, p, uvec4(SKY,0u,0u,0u));
 }
 
-void main() {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 size = imageSize(radiance);
-    if (any(greaterThanEqual(p,size))) return;
-    seed = scramble(uint(p.y * size.x + p.x) ^ scramble(view.counts.z) ^ scramble(view.counts.w + 17u));
-    vec2 jitter = vec2(view.left_jitter_x.w,view.up_jitter_y.w);
-    vec2 ndc = (vec2(p)+0.5-jitter)/vec2(size)*2.0-1.0;
-    vec3 ray = normalize(view.forward_tan_y.xyz
-        - ndc.x*view.eye_tan_x.w*view.left_jitter_x.xyz
-        - ndc.y*view.forward_tan_y.w*view.up_jitter_y.xyz);
-    vec3 origin = view.eye_tan_x.xyz;
+// Each path starts from a copy of the same jittered primary surface.
+vec3 trace_path(Surface s, vec3 origin, vec3 ray) {
     vec3 result = vec3(0.0);
     vec3 throughput = vec3(1.0);
-    float previous_pdf = 0.0;
     for (int bounce = 0; bounce < MAX_BOUNCES; ++bounce) {
-        // Clip the camera only. Secondary rays still see off-camera geometry.
-        vec2 bounds = bounce == 0 ? view.planes.xy / dot(ray,view.forward_tan_y.xyz)
-                                  : vec2(0.001,MAX_DISTANCE);
-        Hit hit = trace_scene(origin, ray, bounds.x, bounds.y, bounce == 0 ? CAMERA_HIDDEN : 0u, SKY, false);
-        if (hit.id == SKY || sky_aperture(hit.id)) {
-            if (bounce == 0) sky_guides(p);
-            result += throughput * view.sky.rgb;
-            break;
-        }
-        vec3 wo = -ray;
-        Surface s = evaluate(hit,wo,previous_pdf,bounce == 0);
-        origin += ray*hit.distance + s.geometric*BIAS;
-        if (bounce == 0) write_guides(p,hit,ray,origin,s);
         // Stop at the opaque boundary without erasing earlier bounces.
         if (s.absorber) break;
-        // Preserve the primary hit, depth and motion. The presenter reads
-        // these linear texels directly for identity-colored actor surfaces.
-        if (s.unlit) {
-            result = s.color;
-            break;
-        }
+        vec3 wo = -ray;
         result += throughput * (s.emission + direct_light(s,origin,wo));
         if (view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);
         bool continuation = bounce + 1 < MAX_BOUNCES;
@@ -649,7 +638,52 @@ void main() {
         vec3 weighted = scatter(s,wo,ray,pdf);
         if (pdf <= 0.0) break;
         throughput *= weighted / pdf;
-        previous_pdf = pdf;
+        Hit hit = trace_scene(origin, ray, 0.001, MAX_DISTANCE, 0u, SKY, false);
+        if (hit.id == SKY || sky_aperture(hit.id)) {
+            result += throughput * view.sky.rgb;
+            break;
+        }
+        s = evaluate(hit,-ray,pdf,false);
+        origin += ray*hit.distance + s.geometric*BIAS;
+    }
+    return result;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(radiance);
+    if (any(greaterThanEqual(p,size))) return;
+    vec2 jitter = vec2(view.left_jitter_x.w,view.up_jitter_y.w);
+    vec2 ndc = (vec2(p)+0.5-jitter)/vec2(size)*2.0-1.0;
+    vec3 ray = normalize(view.forward_tan_y.xyz
+        - ndc.x*view.eye_tan_x.w*view.left_jitter_x.xyz
+        - ndc.y*view.forward_tan_y.w*view.up_jitter_y.xyz);
+    vec3 origin = view.eye_tan_x.xyz;
+    vec2 bounds = view.planes.xy / dot(ray,view.forward_tan_y.xyz);
+    Hit hit = trace_scene(origin, ray, bounds.x, bounds.y, CAMERA_HIDDEN, SKY, false);
+    vec3 result = vec3(0.0);
+    if (hit.id == SKY || sky_aperture(hit.id)) {
+        sky_guides(p);
+        // Opaque sky replaces the camera background after reconstruction.
+        // Blended-only skies and secondary paths still need the environment.
+        result = view.groups.z != 0u ? vec3(0.0) : view.sky.rgb;
+    } else {
+        Surface s = evaluate(hit,-ray,0.0,true);
+        origin += ray*hit.distance + s.geometric*BIAS;
+        write_guides(p,hit,ray,origin,s);
+        if (s.unlit) {
+            // Identity-colored actors and black absorbers need no scattering.
+            result = s.color;
+        } else {
+            // Two unused pixel-index bits separate the four streams.
+            // Path zero retains the original seed and random draw order.
+            uint key = uint(p.y * size.x + p.x) ^ scramble(view.counts.z) ^ scramble(view.counts.w + 17u);
+            for (int path = 0; path < PATH_SAMPLES; ++path) {
+                seed = scramble(key ^ (uint(path) << 30));
+                result += trace_path(s,origin,ray);
+            }
+            result /= float(PATH_SAMPLES);
+        }
     }
     imageStore(radiance,p,vec4(clamp(result,vec3(0.0),vec3(65504.0)),1.0));
 }

@@ -132,6 +132,66 @@ func _keyboard() -> void:
     _check(submissions == [changed], "retry independent snapshot")
     submissions.clear()
 
+func _weapon_names() -> void:
+    var names := ["Gauntlet", "Machinegun", "Shotgun", "Grenade Launcher", "Rocket Launcher",
+            "Lightning Gun", "Railgun", "Plasma Gun", "BFG10K"]
+    var words := Bindings.action_words()
+    var font := ThemeDB.fallback_font
+    for i in names.size():
+        var title: String = names[i]
+        var action := 12 + i
+        _check(words.get("weapon%d" % (i + 1)) == action and Bindings.title(action) == title,
+                "weapon command and title for " + title)
+        _check(font.get_string_size(title, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= 240,
+                "action column fits " + title)
+        for alternate in 2:
+            var label := menu._slot_name(2 * (action - 1) + alternate)
+            var prompt := menu._binding_prompt(2 * (action - 1) + alternate)
+            _check(prompt.begins_with(label) and font.get_string_size(prompt,
+                    HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= 856, "prompt fits " + label)
+            _check(label == title + ("  /  Primary" if alternate == 0 else "  /  Alternate"),
+                    "weapon slot for " + title)
+            _check(font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, 18).x <= 320
+                    and menu._bold.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, 18).x <= 320,
+                    "both conflict rows fit " + label)
+    for mode: String in ["classic", "free", "live"]:
+        menu.show_controls(mode, "Pilot", Bindings.defaults())
+        _key(KEY_PAGEDOWN)
+        _click(700, 325)
+        _key(KEY_9)
+        _check(menu.is_confirming() and menu._slot_name(menu._target) == "Grenade Launcher  /  Alternate"
+                and menu._slot_name(menu._source) == "BFG10K  /  Primary",
+                "cross-page weapon conflict in " + mode)
+        _key(KEY_ESCAPE)
+        _check(menu._draft == Bindings.defaults(), "cancel weapon conflict in " + mode)
+
+func _weapon_retry() -> void:
+    var original := Bindings.defaults()
+    menu.show_controls("classic", "Pilot", original, true)
+    _key(KEY_PAGEDOWN)
+    _click(700, 325)
+    _key(KEY_F6)
+    _check(menu._target == 29 and menu._draft == original and submissions.is_empty(),
+            "reserved key leaves Grenade Launcher alternate capture active")
+    _check(menu._error.begins_with("Grenade Launcher  /  Alternate") and "Try" in menu._error
+            and ThemeDB.fallback_font.get_string_size(menu._error, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= 856,
+            "retry message keeps the weapon name and slot in view")
+    _key(KEY_J)
+    _click(820, 442)
+    var expected := original.duplicate()
+    expected[29] = KEY_J
+    _check(menu._error.is_empty() and submissions == [expected], "retry applies only the new alternate")
+    if submissions.size() == 1:
+        var router := Bindings.new()
+        var key := InputEventKey.new()
+        key.physical_keycode = KEY_J
+        key.pressed = true
+        _check(router.configure(submissions[0]) and router.route(key) == [Vector2i(15, 1)],
+                "retry selects Grenade Launcher")
+        key.pressed = false
+        _check(router.route(key) == [Vector2i(15, 0)], "retry releases Grenade Launcher")
+    submissions.clear()
+
 func _conflicts() -> void:
     var original := Bindings.defaults()
     menu.show_controls("free", "Pilot", original)
@@ -227,6 +287,9 @@ func _wheel() -> void:
         else:
             _check(menu._target == slot and menu._draft == blank and "weapon selection" in menu._error,
                     "wheel rejected without leaving capture at slot %d" % slot)
+            _check(menu._error.begins_with(menu._slot_name(slot)) and
+                    ThemeDB.fallback_font.get_string_size(menu._error, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= 856,
+                    "wheel retry fits and identifies slot %d" % slot)
             _key(KEY_J)
             expected[slot] = KEY_J
         _check(menu._draft == expected and Bindings.valid(menu._draft) and menu._target == -1
@@ -323,6 +386,8 @@ func _run() -> void:
     _check(menu.size == Vector2(960, 540), "fill host")
     _keyboard()
     _modifiers()
+    _weapon_names()
+    _weapon_retry()
     _conflicts()
     await _swaps()
     _wheel()
