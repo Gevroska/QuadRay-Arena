@@ -2401,6 +2401,11 @@ func request_pause() -> void:
     update_sides(held)
 
 func update_pause_status(held: bool) -> void:
+    if active:
+        var frozen := (held and pause_requested and active.suspended and ready_for_play
+                and selected == "classic" and stage >= 0 and not playing_demo and not retiring
+                and epoch > 0 and active.camera_epoch == epoch)
+        active.paused_epoch = epoch if frozen else 0
     if held and active and epoch > 0 and active.camera_epoch == epoch:
         menu.set_paused(true, active.scaling_route, active.scaling_sizes)
     else:
@@ -2546,6 +2551,7 @@ func request_side(side: int) -> void:
         resume_match()
 
 func clear_pause() -> void:
+    if active: active.paused_epoch = 0
     order_context = ""
     clear_lineup()
     menu.set_orders(false)

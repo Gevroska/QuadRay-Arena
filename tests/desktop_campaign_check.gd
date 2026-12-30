@@ -360,6 +360,56 @@ func _check_handoff() -> void:
     print("QR_HANDOFF_OK ", visit)
     if visit not in ["win", "restart", "fallback", "fallback_saved", "fallback_received", "path"]: quit(0)
 
+# Exercise the generated player without a GPU, using the normal pause grant.
+func _check_retention(host: Host) -> bool:
+    var play := preload("res://match.gd").new()
+    host.active = play
+    host.stage = 0
+    host.epoch = 7
+    host.pause_requested = true
+    play.suspended = true
+    play.camera_epoch = 7
+    play.selected = "path"
+    play.path_status = "TRACED"
+    var packet := {"epoch": 7, "time_ms": 1000, "continuity": 3, "camera": PackedByteArray([1]),
+            "planes": Vector2(1, 100), "revision": 4}
+    host.update_pause_status(true)
+    var ok := play.paused_epoch == 0
+    host.ready_for_play = true
+    host.update_pause_status(false)
+    ok = ok and play.paused_epoch == 0
+    host.update_pause_status(true)
+    ok = ok and play.paused_epoch == 7 and not play.retain_paused_view(packet, false)
+    ok = ok and play.retain_paused_view(packet.duplicate(true), false)
+    packet.camera = PackedByteArray([2])
+    ok = ok and not play.retain_paused_view(packet, false)
+    packet.time_ms += 1
+    ok = ok and not play.retain_paused_view(packet, false)
+    packet.revision += 1
+    ok = ok and not play.retain_paused_view(packet, false)
+    ok = ok and not play.retain_paused_view(packet, true)
+    ok = ok and not play.retain_paused_view(packet, false) and play.retain_paused_view(packet, false)
+    host.update_pause_status(false)
+    host.update_pause_status(true)
+    ok = ok and not play.retain_paused_view(packet, false)
+    ok = ok and not play.retain_paused_view({"epoch": 7, "error": "packet"}, false)
+    for field in ["raw_path", "suspended", "selected", "path_status", "camera_epoch"]:
+        var original: Variant = play.get(field)
+        play.set(field, {"raw_path": true, "suspended": false, "selected": "faithful",
+                "path_status": "FALLBACK", "camera_epoch": 8}[field])
+        ok = ok and not play.retain_paused_view(packet, false) and not play.retain_paused_view(packet, false)
+        play.set(field, original)
+    host.stage = -1
+    host.update_pause_status(true)
+    ok = ok and play.paused_epoch == 0
+    host.active = null
+    play.free()
+    host.epoch = 0
+    host.pause_requested = false
+    host.ready_for_play = false
+    host.update_pause_status(false)
+    return ok
+
 func _run() -> void:
     var folder := OS.get_environment("QUADRAY_STATE")
     var seed := preload("res://profile.gd").new()
@@ -376,6 +426,9 @@ func _run() -> void:
         var host := Host.new()
         root.add_child(host)
         await process_frame
+        if visit == 0 and not _check_retention(host):
+            quit(41)
+            return
         if host.testing or host.menu._focus != "play" or host.player_slots.classic != 3:
             quit(4)
             return

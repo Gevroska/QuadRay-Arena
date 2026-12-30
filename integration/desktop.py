@@ -241,6 +241,27 @@ var binding_test := false
 var live_test := false
 var demo_input: Callable
 var camera_epoch := 0
+var paused_epoch := 0:
+    set(value):
+        if value != paused_epoch: _paused_view.clear()
+        paused_epoch = value
+var _paused_view := []
+
+# A confirmed campaign pause freezes the world behind the live menu. Draw
+# once on entry and after a view change. Keep receiving packets and running
+# preparation checks. Normal history rules handle the real gap on resume.
+func retain_paused_view(snapshot: Dictionary, uploading: bool) -> bool:
+    if (paused_epoch <= 0 or paused_epoch != camera_epoch or not suspended
+            or selected != "path" or raw_path or path_status != "TRACED" or uploading
+            or snapshot.has("error") or snapshot.get("epoch", 0) != paused_epoch
+            or snapshot.get("time_ms", 0) <= 0 or snapshot.get("continuity", 0) <= 0):
+        _paused_view.clear()
+        return false
+    var view := [snapshot.time_ms, snapshot.continuity, snapshot.camera, snapshot.planes, snapshot.revision]
+    if view == _paused_view: return true
+    _paused_view = view
+    return false
+
 var submitted_epoch := 0
 var scaling_route := ""
 var scaling_sizes := Vector4i.ZERO
@@ -365,6 +386,7 @@ func handle(event: InputEvent) -> void:""")
     if not raster_camera and tag != 0x51520402 and not (world_attached and tag == 0x51520403):
         quit(10)
         return false
+    if retain_paused_view(snapshot, not new_images.is_empty()): return false
     submitted_epoch = b.decode_u32(56) if has_camera else 0
     if training_match and has_camera:
         training_frame(b, end, Time.get_ticks_msec())
