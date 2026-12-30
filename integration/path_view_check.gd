@@ -190,6 +190,25 @@ func _sr_pair(view: View, frame: int, elapsed: int) -> Array[Dictionary]:
 
 func _check_adaptive() -> String:
     var large := Vector2i(1408, 792)
+    var limited := View.new()
+    limited._generation = 7
+    limited._target_fps = 90
+    limited._launch_levels.assign([HD, large])
+    limited.agreed_input = large
+    limited.frame_limit(2)
+    if limited._budget_fps() or limited._target_fps != 90: return "adaptive_cap_pause"
+    limited.frame_limit(60)
+    for frame in range(1, 7):
+        if limited._sr_step(_sr_pair(limited, frame, 13000000), frame + 1) != Vector2i.ZERO:
+            return "adaptive_cap_reduction"
+    var obsolete := _sr_pair(limited, 7, 25000000)
+    limited.frame_limit(0)
+    limited._sr_step(obsolete, 8)
+    if limited._gpu_ns or limited._pressure or limited._budget_fps() != 90: return "adaptive_cap_history"
+    for frame in range(8, 14):
+        limited.frame_limit(120)
+        var step := limited._sr_step(_sr_pair(limited, frame, 13000000), frame + 1)
+        if step != (HD if frame == 13 else Vector2i.ZERO): return "adaptive_cap_release"
     var request := {"feature": "sr", "quality": "performance", "input": HD, "output": QHD,
             "runtime": "test", "preset": "K", "target_fps": 60, "levels": [HD, large]}
     var plan := {"renderer": "path", "raw_path": false, "requested": "sr",

@@ -381,8 +381,10 @@ func target_help(cap := 0) -> String:
         if _approved_levels().size() > 1:
             return "Your bounds leave one size. Widen Minimum input or Maximum input."
         return "No adjustable range has been verified. This profile will keep its starting size."
+    if cap > 0 and cap < 4:
+        return "Auto scaling pauses below 4 FPS. Raise the frame limit to resume with your saved target."
     if cap > 0 and cap < _draft.target_fps:
-        return "Frame limit is %d FPS. Raise it or lower the %d FPS target. Auto scaling cannot override the limit." % [cap, _draft.target_fps]
+        return "Auto scaling uses the current %d FPS limit until it is raised. Your target stays at %d FPS." % [cap, _draft.target_fps]
     var sizes := _active_levels()
     return "Auto adjusts DLSS input from %d to %d pixels high using GPU time. Output stays fixed. The target is not guaranteed." % [sizes.front().y, sizes.back().y]
 

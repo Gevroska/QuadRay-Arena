@@ -587,6 +587,7 @@ func _adaptive_limits() -> void:
     menu.adjust("scale_ceiling", -1)
     _check(menu._active_levels() == steps.slice(1,4) and menu.option_text("scale_floor") == "55% (792p)"
             and menu.option_text("scale_ceiling") == "75% (1080p)", "limits select approved sizes")
+    _check("pauses" in menu.target_help(2), "very low limits cannot keep camera continuity")
     _check("60 FPS" in menu.target_help(60) and "60 FPS" not in menu.target_help(120), "frame cap conflict")
     var stored := menu._draft.duplicate()
     var profile := preload("res://profile.gd")

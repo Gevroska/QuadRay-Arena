@@ -103,6 +103,7 @@ def match_adapter(text):
 var root: Window
 const Latency := preload("res://desktop_latency.gd")
 var latency: Latency
+var frame_cap := Callable()
 var suspended := false
 var automated := false
 var selected := "faithful"
@@ -303,6 +304,12 @@ func quit(code: int) -> void:
     step()
 
 func step() -> bool:''')
+    edit("    if not initialized or pending or hold: return false",
+         """    if not initialized or pending or hold: return false
+    if latency and not latency.draw_due(now): return false""")
+    edit("    if packet == null: return false",
+         """    if packet == null: return false
+    if latency: latency.acquired(Time.get_ticks_usec())""")
     prepare = "        snapshot = renderer.path_view.prepare(b, end)"
     edit(prepare, prepare + """
         if (suspended or (latency and frames < 100)) and not snapshot.is_empty(): snapshot.adaptive_paused = true
@@ -311,7 +318,9 @@ func step() -> bool:''')
             if previous > 0: snapshot.previous_presented = previous
     elif renderer.raster_sr != null and has_camera:
         snapshot.adaptive_paused = suspended or (latency != null and frames < 100)
-        if latency: snapshot.previous_presented = latency.previous_scene()""")
+        if latency: snapshot.previous_presented = latency.previous_scene()
+    if not snapshot.is_empty() and frame_cap.is_valid():
+        snapshot.frame_cap = frame_cap.call()""")
     draw = "    RenderingServer.call_on_render_thread(renderer.draw.bind(b,new_images,mode,snapshot))"
     edit(draw, """    if latency: latency.before_draw()
     var before: int = renderer.rendered if latency else 0

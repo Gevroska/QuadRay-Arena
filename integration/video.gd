@@ -67,6 +67,8 @@ var _repeat_hit := ""
 func _init() -> void:
     _begin(Page.HOME)
 
+var _active_cap := 0
+
 func show_video(values: Dictionary, screens: Array, message: String = "", welcome := false) -> void:
     _repeat_hit = ""
     _effects_open = false
@@ -86,6 +88,7 @@ func show_video(values: Dictionary, screens: Array, message: String = "", welcom
         _add("cancel", 748, 420, 160, 46)
         _focus = "cancel"
         return
+    _active_cap = values.fps
     _draft = values.duplicate()
     _screens = screens.duplicate(true)
     _layout()
@@ -707,7 +710,7 @@ func _draw_details() -> void:
         if _focus == "bounces": help = "Extra light bounces after the first hit. More bounces cost more GPU time."
         if _focus in ["upscale", "quality", "reconstruction"] and _path_enabled():
             help = _scaling_help()
-        if _focus == "target_fps": help = graphics.target_help(_draft.fps)
+        if _focus == "target_fps": help = graphics.target_help(_active_cap)
         if _focus in ["scale_floor", "scale_ceiling"]:
             help = "Choose a supported input size. The range includes your starting quality. Auto uses the available limit."
         if _focus == "percent":
@@ -774,7 +777,7 @@ func _status() -> String:
         if not _valid_cap(): return "Enter a whole number from 1 to %d, or 0 for Unlimited." % Display.MAX_FPS
         return "1 to %d FPS or 0 for Unlimited. Select Set, then Preview to try the limit." % Display.MAX_FPS
     if _focus == "reflex":
-        return "Session only. The next Classic campaign match shows the actual Reflex status."
+        return "Session only. Check status in Classic. If Reflex stays unavailable, try VSync Off."
     if _focus == "raw_path":
         if raw_path and graphics and _path_enabled():
             return "Raw trace limit %s. Denoising, DLSS and RR are off for this session." % [

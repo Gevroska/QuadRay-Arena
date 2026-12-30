@@ -409,6 +409,7 @@ func begin(renderer: Variant, data: PackedByteArray, mode: String, snapshot: Dic
     previous_presented = 0
     if presenter and presenter.has_method(&"previous_frame"):
         previous_presented = presenter.call(&"previous_frame", snapshot.get("previous_presented", 0))
+    if controller: controller.call(&"frame_limit", snapshot.get("frame_cap", 0))
     if not prepare(data, mode, snapshot.get("adaptive_paused", false)): return false
     if ((not _rd and not _allocate(renderer.rd, renderer.fb)) or _rd != renderer.rd
             or input_size != _grid._size or not _world(renderer, data) or not _guides(data)):

@@ -14,6 +14,11 @@ var failed := false
 class Adapter:
     extends RefCounted
     var live := [SMALL, BIG]
+    var launch_sync := 1
+
+    func initial_sync() -> int:
+        return launch_sync
+
     var shown := Display.DEFAULTS.duplicate()
     var rejected := false
     var calls := 0
@@ -31,6 +36,9 @@ class Adapter:
 
 # Exercise the real protocol and lease code without a window or OS calls.
 class TimingAdapter extends "res://video_platform.gd":
+    func initial_sync() -> int:
+        return 1
+
     var original := [Vector3i(1280, 720, 60), Vector3i(2560, 1440, 144)]
     var live := original.duplicate()
     var commands: Array[String] = []
@@ -274,11 +282,97 @@ func _failed_handoff(dir: String, choice: Dictionary) -> void:
     check(stored.open_display(dir) == OK and stored.settings == choice and session.prepare_handoff(),
             "a later handoff succeeds without replacing the saved timing")
 
+func _check_polling() -> void:
+    var saved := Engine.max_fps
+    var display := Platform.new()
+    var host := preload("res://desktop_latency.gd").new()
+    var report := {"count": 0}
+    var transport := func(command: String) -> String:
+        return "%d 1 1 1" % report.count if command == "REFLEX POLL" else "OK"
+    host.setup(transport, true, display)
+    display.apply_cap(0)
+    host.poll(46, false, 100)
+    check(not display.logical_cap() and Engine.max_fps == 1000, "uncapped during polling")
+    display.apply_cap(1000)
+    display.limit_poll(0)
+    check(display.logical_cap() == 1000, "explicit cap takes over identical poll rate")
+    display.apply_cap(30)
+    host.poll(47, false, 101)
+    check(display.logical_cap() == 30 and Engine.max_fps == 1000 and host.draw_due(100000),
+            "draw rate independent of polling")
+    host.acquired(106000)
+    check(not host.draw_due(120000) and host.draw_due(134000), "polls do not trigger extra draws")
+    host.acquired(200000)
+    check(not host.draw_due(201000), "no catch-up after a stall")
+    host.poll(48, true, 201)
+    check(Engine.max_fps == 30 and host.draw_due(201001), "pause restores the display cap")
+    display.apply_cap(100)
+    host.poll(49, false, 202)
+    check(host.draw_due(202000), "resume resets deadline")
+    host.acquired(207000)
+    check(host.draw_due(212000), "learned acquisition delay")
+    host.acquired(222000)
+    check(not host.draw_due(222001) and host.draw_due(227000), "no burst after late packet")
+    display.apply_cap(0)
+    host.poll(50, true, 223)
+    check(not display.logical_cap() and Engine.max_fps == 60, "temporary pause rate")
+    display.apply_cap(60)
+    check(display.logical_cap() == 60, "explicit pause cap")
+    display.apply_cap(1)
+    host.poll(100, false, 230)
+    var packet := PackedByteArray()
+    packet.resize(64)
+    host.submitted(100, true, packet, true)
+    report.count = 1
+    host.poll(101, false, 240)
+    host.poll(101, false, 990)
+    check(host.status == "On" and not RenderingServer.render_loop_enabled, "allow a slow capped frame")
+    host.poll(101, false, 1990)
+    check(host.status == "Tracking lost", "still detect a stalled driver")
+    report.count = 2
+    host.poll(102, false, 2000)
+    check(host.status == "On", "fresh receipt recovers tracking")
+    host.close()
+    host.free()
+    check(Engine.max_fps == 1, "shutdown restores cap")
+    display.apply_cap(saved)
+
+func _first_edit(dir: String) -> void:
+    var adapter := Adapter.new()
+    for initial in [1, 0]:
+        adapter.launch_sync = initial
+        var session := Session.new(adapter)
+        session.open(dir, false, 0)
+        check(session.current.sync == initial and not adapter.calls, "preserve launch sync without applying defaults")
+        if initial: continue
+        var draft := session.current.duplicate()
+        draft.fps = 30
+        session.begin(draft, 1)
+        check(adapter.shown.sync == 0, "editing FPS leaves startup VSync off")
+        session.cancel(2)
+        check(adapter.shown.sync == 0 and not adapter.shown.fps, "cancel restores launch state")
+        session.begin(draft, 3)
+        session.keep(3000)
+        adapter.launch_sync = 1
+        var reopened := Session.new(adapter)
+        reopened.open(dir, false, 4000)
+        check(reopened.current == draft and adapter.shown == draft, "saved settings override launch state")
+        adapter.launch_sync = 0
+        var safe := Session.new(adapter)
+        safe.open(dir, true, 5000)
+        check(safe.current == Display.safe(adapter.live) and safe.current.sync == 1, "safe start takes precedence")
+
 func _initialize() -> void:
     var dir := OS.get_environment("QR_SLOT_TEST").path_join("display-check")
     if not Profile._valid_root(dir) or DirAccess.make_dir_absolute(dir) != OK:
         quit(2)
         return
+    var first := dir.path_join("first")
+    if DirAccess.make_dir_absolute(first) != OK:
+        quit(2)
+        return
+    _check_polling()
+    _first_edit(first)
     _window_choices()
     var native_dir := dir.path_join("native")
     if DirAccess.make_dir_absolute(native_dir) != OK:

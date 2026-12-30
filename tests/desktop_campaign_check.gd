@@ -81,12 +81,38 @@ func _initialize() -> void:
         return
     _run.call_deferred()
 
-func _key(code: Key) -> void:
-    for down in [true, false]:
+func _key(code: Key, repeat_once := false) -> void:
+    for phase in 3:
+        if phase == 1 and not repeat_once: continue
         var event := InputEventKey.new()
         event.keycode = code
-        event.pressed = down
+        event.pressed = phase != 2
+        event.echo = phase == 1
         root.push_input(event, true)
+
+class FixtureDisplay extends RefCounted:
+    func screens() -> Array:
+        return [{"size": Vector2i(1920, 1080), "usable": Vector2i(1920, 1040), "hz": 60, "primary": true}]
+
+func _check_video_return(host: Host, folder: String) -> int:
+    # The headless backend has no screens. Keep the desktop's real page wiring.
+    host.display_session.platform = FixtureDisplay.new()
+    host.display_session.open(folder, false, Time.get_ticks_msec())
+    if not _select(host.menu, "setup") or host.menu.visible or not host.setup.visible: return 74
+    if not _select(host.setup, "video") or host.setup.visible or not host.video.visible: return 75
+    if (not _select(host.video, "reflex") or not host.video.reflex_requested
+            or not _select(host.video, "raw_path") or not host.video.raw_path): return 76
+    if (not _select(host.video, "dlss") or not host.video.visible
+            or not host.video._message.begins_with("Graphics saved")): return 77
+    # The repeat reaches the newly visible Setup. Only a fresh press may leave it.
+    _key(KEY_ESCAPE, true)
+    if (host.video.visible or not host.setup.visible or host.setup._focus != "video"
+            or host.menu.visible or host.reading_catalog): return 78
+    _key(KEY_ESCAPE)
+    if (host.setup.visible or host.video.visible or not host.menu.visible or host.menu._focus != "campaign"
+            or not host.video.reflex_requested or not host.video.raw_path
+            or host.reading_catalog or not host.launches.is_empty()): return 79
+    return 0
 
 # A Windows exit code is the entire launch request. Each visit uses a fresh
 # host. Only the synthetic state folder is shared between processes.
@@ -172,6 +198,11 @@ func _check_handoff() -> void:
         if host.menu._focus != "campaign" or host.video.reflex_requested or host.video.raw_path:
             quit(33)
             return
+        if visit == "win":
+            var status := _check_video_return(host, folder)
+            if status != 0:
+                quit(status)
+                return
         _key(KEY_ENTER)
     if not host.reading_catalog:
         quit(34)
@@ -338,10 +369,10 @@ func _check_handoff() -> void:
             quit(58)
             return
     elif visit == "win":
-        host.video.reflex_requested = true
-        host.video.raw_path = true
-        panel._activate("skill3")
-        panel._activate("play")
+        if (not panel.visible or panel._focus != "play" or not host.launches.is_empty()
+                or not _select(panel, "skill3") or panel._skill != 3 or not _select(panel, "play")):
+            quit(80)
+            return
         host.bank.fail_next = true
         if (not host.finish(0, 3, 1) or not host.saving or not host.host_spent
                 or host.profile.is_unlocked(1) or panel._actions != ["retry"]):

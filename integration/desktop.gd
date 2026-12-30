@@ -2106,6 +2106,8 @@ func launch_match(request: String) -> String:
 
 func open_match() -> void:
     active = Play.new()
+    if display_session.platform.has_method("logical_cap"):
+        active.frame_cap = Callable(display_session.platform, "logical_cap")
     if not active.router.configure(match_keys):
         active.free()
         active = null
@@ -2138,7 +2140,7 @@ func open_match() -> void:
     if (selected == "classic" and stage >= 0 and not playing_demo
             and ProjectSettings.get_setting("quadray/latency_session", false)):
         active.latency = preload("res://desktop_latency.gd").new()
-        active.latency.setup(control, video.reflex_requested)
+        active.latency.setup(control, video.reflex_requested, display_session.platform)
         active.add_child(active.latency)
     move_child(active, 0)
     if playing_demo and demo_target >= 0:

@@ -75,6 +75,9 @@ func open(folder: String, safe_start: bool, now: int) -> void:
         _safe(now)
     elif writable and not bank._current.is_empty():
         if not _apply(bank.settings, now): _safe(now)
+    elif writable and platform.has_method("initial_sync"):
+        # An unrelated first edit must preserve the startup swapchain policy.
+        current.sync = platform.initial_sync()
 
 func _apply(values: Dictionary, now: int) -> bool:
     if not Display.supports(values, platform.screens()): return false

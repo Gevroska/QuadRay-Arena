@@ -94,6 +94,32 @@ func _monitor(values: Dictionary) -> int:
     var available := screens()
     return Display.index(values, available) if Display.supports(values, available) else -1
 
+# Keep the requested display cap distinct from the host polling rate.
+# Every successful display apply takes ownership, even at the same rate.
+var _poll_limit := 0
+var _display_cap := 0
+
+func initial_sync() -> int:
+    return 0 if DisplayServer.window_get_vsync_mode() == DisplayServer.VSYNC_DISABLED else 1
+
+func logical_cap() -> int:
+    if _poll_limit and Engine.max_fps == _poll_limit: return _display_cap
+    _poll_limit = 0
+    return Engine.max_fps
+
+func apply_cap(fps: int) -> void:
+    _poll_limit = 0
+    Engine.max_fps = fps
+
+func limit_poll(limit: int) -> void:
+    var cap := logical_cap()
+    if limit <= 0:
+        if _poll_limit: apply_cap(cap)
+        return
+    _display_cap = cap
+    _poll_limit = limit
+    if Engine.max_fps != limit: Engine.max_fps = limit
+
 func _vsync(values: Dictionary) -> DisplayServer.VSyncMode:
     return DisplayServer.VSYNC_ENABLED if values.sync == 1 else DisplayServer.VSYNC_DISABLED
 
@@ -159,7 +185,7 @@ func apply(values: Dictionary) -> bool:
     var ok := _switch(requested, monitor) and _place(requested, monitor)
     if ok:
         DisplayServer.window_set_vsync_mode(_vsync(requested))
-        Engine.max_fps = requested.fps
+        apply_cap(requested.fps)
     else:
         release()
     _applying = false
@@ -291,7 +317,7 @@ func matches(values: Dictionary) -> bool:
             or not _timing_matches(values, monitor, live[monitor])
             or DisplayServer.window_get_current_screen() != monitor):
         return false
-    if Engine.max_fps != values.fps or DisplayServer.window_get_vsync_mode() != _vsync(values):
+    if logical_cap() != values.fps or DisplayServer.window_get_vsync_mode() != _vsync(values):
         return false
     if DisplayServer.window_get_mode() != window_mode(values.mode):
         return false

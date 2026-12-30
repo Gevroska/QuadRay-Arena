@@ -325,6 +325,7 @@ var _launch_mode := 0
 var _launch_input := Vector2i.ZERO
 var _launch_levels: Array[Vector2i] = []
 var _target_fps := 0
+var _frame_cap := 0
 
 # Main thread, once on a fresh desktop view before the first render callback.
 # Only a detached, feature-specific profile can select a grid. The factory
@@ -395,6 +396,7 @@ func _read_profile(plan: Dictionary) -> bool:
     _launch_mode = Images.SR if feature == "sr" else Images.RR
     _launch_levels = approved
     _target_fps = fps
+    _frame_cap = 0
     return true
 
 var _targets := Targets.new()
@@ -711,8 +713,19 @@ func _active_target() -> int:
     if (desktop and not raw_path and _provider and _launch_mode == Images.SR
             and _route_mode == Images.SR and _route_output == agreed_output
             and _route_input == agreed_input and _scene.extent() == agreed_input):
-        return _target_fps
+        return _budget_fps()
     return 0
+
+func _budget_fps() -> int:
+    # Camera continuity rejects gaps over 250 ms on both SR routes.
+    if _frame_cap > 0 and _frame_cap < 4: return 0
+    return mini(_target_fps, _frame_cap) if _frame_cap > 0 else _target_fps
+
+func frame_limit(cap: int) -> void:
+    var previous := _budget_fps()
+    _frame_cap = cap
+    # A delayed sample belongs to the budget under which it was recorded.
+    if previous != _budget_fps(): _reset_adaptive()
 
 # Snapshot after draw. A negotiated target is never a measured frame rate.
 func adaptive_status() -> Dictionary:
@@ -781,7 +794,7 @@ func _sr_step(report: Array[Dictionary], current: int) -> Vector2i:
         return Vector2i.ZERO
     # Move one approved step after sustained overload. Raising quality
     # needs longer headroom, including the next grid's extra pixels.
-    var load_ratio := elapsed * _target_fps / 1.0e9
+    var load_ratio := elapsed * _budget_fps() / 1.0e9
     var index := _launch_levels.find(agreed_input)
     if index < 0: return Vector2i.ZERO
     if not hold_lower and load_ratio > 1.04 and index > 0:
@@ -801,7 +814,7 @@ func _sr_step(report: Array[Dictionary], current: int) -> Vector2i:
 # Read and resize before preparing a new camera. Keep old input bindings
 # and history intact if the runtime rejects a proposed grid.
 func raster_start(rd: RenderingDevice, inputs: Variant, steady: bool) -> void:
-    if not steady or not rd or rd != RenderingServer.get_rendering_device():
+    if not _budget_fps() or not steady or not rd or rd != RenderingServer.get_rendering_device():
         _reset_adaptive()
         return
     _generation = inputs.epoch
@@ -838,6 +851,7 @@ func _steady_sr(output: Vector2i, packet: Dictionary) -> bool:
 # busy lease or a refused allocation without touching the old history.
 func adapt_sr(rd: RenderingDevice, output: Vector2i, packet: Dictionary) -> void:
     if not _target_fps: return
+    frame_limit(packet.get("frame_cap", 0))
     if (not rd or rd != _device or rd != _route_device or not _steady_sr(output, packet)
             or not _can_continue()):
         _reset_adaptive()

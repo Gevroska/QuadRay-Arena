@@ -12,9 +12,15 @@ var _since := -1
 var _armed := false
 var _cadence := false
 var _closed := false
-var _poll_limit := 0
+var _platform: RefCounted = preload("res://video_platform.gd").new()
+var _rate := 0
+var _due := 0
+var _earliest := 0
+var _start := 0
+var _lead := 0
 
-func setup(control: Callable, enable: bool) -> void:
+func setup(control: Callable, enable: bool, display: RefCounted = null) -> void:
+    if display and display.has_method("limit_poll"): _platform = display
     transport = control
     requested = enable
     mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -31,19 +37,40 @@ func _show_state(value: String, frames: int) -> void:
         text += "  (requested %s)" % ("On" if requested else "Off")
     print("QR_DESK_MODE ", value, " frames=", frames, " presented=", receipts)
 
-func _limit_poll(limit: int) -> void:
-    # A display change supersedes a temporary limit. Never replace a
-    # nonzero player cap or restore a limit we no longer own.
-    if Engine.max_fps != _poll_limit: _poll_limit = 0
-    if Engine.max_fps == _poll_limit and limit != _poll_limit:
-        Engine.max_fps = limit
-        _poll_limit = limit
+# Waiting for a packet can cost a whole extra frame when polling at the
+# display cap. Limit new draws instead and learn the acquisition delay.
+func _pace(rate: int) -> void:
+    if rate == _rate: return
+    _rate = rate
+    _earliest = 0
+    _due = 0
+    _start = 0
+    _lead = mini(6000, floori(500000.0 / maxi(1, rate)))
+
+func draw_due(now: int) -> bool:
+    if not _cadence or not _rate: return true
+    if now < maxi(_earliest, _due - _lead): return false
+    if not _start: _start = now
+    return true
+
+func acquired(now: int) -> void:
+    if not _start: return
+    var period := ceili(1000000.0 / _rate)
+    var bound := mini(15000, period >> 1)
+    var elapsed := clampi(now - _start, 0, bound)
+    _lead = clampi((_lead * 7 + elapsed) >> 3, 0, bound)
+    if not _due or now > _due + bound: _due = now
+    # Do not burst two draws together if a packet arrives near the deadline.
+    _earliest = now + (period >> 1)
+    _due += period
+    _start = 0
 
 func _restore() -> void:
     if _cadence:
         RenderingServer.render_loop_enabled = true
         _cadence = false
-    _limit_poll(0)
+    _pace(0)
+    _platform.limit_poll(0)
 
 func close() -> void:
     _restore()
@@ -70,7 +97,8 @@ func poll(frames: int, suspended: bool, now: int) -> void:
         if _cadence:
             RenderingServer.render_loop_enabled = true
             _cadence = false
-            _limit_poll(60)
+            _pace(0)
+            _platform.limit_poll(0 if _platform.logical_cap() else 60)
         _armed = false
         _awaiting = true
         _since = -1
@@ -82,20 +110,22 @@ func poll(frames: int, suspended: bool, now: int) -> void:
         _awaiting = false
         _since = now
     var previous := status
+    if frames >= 45: _pace(_platform.logical_cap())
+    # A slow custom cap can intentionally leave a second between receipts.
+    var timeout := STALE_MS + (ceili(1000.0 / _rate) if _rate else 0)
     if frames < 100 and not _armed:
         _show_state("Warming up", frames)
         _since = now
-    elif now - _since >= STALE_MS:
+    elif now - _since >= timeout:
         _awaiting = true
         _show_state("Tracking lost" if receipts else "Waiting for driver", frames)
     elif _awaiting:
         _show_state("Waiting", frames)
     else:
         _show_state("On" if requested else "Off", frames)
-    # Poll the simulation between presents. Leave the user's cap, VSync
-    # and simulation clock alone. Limit only the otherwise uncapped poll.
+    # The simulation clock and VSync stay independent of host polling.
     if frames >= 45:
-        _limit_poll(1000)
+        _platform.limit_poll(1000)
         _cadence = true
         # A stalled simulation cannot supply a new scene for the warning.
         # Allow one status-only refresh on loss, then wait for fresh draws.
