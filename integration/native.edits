@@ -643,9 +643,10 @@
 +    int raster=qr_raster_enabled && !tracing && scene && qr_raster_views==1 &&
 +        available>=sizeof(qr_raster) && shared->connected;
 +    h.scene_bytes=scene+extra+(raster ? sizeof(qr_raster) : 0);
-+    for(int i=0;i<2;i++) {
++    {
++        const int i=qr_cpu_acquire_slot(qr_render_frames,shared);
++        if(i<0)return;
 +        QRSlot *slot=&shared->slots[i];
-+        if(InterlockedCompareExchange(&slot->state,1,0)!=0)continue;
 +        h.seq=InterlockedIncrement(&shared->produced);
 +        h.unused[0]=(unsigned)shared->epoch;
 +        h.unused[1]=0x51520402; // Desktop camera epoch extension, bytes 56 and 60.
@@ -666,7 +667,6 @@
 +        InterlockedExchange(&slot->state,2);
 +        return;
 +    }
-+    InterlockedIncrement(&shared->skipped);
 +}
 +
 @@ renderergl1/tr_shade.c 164 0

@@ -107,6 +107,9 @@ static inline void qr_input_consume(QRLatencyInput *q, unsigned slot, uint64_t c
 // reserves IDs before input, including frames that never acquire a scene
 // slot. A missing or invalid record never affects scene delivery.
 enum { QR_CPU_VERSION = 0x51524601 };
+// Producer-local states. Only the simulation thread and its synchronous
+// renderer view inspect them. No timing record or bus layout changes.
+enum { QR_VIEW_ACTIVE = 1, QR_VIEW_UNPACED = 2, QR_VIEW_UNPACED_SENT = 3 };
 typedef struct {
     uint32_t version, slot, number, epoch;
     uint64_t id, start_us, sample_us, end_us;
@@ -200,6 +203,18 @@ static inline int qr_cpu_valid(const QRFrameTiming *t) {
           t->consumed_us <= t->end_us));
 }
 
+// Call only after a successful sparse end callback explicitly reports that
+// this prediction had no render request. Never infer that from missing data.
+static inline int qr_cpu_unpaced(QRLatencyFrames *f, uint64_t id, uint32_t epoch) {
+    if (!f || f->version != QR_CPU_VERSION || f->bytes != sizeof(*f) ||
+        (DWORD)InterlockedCompareExchange(&f->thread, 0, 0) != GetCurrentThreadId() ||
+        f->active_view != QR_VIEW_ACTIVE || !qr_cpu_valid(&f->pending) ||
+        f->pending.id != id || f->pending.epoch != epoch ||
+        InterlockedCompareExchange64(&f->reserved_id, 0, 0) != (LONG64)id) return 0;
+    f->active_view = QR_VIEW_UNPACED;
+    return 1;
+}
+
 // Called only under producer state 1. Invalidate the previous occupant
 // even on a loading screen, a map transition or a second scene flush.
 static inline void qr_cpu_publish(QRLatencyFrames *f, unsigned slot, uint32_t number, uint32_t epoch) {
@@ -207,8 +222,10 @@ static inline void qr_cpu_publish(QRLatencyFrames *f, unsigned slot, uint32_t nu
     QRFrameTiming *out = &f->slots[slot];
     memset(out, 0, sizeof(*out));
     if ((DWORD)InterlockedCompareExchange(&f->thread, 0, 0) != GetCurrentThreadId() ||
-        !f->active_view) return;
-    f->active_view = 0;
+        (f->active_view != QR_VIEW_ACTIVE && f->active_view != QR_VIEW_UNPACED)) return;
+    // A second flush still shares this view's slot policy, but cannot
+    // publish a second timing record. View exit and qr_cpu_begin reset it.
+    f->active_view = f->active_view == QR_VIEW_UNPACED ? QR_VIEW_UNPACED_SENT : 0;
     if (!number || epoch != f->pending.epoch || !qr_cpu_valid(&f->pending)) return;
     *out = f->pending;
     out->version = QR_CPU_VERSION;

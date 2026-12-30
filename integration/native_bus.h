@@ -172,6 +172,24 @@ static inline QRLatencyFrames *qr_cpu_child(void) {
         ? qr_cpu_section(getenv("QR_SESSION"), NULL, 0) : NULL;
 }
 
+// Renderer thread. A successful claim transfers an empty slot to the
+// producer. The caller assigns a sequence only after this succeeds.
+static inline int qr_cpu_acquire_slot(QRLatencyFrames *f, QRBus *bus) {
+    if (!bus) return -1;
+    if (InterlockedCompareExchange(&bus->slots[0].state, 1, 0) == 0) return 0;
+    // Preserve the second slot for the next exact claim. A stale prediction
+    // or an ordinary untimed view keeps the original two-slot behavior.
+    const int unpaced = f && f->version == QR_CPU_VERSION && f->bytes == sizeof(*f) &&
+        (DWORD)InterlockedCompareExchange(&f->thread, 0, 0) == GetCurrentThreadId() &&
+        (f->active_view == QR_VIEW_UNPACED || f->active_view == QR_VIEW_UNPACED_SENT) &&
+        qr_cpu_valid(&f->pending) &&
+        f->pending.epoch == (uint32_t)InterlockedCompareExchange(&bus->epoch, 0, 0) &&
+        (LONG64)f->pending.id == InterlockedCompareExchange64(&f->reserved_id, 0, 0);
+    if (!unpaced && InterlockedCompareExchange(&bus->slots[1].state, 1, 0) == 0) return 1;
+    InterlockedIncrement(&bus->skipped);
+    return -1;
+}
+
 typedef struct {
     QRFrameTiming cached;
     uint64_t last_id, last_input, last_end_us;

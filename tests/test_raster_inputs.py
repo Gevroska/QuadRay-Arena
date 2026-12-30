@@ -824,8 +824,12 @@ static struct { int vidWidth,vidHeight; } glConfig;
 static struct { struct { int time; unsigned qr_snapshot,qr_serial; } refdef; } backEnd;
 static struct { float camera[14]; int count,overflow; float xyz[9]; } qr_scene;
 static int qr_ready,qr_continuous,enabled;
-static int InterlockedCompareExchange(int *value,int next,int prior) {
-    int v=*value; if (v==prior) *value=next; return v;
+// This fixture always starts with an empty first slot. The Windows C and
+// C++ transport tests exercise contention and sparse frame reservations.
+static int qr_cpu_acquire_slot(QRLatencyFrames *f, QRBus *target) {
+    assert(!f && target==stub && !target->slots[0].state && !target->produced);
+    target->slots[0].state=1;
+    return 0;
 }
 #define InterlockedIncrement(x) (++*(x))
 #define InterlockedExchange(x,n) (*(x)=(n))

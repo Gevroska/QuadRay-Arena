@@ -18,6 +18,14 @@ Populate a `qr::latency::Trace` per frame with unsigned 64-bit microseconds from
 
 `correlate` validates the order and reports input queue age, simulation, handoff, CPU submission, present call, sample-to-return and optional event-arrival-to-return intervals. Present return can precede display. GPU, driver and OS queue durations from `Reflex::query` use the driver's microsecond domain and match by real ID only. Missing timestamps produce absent values. Measured PC latency and physical input-to-photon latency remain unknown without independent instrumentation. Report frame counts, valid sample counts, drops, median and tail percentiles separately by interval, profile, graphics mode and Reflex setting. Compare the same replay and scene with stable hardware settings. Never sum overlapping CPU and GPU intervals.
 
+## Scene slots during sparse presentation
+
+A simulation can predict several views between two display updates. If both scene slots fill with intermediate views, the requested view has nowhere to go. The next scene then has a different ID and cannot complete the earlier marker chain.
+
+An integrated host may call `qr_cpu_unpaced` on the simulation thread after prediction, only when its successful end callback has explicitly confirmed that this ID and epoch had no render request. An accepted mark limits that view to slot zero, including subsequent flushes. Timing is still published at most once. View exit or the next simulation clears the restriction. The public standalone recipe has no such callback and continues using both slots.
+
+`qr_cpu_acquire_slot` never waits or evicts a scene. A requested view may try both slots, even with Reflex Off. If neither allowed slot is available, the producer increments the skip counter once without issuing a scene sequence. A busy second slot can still cause a miss. Keep the original frame IDs and retire incomplete marker chains through the host's recovery path.
+
 ## Native Vulkan Reflex
 
 The optional `QR_LATENCY_VULKAN` build uses external Vulkan headers. The [Khronos extension guide](https://docs.vulkan.org/refpages/latest/refpages/source/VK_NV_low_latency2.html) describes prerequisites and revision changes. This backend uses the [native Vulkan route described by NVIDIA](https://docs.nvidia.com/datacenter/tesla/pdf/Driver_Installation_Guide.pdf). It loads no vendor plugin, contacts no service and requires no Streamline session. Prevent simultaneous control by another latency provider.

@@ -108,6 +108,117 @@ static void reuse(void) {
     assert(!q.slots[0].sequence && q.producer_invalid == 1 && q.invalid == 1);
 }
 
+static uint64_t predicted(QRLatencyFrames *client, LONG epoch) {
+    qr_cpu_begin(client);
+    assert(!client->active_view);
+    qr_cpu_sample(client, epoch, 0);
+    client->active_view = 1;
+    client->pending.end_us = qr_input_stamp_us();
+    assert(qr_cpu_valid(&client->pending));
+    return client->pending.id;
+}
+
+// With slot zero occupied, ordinary publication must still acquire slot one.
+static void expect_fallback(QRLatencyFrames *renderer, QRBus *bus) {
+    const LONG skipped = bus->skipped;
+    assert(bus->slots[0].state == 2 && bus->slots[1].state == 0);
+    assert(qr_cpu_acquire_slot(renderer, bus) == 1);
+    assert(bus->slots[0].state == 2 && bus->slots[1].state == 1 && bus->skipped == skipped);
+    InterlockedExchange(&bus->slots[1].state, 0);
+}
+
+static void producer_reservation(QRLatencyFrames *client, QRLatencyFrames *renderer, QRBus *bus) {
+    QRSlot *first = &bus->slots[0], *second = &bus->slots[1];
+    assert(!first->state && !second->state && bus->epoch == 5);
+    bus->produced = 10;
+    const LONG skipped = bus->skipped;
+    first->state = 2;
+    const uint64_t id = predicted(client, 5);
+    assert(!qr_cpu_unpaced(NULL, id, 5));
+    expect_fallback(NULL, bus);
+    // No sparse callback, or a failed one, leaves the predicted view ordinary.
+    expect_fallback(renderer, bus);
+    assert(!qr_cpu_unpaced(client, id - 1, 5));
+    assert(!qr_cpu_unpaced(client, id, 6));
+    client->active_view = 0;
+    assert(!qr_cpu_unpaced(client, id, 5));
+    client->active_view = 1;
+    const uint64_t end = client->pending.end_us;
+    client->pending.end_us = 0;
+    assert(!qr_cpu_unpaced(client, id, 5));
+    client->pending.end_us = end;
+    InterlockedIncrement64(&client->reserved_id);
+    assert(!qr_cpu_unpaced(client, id, 5));
+    InterlockedDecrement64(&client->reserved_id);
+    const LONG owner = (LONG)GetCurrentThreadId();
+    InterlockedExchange(&client->thread, owner ^ 1);
+    assert(!qr_cpu_unpaced(client, id, 5));
+    expect_fallback(renderer, bus);
+    InterlockedExchange(&client->thread, owner);
+    assert(client->active_view == 1);
+    expect_fallback(renderer, bus);
+
+    assert(qr_cpu_unpaced(client, id, 5));
+    assert(!qr_cpu_unpaced(client, id, 5));
+    QRFrameTiming before[2];
+    memcpy(before, renderer->slots, sizeof(before));
+    for (LONG state = 1; state <= 3; ++state) {
+        first->state = state;
+        assert(qr_cpu_acquire_slot(renderer, bus) == -1);
+        assert(first->state == state && !second->state && bus->skipped == skipped + state);
+        assert(bus->produced == 10 && !memcmp(before, renderer->slots, sizeof(before)));
+    }
+    InterlockedExchange(&first->state, 0);
+    assert(qr_cpu_acquire_slot(renderer, bus) == 0 && first->state == 1);
+    first->number = (uint32_t)InterlockedIncrement(&bus->produced);
+    qr_cpu_publish(renderer, 0, first->number, 5);
+    InterlockedExchange(&first->state, 2);
+    assert(renderer->slots[0].id == id);
+    // A second flush cannot fill the reserved slot or publish timing twice.
+    assert(qr_cpu_acquire_slot(renderer, bus) == -1);
+    assert(bus->skipped == skipped + 4 && bus->produced == 11 && !second->state);
+    InterlockedExchange(&first->state, 0);
+    assert(qr_cpu_acquire_slot(renderer, bus) == 0 && first->state == 1);
+    first->number = (uint32_t)InterlockedIncrement(&bus->produced);
+    qr_cpu_publish(renderer, 0, first->number, 5);
+    InterlockedExchange(&first->state, 2);
+    assert(!renderer->slots[0].version && qr_cpu_acquire_slot(renderer, bus) == -1);
+    assert(bus->skipped == skipped + 5 && bus->produced == 12 && !second->state);
+
+    // The next claimed prediction can use slot one immediately.
+    const uint64_t claimed = predicted(client, 5);
+    assert(claimed == id + 1 && qr_cpu_acquire_slot(renderer, bus) == 1);
+    assert(first->state == 2 && second->state == 1);
+    uint32_t header[16] = {QR_MAGIC};
+    second->number = header[13] = (uint32_t)InterlockedIncrement(&bus->produced);
+    header[14] = 5;
+    header[15] = 0x51520404;
+    second->length = sizeof(header);
+    memcpy(second->data, header, sizeof(header));
+    qr_cpu_publish(renderer, 1, second->number, 5);
+    InterlockedExchange(&second->state, 2);
+    assert(qr_cpu_acquire_slot(renderer, bus) == -1);
+    assert(bus->skipped == skipped + 6 && bus->produced == 13 && first->state == 2);
+    assert(InterlockedCompareExchange(&second->state, 3, 2) == 2);
+    QRFrameReader reader;
+    memset(&reader, 0, sizeof(reader));
+    QRFrameTiming out;
+    qr_cpu_read(&reader, renderer, bus, 1);
+    assert(qr_cpu_take(&reader, bus, 13, 5, &out) && out.id == claimed && out.slot == 1);
+    assert(!qr_cpu_take(&reader, bus, 13, 5, &out));
+    InterlockedExchange(&second->state, 0);
+
+    const uint64_t closed = predicted(client, 5);
+    assert(qr_cpu_unpaced(client, closed, 5));
+    client->active_view = 0;
+    expect_fallback(renderer, bus);
+    const uint64_t stale = predicted(client, 5);
+    assert(qr_cpu_unpaced(client, stale, 5));
+    InterlockedExchange(&bus->epoch, 6);
+    expect_fallback(renderer, bus);
+    InterlockedExchange(&first->state, 0);
+}
+
 static void desktop_receipts(void) {
     char name[64];
     snprintf(name, sizeof(name), "Local\\QRArena%032lx", (unsigned long)GetCurrentProcessId());
@@ -281,10 +392,9 @@ static void desktop_receipts(void) {
         client->pending.end_us = qr_input_stamp_us();
         client->active_view = 1;
         assert(client->pending.id == wanted + 1 + i && qr_cpu_valid(&client->pending));
-        unsigned j = 0;
-        while (j < 2 && InterlockedCompareExchange(&bus->slots[j].state, 1, 0) != 0) ++j;
+        const int j = qr_cpu_acquire_slot(renderer, bus);
         if (i == 2) {
-            assert(j == 2 && client->pending.id == missing && client->pending.input_id == 6);
+            assert(j == -1 && client->pending.id == missing && client->pending.input_id == 6);
             assert(InterlockedCompareExchange(&slot->state, 3, 2) == 2);
             assert(qr_cpu_prefer_target(&reader, f, bus, 0, 7, 5, missing) == 0);
             qr_cpu_read(&reader, f, bus, 0);
@@ -293,7 +403,7 @@ static void desktop_receipts(void) {
             InterlockedExchange(&slot->state, 0);
             continue;
         }
-        assert(j == (i == 1 ? 1u : 0u));
+        assert(j == (i == 1 ? 1 : 0));
         QRSlot *published = &bus->slots[j];
         published->number = header[13] = i == 3 ? 10 : 8 + i;
         memcpy(published->data, header, sizeof(header));
@@ -314,6 +424,7 @@ static void desktop_receipts(void) {
     assert(!qr_cpu_take(&reader, bus, 9, 5, &out) && !reader.cached.version);
     assert(reader.last_number == 10 && reader.last_id == missing + 1 && reader.last_input == 7);
     InterlockedExchange(&bus->slots[1].state, 0);
+    producer_reservation(client, renderer, bus);
     assert(VirtualFree(bus, 0, MEM_RELEASE));
     assert(UnmapViewOfFile(client) && UnmapViewOfFile(renderer));
     assert(UnmapViewOfFile(f) && CloseHandle(owner));
