@@ -247,7 +247,7 @@ const DLSS_DEFAULTS := {"mode": "off", "target": "auto", "sr_manual": false,
 const RT_BASE_KEYS := ["reflection_rt", "reflection_depth", "shadow_rt", "shadow_samples"]
 const RT_DEFAULTS := {"reflection_rt": true, "reflection_depth": 4,
         "shadow_rt": true, "shadow_samples": 1, "gi_rt": true, "gi_depth": 3,
-        "dynamic_rt": true, "dynamic_samples": 1}
+        "dynamic_rt": true, "dynamic_samples": 1, "emissive_rt": true, "emissive_samples": 1}
 
 const FPS_TARGETS := [0, 30, 45, 60, 72, 90, 100, 120, 144, 165, 180, 240]
 
@@ -276,7 +276,7 @@ static func valid_dlss(values: Dictionary) -> bool:
         if values.has("samples"):
             if not values.samples is int or values.samples not in [1, 2, 4]: return false
             extra += 1
-        # Effects banks have 0, 4, 6 or 8 fields. Count only complete generations in order.
+        # Effects banks have 0, 4, 6, 8 or 10 fields. Count only complete generations in order.
         if values.has_all(RT_BASE_KEYS):
             if (not values.reflection_rt is bool or not values.shadow_rt is bool
                     or not values.reflection_depth is int or values.reflection_depth not in [1, 2, 3, 4]
@@ -287,9 +287,12 @@ static func valid_dlss(values: Dictionary) -> bool:
                 if (not values.gi_rt is bool or not values.gi_depth is int
                         or values.gi_depth not in [1, 2, 3]): return false
                 extra += 2
-                if values.has("dynamic_rt") and values.has("dynamic_samples"):
-                    if (not values.dynamic_rt is bool or not values.dynamic_samples is int
-                            or values.dynamic_samples not in [1, 2, 4]): return false
+                for effect: String in ["dynamic", "emissive"]:
+                    var toggle := effect + "_rt"
+                    var count := effect + "_samples"
+                    if not values.has(toggle) or not values.has(count): break
+                    if (not values[toggle] is bool or not values[count] is int
+                            or values[count] not in [1, 2, 4]): return false
                     extra += 2
         if (values.size() != DLSS_DEFAULTS.size() + extra or not values.get("upscale") is bool
                 or not values.get("bounces") is int or values.bounces < 0 or values.bounces > 3
@@ -342,7 +345,8 @@ func _valid_setup(data: Dictionary) -> bool:
         if values.has("output_percent"):
             if not _integer(values.output_percent, 50, 200): return false
             values.output_percent = int(values.output_percent)
-        for key in ["samples", "reflection_depth", "shadow_samples", "gi_depth", "dynamic_samples"]:
+        for key in ["samples", "reflection_depth", "shadow_samples", "gi_depth",
+                "dynamic_samples", "emissive_samples"]:
             if not values.has(key): continue
             if not _integer(values[key], 1, 4): return false
             values[key] = int(values[key])

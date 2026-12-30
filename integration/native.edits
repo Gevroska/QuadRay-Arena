@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// QuadRay Arena changes to ioquake3, 2026-12-27 and 2026-12-28. See NOTICE.md and COPYING.
+// QuadRay Arena changes to ioquake3, 2026-12-27, 2026-12-28 and 2026-12-30. See NOTICE.md and COPYING.
 @@ client/cl_cgame.c 28 0
 +#include "play_bus.h"
 +#define QR_OBSERVE_VIEW 1
@@ -352,7 +352,7 @@
 +                shader.qr_surface_light = value;
 +            }
 @@ renderergl1/tr_shade.c 163 0
-+// GPL-2.0-or-later local integration. Native scene producer, 2026-12-27.
++// GPL-2.0-or-later local integration. Native scene producer, 2026-12-27 and 2026-12-30.
 +#include "play_bus.h"
 +typedef struct {
 +    float mvp[16],depth[4];
@@ -392,6 +392,20 @@
 +#include "world_extract.h"
 +#include "world_models.h"
 +#include "world_frame.h"
++// The game projects a circular mark independently of actor geometry.
++// Exclude only its known single-pass draw from successful traced playback.
++static int QR_PlayerMark(const shader_t *shader, const unsigned *images,
++                         unsigned primary, unsigned state) {
++    shader = qr_world_shader(shader);
++    if (!shader || !primary || !shader->polygonOffset || shader->defaultShader ||
++        shader->numUnfoggedPasses != 1 || shader->numDeforms || shader->multitextureEnv ||
++        state != (GLS_SRCBLEND_ZERO | GLS_DSTBLEND_ONE_MINUS_SRC_COLOR) ||
++        Q_stricmp(shader->name, "markShadow")) return 0;
++    const shaderStage_t *stage = shader->stages[0];
++    return stage && stage->active && stage->stateBits == state &&
++        qr_world_single_layer(stage) &&
++        qr_world_layer_image(stage->bundle, 0, 0, images) == primary;
++}
 +static int QR_SubmitWorld(void) {
 +    static int enabled = -1;
 +    static LONG published;
@@ -573,6 +587,9 @@
 +               (tess.shader->stages[0]->stateBits & (GLS_SRCBLEND_BITS|GLS_DSTBLEND_BITS))))) ||
 +             (entity->e.renderfx &
 +             (RF_FIRST_PERSON | RF_DEPTHHACK)))) d->spare[1]=1;
++        if(qr_in_scene && !backEnd.viewParms.isPortal && !backEnd.viewParms.isMirror &&
++           d->bias && !d->secondary && QR_PlayerMark(tess.shader,ids,d->primary,d->state))
++            d->spare[0]=1;
 +        // The traced material already supplies reflections below its cover.
 +        // Like projected lights, omit this pass only during traced playback.
 +        if(qr_in_scene && entity==&tr.worldEntity && d->kind==3 && !d->spare[1] &&

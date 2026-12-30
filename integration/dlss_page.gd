@@ -213,9 +213,9 @@ func adjust(row: String, step: int) -> void:
             _draft.target_fps = FPS_TARGETS[posmod(FPS_TARGETS.find(_draft.target_fps) + step, FPS_TARGETS.size())]
         "quality": _draft.quality = SCALES[posmod(SCALES.find(_draft.quality) + step, SCALES.size())]
         "trace": _draft.trace = TRACE_KEYS[posmod(TRACE_KEYS.find(_draft.trace) + step, TRACE_KEYS.size())]
-        "samples", "shadow_samples", "dynamic_samples":
+        "samples", "shadow_samples", "dynamic_samples", "emissive_samples":
             _draft[row] = [1, 2, 4][posmod([1, 2, 4].find(_draft[row]) + step, 3)]
-        "reflection_rt", "shadow_rt", "gi_rt", "dynamic_rt": _draft[row] = not _draft[row]
+        "reflection_rt", "shadow_rt", "gi_rt", "dynamic_rt", "emissive_rt": _draft[row] = not _draft[row]
         "reflection_depth": _draft.reflection_depth = 1 + posmod(_draft.reflection_depth - 1 + step, 4)
         "gi_depth": _draft.gi_depth = 1 + posmod(_draft.gi_depth - 1 + step, 3)
         "rt_defaults": _draft.merge(RT_DEFAULTS, true)
@@ -403,9 +403,9 @@ func option_text(row: String) -> String:
         "quality": return LABELS[SCALES.find(_draft.quality)]
         "trace": return TRACE_LABELS[TRACE_KEYS.find(_draft.trace)]
         "samples": return str(_draft.samples)
-        "reflection_rt", "shadow_rt", "gi_rt", "dynamic_rt": return "On" if _draft[row] else "Off"
+        "reflection_rt", "shadow_rt", "gi_rt", "dynamic_rt", "emissive_rt": return "On" if _draft[row] else "Off"
         "reflection_depth", "gi_depth": return str(_draft[row])
-        "shadow_samples", "dynamic_samples": return "%d×" % _draft[row]
+        "shadow_samples", "dynamic_samples", "emissive_samples": return "%d×" % _draft[row]
         "bounces": return "Direct only" if _draft.bounces == 0 else str(_draft.bounces)
         "percent": return "%d%%" % _draft.percent
         "reconstruction": return "On" if _draft.mode == "rr" else "Off"

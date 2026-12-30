@@ -693,13 +693,14 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("path_samples not in [1, 2, 4]", SCENE)
         self.assertIn("samples.constant_id = 1", SCENE)
         self.assertIn("samples.value = path_samples", SCENE)
-        self.assertIn("compute_pipeline_create(shader, [limit, samples, reflections, shadows, gi, effects])", SCENE)
+        self.assertIn("compute_pipeline_create(shader, [limit, samples, reflections, shadows, gi, effects, emission])", SCENE)
 
     def test_effects_specializations(self):
         for slot, name, setting, default in [(2, "reflections", "reflection_depth", 4),
                                             (3, "shadows", "shadow_samples", 1),
                                             (4, "gi", "gi_depth", 3),
-                                            (5, "effects", "dynamic_samples", 1)]:
+                                            (5, "effects", "dynamic_samples", 1),
+                                            (6, "emission", "emissive_samples", 1)]:
             self.assertIn(f"{setting}: int = {default}", SCENE)
             self.assertIn(f"layout(constant_id = {slot}) const int {setting.upper()} = {default};", SHADER)
             self.assertIn(f"{name}.constant_id = {slot}", SCENE)
@@ -708,7 +709,28 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("shadow_samples not in [0, 1, 2, 4]", SCENE)
         self.assertIn("gi_depth < 0 or gi_depth > 3", SCENE)
         self.assertIn("dynamic_samples not in [0, 1, 2, 4]", SCENE)
-        self.assertIn("reflection_depth,shadow_samples,gi_depth,dynamic_samples):", SCENE)
+        self.assertIn("emissive_samples not in [0, 1, 2, 4]", SCENE)
+        self.assertIn("reflection_depth,shadow_samples,gi_depth,dynamic_samples,emissive_samples):", SCENE)
+
+    def test_emissive_samples_preserve_other_draws_and_visible_sources(self):
+        path = SHADER.split("vec3 trace_path(")[1].split("void main()")[0]
+        self.assertIn("SHADOW_SAMPLES > 0 && EMISSIVE_SAMPLES > 0", path)
+        self.assertIn("if (EMISSIVE_SAMPLES == 0 && !camera_chain) s.emission = vec3(0.0);", path)
+        self.assertLess(path.index("camera_chain = false;"), path.index("sample_direction("))
+        self.assertLess(path.index("direct_light("), path.index("uint area_start = seed;"))
+        inner, rest = path.split("for (int j = 0; j < samples; ++j)")[1].split("seed = area_resume;")
+        self.assertEqual(inner.count("direct_emitter("), 2)
+        self.assertEqual(inner.count("/ float(samples)"), 2)
+        self.assertIn("if (j == 0) area_resume = seed;", inner)
+        self.assertIn("if (i == 0) resume = seed;", rest)
+        self.assertIn("direct_sun(", rest)
+        # Repeated light estimates compete with one BSDF continuation.
+        # Averaging the light terms must leave their combined weights at unity.
+        for light, bsdf in ((1.0, 2.0), (0.25, 16.0), (1e-5, 0.001)):
+            for draws in (1, 2, 4):
+                weights = [light / (light + bsdf) / draws] * draws
+                self.assertAlmostEqual(sum(weights) + bsdf / (light + bsdf), 1.0)
+
 
     def test_diffuse_cap_keeps_direct_light_mirrors_and_glossy_paths(self):
         path = SHADER.split("vec3 trace_path(")[1].split("void main()")[0]

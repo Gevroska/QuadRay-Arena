@@ -40,6 +40,7 @@ const TITLES := {
     "shadow_rt": "RT shadows", "shadow_samples": "Shadow samples",
     "gi_rt": "Global illumination", "gi_depth": "Diffuse bounces",
     "dynamic_rt": "Dynamic effects lighting", "dynamic_samples": "Dynamic light samples",
+    "emissive_rt": "Emissive lighting", "emissive_samples": "Emissive samples",
     "renderer": "Renderer", "bounces": "Indirect bounces", "jump": "Graphics",
     "monitor": "Monitor", "mode": "Display mode", "resolution": "Window size",
     "fps": "Frame limit", "sync": "Vertical sync", "reflex": "NVIDIA Reflex", "defaults": "Display defaults",
@@ -149,6 +150,8 @@ func _layout(focus: String = "") -> void:
                 if graphics._draft.gi_rt: _rows.append("gi_depth")
                 _rows.append("dynamic_rt")
                 if graphics._draft.dynamic_rt: _rows.append("dynamic_samples")
+                _rows.append("emissive_rt")
+                if graphics._draft.emissive_rt: _rows.append("emissive_samples")
                 _rows.append("rt_defaults")
     _offset = clampi(_offset, 0, _rows.size() - 5)
     var selected := _rows.find(focus)
@@ -732,7 +735,7 @@ func _draw_details() -> void:
             help = "Fixed grid for this session. No denoising, Super Resolution or Ray Reconstruction."
         match _focus:
             "rt_effects":
-                help = "Adjust reflections, shadows, global illumination and dynamic lighting. Each effect remembers its quality when off."
+                help = "Adjust reflections, shadows, global illumination, dynamic effects and emissive lighting. Each remembers its quality when off."
             "reflection_rt":
                 help = "Off skips traced reflections. Direct highlights and diffuse light remain."
                 if graphics._draft.reflection_rt and graphics._draft.bounces == 0:
@@ -749,8 +752,12 @@ func _draw_details() -> void:
                 help = "Let effects such as explosions light nearby surfaces. Turning this off keeps your sample count."
             "dynamic_samples":
                 help = "Samples per lighting draw when effects overlap. More samples can reduce noise at a higher GPU cost."
+            "emissive_rt":
+                help = "Off stops glowing surfaces from lighting the scene. The glow remains visible on the surface and in mirrors."
+            "emissive_samples":
+                help = "Samples of glowing surfaces per direct lighting draw. Higher values reduce noise at a GPU cost. Other lights, sky and flashes are unchanged."
             "rt_defaults":
-                help = "Reset only the four Ray Tracing effects. Choose Apply graphics to save or Cancel to discard."
+                help = "Reset only the Ray Tracing effects. Choose Apply graphics to save or Cancel to discard."
         if _focus in ["output", "output_scale"]:
             help = "100% matches the display. Drag to change both axes. Choose Match display to reset. DLSS quality adjusts input separately."
             if graphics._draft.has("output_percent") and graphics.output_pixels().x in [960, 7680]:

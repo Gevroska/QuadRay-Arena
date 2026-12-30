@@ -335,7 +335,12 @@ static unsigned qr_world_environment_cover(const shader_t *shader, const unsigne
     for (int pass = 0; pass < shader->numUnfoggedPasses; ++pass) {
         const shaderStage_t *stage = shader->stages[pass];
         const textureBundle_t *extra = stage->bundle + 1;
-        if (!stage->active || stage->isDetail || stage->stateBits != states[pass ? pass + merged : 0] ||
+        int layer = pass ? pass + merged : 0;
+        // The last lightmap may retain destination color where alpha is low.
+        // Neither lighting blend changes which stationary cover supplies albedo.
+        int alpha_filter = layer == 3 &&
+            stage->stateBits == (GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE_MINUS_DST_ALPHA);
+        if (!stage->active || stage->isDetail || (stage->stateBits != states[layer] && !alpha_filter) ||
             (stage->rgbGen != CGEN_IDENTITY && stage->rgbGen != CGEN_IDENTITY_LIGHTING) ||
             (stage->alphaGen != AGEN_IDENTITY && stage->alphaGen != AGEN_SKIP)) return 0;
         if (merged && !pass) {

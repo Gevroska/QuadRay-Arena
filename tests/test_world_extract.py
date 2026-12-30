@@ -34,7 +34,8 @@ enum { GLS_ATEST_GT_0 = 0x10000000, GLS_ATEST_LT_80 = 0x20000000, GLS_ATEST_GE_8
        GLS_ATEST_BITS = 0x70000000, GLS_SRCBLEND_BITS = 0x0f, GLS_DSTBLEND_BITS = 0xf0,
        GLS_SRCBLEND_ONE = 0x02, GLS_DSTBLEND_ONE = 0x20, GLS_DSTBLEND_SRC_ALPHA = 0x50,
        GLS_SRCBLEND_DST_COLOR = 3, GLS_DSTBLEND_ZERO = 0x10, GLS_DSTBLEND_ONE_MINUS_DST_ALPHA = 0x80,
-       GLS_SRCBLEND_ZERO = 1, GLS_DSTBLEND_SRC_COLOR = 0x30, GL_MODULATE = 0x2100,
+       GLS_SRCBLEND_ZERO = 1, GLS_DSTBLEND_SRC_COLOR = 0x30, GLS_DSTBLEND_ONE_MINUS_SRC_COLOR = 0x40,
+       GL_MODULATE = 0x2100,
        GLS_DEPTHMASK_TRUE = 0x100, GLS_DEPTHFUNC_EQUAL = 0x20000,
        GLS_SRCBLEND_SRC_ALPHA = 0x05, GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA = 0x60 };
 enum { IMGFLAG_CLAMPTOEDGE = 0x40 };
@@ -70,6 +71,7 @@ typedef struct shader {
     float qr_sun_direction[3], qr_sun_irradiance[3];
     int qr_sun_state;
     int isSky, numUnfoggedPasses, numDeforms, defaultShader, multitextureEnv, polygonOffset;
+    char name[64];
 } shader_t;
 typedef enum { SF_FACE, SF_TRIANGLES, SF_GRID, SF_SKIP } surfaceType_t;
 typedef struct { surfaceType_t *data; shader_t *shader; } msurface_t;
@@ -117,6 +119,15 @@ static char *COM_Parse(char **s) {
 }
 #include "world_extract.h"
 #include "sun_parser.h"
+#ifdef _WIN32
+#define MARK_CASECMP _stricmp
+#else
+#include <strings.h>
+#define MARK_CASECMP strcasecmp
+#endif
+#undef Q_stricmp
+#define Q_stricmp MARK_CASECMP
+#include "player_mark.h"
 
 static QRWorld world;
 static unsigned texture_ids[65536] = {[7] = 12, [8] = 98, [65535] = 31};
@@ -1172,6 +1183,37 @@ static void check_wrapped_uv(const QRWorldUV *uv, const texModInfo_t *mods) {
     }
 }
 
+static void check_player_mark(void) {
+    const unsigned blend = GLS_SRCBLEND_ZERO | GLS_DSTBLEND_ONE_MINUS_SRC_COLOR;
+    image_t image = {7, 0};
+    shaderStage_t stage = {.stateBits = blend, .active = 1,
+        .bundle = {{.image = {&image}, .tcGen = TCGEN_TEXTURE}}};
+    shader_t mark = {.name = "markshadow", .numUnfoggedPasses = 1, .polygonOffset = 1,
+                     .stages = {&stage}};
+    assert(QR_PlayerMark(&mark, texture_ids, 12, blend));
+    assert(!QR_PlayerMark(NULL, texture_ids, 12, blend));
+    assert(!QR_PlayerMark(&mark, texture_ids, 98, blend));
+    assert(!QR_PlayerMark(&mark, texture_ids, 12, blend | GLS_DEPTHMASK_TRUE));
+    shader_t other = mark;
+    strcpy(other.name, "markShadowOther");
+    assert(!QR_PlayerMark(&other, texture_ids, 12, blend));
+    mark.remappedShader = &other;
+    assert(!QR_PlayerMark(&mark, texture_ids, 12, blend));
+    mark.remappedShader = NULL;
+    mark.polygonOffset = 0;
+    assert(!QR_PlayerMark(&mark, texture_ids, 12, blend));
+    mark.polygonOffset = 1;
+    mark.numUnfoggedPasses = 2;
+    assert(!QR_PlayerMark(&mark, texture_ids, 12, blend));
+    mark.numUnfoggedPasses = 1;
+    stage.bundle[1].image[0] = &image;
+    assert(!QR_PlayerMark(&mark, texture_ids, 12, blend));
+    stage.bundle[1].image[0] = NULL;
+    stage.stateBits = GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+    assert(!QR_PlayerMark(&mark, texture_ids, 12, stage.stateBits));
+    assert(!QR_PlayerMark(&mark, texture_ids, 12, blend));
+}
+
 static void check_environment_cover(surfaceType_t *face) {
     image_t background = {7, 0}, reflection = {9, 0}, cover = {65535, 0}, light = {8, 0};
     texture_ids[9] = 23;
@@ -1289,6 +1331,16 @@ static void check_environment_cover(surfaceType_t *face) {
         assert(!qr_world_traced_environment(&shader, texture_ids, 23, env.stateBits));
         top.bundle[0].isVideoMap = 0;
         REJECT_ENV(filter.stateBits, GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE);
+        REJECT_ENV(filter.stateBits, GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE);
+        unsigned original_filter = filter.stateBits;
+        filter.stateBits = GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE_MINUS_DST_ALPHA;
+        assert(extract(&model) && world.materials == 1 && world.table[0].flags == layered);
+        assert(world.table[0].texture == 12 && !memcmp(&world.uv[0], &expected, sizeof(expected)));
+        assert(qr_world_traced_environment(&shader, texture_ids, 23, env.stateBits) == !merged);
+        REJECT_ENV(filter.stateBits, filter.stateBits | GLS_DEPTHMASK_TRUE);
+        REJECT_ENV(filter.bundle[0].isLightmap, 0);
+        REJECT_ENV(top.alphaGen, AGEN_VERTEX);
+        filter.stateBits = original_filter;
         REJECT_ENV(filter.bundle[0].isLightmap, 0);
         REJECT_ENV(filter.bundle[0].tcGen, TCGEN_TEXTURE);
         REJECT_ENV(filter.bundle[0].numTexMods, 1);
@@ -1576,6 +1628,7 @@ int main(void) {
     check_light_only(&face.surfaceType);
     check_outer_cover(&face.surfaceType);
     check_spin_cover(&face.surfaceType);
+    check_player_mark();
     check_environment_cover(&face.surfaceType);
     drawVert_t verts[] = {
         {{-500, 0, 0}, {0, 0}, {1, 0, 0}},
@@ -1767,6 +1820,12 @@ class WorldExtractionTests(unittest.TestCase):
             self.assertTrue(lines and all(line.startswith("+") for line in lines))
             (work / "sun_parser.h").write_text("".join(line[1:] + "\n" for line in lines),
                                                encoding="utf-8", newline="\n")
+            start = edits.index("+static int QR_PlayerMark(")
+            end = edits.index("+static int QR_SubmitWorld(", start)
+            lines = edits[start:end].splitlines()
+            self.assertTrue(lines and all(line.startswith("+") for line in lines))
+            (work / "player_mark.h").write_text("".join(line[1:] + "\n" for line in lines),
+                                                encoding="utf-8", newline="\n")
             (work / "check.c").write_text(SOURCE, encoding="utf-8", newline="\n")
             for flags in ([], ["-O3", "-ffast-math"]):
                 with self.subTest(flags=flags):

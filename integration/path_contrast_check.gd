@@ -868,6 +868,98 @@ static func _check_effects(probe, size: Vector2i, mirror: PackedByteArray, wall:
         var issue := _dynamic_steps(probe, size, samples, reference)
         if not issue.is_empty(): return "dynamic_%d_%s" % [samples, issue]
     print("QR_PATH_DYNAMIC_OK budgets=4")
+    return _emissive_steps(probe, size, mirror, wall, blue)
+
+# Duplicate each panel behind the receiver. Both the ordinary red draw and
+# the additive blue draw then miss with probability 1/2, independently.
+static func _emissive_steps(probe, size: Vector2i, mirror: PackedByteArray,
+        wall: PackedByteArray, blue: PackedByteArray) -> String:
+    var scene = probe.scene
+    var rd: RenderingDevice = probe.rd
+    var red := wall.duplicate()
+    red.encode_float(16, 16.0)
+    var table := wall.duplicate()
+    table.append_array(red)
+    table.append_array(blue)
+    table.append_array(mirror)
+    var world: PackedByteArray = probe._quad(8, 0, 2.1)
+    for face: Vector4 in [Vector4(-22,0,8,1), Vector4(16,0,8,1), Vector4(-2,0,8,2),
+            Vector4(18,0,8,2), Vector4(8,4,1,3)]:
+        var mesh: PackedByteArray = probe._quad(face.x, face.y, face.z)
+        for p in range(0, mesh.size(), VERTEX_BYTES): mesh.encode_u32(p + 20, int(face.w))
+        world.append_array(mesh)
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 0.25,0.25]).to_byte_array()
+    var point := PackedFloat32Array([4,0,0,0, 0,16,0,0]).to_byte_array()
+    var count := size.x * size.y
+    for samples: int in [0, 1, 2, 4]:
+        scene.close()
+        if scene.last_error == "release_hit_range": return scene.last_error
+        # Off allows a BSDF hit on the far panel. One vertex isolates the
+        # direct draws for the other budgets. Vary the gameplay prefix separately.
+        var dynamic := 0 if samples == 2 else 1
+        if not scene.start(1, size, world, 0, table, probe.atlas, PackedByteArray(),
+                2 if samples == 0 else 1, 1, 4, 1, 3, dynamic, samples):
+            return "emissive_start_" + scene.last_error
+        if not scene.cast_frame(1, 1, camera, PackedByteArray(), point, Vector3.ZERO,
+                Vector2.ZERO, Vector2(1,32), 0, false, 1):
+            return "emissive_cast_" + scene.last_error
+        var hdr := rd.texture_get_data(scene.radiance, 0)
+        if hdr.size() != count * 8: return "emissive_readback"
+        var mean := Vector2.ZERO
+        var misses := Vector2.ZERO
+        for pixel in count:
+            var p := pixel * 8
+            var pair := Vector2(hdr.decode_half(p), hdr.decode_half(p + 4))
+            var green := hdr.decode_half(p + 2)
+            if not pair.is_finite() or not is_finite(green) or (green > 0) != (dynamic > 0):
+                return "emissive_channels_%d" % samples
+            if samples == 0 and pair != Vector2.ZERO: return "emissive_leak"
+            misses += Vector2(float(pair.x == 0.0), float(pair.y == 0.0))
+            mean += pair
+        mean /= count
+        misses /= count
+        print("QR_PATH_EMISSIVE samples=", samples, " mean=", mean, " misses=", misses)
+        if samples > 0:
+            var expected := Vector2(probe.FAR_LARGE_MEAN, 0.5 * probe.EMITTER_LARGE_MEAN)
+            for c in 2:
+                if absf(misses[c] - pow(0.5, samples)) > 0.04: return "emissive_budget_%d_%d" % [samples, c]
+                if absf(mean[c] / expected[c] - 1.0) > 0.08: return "emissive_weight_%d_%d" % [samples, c]
+            continue
+        # A camera shifted onto the mirror must still see the far red glow.
+        var reflected := camera.duplicate()
+        reflected.encode_float(4, 4.0)
+        if not scene.cast_frame(1, 2, reflected, PackedByteArray(), PackedByteArray(),
+                Vector3.ZERO, Vector2(0.5,0.5), Vector2(1,32)):
+            return "emissive_mirror_" + scene.last_error
+        hdr = rd.texture_get_data(scene.radiance, 0)
+        if hdr.size() != count * 8 or hdr.decode_half((32 * size.x + 32) * 8) != 16.0:
+            return "emissive_mirror_glow"
+        var issue: String = probe._panel_face(scene, camera, false)
+        if not issue.is_empty(): return "emissive_" + issue
+    # A large near source gets substantial energy from both direct draws
+    # and continuation. Count its light once at every enabled budget.
+    world = probe._quad(8, 0, 2.1)
+    var panel: PackedByteArray = probe._quad(-2, 0, 8)
+    for p in range(0, panel.size(), VERTEX_BYTES): panel.encode_u32(p + 20, 1)
+    world.append_array(panel)
+    for samples: int in [1, 2, 4]:
+        scene.close()
+        if scene.last_error == "release_hit_range": return scene.last_error
+        if not scene.start(1, size, world, 0, table, probe.atlas, PackedByteArray(),
+                2, 1, 4, 1, 3, 1, samples):
+            return "emissive_mis_start_" + scene.last_error
+        if not scene.cast_frame(1, 1, camera, PackedByteArray(), PackedByteArray(),
+                Vector3.ZERO, Vector2.ZERO, Vector2(1,32)):
+            return "emissive_mis_cast_" + scene.last_error
+        var pixels := rd.texture_get_data(scene.radiance, 0)
+        if pixels.size() != count * 8: return "emissive_mis_readback"
+        var energy := 0.0
+        for pixel in count: energy += pixels.decode_half(pixel * 8)
+        energy /= count
+        print("QR_PATH_EMISSIVE_MIS samples=", samples, " mean=", energy)
+        if not is_finite(energy) or absf(energy / probe.EMITTER_LARGE_MEAN - 1.0) > 0.08:
+            return "emissive_mis_weight_%d" % samples
+    print("QR_PATH_EMISSIVE_OK budgets=4")
     return ""
 
 # Red comes from a half-covered sphere, then a pair of gameplay points.

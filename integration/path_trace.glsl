@@ -56,6 +56,7 @@ layout(constant_id = 2) const int REFLECTION_DEPTH = 4;
 layout(constant_id = 3) const int SHADOW_SAMPLES = 1;
 layout(constant_id = 4) const int GI_DEPTH = 3;
 layout(constant_id = 5) const int DYNAMIC_SAMPLES = 1;
+layout(constant_id = 6) const int EMISSIVE_SAMPLES = 1;
 const uint SKY = 0xffffffffu;
 // Dynamic material rect.x reserves these bits above both atlas coordinates.
 const uint CAMERA_HIDDEN = 0x40000000u;
@@ -590,6 +591,12 @@ vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool conti
     uint id;
     if (additive) {
         if (extra == 0u) return vec3(0.0);
+        // Off advances the ordinary continuation stream without fetching
+        // a light, sampling its material or tracing a visibility ray.
+        if (EMISSIVE_SAMPLES == 0) {
+            random_word(); random_word(); random_word();
+            return vec3(0.0);
+        }
         id = additive_emitter(extra,inverse_probability);
     } else {
         if (count == 0u) return vec3(0.0);
@@ -597,6 +604,10 @@ vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool conti
         uint threshold = (0u-count) % count;
         uint word = random_word();
         while (word < threshold) word = random_word();
+        if (EMISSIVE_SAMPLES == 0) {
+            random_word(); random_word();
+            return vec3(0.0);
+        }
         id = emitter_words[2u + 2u*extra + word % count];
         inverse_probability = float(count);
     }
@@ -712,6 +723,9 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool prim
     vec3 throughput = vec3(1.0);
     int reflections = primary_mirror ? 1 : 0;
     int diffuse_events = 0;
+    // A chain of ideal mirrors still shows the source itself. Once the
+    // path scatters, even a mirror hit contributes indirect lighting.
+    bool camera_chain = true;
     for (int bounce = 0; bounce < MAX_BOUNCES; ++bounce) {
         // Stop at the opaque boundary without erasing earlier bounces.
         if (s.absorber) break;
@@ -731,13 +745,14 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool prim
                 break;
             }
             s = evaluate(next_hit,-ray,0.0,false);
+            if (EMISSIVE_SAMPLES == 0 && !camera_chain) s.emission = vec3(0.0);
             origin += ray*next_hit.distance + s.geometric*BIAS;
             continue;
         }
         vec3 wo = -ray;
         // A single lobe cannot compete with the full direct BSDF. In that
         // case use light sampling alone and suppress BSDF-hit emission below.
-        bool emitter_mis = continuation && glossy && matte && SHADOW_SAMPLES > 0;
+        bool emitter_mis = continuation && glossy && matte && SHADOW_SAMPLES > 0 && EMISSIVE_SAMPLES > 0;
         // Multiply the moving primary's existing four draws across paths.
         // Each draw keeps the same MIS partition against one continuation.
         int draws = moving_primary && bounce == 0 ? 4 / PATH_SAMPLES : 1;
@@ -748,9 +763,19 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool prim
         for (int i = 0; i < draws; ++i) {
             if (i != 0) seed = scramble(start ^ (uint(i)*0xd1b54a35u));
             direct += throughput * (s.emission + direct_light(s,origin,wo));
-            direct += direct_emitter(s,origin,wo,throughput,emitter_mis,false);
-            if (emitter_words[1] != 0u)
-                direct += direct_emitter(s,origin,wo,throughput,emitter_mis,true);
+            // Average extra light estimates with the same MIS partition
+            // against one BSDF draw. Only the first estimate advances seed.
+            uint area_start = seed;
+            uint area_resume = seed;
+            int samples = max(1, EMISSIVE_SAMPLES);
+            for (int j = 0; j < samples; ++j) {
+                if (j != 0) seed = scramble(area_start ^ (uint(j)*0x94d049bbu));
+                direct += direct_emitter(s,origin,wo,throughput,emitter_mis,false) / float(samples);
+                if (emitter_words[1] != 0u)
+                    direct += direct_emitter(s,origin,wo,throughput,emitter_mis,true) / float(samples);
+                if (j == 0) area_resume = seed;
+            }
+            seed = area_resume;
             if (i == 0) resume = seed;
         }
         // Keep the original continuation stream, including secondary hits.
@@ -758,6 +783,7 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool prim
         result += direct / float(draws);
         if (view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);
         if (!continuation) break;
+        camera_chain = false;
         bool specular_draw;
         ray = sample_direction(s,wo,glossy,matte,specular_draw);
         // Mix only when neither cap can restrict any remaining path. Otherwise

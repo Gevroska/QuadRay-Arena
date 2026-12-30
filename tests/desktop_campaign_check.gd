@@ -140,30 +140,21 @@ func _check_handoff() -> void:
         saved.reflection_depth = 2
         saved.shadow_rt = true
         saved.shadow_samples = 4
-        # Verify both older effects banks through the on-disk digest check.
-        saved.erase("dynamic_rt")
-        saved.erase("dynamic_samples")
-        saved.erase("gi_rt")
-        saved.erase("gi_depth")
-        graphics.settings = saved
-        if graphics.save() != OK or graphics.open_dlss(folder) != OK or graphics.settings != saved:
-            quit(46)
-            return
-        saved = preload("res://dlss_page.gd").upgrade(graphics.settings)
-        saved.gi_rt = false
-        saved.gi_depth = 2
-        saved.erase("dynamic_rt")
-        saved.erase("dynamic_samples")
-        graphics.settings = saved
-        if graphics.save() != OK or graphics.open_dlss(folder) != OK or graphics.settings != saved:
-            quit(46)
-            return
-        saved = preload("res://dlss_page.gd").upgrade(graphics.settings)
-        if not saved.dynamic_rt or saved.dynamic_samples != 1:
-            quit(46)
-            return
-        saved.dynamic_rt = false
-        saved.dynamic_samples = 2
+        # Verify each older effects bank through the on-disk digest check.
+        var additions := [{"gi_rt": false, "gi_depth": 2}, {"dynamic_rt": false, "dynamic_samples": 2},
+                {"emissive_rt": false, "emissive_samples": 4}]
+        for pair: Dictionary in additions:
+            for field in pair: saved.erase(field)
+        for pair: Dictionary in additions:
+            graphics.settings = saved.duplicate()
+            if graphics.save() != OK or graphics.open_dlss(folder) != OK or graphics.settings != saved:
+                quit(46)
+                return
+            var upgraded := preload("res://dlss_page.gd").upgrade(graphics.settings)
+            if upgraded != saved.merged(preload("res://profile.gd").RT_DEFAULTS):
+                quit(46)
+                return
+            saved.merge(pair)
         graphics.settings = saved
         if graphics.save() != OK:
             quit(46)
@@ -339,7 +330,8 @@ func _check_handoff() -> void:
                 or plan.settings.reflection_rt or plan.settings.reflection_depth != 2
                 or not plan.settings.shadow_rt or plan.settings.shadow_samples != 4
                 or plan.settings.gi_rt or plan.settings.gi_depth != 2
-                or plan.settings.dynamic_rt or plan.settings.dynamic_samples != 2):
+                or plan.settings.dynamic_rt or plan.settings.dynamic_samples != 2
+                or plan.settings.emissive_rt or plan.settings.emissive_samples != 4):
             quit(47)
             return
         if visit == "path":

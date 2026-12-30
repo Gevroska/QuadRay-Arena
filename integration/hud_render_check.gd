@@ -725,16 +725,22 @@ class ReplayFilter extends TraceFilter:
 # successful presenter. Only success may suppress world or projected passes.
 func _replay_fallback() -> String:
     var packet := _packet(38, 32, false)
-    packet.encode_u32(4, 3)
-    packet = packet.slice(0, DRAWS + 3 * 144) + packet.slice(CAMERA)
-    for i in 3:
+    for i in 5:
         var p := DRAWS + i * 144
         for word in range(p, p + 144, 4): packet.encode_u32(word, 0)
-        _quad(packet, i, Rect2(200 * i, 0, 200, 480), 0xff0000ff)
         _draw(packet, i, i * 6, 6, 0)
         packet.encode_u32(p + 92, 0)
-        packet.encode_u32(p + 132, int(i == 1))
         packet.encode_u32(p + 136, int(i != 0))
+        if i < 3:
+            _quad(packet, i, Rect2(200 * i, 0, 200, 480), 0xff0000ff)
+            packet.encode_u32(p + 132, int(i == 1))
+        else:
+            # Two white marks multiply the retained red surface by zero.
+            # Only the left mark represents a shadow replaced by tracing.
+            _quad(packet, i, Rect2(432 + 80 * (i - 3), 64, 64, 128), 0xffffffff)
+            packet.encode_u32(p + 80, 0x41)
+            packet.encode_u32(p + 108, 1)
+            packet.encode_u32(p + 132, int(i == 3))
     var trace := ReplayFilter.new()
     trace.target = renderer.target
     trace.reject_after_draw = true
@@ -750,7 +756,7 @@ func _replay_fallback() -> String:
             packet.encode_u32(DRAWS + 288 + 92, 3)
         if i == 4:
             packet.encode_u32(60, 0x51520403)
-            for k in 3: packet.encode_u32(DRAWS + k * 144 + 140, 6 if k == 0 else 7)
+            for k in 5: packet.encode_u32(DRAWS + k * 144 + 140, 6 if k == 0 else 7)
         renderer.path_view = [null, trace, TraceFilter.new()][i] if i < 3 else TraceFilter.new()
         RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "faithful"))
         var drawn: int = await completed
@@ -766,6 +772,11 @@ func _replay_fallback() -> String:
             var red := image.get_pixel(212 + 425 * k, 382).r
             var visible := i < 2 or k == 2 or (i == 3 and k == 0)
             if (red < 0.9 if visible else red > 0.35): return "overlay filter %d/%d" % [i, k]
+        for k in 2:
+            var mark := image.get_pixel(986 + 170 * k, 204)
+            var expected := Color.RED if i >= 2 and k == 0 else Color.BLACK
+            if absf(mark.r - expected.r) > 0.1 or mark.g > 0.1 or mark.b > 0.1:
+                return "shadow mark replay %d/%d" % [i, k]
     print("QR_REPLAY_FALLBACK_OK")
     return ""
 
