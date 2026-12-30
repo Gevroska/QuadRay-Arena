@@ -39,6 +39,7 @@ const TITLES := {
     "reflection_rt": "RT reflections", "reflection_depth": "Reflection depth",
     "shadow_rt": "RT shadows", "shadow_samples": "Shadow samples",
     "gi_rt": "Global illumination", "gi_depth": "Diffuse bounces",
+    "dynamic_rt": "Dynamic effects lighting", "dynamic_samples": "Dynamic light samples",
     "renderer": "Renderer", "bounces": "Indirect bounces", "jump": "Graphics",
     "monitor": "Monitor", "mode": "Display mode", "resolution": "Window size",
     "fps": "Frame limit", "sync": "Vertical sync", "reflex": "NVIDIA Reflex", "defaults": "Display defaults",
@@ -143,6 +144,8 @@ func _layout(focus: String = "") -> void:
                 if graphics._draft.shadow_rt: _rows.append("shadow_samples")
                 _rows.append("gi_rt")
                 if graphics._draft.gi_rt: _rows.append("gi_depth")
+                _rows.append("dynamic_rt")
+                if graphics._draft.dynamic_rt: _rows.append("dynamic_samples")
                 _rows.append("rt_defaults")
     _offset = clampi(_offset, 0, _rows.size() - 5)
     var selected := _rows.find(focus)
@@ -726,7 +729,7 @@ func _draw_details() -> void:
             help = "Fixed grid for this session. No denoising, Super Resolution or Ray Reconstruction."
         match _focus:
             "rt_effects":
-                help = "Adjust reflections, shadows and global illumination. Each effect remembers its quality when off."
+                help = "Adjust reflections, shadows, global illumination and dynamic lighting. Each effect remembers its quality when off."
             "reflection_rt":
                 help = "Off skips traced reflections. Direct highlights and diffuse light remain."
                 if graphics._draft.reflection_rt and graphics._draft.bounces == 0:
@@ -739,8 +742,12 @@ func _draw_details() -> void:
                 help = "Multiplies direct light samples per path, including glowing surfaces. More samples reduce noise at a higher GPU cost."
             "gi_rt", "gi_depth":
                 help = _gi_help()
+            "dynamic_rt":
+                help = "Let effects such as explosions light nearby surfaces. Turning this off keeps your sample count."
+            "dynamic_samples":
+                help = "Samples per lighting draw when effects overlap. More samples can reduce noise at a higher GPU cost."
             "rt_defaults":
-                help = "Reset reflections, shadows and global illumination only. Choose Apply graphics to save or Cancel to discard."
+                help = "Reset only the four Ray Tracing effects. Choose Apply graphics to save or Cancel to discard."
         if _focus in ["output", "output_scale"]:
             help = "100% matches the display. Drag to change both axes. Choose Match display to reset. DLSS quality adjusts input separately."
             if graphics._draft.has("output_percent") and graphics.output_pixels().x in [960, 7680]:

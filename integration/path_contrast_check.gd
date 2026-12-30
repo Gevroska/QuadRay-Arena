@@ -858,6 +858,69 @@ static func _check_effects(probe, size: Vector2i, mirror: PackedByteArray, wall:
         if not issue.is_empty(): return "effects_%s_%s" % [config, issue]
         print("QR_PATH_EFFECTS vertices=", config.x, " reflections=", config.y, " shadows=", config.z)
     print("QR_PATH_EFFECTS_OK cases=", CASES.size())
+    var reference := PackedByteArray()
+    for samples: int in [0, 1, 2, 4]:
+        scene.close()
+        if scene.last_error == "release_hit_range": return scene.last_error
+        if not scene.start(17, size, world, 2, table, probe.atlas, PackedByteArray(),
+                1, 1, 1, 1, 3, samples):
+            return "dynamic_start_" + scene.last_error
+        var issue := _dynamic_steps(probe, size, samples, reference)
+        if not issue.is_empty(): return "dynamic_%d_%s" % [samples, issue]
+    print("QR_PATH_DYNAMIC_OK budgets=4")
+    return ""
+
+# Red comes from a half-covered sphere, then a pair of gameplay points.
+# A green map point and blue area emitter must retain their exact samples.
+static func _dynamic_steps(probe, size: Vector2i, samples: int, reference: PackedByteArray) -> String:
+    var scene = probe.scene
+    var rd: RenderingDevice = probe.rd
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 0.001,0.001]).to_byte_array()
+    var blocker: PackedByteArray = probe._quad(-1, 3, 3)
+    var full_red: float = probe.SUN_RED * 144.0 / pow(12.0 - 1.0 / 64.0, 2)
+    for count in [1, 2]:
+        var lights := PackedFloat32Array([-4,0,0,0.125, 144,0,0,0]).to_byte_array()
+        if count == 2:
+            lights = PackedFloat32Array([-4,1,0,0, 72,0,0,0, -4,-1,0,0, 72,0,0,0]).to_byte_array()
+        lights.append_array(PackedFloat32Array([4,0,0,0, 0,16,0,0]).to_byte_array())
+        if not scene.cast_frame(17, count, camera, blocker, lights, Vector3.ZERO,
+                Vector2.ZERO, Vector2(1,32), 0, false, count, count == 2):
+            return "cast_" + scene.last_error
+        var hdr := rd.texture_get_data(scene.radiance, 0)
+        if hdr.size() != size.x * size.y * 8: return "readback"
+        if samples == 0: reference.append_array(hdr)
+        var levels := 0
+        var total := 0.0
+        var squares := 0.0
+        var lit_blue := 0
+        # The gameplay pair has unit lateral offsets and bounded falloff.
+        # The narrow view keeps its angular correction within two percent.
+        var scale: float = full_red if count == 1 else probe.SUN_RED * 144.0 / (pow(12.0 - 1.0 / 64.0, 2) + 1.0 + 72.0)
+        for pixel in size.x * size.y:
+            var p := pixel * 8
+            var red := hdr.decode_half(p)
+            var green := hdr.decode_half(p + 2)
+            if not is_finite(red) or red < 0.0 or not is_finite(green) or green < 0.3: return "energy"
+            var blue := hdr.decode_half(p + 4)
+            if not is_finite(blue) or blue < 0.0: return "emitter"
+            if blue > 0.0: lit_blue += 1
+            if hdr.decode_u32(p + 2) != reference.decode_u32((count - 1) * hdr.size() + p + 2):
+                return "stream"
+            if samples == 0 and red != 0.0: return "disabled"
+            if count == 1:
+                var draws := red * samples / full_red
+                var k := roundi(draws)
+                if k < 0 or k > samples or absf(draws - k) > 0.01: return "level"
+                levels |= 1 << k
+            total += red / scale
+            squares += pow(red / scale, 2)
+        if lit_blue == 0 or lit_blue == size.x * size.y: return "emitter_mask"
+        if count == 1 and levels != (1 << (samples + 1)) - 1: return "levels"
+        var fraction := total / (size.x * size.y)
+        var variance := squares / (size.x * size.y) - fraction * fraction
+        if samples > 0 and absf(variance - 0.25 / samples) > 0.025: return "variance_%f" % variance
+        if samples > 0 and absf(fraction - 0.5) > 0.05: return "mean_%f" % fraction
+        print("QR_PATH_DYNAMIC lights=", count, " samples=", samples, " fraction=", fraction, " variance=", variance)
     return ""
 
 static func _reflection_steps(probe, size: Vector2i, vertices: int, reflections: int) -> String:

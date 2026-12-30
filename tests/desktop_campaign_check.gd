@@ -114,7 +114,9 @@ func _check_handoff() -> void:
         saved.reflection_depth = 2
         saved.shadow_rt = true
         saved.shadow_samples = 4
-        # Verify the original four-field bank through the on-disk digest check.
+        # Verify both older effects banks through the on-disk digest check.
+        saved.erase("dynamic_rt")
+        saved.erase("dynamic_samples")
         saved.erase("gi_rt")
         saved.erase("gi_depth")
         graphics.settings = saved
@@ -124,6 +126,18 @@ func _check_handoff() -> void:
         saved = preload("res://dlss_page.gd").upgrade(graphics.settings)
         saved.gi_rt = false
         saved.gi_depth = 2
+        saved.erase("dynamic_rt")
+        saved.erase("dynamic_samples")
+        graphics.settings = saved
+        if graphics.save() != OK or graphics.open_dlss(folder) != OK or graphics.settings != saved:
+            quit(46)
+            return
+        saved = preload("res://dlss_page.gd").upgrade(graphics.settings)
+        if not saved.dynamic_rt or saved.dynamic_samples != 1:
+            quit(46)
+            return
+        saved.dynamic_rt = false
+        saved.dynamic_samples = 2
         graphics.settings = saved
         if graphics.save() != OK:
             quit(46)
@@ -293,7 +307,8 @@ func _check_handoff() -> void:
                 or plan.settings.mode != "rr" or plan.settings.bounces != 1 or plan.settings.samples != 4
                 or plan.settings.reflection_rt or plan.settings.reflection_depth != 2
                 or not plan.settings.shadow_rt or plan.settings.shadow_samples != 4
-                or plan.settings.gi_rt or plan.settings.gi_depth != 2):
+                or plan.settings.gi_rt or plan.settings.gi_depth != 2
+                or plan.settings.dynamic_rt or plan.settings.dynamic_samples != 2):
             quit(47)
             return
         if visit == "path":

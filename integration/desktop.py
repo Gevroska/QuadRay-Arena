@@ -88,6 +88,7 @@ def match_adapter(text):
             candidate.reflection_depth = reflection_depth
             candidate.shadow_samples = shadow_samples
             candidate.gi_depth = gi_depth
+            candidate.dynamic_samples = dynamic_samples
             candidate.trace_limit = trace_limit
             candidate.desktop = true
             candidate.bind_launch(reconstruction_plan, path_provider_factory)
@@ -114,6 +115,7 @@ var path_samples := 1
 var reflection_depth := 4
 var shadow_samples := 1
 var gi_depth := 3
+var dynamic_samples := 1
 var trace_limit := Vector2i(1280, 720)
 var output_size := Vector2i.ZERO
 var world_attached := false

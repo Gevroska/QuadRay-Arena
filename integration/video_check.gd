@@ -288,15 +288,21 @@ func _render_options() -> void:
             "incomplete effects are not upgraded")
     for pair in [["reflection_rt", 0], ["shadow_rt", "true"], ["reflection_depth", 0],
             ["reflection_depth", 5], ["shadow_samples", 3], ["gi_rt", 1],
-            ["gi_depth", 0], ["gi_depth", 4], ["gi_depth", 2.5], ["gi_depth", true]]:
+            ["gi_depth", 0], ["gi_depth", 4], ["gi_depth", 2.5], ["gi_depth", true],
+            ["dynamic_rt", 1], ["dynamic_samples", 0], ["dynamic_samples", 3],
+            ["dynamic_samples", 2.5], ["dynamic_samples", true]]:
         var malformed := prior.duplicate()
         malformed[pair[0]] = pair[1]
         _check(not profile.valid_dlss(malformed), "invalid " + str(pair[0]))
     menu._layout("rt_effects")
-    _check("shadow_rt" not in menu._rows and "gi_rt" not in menu._rows, "effects initially collapsed")
+    _check("shadow_rt" not in menu._rows and "gi_rt" not in menu._rows
+            and "dynamic_rt" not in menu._rows, "effects initially collapsed")
     _key(KEY_ENTER)
-    _check(menu._rows.slice(-4) == ["shadow_samples", "gi_rt", "gi_depth", "rt_defaults"]
-            and menu._value("gi_rt") == "On" and menu._value("gi_depth") == "3", "GI defaults after shadows")
+    _check(menu._rows.slice(-6) == ["shadow_samples", "gi_rt", "gi_depth",
+            "dynamic_rt", "dynamic_samples", "rt_defaults"]
+            and menu._value("gi_rt") == "On" and menu._value("gi_depth") == "3"
+            and menu._value("dynamic_rt") == "On" and menu._value("dynamic_samples") == "1×",
+            "dynamic lighting defaults after GI")
     _key(KEY_DOWN)
     _key(KEY_DOWN)
     _key(KEY_RIGHT)
@@ -315,30 +321,54 @@ func _render_options() -> void:
     _key(KEY_RIGHT)
     _key(KEY_UP)
     _key(KEY_ENTER)
+    _key(KEY_DOWN)
+    _key(KEY_DOWN)
+    _check(menu._focus == "dynamic_samples" and menu._bounds.dynamic_samples.has_area(),
+            "scroll to dynamic light samples with the other effects off")
+    for count in [2, 4, 1, 2]:
+        _key(KEY_RIGHT)
+        _check(page._draft.dynamic_samples == count and page._draft.shadow_samples == 4
+                and page._draft.samples == prior.samples, "independent dynamic sample cycle")
+    _key(KEY_UP)
+    _key(KEY_ENTER)
+    _key(KEY_DOWN)
+    _check(menu._focus == "rt_defaults" and menu._bounds.rt_defaults.has_area(),
+            "reset stays reachable with all effects off")
+    _key(KEY_LEFT)
+    _check(menu._focus == "dynamic_rt", "left leaves reset without activating it")
     var mixed := menu.graphics_to_save()
     _check("shadow_samples" not in menu._rows and not mixed.shadow_rt and mixed.shadow_samples == 4
             and "gi_depth" not in menu._rows and not mixed.gi_rt and mixed.gi_depth == 2
+            and "dynamic_samples" not in menu._rows and not mixed.dynamic_rt and mixed.dynamic_samples == 2
             and not mixed.reflection_rt and mixed.reflection_depth == 1 and profile.valid_dlss(mixed),
             "disabled effects retain quality")
+    menu._change("dynamic_rt", 1)
     menu._change("gi_rt", 1)
     menu._change("shadow_rt", 1)
     menu._change("reflection_rt", 1)
     _check(menu._value("shadow_samples") == "4×" and menu._value("reflection_depth") == "1"
-            and menu._value("gi_depth") == "2", "re-enable restores all three values")
+            and menu._value("gi_depth") == "2" and menu._value("dynamic_samples") == "2×",
+            "re-enable restores all four values")
     menu._change("bounces", 1)
     _check("Direct only" in menu._gi_help() and page._draft.gi_depth == 2, "direct only suspends GI")
     menu._change("bounces", 1)
     _check("1 time" in menu._gi_help() and page._draft.gi_depth == 2, "global cap preserves GI depth")
     menu._change("bounces", -2)
     menu._change("gi_rt", 1)
+    menu._change("dynamic_rt", 1)
     menu._layout("rt_defaults")
     _key(KEY_ENTER)
-    _check(page._draft == prior, "reset effects only")
+    _check(page._draft == prior and menu._focus == "rt_defaults"
+            and menu._bounds.rt_defaults.has_area(), "reset effects only and keep reset visible")
     page.show_dlss(prior, {}, preload("res://dlss_model.gd").evaluate)
     menu._change("gi_depth", -1)
     menu._change("gi_rt", 1)
+    menu._change("dynamic_samples", -1)
+    menu._change("dynamic_rt", 1)
     _key(KEY_ESCAPE)
-    _check(decisions == ["back"] and page._saved == prior and not page._draft.gi_rt, "cancel leaves GI unsaved")
+    _check(decisions == ["back"] and page._saved == prior and not page._draft.gi_rt
+            and not page._draft.dynamic_rt and page._draft.dynamic_samples == 4,
+            "cancel leaves GI and dynamic lighting unsaved")
     decisions.clear()
     page.show_dlss(page._saved, {}, preload("res://dlss_model.gd").evaluate)
     menu.show_video(Display.DEFAULTS, SCREENS)

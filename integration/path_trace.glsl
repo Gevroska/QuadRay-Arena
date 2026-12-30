@@ -55,6 +55,7 @@ layout(constant_id = 1) const int PATH_SAMPLES = 1;
 layout(constant_id = 2) const int REFLECTION_DEPTH = 4;
 layout(constant_id = 3) const int SHADOW_SAMPLES = 1;
 layout(constant_id = 4) const int GI_DEPTH = 3;
+layout(constant_id = 5) const int DYNAMIC_SAMPLES = 1;
 const uint SKY = 0xffffffffu;
 // Dynamic material rect.x reserves these bits above both atlas coordinates.
 const uint CAMERA_HIDDEN = 0x40000000u;
@@ -550,10 +551,20 @@ vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
     uint key = random_word();
     uint moving = view.groups.x;
     vec3 result = light_group(s,origin,wo,moving,count-moving,key);
-    if (moving != 0u) {
-        result += light_group(s,origin,wo,0u,moving,scramble(key ^ 0x85ebca6bu));
+    if (moving == 0u || DYNAMIC_SAMPLES == 0) return result;
+
+    // Only the gameplay prefix gets extra draws. A lone point has no
+    // sampling variance. Isolate sphere draws from emitters and continuation.
+    int draws = moving == 1u && lights[0].center_radius.w == 0.0 ? 1 : DYNAMIC_SAMPLES;
+    uint resume = seed;
+    vec3 effects = vec3(0.0);
+    for (int i = 0; i < draws; ++i) {
+        uint effect_key = scramble(key ^ 0x85ebca6bu ^ (uint(i)*0xc2b2ae35u));
+        seed = effect_key ^ 0xa511e9b3u;
+        effects += light_group(s,origin,wo,0u,moving,effect_key);
     }
-    return result;
+    seed = resume;
+    return result + effects / float(draws);
 }
 
 // The additive CDF uses all 24 upper random bits. Use the actual bucket

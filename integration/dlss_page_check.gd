@@ -676,19 +676,28 @@ func _effect_banks() -> void:
     var current := Menu.upgrade(DEFAULTS)
     current.reflection_rt = false
     current.shadow_samples = 4
-    var fields := ["reflection_rt", "reflection_depth", "shadow_rt", "shadow_samples", "gi_rt", "gi_depth"]
-    # Only the original, four-field and six-field generations are complete.
-    for mask in 64:
+    current.gi_rt = false
+    current.gi_depth = 2
+    current.dynamic_rt = false
+    current.dynamic_samples = 2
+    var fields := ["reflection_rt", "reflection_depth", "shadow_rt", "shadow_samples",
+            "gi_rt", "gi_depth", "dynamic_rt", "dynamic_samples"]
+    for mask in 256:
         var bank := current.duplicate()
         for i in fields.size():
             if not (mask & (1 << i)): bank.erase(fields[i])
-        var valid := mask in [0, 15, 63]
+        var valid := mask in [0, 15, 63, 255]
+        var original := bank.duplicate()
         var upgraded := Menu.upgrade(bank)
         _check(profile.valid_dlss(bank) == valid and profile.valid_dlss(upgraded) == valid,
                 "effects field mask %d" % mask)
-        if mask == 15:
-            _check(upgraded == current and not bank.has("gi_depth") and not bank.has("gi_rt"),
-                    "upgrade preserves saved reflections and shadows without changing the old bank")
+        _check(bank == original, "upgrade leaves source bank unchanged %d" % mask)
+        if valid:
+            for field in fields:
+                _check(upgraded.get(field) == original.get(field, profile.RT_DEFAULTS[field]),
+                        "saved choice or default for %s in mask %d" % [field, mask])
+        else:
+            _check(upgraded == bank, "incomplete effects stay invalid %d" % mask)
 
 func _launch_plans() -> void:
     var dst := Vector2i(2560, 1440)
@@ -707,6 +716,8 @@ func _launch_plans() -> void:
     v.bounces = 2
     v.gi_rt = false
     v.gi_depth = 1
+    v.dynamic_rt = false
+    v.dynamic_samples = 4
     v.trace = "output"
     var c := _context()
     c.gpu = "NVIDIA GeForce RTX 4090"
@@ -727,7 +738,7 @@ func _launch_plans() -> void:
     plan = Menu.launch_plan(v, dst, "path", false, c)
     _check(plan.supported.feature == "rr" and plan.supported.preset == "D"
             and plan.supported.target_fps == 0 and plan.supported.levels == [Menu.INPUT]
-            and plan.settings == v, "RR retains GI and dormant SR settings without enabling resizing")
+            and plan.settings == v, "RR retains effects and dormant SR settings without enabling resizing")
     plan = Menu.launch_plan(v, dst, "path", true, c)
     _check(plan.requested == "off" and plan.raw_path and plan.supported.is_empty()
             and plan.settings == v and plan.trace_limit == Menu.OUTPUTS["4k"],

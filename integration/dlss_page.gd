@@ -38,12 +38,8 @@ static func upgrade(values: Dictionary) -> Dictionary:
     if not v.has("samples"): v.samples = 1
     if not v.has("trace"): v.trace = "720p"
     # Upgrade legacy snapshots only. Never fill gaps in a damaged effects group.
-    if v.has("gi_rt") or v.has("gi_depth"): return v
-    var base := preload("res://profile.gd").RT_BASE_KEYS
-    if not v.has_all(base):
-        for key in base:
-            if v.has(key): return v
-    v.merge(RT_DEFAULTS)
+    if preload("res://profile.gd").valid_dlss(v):
+        v.merge(RT_DEFAULTS)
     return v
 
 # Provider routes have their own negotiated input. Keep their safe fallback.
@@ -217,8 +213,9 @@ func adjust(row: String, step: int) -> void:
             _draft.target_fps = FPS_TARGETS[posmod(FPS_TARGETS.find(_draft.target_fps) + step, FPS_TARGETS.size())]
         "quality": _draft.quality = SCALES[posmod(SCALES.find(_draft.quality) + step, SCALES.size())]
         "trace": _draft.trace = TRACE_KEYS[posmod(TRACE_KEYS.find(_draft.trace) + step, TRACE_KEYS.size())]
-        "samples", "shadow_samples": _draft[row] = [1, 2, 4][posmod([1, 2, 4].find(_draft[row]) + step, 3)]
-        "reflection_rt", "shadow_rt", "gi_rt": _draft[row] = not _draft[row]
+        "samples", "shadow_samples", "dynamic_samples":
+            _draft[row] = [1, 2, 4][posmod([1, 2, 4].find(_draft[row]) + step, 3)]
+        "reflection_rt", "shadow_rt", "gi_rt", "dynamic_rt": _draft[row] = not _draft[row]
         "reflection_depth": _draft.reflection_depth = 1 + posmod(_draft.reflection_depth - 1 + step, 4)
         "gi_depth": _draft.gi_depth = 1 + posmod(_draft.gi_depth - 1 + step, 3)
         "rt_defaults": _draft.merge(RT_DEFAULTS, true)
@@ -404,9 +401,9 @@ func option_text(row: String) -> String:
         "quality": return LABELS[SCALES.find(_draft.quality)]
         "trace": return TRACE_LABELS[TRACE_KEYS.find(_draft.trace)]
         "samples": return str(_draft.samples)
-        "reflection_rt", "shadow_rt", "gi_rt": return "On" if _draft[row] else "Off"
+        "reflection_rt", "shadow_rt", "gi_rt", "dynamic_rt": return "On" if _draft[row] else "Off"
         "reflection_depth", "gi_depth": return str(_draft[row])
-        "shadow_samples": return "%d×" % _draft.shadow_samples
+        "shadow_samples", "dynamic_samples": return "%d×" % _draft[row]
         "bounces": return "Direct only" if _draft.bounces == 0 else str(_draft.bounces)
         "percent": return "%d%%" % _draft.percent
         "reconstruction": return "On" if _draft.mode == "rr" else "Off"
