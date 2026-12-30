@@ -629,9 +629,19 @@ static int qr_world_base_uv(const shader_t *shader, const textureBundle_t *base,
         !qr_world_uv_value(shader->clampTime) || shader->clampTime != 0 ||
         !qr_world_uv_value(shader->timeOffset)) return 0;
     QRWorldUV uv = {.scale = {1, 1}, .offset = (float)shader->timeOffset};
+    // Turbulence depends on position, so it commutes with translation.
+    // Normalize complete three-step chains into the existing GPU order.
+    int index[] = {0, 1, 2};
+    const texModInfo_t *mods = base->texMods;
+    if (base->numTexMods == 3 && mods[0].type == TMOD_TURBULENT) {
+        index[0] = mods[1].type == TMOD_SCROLL ? 1 : 2;
+        index[1] = 0;
+        index[2] = 3 - index[0];
+        if (mods[index[0]].type != TMOD_SCROLL || mods[index[2]].type != TMOD_SCALE) return 0;
+    }
     int order = 0;
     for (int i = 0; i < base->numTexMods; ++i) {
-        const texModInfo_t *mod = &base->texMods[i];
+        const texModInfo_t *mod = &mods[index[i]];
         if (mod->type == TMOD_SCROLL && order < 1) {
             memcpy(uv.scroll, mod->scroll, sizeof(uv.scroll));
             order = 1;
@@ -650,6 +660,23 @@ static int qr_world_base_uv(const shader_t *shader, const textureBundle_t *base,
         !qr_world_uv_value(uv.scale[0]) || !qr_world_uv_value(uv.scale[1]) ||
         !qr_world_uv_value(uv.amplitude) || !qr_world_uv_value(uv.phase) ||
         !qr_world_uv_value(uv.frequency)) return 0;
+    if (index[0] == 2) {
+        // Moving the scroll before scale changes the wrap by whole tiles.
+        // Require repeat addressing and exact division on each axis.
+        if (!base->image[0] || (base->image[0]->flags & IMGFLAG_CLAMPTOEDGE)) return 0;
+        for (int axis = 0; axis < 2; ++axis) {
+            float k = uv.scale[axis];
+            if (k < 1 || k != floorf(k) || ((unsigned)k & ((unsigned)k - 1u))) return 0;
+            // Fast-math can treat a subnormal input as zero during comparison.
+            float minimum = FLT_MIN * k;
+            uint32_t speed, threshold;
+            memcpy(&speed, &uv.scroll[axis], sizeof speed);
+            memcpy(&threshold, &minimum, sizeof threshold);
+            speed &= 0x7fffffffu;
+            if (speed && speed < threshold) return 0;
+            uv.scroll[axis] /= k;
+        }
+    }
     // A genuine zero scale samples a fixed corner. Distinguish it from
     // the inactive record using a phase with zero turbulence amplitude.
     if (uv.scale[0] == 0 && uv.scale[1] == 0 && uv.amplitude == 0 &&

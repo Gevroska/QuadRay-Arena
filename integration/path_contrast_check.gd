@@ -10,6 +10,26 @@ const CONTRAST_SIZE := Vector2i(160, 64)
 
 var sample_frame := 0
 
+# Reference for a repeating two-channel ramp with a moving background.
+# Evaluate scroll in authored order, including negative scroll after scale.
+static func animated_ramp(time_ms: int, column: int, uv: PackedByteArray, scroll_last: bool) -> Vector3:
+    var seconds: float = time_ms * 0.001 - 2.0
+    var phase := 639.5 + 512.0 * seconds
+    if scroll_last:
+        seconds = time_ms * 0.001 + 1.25
+        phase = (-0.75 + 4.0 * seconds) * 1024.0
+    var left := sin(float(int(phase-192.0) & 1023) * TAU / 1023.0)
+    var right := sin(float(int(phase+192.0) & 1023) * TAU / 1023.0)
+    var low := sin(float(int(phase+2048.0-192.0) & 1023) * TAU / 1023.0)
+    var high := sin(float(int(phase+2048.0+192.0) & 1023) * TAU / 1023.0)
+    var u: float = (56.0 - column) / 48.0
+    var s := (u + fposmod(uv.decode_float(0)*seconds,1.0) + 0.125*(low+high))*0.5
+    var t := (0.5 + fposmod(-0.25*seconds,1.0) + 0.25*lerpf(left,right,u))*1.5
+    if scroll_last:
+        s = (u + 0.0625*(low+high))*2.0 + fposmod(0.25*seconds,1.0)
+        t = (0.5 + 0.125*lerpf(left,right,u))*4.0 + fposmod(-0.5*seconds,1.0)
+    return Vector3(1-absf(fposmod(s*2-0.5,2)-1),1-absf(fposmod(t*2-0.5,2)-1),0)
+
 # Vary one linear data tile on an unchanged gray receiver. Test both
 # the guide consumed by reconstruction and the actual direct GGX lobe.
 static func check_roughness(probe) -> String:

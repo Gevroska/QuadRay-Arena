@@ -333,6 +333,38 @@ static void check_uv_modifiers(surfaceType_t *face) {
             check_base_uv(&model, inactive);
         }
     }
+    // Two common three-stage backgrounds. Leave the cover stationary.
+    texModInfo_t tail[] = {mods[1], {.type = TMOD_SCALE, .scale = {2, 4}}, mods[0]};
+    bundle->texMods = tail;
+    bundle->numTexMods = 3;
+    QRWorldUV wrapped = {{0.125f, -0.125f}, {2, 4}, 0.125f, -0.75f, 4, -1.25f};
+    check_base_uv(&model, wrapped);
+    background.flags = IMGFLAG_CLAMPTOEDGE;
+    check_base_uv(&model, inactive);
+    background.flags = 0;
+    const float bad_scales[] = {0, 0.5f, -2, 3, 4097, NAN, INFINITY};
+    for (size_t j = 0; j < sizeof bad_scales / sizeof *bad_scales; ++j) {
+        tail[1].scale[1] = bad_scales[j];
+        check_base_uv(&model, inactive);
+    }
+    tail[1].scale[1] = 4;
+    uint32_t tiny = 1;
+    memcpy(&tail[2].scroll[0], &tiny, sizeof tiny);
+    check_base_uv(&model, inactive);
+    tail[2].scroll[0] = -FLT_MIN;
+    check_base_uv(&model, inactive);
+    tail[2].scroll[0] = -2 * FLT_MIN;
+    wrapped.scroll[0] = -FLT_MIN;
+    check_base_uv(&model, wrapped);
+    tail[2].scroll[0] = 8192;
+    check_base_uv(&model, inactive);
+    tail[1] = mods[0];
+    tail[2] = mods[2];
+    check_base_uv(&model, full);
+    tail[0] = mods[0];
+    check_base_uv(&model, inactive);
+    bundle->texMods = pair;
+    bundle->numTexMods = 2;
     pair[0] = mods[0];
     pair[1] = mods[2];
     check_base_uv(&model, (QRWorldUV){.scroll = {0.25f, -0.5f}, .scale = {-2, 0.5f}, .offset = -1.25f});
