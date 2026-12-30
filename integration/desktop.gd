@@ -144,6 +144,8 @@ var arenas := []
 var bots := []
 var test_skirmish := false
 var pause_requested := false
+var loading_pause := false
+var loading_until_ms := 0
 # -1 outside the menu, 0 awaiting a matching frame, otherwise sampled once.
 var panel_epoch := -1
 var panel_valid := false
@@ -2277,6 +2279,11 @@ func _process(_delta: float) -> void:
     if status != "CONNECTING" and not status.begins_with("ACTIVE "):
         fault(status)
         return
+    if needs_loading_pause():
+        # Keep the first tagged camera from reaching the renderer between
+        # CONNECTING and the next desktop poll. The server connects independently.
+        if status == "CONNECTING": return
+        begin_loading_pause()
     if not active:
         open_match()
         return
@@ -2293,7 +2300,16 @@ func _process(_delta: float) -> void:
         return
     update_server_panel(epoch)
     if not ready_for_play:
+        # A queued raster camera can have the same epoch. Wait for a traced
+        # draw or a real fallback, with a bound if no path packets arrive.
+        if loading_pause and active.world_attached and active.path_status == "WAITING":
+            var now := Time.get_ticks_msec()
+            if loading_until_ms == 0: loading_until_ms = now + 1500
+            if now < loading_until_ms: return
         if not accept_match(): return
+        if not end_loading_pause():
+            fault("ENGINE_EXIT")
+            return
         ready_for_play = true
         if selecting_roster and rotation_next >= 0: rotation_start = epoch
         menu.hide()
@@ -2423,6 +2439,23 @@ func update_server_panel(displayed: int) -> void:
     panel_valid = not rows.is_empty()
     menu.set_match_info(rows)
     if testing and panel_valid: print("QR_SERVER_INFO_OK ", selected)
+
+# The local server can already be running while the render thread builds
+# its first path pipeline. Keep receiving frames until the camera is accepted.
+# This request owns no menu state and never freezes the scene tree.
+func needs_loading_pause() -> bool:
+    return (not ready_for_play and selected == "classic" and stage >= 0
+            and not selecting_roster and not playing_demo and preset == "path")
+
+func begin_loading_pause() -> void:
+    if loading_pause or pause_requested or not needs_loading_pause(): return
+    loading_pause = control("PAUSE 1") == "READY"
+
+func end_loading_pause() -> bool:
+    if not loading_pause: return true
+    loading_pause = false
+    loading_until_ms = 0
+    return control("PAUSE 0") == "READY"
 
 func request_pause() -> void:
     panel_held = false
@@ -2586,6 +2619,7 @@ func request_side(side: int) -> void:
         resume_match()
 
 func clear_pause() -> void:
+    end_loading_pause()
     if active: active.paused_epoch = 0
     order_context = ""
     clear_lineup()

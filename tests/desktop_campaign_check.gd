@@ -473,7 +473,110 @@ func _check_retention(host: Host) -> bool:
     host.update_pause_status(false)
     return ok
 
+class LoadingPlayer extends "res://match.gd":
+    var captured := false
+
+    func capture() -> void:
+        captured = true
+
+class LoadingHost:
+    extends Host
+    var commands: Array[String] = []
+    var pause_reply := "READY"
+    var match_status := "CONNECTING"
+    var failure := ""
+
+    func control(request: String) -> String:
+        if request == "STATUS": return match_status
+        if request in ["PAUSE 1", "PAUSE 0"]:
+            commands.append(request)
+            return pause_reply
+        return super.control(request)
+
+    func open_match() -> void:
+        commands.append("OPEN")
+
+    # Keep camera acceptance observable without touching a career save.
+    func accept_match() -> bool:
+        commands.append("ACCEPT")
+        return true
+
+    func fault(code: String, _already_stopped := false) -> void:
+        failure = code
+
+    func check_loading(sample: LoadingPlayer, outcome_kind: String) -> int:
+        stage = 0
+        connecting = true
+        active = sample
+        sample.suspended = true
+        ready_for_play = false
+        preset = "path"
+        deadline = Time.get_ticks_msec() + 10000
+        var exclusions := {"ready_for_play": true, "selected": "free", "stage": -1,
+                "selecting_roster": true, "playing_demo": true, "preset": "faithful"}
+        for field in exclusions:
+            var previous: Variant = get(field)
+            set(field, exclusions[field])
+            begin_loading_pause()
+            if loading_pause or not commands.is_empty(): return 236
+            set(field, previous)
+        pause_requested = true
+        begin_loading_pause()
+        if not end_loading_pause() or not pause_requested or not commands.is_empty(): return 237
+        clear_pause()
+        if pause_requested or commands != ["PAUSE 0"]: return 238
+        commands.clear()
+        begin_loading_pause()
+        clear_pause()
+        clear_pause()
+        if loading_pause or commands != ["PAUSE 1", "PAUSE 0"]: return 239
+        commands.clear()
+        active = null
+        _process(0.0)
+        if not commands.is_empty(): return 240
+        active = sample
+        match_status = "ACTIVE 7 0 0 0 0 0 0 0 0 0"
+        pause_reply = "BUSY"
+        _process(0.0)
+        if loading_pause or not end_loading_pause() or commands != ["PAUSE 1"]: return 241
+        pause_reply = "READY"
+        _process(0.0)
+        sample.frames = 1
+        sample.camera_epoch = 6
+        _process(0.0)
+        if (not loading_pause or pause_requested or ready_for_play or not sample.suspended
+                or commands != ["PAUSE 1", "PAUSE 1"]): return 242
+        sample.camera_epoch = 7
+        sample.frames += 1
+        sample.world_attached = true
+        if loading_until_ms != 0: return 247
+        _process(0.0)
+        if ready_for_play or not loading_pause or commands.size() != 2 or loading_until_ms == 0: return 246
+        if outcome_kind == "TIMEOUT":
+            loading_until_ms = Time.get_ticks_msec() - 1
+        else:
+            sample.path_status = "FALLBACK" if outcome_kind == "RELEASE_ERROR" else outcome_kind
+        if outcome_kind == "RELEASE_ERROR": pause_reply = "BUSY"
+        _process(0.0)
+        if (loading_pause or pause_requested or not end_loading_pause()
+                or commands != ["PAUSE 1", "PAUSE 1", "ACCEPT", "PAUSE 0"]): return 243
+        if outcome_kind == "RELEASE_ERROR":
+            if failure != "ENGINE_EXIT" or ready_for_play or not sample.suspended or sample.captured: return 244
+        elif failure != "" or not ready_for_play or sample.suspended or not sample.captured: return 245
+        return 0
+
 func _run() -> void:
+    for outcome_kind in ["TRACED", "FALLBACK", "TIMEOUT", "RELEASE_ERROR"]:
+        var loader := LoadingHost.new()
+        root.add_child(loader)
+        var waiting := LoadingPlayer.new()
+        var loading_error := loader.check_loading(waiting, outcome_kind)
+        loader.active = null
+        waiting.free()
+        loader.free()
+        if loading_error:
+            quit(loading_error)
+            return
     var folder := OS.get_environment("QUADRAY_STATE")
     var seed := preload("res://profile.gd").new()
     if (preload("res://slots.gd").choose(folder, "classic", 3, "Pilot", "faithful") != OK
