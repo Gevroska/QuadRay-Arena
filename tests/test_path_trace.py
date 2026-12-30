@@ -691,16 +691,67 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("path_samples not in [1, 2, 4]", SCENE)
         self.assertIn("samples.constant_id = 1", SCENE)
         self.assertIn("samples.value = path_samples", SCENE)
-        self.assertIn("compute_pipeline_create(shader, [limit, samples, reflections, shadows])", SCENE)
+        self.assertIn("compute_pipeline_create(shader, [limit, samples, reflections, shadows, gi])", SCENE)
 
     def test_effects_specializations(self):
         for slot, name, setting, default in [(2, "reflections", "reflection_depth", 4),
-                                            (3, "shadows", "shadow_samples", 1)]:
+                                            (3, "shadows", "shadow_samples", 1),
+                                            (4, "gi", "gi_depth", 3)]:
             self.assertIn(f"layout(constant_id = {slot}) const int {setting.upper()} = {default};", SHADER)
             self.assertIn(f"{name}.constant_id = {slot}", SCENE)
             self.assertIn(f"{name}.value = {setting}", SCENE)
         self.assertIn("reflection_depth < 0 or reflection_depth > 4", SCENE)
         self.assertIn("shadow_samples not in [0, 1, 2, 4]", SCENE)
+        self.assertIn("gi_depth < 0 or gi_depth > 3", SCENE)
+
+    def test_diffuse_cap_keeps_direct_light_mirrors_and_glossy_paths(self):
+        path = SHADER.split("vec3 trace_path(")[1].split("void main()")[0]
+        self.assertIn("int reflections = primary_mirror ? 1 : 0;", path)
+        self.assertIn("int diffuse_events = 0;", path)
+        self.assertIn("bool matte = diffuse_events < GI_DEPTH;", path)
+        self.assertIn("bool continuation = remaining > 0 && (glossy || matte);", path)
+        mirror = path.split("if (s.mirror) {")[1].split("continue;")[0]
+        self.assertIn("++reflections;", mirror)
+        self.assertNotIn("diffuse_events", mirror)
+        stop = path.index("if (!continuation) break;")
+        for sample in ("direct_light(", "direct_emitter(", "direct_sun("):
+            self.assertLess(path.index(sample), stop)
+        self.assertLess(stop, path.index("sample_direction("))
+        self.assertIn("continuation && glossy && matte && SHADOW_SAMPLES > 0", path)
+        self.assertIn("if (!emitter_mis) s.emission = vec3(0.0);", path)
+        self.assertIn("(random01() < SPECULAR_CHANCE || !matte) && glossy", SHADER)
+        self.assertIn("else if (!matte) lobe = GGX_ONLY;", path)
+        self.assertIn("pdf = lobe == GGX_ONLY ? ggx_pdf : SPECULAR_CHANCE*ggx_pdf;", SHADER)
+        self.assertIn("REFLECTION_DEPTH - reflections < remaining || GI_DEPTH - diffuse_events < remaining", path)
+        self.assertIn("if (specular_draw) ++reflections; else ++diffuse_events;", " ".join(path.split()))
+
+    def test_independent_lobe_budgets_preserve_energy(self):
+        # A one-direction cavity receives unit direct light at each vertex.
+        # Compare the estimator over all draws with the sum of legal paths.
+        matte, glossy = .61, .09
+        chance = float(re.search(r"SPECULAR_CHANCE = ([0-9.]+)", SHADER)[1])
+
+        def estimate(left, gi, reflections):
+            if not left or not (gi or reflections):
+                return 1.0
+            if not gi:
+                return 1 + glossy * estimate(left - 1, gi, reflections - 1)
+            if not reflections:
+                return 1 + matte * estimate(left - 1, gi - 1, reflections)
+            mixed = min(gi, reflections) >= left
+            d = matte + glossy if mixed else matte / (1 - chance)
+            g = matte + glossy if mixed else glossy / chance
+            return (1 + (1 - chance) * d * estimate(left - 1, gi - 1, reflections)
+                    + chance * g * estimate(left - 1, gi, reflections - 1))
+
+        for left in range(4):
+            for gi in range(4):
+                for reflections in range(5):
+                    expected = sum(math.comb(d + g, d) * matte**d * glossy**g
+                                   for d in range(gi + 1) for g in range(reflections + 1)
+                                   if d + g <= left)
+                    self.assertAlmostEqual(estimate(left, gi, reflections), expected,
+                                           msg=(left, gi, reflections))
 
     def test_extra_draws_leave_continuation_stream_intact(self):
         path, main = SHADER.split("vec3 trace_path(")[1].split("void main()")

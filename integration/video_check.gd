@@ -287,13 +287,16 @@ func _render_options() -> void:
     _check(not profile.valid_dlss(legacy) and not profile.valid_dlss(page.upgrade(legacy)),
             "incomplete effects are not upgraded")
     for pair in [["reflection_rt", 0], ["shadow_rt", "true"], ["reflection_depth", 0],
-            ["reflection_depth", 5], ["shadow_samples", 3]]:
+            ["reflection_depth", 5], ["shadow_samples", 3], ["gi_rt", 1],
+            ["gi_depth", 0], ["gi_depth", 4], ["gi_depth", 2.5], ["gi_depth", true]]:
         var malformed := prior.duplicate()
         malformed[pair[0]] = pair[1]
         _check(not profile.valid_dlss(malformed), "invalid " + str(pair[0]))
     menu._layout("rt_effects")
-    _check("shadow_rt" not in menu._rows, "effects initially collapsed")
+    _check("shadow_rt" not in menu._rows and "gi_rt" not in menu._rows, "effects initially collapsed")
     _key(KEY_ENTER)
+    _check(menu._rows.slice(-4) == ["shadow_samples", "gi_rt", "gi_depth", "rt_defaults"]
+            and menu._value("gi_rt") == "On" and menu._value("gi_depth") == "3", "GI defaults after shadows")
     _key(KEY_DOWN)
     _key(KEY_DOWN)
     _key(KEY_RIGHT)
@@ -304,18 +307,42 @@ func _render_options() -> void:
             "reflection toggle is independent")
     menu._change("shadow_samples", -1)
     menu._change("shadow_rt", 1)
+    _key(KEY_DOWN)
+    _key(KEY_DOWN)
+    _key(KEY_RIGHT)
+    _check(menu._focus == "gi_depth" and page._draft.gi_depth == 1
+            and "1 time" in menu._gi_help(), "diffuse cap wraps independently")
+    _key(KEY_RIGHT)
+    _key(KEY_UP)
+    _key(KEY_ENTER)
     var mixed := menu.graphics_to_save()
     _check("shadow_samples" not in menu._rows and not mixed.shadow_rt and mixed.shadow_samples == 4
+            and "gi_depth" not in menu._rows and not mixed.gi_rt and mixed.gi_depth == 2
             and not mixed.reflection_rt and mixed.reflection_depth == 1 and profile.valid_dlss(mixed),
             "disabled effects retain quality")
+    menu._change("gi_rt", 1)
     menu._change("shadow_rt", 1)
     menu._change("reflection_rt", 1)
-    _check(menu._value("shadow_samples") == "4×" and menu._value("reflection_depth") == "1",
-            "re-enable restores both values")
+    _check(menu._value("shadow_samples") == "4×" and menu._value("reflection_depth") == "1"
+            and menu._value("gi_depth") == "2", "re-enable restores all three values")
+    menu._change("bounces", 1)
+    _check("Direct only" in menu._gi_help() and page._draft.gi_depth == 2, "direct only suspends GI")
+    menu._change("bounces", 1)
+    _check("1 time" in menu._gi_help() and page._draft.gi_depth == 2, "global cap preserves GI depth")
+    menu._change("bounces", -2)
+    menu._change("gi_rt", 1)
     menu._layout("rt_defaults")
     _key(KEY_ENTER)
     _check(page._draft == prior, "reset effects only")
-    menu._change("rt_effects", 1)
+    page.show_dlss(prior, {}, preload("res://dlss_model.gd").evaluate)
+    menu._change("gi_depth", -1)
+    menu._change("gi_rt", 1)
+    _key(KEY_ESCAPE)
+    _check(decisions == ["back"] and page._saved == prior and not page._draft.gi_rt, "cancel leaves GI unsaved")
+    decisions.clear()
+    page.show_dlss(page._saved, {}, preload("res://dlss_model.gd").evaluate)
+    menu.show_video(Display.DEFAULTS, SCREENS)
+    _check(page._draft == prior and "gi_rt" not in menu._rows, "reopen restores saved effects")
     menu._change("bounces", 1)
     for count in [2, 4, 1]:
         menu._change("samples", 1)

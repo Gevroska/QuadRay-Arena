@@ -114,6 +114,16 @@ func _check_handoff() -> void:
         saved.reflection_depth = 2
         saved.shadow_rt = true
         saved.shadow_samples = 4
+        # Verify the original four-field bank through the on-disk digest check.
+        saved.erase("gi_rt")
+        saved.erase("gi_depth")
+        graphics.settings = saved
+        if graphics.save() != OK or graphics.open_dlss(folder) != OK or graphics.settings != saved:
+            quit(46)
+            return
+        saved = preload("res://dlss_page.gd").upgrade(graphics.settings)
+        saved.gi_rt = false
+        saved.gi_depth = 2
         graphics.settings = saved
         if graphics.save() != OK:
             quit(46)
@@ -282,7 +292,8 @@ func _check_handoff() -> void:
                 or plan.output != Vector2i(3840, 2160) or plan.trace_limit != Vector2i(1920, 1080)
                 or plan.settings.mode != "rr" or plan.settings.bounces != 1 or plan.settings.samples != 4
                 or plan.settings.reflection_rt or plan.settings.reflection_depth != 2
-                or not plan.settings.shadow_rt or plan.settings.shadow_samples != 4):
+                or not plan.settings.shadow_rt or plan.settings.shadow_samples != 4
+                or plan.settings.gi_rt or plan.settings.gi_depth != 2):
             quit(47)
             return
         if visit == "path":

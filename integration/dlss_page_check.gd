@@ -671,6 +671,25 @@ func _adaptive_limits() -> void:
             and "scale_floor" not in menu.options(), "stale levels at identical input")
     menu.show_dlss(DEFAULTS, _context(), _evaluate)
 
+func _effect_banks() -> void:
+    var profile := preload("res://profile.gd")
+    var current := Menu.upgrade(DEFAULTS)
+    current.reflection_rt = false
+    current.shadow_samples = 4
+    var fields := ["reflection_rt", "reflection_depth", "shadow_rt", "shadow_samples", "gi_rt", "gi_depth"]
+    # Only the original, four-field and six-field generations are complete.
+    for mask in 64:
+        var bank := current.duplicate()
+        for i in fields.size():
+            if not (mask & (1 << i)): bank.erase(fields[i])
+        var valid := mask in [0, 15, 63]
+        var upgraded := Menu.upgrade(bank)
+        _check(profile.valid_dlss(bank) == valid and profile.valid_dlss(upgraded) == valid,
+                "effects field mask %d" % mask)
+        if mask == 15:
+            _check(upgraded == current and not bank.has("gi_depth") and not bank.has("gi_rt"),
+                    "upgrade preserves saved reflections and shadows without changing the old bank")
+
 func _launch_plans() -> void:
     var dst := Vector2i(2560, 1440)
     var pair := Vector4i(1280, 720, 2560, 1440)
@@ -686,6 +705,8 @@ func _launch_plans() -> void:
     v.scale_ceiling = 75
     v.samples = 4
     v.bounces = 2
+    v.gi_rt = false
+    v.gi_depth = 1
     v.trace = "output"
     var c := _context()
     c.gpu = "NVIDIA GeForce RTX 4090"
@@ -706,7 +727,7 @@ func _launch_plans() -> void:
     plan = Menu.launch_plan(v, dst, "path", false, c)
     _check(plan.supported.feature == "rr" and plan.supported.preset == "D"
             and plan.supported.target_fps == 0 and plan.supported.levels == [Menu.INPUT]
-            and plan.settings.target_fps == 90, "RR retains dormant SR settings without enabling resizing")
+            and plan.settings == v, "RR retains GI and dormant SR settings without enabling resizing")
     plan = Menu.launch_plan(v, dst, "path", true, c)
     _check(plan.requested == "off" and plan.raw_path and plan.supported.is_empty()
             and plan.settings == v and plan.trace_limit == Menu.OUTPUTS["4k"],
@@ -845,6 +866,7 @@ func _run() -> void:
     _rounding()
     _resize_probes()
     _adaptive_limits()
+    _effect_banks()
     _launch_plans()
     _recovery()
     await _fallback()

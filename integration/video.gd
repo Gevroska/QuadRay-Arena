@@ -35,9 +35,10 @@ const TITLES := {
     "quality": "Scaling quality", "percent": "Render scale", "reconstruction": "Ray Reconstruction",
     "model": "DLSS Model", "letter": "Model preset", "hz": "Refresh rate",
     "trace": "Trace limit", "samples": "Paths per pixel",
-    "rt_effects": "Ray Tracing effects", "rt_defaults": "Restore reflection and shadow defaults",
+    "rt_effects": "Ray Tracing effects", "rt_defaults": "Restore Ray Tracing effect defaults",
     "reflection_rt": "RT reflections", "reflection_depth": "Reflection depth",
     "shadow_rt": "RT shadows", "shadow_samples": "Shadow samples",
+    "gi_rt": "Global illumination", "gi_depth": "Diffuse bounces",
     "renderer": "Renderer", "bounces": "Indirect bounces", "jump": "Graphics",
     "monitor": "Monitor", "mode": "Display mode", "resolution": "Window size",
     "fps": "Frame limit", "sync": "Vertical sync", "reflex": "NVIDIA Reflex", "defaults": "Display defaults",
@@ -140,6 +141,8 @@ func _layout(focus: String = "") -> void:
                 if graphics._draft.reflection_rt: _rows.append("reflection_depth")
                 _rows.append("shadow_rt")
                 if graphics._draft.shadow_rt: _rows.append("shadow_samples")
+                _rows.append("gi_rt")
+                if graphics._draft.gi_rt: _rows.append("gi_depth")
                 _rows.append("rt_defaults")
     _offset = clampi(_offset, 0, _rows.size() - 5)
     var selected := _rows.find(focus)
@@ -668,6 +671,15 @@ func _scaling_help() -> String:
         return "DLAA uses full resolution. Choose a lower Scaling quality for Auto scaling target FPS."
     return "Scroll below Scaling quality to set Auto scaling target FPS. Frame limit is separate."
 
+func _gi_help() -> String:
+    if not graphics._draft.gi_rt:
+        return "Off skips diffuse light bounces. Direct lighting and reflection settings stay unchanged."
+    if graphics._draft.bounces == 0:
+        return "Direct only disables diffuse light bounces. Raise Indirect bounces to use global illumination."
+    var cap := mini(graphics._draft.gi_depth, graphics._draft.bounces)
+    return "Diffuse light can bounce up to %d time%s per path. The Indirect bounces setting limits the whole path." % [
+            cap, "" if cap == 1 else "s"]
+
 func _draw_details() -> void:
     var label := "MONITOR UNAVAILABLE"
     var desktop := "Select a monitor"
@@ -714,7 +726,7 @@ func _draw_details() -> void:
             help = "Fixed grid for this session. No denoising, Super Resolution or Ray Reconstruction."
         match _focus:
             "rt_effects":
-                help = "Adjust reflections and shadows independently. Each effect remembers its quality when off."
+                help = "Adjust reflections, shadows and global illumination. Each effect remembers its quality when off."
             "reflection_rt":
                 help = "Off skips traced reflections. Direct highlights and diffuse light remain."
                 if graphics._draft.reflection_rt and graphics._draft.bounces == 0:
@@ -725,8 +737,10 @@ func _draw_details() -> void:
                 help = "Off skips shadow rays for direct light. Light can leak through walls and other objects."
             "shadow_samples":
                 help = "Multiplies direct light samples per path, including glowing surfaces. More samples reduce noise at a higher GPU cost."
+            "gi_rt", "gi_depth":
+                help = _gi_help()
             "rt_defaults":
-                help = "Reset only reflections and shadows. Choose Apply graphics to save or Cancel to discard changes."
+                help = "Reset reflections, shadows and global illumination only. Choose Apply graphics to save or Cancel to discard."
         if _focus in ["output", "output_scale"]:
             help = "100% matches the display. Drag to change both axes. Choose Match display to reset. DLSS quality adjusts input separately."
             if graphics._draft.has("output_percent") and graphics.output_pixels().x in [960, 7680]:

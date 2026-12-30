@@ -54,6 +54,7 @@ layout(constant_id = 0) const int MAX_BOUNCES = 4;
 layout(constant_id = 1) const int PATH_SAMPLES = 1;
 layout(constant_id = 2) const int REFLECTION_DEPTH = 4;
 layout(constant_id = 3) const int SHADOW_SAMPLES = 1;
+layout(constant_id = 4) const int GI_DEPTH = 3;
 const uint SKY = 0xffffffffu;
 // Dynamic material rect.x reserves these bits above both atlas coordinates.
 const uint CAMERA_HIDDEN = 0x40000000u;
@@ -343,6 +344,7 @@ const int MIXED = 0;
 const int DIFFUSE_ONLY = 1;
 const int DRAW_DIFFUSE = 2;
 const int DRAW_GGX = 3;
+const int GGX_ONLY = 4;
 
 vec3 scatter(Surface s, vec3 wo, vec3 wi, int lobe, out float pdf, out float mixture_pdf) {
     pdf = 0.0;
@@ -374,23 +376,24 @@ vec3 scatter(Surface s, vec3 wo, vec3 wi, int lobe, out float pdf, out float mix
         pdf = (1.0-SPECULAR_CHANCE)*(nl/PI);
         return (1.0-f)*s.color*(nl/PI);
     }
-    if (lobe == DRAW_GGX) {
-        pdf = SPECULAR_CHANCE*ggx_pdf;
+    if (lobe == DRAW_GGX || lobe == GGX_ONLY) {
+        pdf = lobe == GGX_ONLY ? ggx_pdf : SPECULAR_CHANCE*ggx_pdf;
+        if (lobe == GGX_ONLY) mixture_pdf = pdf;
         return specular_visibility(s)*f*d*g/(4.0*nv);
     }
     pdf = mixture_pdf;
     return (1.0-f)*s.color*(nl/PI) + specular_visibility(s)*f*d*g/(4.0*nv);
 }
 
-// Direct lighting retains the full highlight even at zero reflection depth.
+// Direct lighting retains both lobes even when their continuations are off.
 vec3 scatter(Surface s, vec3 wo, vec3 wi, out float pdf) {
     float mixture_pdf;
     return scatter(s,wo,wi,MIXED,pdf,mixture_pdf);
 }
 
-vec3 sample_direction(Surface s, vec3 wo, bool glossy, out bool specular_draw) {
+vec3 sample_direction(Surface s, vec3 wo, bool glossy, bool matte, out bool specular_draw) {
     float u = random01();
-    specular_draw = random01() < SPECULAR_CHANCE && glossy;
+    specular_draw = (random01() < SPECULAR_CHANCE || !matte) && glossy;
     if (!specular_draw) return around(s.normal, sqrt(u));
     float cosine = sqrt((1.0-u) / (1.0+(alpha_squared(s.roughness)-1.0)*u));
     return reflect(-wo, around(s.normal, cosine));
@@ -697,11 +700,14 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool prim
     vec3 result = vec3(0.0);
     vec3 throughput = vec3(1.0);
     int reflections = primary_mirror ? 1 : 0;
+    int diffuse_events = 0;
     for (int bounce = 0; bounce < MAX_BOUNCES; ++bounce) {
         // Stop at the opaque boundary without erasing earlier bounces.
         if (s.absorber) break;
-        bool continuation = bounce + 1 < MAX_BOUNCES;
+        int remaining = MAX_BOUNCES - bounce - 1;
         bool glossy = reflections < REFLECTION_DEPTH;
+        bool matte = diffuse_events < GI_DEPTH;
+        bool continuation = remaining > 0 && (glossy || matte);
         if (s.mirror) {
             // Secondary mirrors consume a vertex and have no competing
             // direct-light PDF. Bound parallel facing mirrors by the same cap.
@@ -718,10 +724,9 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool prim
             continue;
         }
         vec3 wo = -ray;
-        // Use light sampling alone when visibility is disabled or diffuse
-        // continuation cannot estimate the full direct highlight. Suppress
-        // the corresponding BSDF-hit emission below, but keep indirect light.
-        bool emitter_mis = continuation && glossy && SHADOW_SAMPLES > 0;
+        // A single lobe cannot compete with the full direct BSDF. In that
+        // case use light sampling alone and suppress BSDF-hit emission below.
+        bool emitter_mis = continuation && glossy && matte && SHADOW_SAMPLES > 0;
         // Multiply the moving primary's existing four draws across paths.
         // Each draw keeps the same MIS partition against one continuation.
         int draws = moving_primary && bounce == 0 ? 4 / PATH_SAMPLES : 1;
@@ -743,14 +748,16 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool prim
         if (view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);
         if (!continuation) break;
         bool specular_draw;
-        ray = sample_direction(s,wo,glossy,specular_draw);
-        // Keep the low-variance mixture whenever every remaining interaction
-        // could reflect. Otherwise a diffuse draw must carry no GGX energy.
+        ray = sample_direction(s,wo,glossy,matte,specular_draw);
+        // Mix only when neither cap can restrict any remaining path. Otherwise
+        // each draw carries just the energy of the event it consumes.
         int lobe = MIXED;
         if (!glossy) lobe = DIFFUSE_ONLY;
-        else if (REFLECTION_DEPTH - reflections < MAX_BOUNCES - bounce - 1)
+        else if (!matte) lobe = GGX_ONLY;
+        else if (REFLECTION_DEPTH - reflections < remaining || GI_DEPTH - diffuse_events < remaining)
             lobe = specular_draw ? DRAW_GGX : DRAW_DIFFUSE;
         if (specular_draw) ++reflections;
+        else ++diffuse_events;
         float pdf, mixture_pdf;
         vec3 weighted = scatter(s,wo,ray,lobe,pdf,mixture_pdf);
         if (pdf <= 0.0) break;

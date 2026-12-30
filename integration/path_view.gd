@@ -22,6 +22,7 @@ var path_vertices := Scene.MAX_PATH_VERTICES
 var path_samples := 1
 var reflection_depth := 4
 var shadow_samples := 1
+var gi_depth := 3
 var trace_limit := Images.INPUT
 # An optional provider must confirm this exact pair before match creation.
 var agreed_input := Vector2i.ZERO
@@ -998,7 +999,7 @@ func _start(rd: RenderingDevice, extent: Vector2i, packet: Dictionary, moving: i
     _atlas_source = pack.atlas
     _capacity = maxi(_capacity, needed)
     if not _scene.start(packet.epoch, extent, pack.world, _capacity, pack.materials, _image, pack.uv,
-            path_vertices, path_samples, reflection_depth, shadow_samples):
+            path_vertices, path_samples, reflection_depth, shadow_samples, gi_depth):
         return _fallback("scene_" + _scene.last_error, packet.epoch)
     if not _motion.start(_scene): return _fallback("motion_start", packet.epoch)
     if not raw_path and not _resolve.start(_scene, _motion): return _fallback("resolve_start", packet.epoch)
