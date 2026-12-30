@@ -420,10 +420,63 @@ static void desktop_receipts(void) {
     InterlockedExchange(&slot->state, 0);
     assert(InterlockedCompareExchange(&bus->slots[1].state, 3, 2) == 2);
     assert(qr_cpu_valid(&f->slots[1]) && f->slots[1].number == 9 && f->slots[1].id == missing - 1);
+    assert(!qr_cpu_stale_untimed(&reader, f, bus, 1, 10, 5));
     qr_cpu_read(&reader, f, bus, 1);
     assert(!qr_cpu_take(&reader, bus, 9, 5, &out) && !reader.cached.version);
     assert(reader.last_number == 10 && reader.last_id == missing + 1 && reader.last_input == 7);
     InterlockedExchange(&bus->slots[1].state, 0);
+
+    // Replay scene 9 as an untimed startup packet stranded behind scene 10.
+    // A fresh scene in slot zero leaves the next exact claim no room.
+    QRSlot *second = &bus->slots[1];
+    for (unsigned j = 0; j < 2; ++j) {
+        QRSlot *s = &bus->slots[j];
+        assert(InterlockedCompareExchange(&s->state, 1, 0) == 0);
+        s->number = header[13] = j ? 9 : 11;
+        memcpy(s->data, header, sizeof(header));
+        qr_cpu_publish(renderer, j, s->number, 5);
+        InterlockedExchange(&s->state, 2);
+    }
+    const uint64_t exact = predicted(client, 5);
+    const QRFrameReader committed = reader;
+    assert(qr_cpu_acquire_slot(renderer, bus) == -1);
+    assert(!qr_cpu_stale_untimed(&reader, f, bus, 1, 10, 5));
+    assert(InterlockedCompareExchange(&second->state, 3, 2) == 2);
+    assert(!qr_cpu_stale_untimed(NULL, f, bus, 1, 10, 5));
+    assert(!qr_cpu_stale_untimed(&reader, f, bus, 1, 11, 5));
+    assert(!qr_cpu_stale_untimed(&reader, f, bus, 1, 10, 4));
+    QRFrameReader invalid_reader = committed;
+    invalid_reader.last_epoch = 4;
+    assert(!qr_cpu_stale_untimed(&invalid_reader, f, bus, 1, 10, 5));
+    invalid_reader.last_epoch = 5;
+    invalid_reader.last_id = 0;
+    assert(!qr_cpu_stale_untimed(&invalid_reader, f, bus, 1, 10, 5));
+    const unsigned invalid[] = {0, 10, 11};
+    for (unsigned i = 0; i < 3; ++i) {
+        second->number = header[13] = invalid[i];
+        memcpy(second->data, header, sizeof(header));
+        assert(!qr_cpu_stale_untimed(&reader, f, bus, 1, 10, 5));
+    }
+    second->number = header[13] = 9;
+    memcpy(second->data, header, sizeof(header));
+    for (unsigned i = 0; i < 4; ++i) {
+        second->data[offsets[i]] ^= 1;
+        assert(!qr_cpu_stale_untimed(&reader, f, bus, 1, 10, 5));
+        second->data[offsets[i]] ^= 1;
+    }
+    unsigned char *timing = (unsigned char *)&f->slots[1];
+    for (unsigned i = 0; i < sizeof(QRFrameTiming); ++i) {
+        timing[i] = 1;
+        assert(!qr_cpu_stale_untimed(&reader, f, bus, 1, 10, 5));
+        timing[i] = 0;
+    }
+    assert(qr_cpu_stale_untimed(&reader, f, bus, 1, 10, 5));
+    assert(!memcmp(&reader, &committed, sizeof(reader)) && slot->state == 2 && second->state == 3);
+    InterlockedExchange(&second->state, 0);
+    assert(qr_cpu_acquire_slot(renderer, bus) == 1 && client->pending.id == exact);
+    assert(slot->state == 2 && second->state == 1);
+    InterlockedExchange(&second->state, 0);
+    InterlockedExchange(&slot->state, 0);
     producer_reservation(client, renderer, bus);
     assert(VirtualFree(bus, 0, MEM_RELEASE));
     assert(UnmapViewOfFile(client) && UnmapViewOfFile(renderer));

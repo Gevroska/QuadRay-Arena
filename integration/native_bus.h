@@ -231,6 +231,18 @@ static inline void qr_cpu_read(QRFrameReader *reader, QRLatencyFrames *f, QRBus 
     if (t.input_id) reader->last_input = t.input_id;
 }
 
+// The sole reader owns index (state 3). A loading scene can remain ready
+// in the second slot after newer timed scenes were consumed from the first.
+// Only a committed reader in the same epoch can retire that untimed packet.
+// The caller retains ownership and must release the slot itself.
+static inline int qr_cpu_stale_untimed(const QRFrameReader *reader, QRLatencyFrames *f, QRBus *bus,
+                                       unsigned index, uint32_t last, uint32_t epoch) {
+    static const unsigned char untimed[sizeof(QRFrameTiming)] = {0};
+    return reader && reader->last_id && epoch && reader->last_epoch == epoch &&
+        reader->last_number == last && qr_cpu_scene_epoch(f, bus, index) == epoch &&
+        bus->slots[index].number < last && !memcmp(&f->slots[index], untimed, sizeof(untimed));
+}
+
 // The sole reader owns index (state 3). If a newer scene arrived first
 // in slot order, leave it ready and take the requested scene instead.
 // Only the subsequent read after copying may advance the real reader.

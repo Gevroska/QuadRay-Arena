@@ -26,6 +26,8 @@ An integrated host may call `qr_cpu_unpaced` on the simulation thread after pred
 
 `qr_cpu_acquire_slot` never waits or evicts a scene. A requested view may try both slots, even with Reflex Off. If neither allowed slot is available, the producer increments the skip counter once without issuing a scene sequence. A busy second slot can still cause a miss. Keep the original frame IDs and retire incomplete marker chains through the host's recovery path.
 
+A loading scene without timing can occupy the second slot while the first repeatedly supplies newer frames. An integrated host may use `qr_cpu_stale_untimed` during idle polling. First confirm that the latest accepted sequence equals the committed reader sequence and atomically claim a ready slot (state 2 to 3). The helper requires an older scene in the same live epoch, a valid packet header and an entirely empty timing record. It leaves the reader and slot unchanged. Recheck the epoch before releasing a verified stale packet to state 0. Otherwise restore state 2 or apply the separate timed-scene checks. Never advance the reader or issue a presentation receipt for a discarded packet.
+
 ## Native Vulkan Reflex
 
 The optional `QR_LATENCY_VULKAN` build uses external Vulkan headers. The [Khronos extension guide](https://docs.vulkan.org/refpages/latest/refpages/source/VK_NV_low_latency2.html) describes prerequisites and revision changes. This backend uses the [native Vulkan route described by NVIDIA](https://docs.nvidia.com/datacenter/tesla/pdf/Driver_Installation_Guide.pdf). It loads no vendor plugin, contacts no service and requires no Streamline session. Prevent simultaneous control by another latency provider.
