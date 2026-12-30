@@ -13,6 +13,9 @@ var actors := PackedByteArray()
 # opaque bases a dictionary with "roughness" and "metallic" R8 arrays.
 # Optional "normal_xy" adds two interleaved bytes per texel (+U, +V).
 var roughness_source := Callable()
+# Same response format with a fifth argument, the opaque shader use ID.
+# When set, only tagged slots participate. Legacy lookups never see tags.
+var material_use_source := Callable()
 var revision := 0
 var last_error := ""
 
@@ -121,7 +124,8 @@ func update(generation: int, packet: PackedByteArray, moving: PackedByteArray,
                 merged.encode_s32(p + word * 4, key[word])
         _rebase(merged, Atlas.PREFIX, 0, indices)
     # Actor additions reuse the static vertices aligned on first publication.
-    if not candidate.build_pair(world, merged, generation, fetch, pack.packed_tiles, roughness_source):
+    if not candidate.build_pair(world, merged, generation, fetch, pack.packed_tiles,
+            roughness_source, material_use_source):
         return _fail(candidate.last_error)
 
     _source = world.slice(0, Atlas.prefix(world))

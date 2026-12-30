@@ -15,6 +15,8 @@ const MAX_MATERIALS := 8192
 const PREFIX := 32 + MAX_MATERIALS * 16
 const STATIC_PREFIX := PREFIX + MAX_MATERIALS * UV_BYTES
 const TEXTURE_SLOTS := 8192
+const USE_TAG := 0xa000 # Static v2 only. Bits 16..31 hold a nonzero use ID.
+const IMAGE_MASK := TEXTURE_SLOTS - 1
 const OVERLAY_MASK := 0x7ffc # Static material bits 2..14 hold a second texture ID.
 const BASE_UV := 0x8000 # With a cover, select paired rotation v1.
 const PLANAR_MIRROR := 2 # Static v2, no base texture or emission.
@@ -79,8 +81,14 @@ static func _valid_material(packet: PackedByteArray, pos: int, moving := false) 
     var flags := packet.decode_u32(pos + 4)
     var cutoff := packet.decode_float(pos + 8)
     var roughness := packet.decode_float(pos + 12)
-    if id >= TEXTURE_SLOTS or not (roughness >= 0.0 and roughness <= 1.0):
+    if not (roughness >= 0.0 and roughness <= 1.0):
         return false
+    if id >= TEXTURE_SLOTS:
+        # Only the producer can establish opaque coverage across all stages.
+        # _valid_uv checks that the tagged slot has no transform.
+        return (not moving and packet.decode_u32(4) == STATIC_VERSION
+                and (id & 0xe000) == USE_TAG and (id >> 16) != 0 and (id & IMAGE_MASK) != 0
+                and flags == 0 and cutoff == 0.0)
     if moving and packet.decode_u32(4) == ACTOR_VERSION:
         flags &= ~ACTOR_MASK
         if flags == ACTOR_UNLIT: return id > 0 and cutoff == 0.0
@@ -218,7 +226,8 @@ func build(packet: PackedByteArray, generation: int, fetch: Callable) -> bool:
 # Only pass previous for an extension of the same map with its already
 # aligned vertices. Texture IDs are immutable until the transport resets.
 func build_pair(packet: PackedByteArray, moving: PackedByteArray, generation: int,
-        fetch: Callable, previous: PackedTiles = null, roughness_source := Callable()) -> bool:
+        fetch: Callable, previous: PackedTiles = null, roughness_source := Callable(),
+        material_use_source := Callable()) -> bool:
     if previous != null and (previous == packed_tiles or previous.generation != generation
             or previous.image == null or previous.image.is_empty()):
         return _fail("texture_source")
@@ -235,7 +244,8 @@ func build_pair(packet: PackedByteArray, moving: PackedByteArray, generation: in
         count += extra
     if table.size() != count * 16:
         return _fail("material_table")
-    if not _build_atlas(table, count, base, fetch, previous, generation, roughness_source):
+    if not _build_atlas(table, count, base, fetch, previous, packet,
+            roughness_source, material_use_source):
         return false
 
     var start := prefix(packet)
@@ -494,7 +504,8 @@ func _align_walls(table: PackedByteArray, base: int) -> void:
             _align_run(walls, i, sizes[walls[i].material])
 
 func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable,
-        previous: PackedTiles, generation: int, roughness_source: Callable) -> bool:
+        previous: PackedTiles, packet: PackedByteArray, roughness_source: Callable,
+        material_use_source: Callable) -> bool:
     var tiles: Array[Tile] = []
     var lookup: Dictionary[int, Tile] = {}
     var reused := 0
@@ -505,6 +516,11 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
         var overlay := (table.decode_u32(i * 16 + 4) & OVERLAY_MASK) >> 2 if i < base else 0
         for layer in (2 if overlay else 1):
             var id := overlay if layer else table.decode_u32(i * 16)
+            if id >= TEXTURE_SLOTS:
+                # Normalize the copied table before color deduplication. The
+                # original static packet retains the selector across retries.
+                id &= IMAGE_MASK
+                table.encode_u32(i * 16, id)
             if lookup.has(id):
                 continue
             var tile := Tile.new()
@@ -546,7 +562,9 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
     # A response belongs to a material use, even when two uses share color.
     # Negative IDs are atlas-local and can never alias a transport texture.
     var mapped := false
-    if (previous.has_roughness if previous != null else roughness_source.is_valid()):
+    var by_use := material_use_source.is_valid()
+    if (previous.has_roughness if previous != null else (by_use or roughness_source.is_valid())):
+        var generation := packet.decode_u32(8)
         for i in base:
             var id := -1 - i
             var image_id := table.decode_u32(i * 16)
@@ -555,6 +573,8 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
             if (not image_id or flags != 0
                     or (color.solid_black and table.decode_float(i * 16 + 8) == 0.0)):
                 continue
+            var use_id := packet.decode_u32(32 + i * 16) >> 16 if previous == null else 0
+            if previous == null and by_use != (use_id != 0): continue
             var tile := Tile.new()
             tile.id = id
             tile.size = color.size
@@ -568,7 +588,8 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
                     return _fail("roughness_material")
                 reused += 1
             else:
-                var response: Variant = roughness_source.call(generation, i, image_id, tile.size)
+                var response: Variant = (material_use_source.call(generation, i, image_id, tile.size, use_id)
+                        if by_use else roughness_source.call(generation, i, image_id, tile.size))
                 if response == null: continue
                 var paired := response is Dictionary
                 tile.has_normal = paired and response.has("normal_xy")

@@ -64,12 +64,18 @@ func _reject(generation: int, world: PackedByteArray, moving: PackedByteArray,
             and not cache.last_error.is_empty() and calls == fetches
             and cache.revision == revision and cache.pack == before and cache.actors.is_empty())
 
-func _run() -> String:
-    var legacy := _packet(7, [1, 2])
+static func _static_packet(legacy: PackedByteArray) -> PackedByteArray:
     var world := legacy.slice(0, PREFIX)
-    world.resize(Cache.Atlas.STATIC_PREFIX)
+    var records := PackedByteArray()
+    records.resize(Cache.Atlas.STATIC_PREFIX - PREFIX)
+    records.fill(0)
+    world.append_array(records)
     world.append_array(legacy.slice(PREFIX))
     world.encode_u32(4, Cache.Atlas.STATIC_VERSION)
+    return world
+
+func _run() -> String:
+    var world := _static_packet(_packet(7, [1, 2]))
     world.encode_u32(36, 1 | (2 << 2))
     var transform := PackedFloat32Array([-0.5, 0.125, 1.0, 3.0, 0.75, -1.0, 0.5, 0.25])
     for i in transform.size(): world.encode_float(PREFIX + 4*i, transform[i])
@@ -203,12 +209,7 @@ func _inverse_cutout() -> String:
     var legacy := _packet(12, [1])
     legacy.encode_float(40, -0.5)
     if not _reject(12, legacy, empty): return "legacy_inverse_world"
-    var world := legacy.slice(0, PREFIX)
-    world.resize(Cache.Atlas.STATIC_PREFIX)
-    world.fill(0)
-    for i in 48: world[i] = legacy[i]
-    world.encode_u32(4, Cache.Atlas.STATIC_VERSION)
-    world.append_array(legacy.slice(PREFIX))
+    var world := _static_packet(legacy)
     var slots := _packet(12, [1,1,1])
     slots.encode_u32(4, Cache.Atlas.ACTOR_VERSION)
     slots.encode_float(40, -0.5)
@@ -363,12 +364,92 @@ func _roughness() -> String:
         return "metallic_cutout"
     return ""
 
+func _material_uses() -> String:
+    var local := Cache.new()
+    var legacy: Array[int] = []
+    var seen: Array[int] = []
+    local.roughness_source = func(_epoch, slot, _id, _size):
+        legacy.append(slot)
+        return PackedByteArray([31])
+    local.material_use_source = func(epoch, slot, id, size, use_id):
+        if epoch != 11 or id != 8191 or size != Vector2i.ONE: return false
+        seen.append(slot)
+        seen.append(use_id)
+        if use_id == 42: return null
+        if use_id == 1: return PackedByteArray([71])
+        return {"roughness": PackedByteArray([92]), "metallic": PackedByteArray([173])}
+
+    var world := _static_packet(_packet(11, [8191, 8191, 8191, 8191, 8191]))
+    world.encode_u32(32, 0x0001bfff)
+    world.encode_u32(48, 0xffffbfff)
+    world.encode_u32(64, 0x002abfff)
+    world.encode_float(104, 0.5) # Untagged cutout.
+    # A second triangle of the first use shares its slot and response.
+    world.append_array(world.slice(Cache.Atlas.STATIC_PREFIX, Cache.Atlas.STATIC_PREFIX + 120))
+    world.encode_u32(12, 6)
+    world.encode_u32(20, 6)
+    var original := world.duplicate()
+    calls.clear()
+    if (not local.update(11, world, empty, _fetch) or calls != [8191] or world != original
+            or local.pack.world != world.slice(Cache.Atlas.STATIC_PREFIX)):
+        return "use_setup"
+    var initial := local.pack
+    local.material_use_source = Callable()
+    calls.clear()
+    if (not local.update(11, empty, _packet(11, [3, 8191]), _fetch) or calls != [3]
+            or local.pack.atlas == initial.atlas or local.pack.world != initial.world
+            or seen != [0, 1, 1, 65535, 2, 42] or not legacy.is_empty()):
+        return "use_growth"
+    for pack in [initial, local.pack]:
+        var table: PackedByteArray = pack.materials
+        for i in range(0, table.size(), 48):
+            var mapped := (table.decode_u32(i + 40) & Cache.Atlas.ROUGHNESS_TILE) != 0
+            if mapped != (i < 96): return "use_mapping"
+            if not mapped: continue
+            var sample: Color = pack.atlas.get_pixel(table.decode_u32(i + 32) >> 16,
+                    table.decode_u32(i + 36) >> 16)
+            if (sample.r8 != (71 if i == 0 else 92)
+                    or (i == 48 and sample.g8 != 173)):
+                return "use_pixels"
+    local.clear()
+    if (not local.update(11, world, empty, _fetch) or legacy != [3, 4]
+            or local.pack.materials.decode_u32(40) & Cache.Atlas.ROUGHNESS_TILE):
+        return "use_legacy"
+    local.clear()
+    local.roughness_source = Callable()
+    if not local.update(11, world, empty, _fetch) or local.pack.packed_tiles.has_roughness:
+        return "use_unset"
+    return ""
+
+func _invalid_uses() -> String:
+    var plain := _packet(12, [1])
+    var world := _static_packet(plain)
+    world.encode_u32(32, 0x0001a001)
+    var atlas := Cache.Atlas.new()
+    calls.clear()
+    for pair in [[32, 0xa001], [32, 0x10001], [32, 0x18001], [32, 0x1e001],
+            [32, 0x1a000], [36, 1], [36, 0x10001], [36, 5], [40, 0x3f000000],
+            [40, 0xbf000000], [PREFIX, 0x3f800000]]:
+        var bad := world.duplicate()
+        bad.encode_u32(pair[0], pair[1])
+        if atlas.build(bad, 12, _fetch): return "use_invalid"
+    var other := plain.duplicate()
+    other.encode_u32(32, 0x0001a001)
+    if atlas.build(other, 12, _fetch) or atlas.build_pair(plain, other, 12, _fetch):
+        return "use_compact"
+    other.encode_u32(4, Cache.Atlas.ACTOR_VERSION)
+    if atlas.build_pair(plain, other, 12, _fetch) or not calls.is_empty():
+        return "use_actor"
+    return ""
+
 func _initialize() -> void:
     var failure := _run()
     if failure.is_empty(): failure = _actor_masks()
     if failure.is_empty(): failure = _inverse_cutout()
     if failure.is_empty(): failure = _repack()
     if failure.is_empty(): failure = _roughness()
+    if failure.is_empty(): failure = _material_uses()
+    if failure.is_empty(): failure = _invalid_uses()
     if failure.is_empty():
         print("QR_PATH_MATERIALS_OK")
         quit(0)

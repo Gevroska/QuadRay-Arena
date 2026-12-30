@@ -192,6 +192,12 @@ func _walls() -> String:
     var original := packet.duplicate()
     if not result.build(packet, 7, _fetch) or packet != original or result.world != expected:
         return "wall_run"
+    var tagged := packet.duplicate()
+    tagged.encode_u32(32, 0x0001a00b)
+    var source := func(_epoch, _slot, _id, _size, _use_id): return image.slice(0, 64 * 64)
+    if (not result.build_pair(tagged, PackedByteArray(), 7, _fetch, null, Callable(), source)
+            or result.world != expected or not result.packed_tiles.has_roughness):
+        return "wall_use"
     # The actor material cache reuses the already aligned static world.
     var rebuild := packet.slice(0, Atlas.STATIC_PREFIX)
     rebuild.append_array(result.world)

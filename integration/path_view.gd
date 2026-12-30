@@ -13,6 +13,9 @@ var _cache := preload("res://path_materials.gd").new()
 var roughness_source: Callable:
     get: return _cache.roughness_source
     set(value): _cache.roughness_source = value
+var material_use_source: Callable:
+    get: return _cache.material_use_source
+    set(value): _cache.material_use_source = value
 var _received := 0
 var _retired := 0
 var _exercise := "--exercise" in OS.get_cmdline_user_args()

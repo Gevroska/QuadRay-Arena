@@ -336,6 +336,7 @@ func _world(renderer: Variant, data: PackedByteArray) -> bool:
                 data.decode_u32(p+108) != 0, 1, overlay, overlay and data.decode_u32(p+140) != 1)
         if not pipeline.is_valid(): return false
         states.append(pipeline)
+    if _mode == "enhanced": renderer.prepare_material_uses(data, first, split)
     var dl := _rd.draw_list_begin(_grid._fb, RenderingDevice.DRAW_CLEAR_ALL,
             PackedColorArray([Color(0.015,0.024,0.033,1), Color(0,0,0,0)]), 1.0, 0)
     if dl == RenderingDevice.INVALID_ID: return false
@@ -355,11 +356,11 @@ func _world(renderer: Variant, data: PackedByteArray) -> bool:
         if states[i] != last:
             _rd.draw_list_bind_render_pipeline(dl, states[i])
             last = states[i]
-        _rd.draw_list_bind_uniform_set(dl, renderer.images[a][1], 0)
-        _rd.draw_list_bind_uniform_set(dl, renderer.images[b][2], 1)
-        _rd.draw_list_bind_uniform_set(dl, renderer.mesh_set, 2)
         var pc := world_push(data, p, shift, _mode != "faithful")
         renderer.material_push(pc, data, p, a, _mode == "enhanced")
+        _rd.draw_list_bind_uniform_set(dl, renderer.material_set(pc, data, p, a), 0)
+        _rd.draw_list_bind_uniform_set(dl, renderer.images[b][2], 1)
+        _rd.draw_list_bind_uniform_set(dl, renderer.mesh_set, 2)
         _rd.draw_list_set_push_constant(dl, pc, 128)
         _rd.draw_list_draw(dl, false, 1, data.decode_u32(p + 112))
     _rd.draw_list_end()

@@ -209,6 +209,46 @@ static int qr_world_stretch(const texModInfo_t *mod) {
            mod->wave.base - fabs(mod->wave.amplitude) >= 0.125;
 }
 
+#ifdef QR_MATERIAL_USE
+// Both callers pass the effective shader after exactly one remap. A local
+// resolver supplies a reviewed selector, never a pointer or a resource name.
+// Do not infer coverage from a texture or the state of the first pass alone.
+static unsigned qr_world_use(const shader_t *shader, const unsigned *ids, unsigned image) {
+    if (!shader || !image || image > QR_WORLD_IMAGE_MASK || shader->sort != SS_OPAQUE ||
+        shader->numUnfoggedPasses != 1 || shader->isSky || shader->defaultShader ||
+        shader->numDeforms || shader->polygonOffset || shader->qr_surface_light) return 0;
+    const shaderStage_t *stage = shader->stages[0];
+    if (!stage || !stage->active || stage->isDetail || stage->stateBits != GLS_DEPTHMASK_TRUE ||
+        (stage->rgbGen != CGEN_IDENTITY && stage->rgbGen != CGEN_IDENTITY_LIGHTING) ||
+        (stage->alphaGen != AGEN_IDENTITY && stage->alphaGen != AGEN_SKIP) ||
+        qr_world_layer_image(stage->bundle, 0, 0, ids) != image) return 0;
+    for (int i = 1; i < MAX_SHADER_STAGES; ++i)
+        if (shader->stages[i]) return 0;
+    if (shader->multitextureEnv) {
+        if (shader->multitextureEnv != GL_MODULATE ||
+            !qr_world_layer_image(stage->bundle + 1, 1, 0, ids)) return 0;
+    } else if (!qr_world_single_layer(stage)) return 0;
+    unsigned use = QR_MATERIAL_USE(shader);
+    return use <= 65535u ? use : 0;
+}
+
+// Verify the actual GL units as two distinct bindings. Different registered
+// images can share an ID after content deduplication.
+static inline unsigned qr_draw_use(const shader_t *shader, const unsigned *ids,
+                                   unsigned first, unsigned second, unsigned combine,
+                                   unsigned tex0, unsigned tex1, int environment) {
+    unsigned use = qr_world_use(shader, ids, first);
+    if (!use) return 0;
+    const textureBundle_t *bundle = shader->stages[0]->bundle;
+    if (tex0 != bundle->image[0]->texnum) return 0;
+    if (shader->multitextureEnv) {
+        if (combine != 1 || environment != GL_MODULATE || tex1 != bundle[1].image[0]->texnum ||
+            second != qr_world_texture_id(bundle[1].image[0], ids)) return 0;
+    } else if (combine || second) return 0;
+    return QR_DRAW_USE_V1 | use;
+}
+#endif
+
 // A lightmapped surface can carry one moving pulse, or a stationary pulse
 // followed by a moving glow. GL1 may fold just the lightmap into the base.
 // Both additive draws already reach the camera with the original vertex
@@ -628,10 +668,16 @@ typedef struct {
 
 static int qr_world_intern_uv(QRWorld *out, QRWorldLookup *lookup, QRWorldMaterial material,
                               QRWorldUV uv) {
-    uint16_t *head = &lookup->first[material.texture];
+    unsigned image = material.texture;
+#ifdef QR_MATERIAL_USE
+    if ((image & 0xe000u) == QR_WORLD_USE_V1 && (image >> 16)) image &= QR_WORLD_IMAGE_MASK;
+#endif
+    if (image >= QR_TEXTURES) return -1;
+    uint16_t *head = &lookup->first[image];
     for (unsigned link = *head; link; link = lookup->next[link - 1]) {
         const QRWorldMaterial *saved = &out->table[link - 1];
-        if (saved->flags == material.flags && saved->cutoff == material.cutoff &&
+        if (saved->texture == material.texture && saved->flags == material.flags &&
+            saved->cutoff == material.cutoff &&
             !memcmp(&out->uv[link - 1], &uv, sizeof(uv)))
             return (int)link - 1;
     }
@@ -865,6 +911,12 @@ static int qr_world_append(QRWorld *out, QRWorldLookup *lookup, const bmodel_t *
             ++out->omitted;
             continue;
         }
+#ifdef QR_MATERIAL_USE
+        if (static_world && !material.flags && material.cutoff == 0.0f) {
+            unsigned use = qr_world_use(qr_world_shader(surface->shader), texture_ids, material.texture);
+            if (use) material.texture |= QR_WORLD_USE_V1 | (use << 16);
+        }
+#endif
         int index = static_world
             ? qr_world_intern_uv(out, lookup, material, uv)
             : qr_world_intern(out, lookup, material);

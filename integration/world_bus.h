@@ -7,6 +7,11 @@
 // material and static UV tables + triangles*120 bytes are copied into a Godot value.
 // All fields are little-endian. No names, paths, pointers or file handles.
 #define QR_WORLD_VERSION 0x51525702u
+// Material use v1. Only a plain opaque static image can carry a selector.
+// The low 13 bits still name the shared color. Legacy readers reject tagged IDs.
+#define QR_WORLD_USE_V1 0xa000u
+#define QR_WORLD_IMAGE_MASK 0x1fffu
+#define QR_DRAW_USE_V1 0x51550000u
 // Static v2 only. Low word 3 with positive surface light identifies
 // a separately composited glow. Exact flags 3 still denote sky.
 #define QR_WORLD_COMPOSITED 2u

@@ -68,6 +68,8 @@ The synthetic checker in `tools/boundary.py` documents the little-endian wire la
 - Each 144-byte draw stores a column-major model-view-projection matrix, depth range, first vertex, reserved float, stage and blend state, combine operation, reserved word, category, two texture IDs, cull and bias flags, vertex count, signed viewport rectangle and three extension words. These identify a projected light pass, the overlay class and an optional HUD role. The consumer maps clip space and viewport coordinates into Vulkan on the render thread.
 - An optional camera header contains eye, forward, left, up, half-angle tangents, caster vertex count and overflow. A flat array of binary32 XYZ triples follows. Only complete triangles are valid. No temporal history is transferred.
 
+Material use v1 reserves the draw word at byte 88 in desktop raster camera packets (`0x51520404`). Zero is unassigned. A qualified static world draw may carry `0x51550000 | use_id` with a nonzero 16-bit selector. If camera submission falls back the producer clears the word. The consumer overwrites it in the GPU copy before setting shading flags. Unknown or ineligible selectors leave base shading intact. The legacy checker still requires a zero reserved word in the earlier formats it accepts. See [material selection](scene.md#material-use-v1).
+
 This checker exercises independent synthetic packets. It provides no evidence of a match by itself. Reject version confusion, inconsistent sizes or counts, incomplete texture bindings, malformed spans, nonfinite geometry and truncated camera sections. Host and renderer checks remain separate.
 
 ## Classic single-player session v1

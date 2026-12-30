@@ -618,6 +618,14 @@
 +        if (backEnd.viewParms.isPortal || backEnd.viewParms.isMirror) d->spare[2]=6;
 +        else if (qr_in_scene) d->spare[2]=7;
 +    }
++#ifdef QR_MATERIAL_USE
++    // Byte 88 is consumed before copying GPU push constants. Only the
++    // main static world draw may select a material response.
++    if(qr_raster_enabled && d->spare[2]==1 && !d->kind && !d->bias &&
++       !backEnd.viewParms.isPortal && !backEnd.viewParms.isMirror && d->state==GLS_DEPTHMASK_TRUE)
++        d->enhanced=qr_draw_use(tess.shader,ids,d->primary,d->secondary,d->combine,
++                                tex,glState.currenttextures[1],glState.texEnv[1]);
++#endif
 +    d->depth[2]=(float)(h.geometry/32);
 +    d->count=n;
 +    QRVertex *v=(QRVertex *)(geometry+h.geometry);
@@ -642,6 +650,10 @@
 +    unsigned extra=tracing?qr_frame_size(available):0;
 +    int raster=qr_raster_enabled && !tracing && scene && qr_raster_views==1 &&
 +        available>=sizeof(qr_raster) && shared->connected;
++#ifdef QR_MATERIAL_USE
++    if(qr_raster_enabled && !raster)
++        for(unsigned j=0;j<h.draws;++j) calls[j].enhanced=0;
++#endif
 +    h.scene_bytes=scene+extra+(raster ? sizeof(qr_raster) : 0);
 +    {
 +        const int i=qr_cpu_acquire_slot(qr_render_frames,shared);

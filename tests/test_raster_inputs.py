@@ -536,7 +536,10 @@ func _exercise(renderer: Renderer, route: Planner) -> String:
     var first := cases.size()+12+METAL_CASES.size()
     issue = _normals(renderer,route,first)
     if not issue.is_empty(): return issue
-    return _presentation(renderer, route, first+NORMAL_CASES.size())
+    first += NORMAL_CASES.size()
+    issue = _material_uses(renderer,route,first)
+    if not issue.is_empty(): return issue
+    return _presentation(renderer, route, first+USE_CASES.size())
 
 func _panel(wall: Array, frame: int, id: int) -> PackedByteArray:
     var data := _scene([wall],frame)
@@ -765,6 +768,66 @@ func _normals(renderer: Renderer, route: Planner, frame: int) -> String:
             if results[label] > 5: return "normal negative " + label
         for label in ["malformed","faithful","back"]:
             if results[label] != 0: return "normal bypass " + label
+    renderer.material_light = Vector4.ZERO
+    return ""
+
+const USE_CASES := ["flat","mapped","repeat","other_image","missing","malformed","bad_repeat",
+        "untagged","zero","unknown","moving","cached_moving","faithful","epoch","disabled","legacy"]
+
+# Image 14 already has a legacy +U normal. A tagged draw must never inherit
+# it, even when the tagged provider is absent or rejects that particular use.
+func _material_uses(renderer: Renderer, route: Planner, frame: int) -> String:
+    var rd := renderer.rd
+    for bad in [[2,0],[0,2],[-1,0],[0,-1]]:
+        var tile := PackedInt32Array([1,1,bad[0],bad[1],-1]).to_byte_array()
+        if renderer.register_image(100,tile): return "invalid material sampler"
+    renderer.material_light = Vector4(0.8,0,-0.6,1)
+    for sr in [false,true]:
+        var size := route.input_size if sr else renderer.extent
+        var results := {}
+        var calls := []
+        renderer.material_use_source = func(image, dimensions, use_id):
+            calls.append(Vector2i(image,use_id))
+            if dimensions != Vector2i(2,1): return null
+            if use_id == 2: return null
+            if use_id == 3: return PackedByteArray([144])
+            var rough := PackedByteArray([144,144])
+            if use_id == 1 and image == 14: return rough
+            return {"roughness":rough,"metallic":PackedByteArray([0,0]),
+                    "normal_xy":PackedByteArray([185,128,185,128])}
+        for i in USE_CASES.size():
+            var label: String = USE_CASES[i]
+            var id := 13 if label == "other_image" else 14
+            var data := _panel([0x100,64.0,0.5,0xbf000000,1],frame+i,id)
+            data.encode_float(64+64+16,2.5)
+            var tag: int = {"mapped":0x5155ffff,"missing":0x51550002,"malformed":0x51550003,
+                    "bad_repeat":0x51550003,"untagged":0,"zero":0x51550000,"unknown":0x51560001,
+                    "moving":0x51550004,"faithful":0x51550005,"legacy":0}.get(label,0x51550001)
+            data.encode_u32(64+96+88,tag)
+            if label in ["moving","cached_moving"]: data.encode_u32(64+96+140,2)
+            # Keep the shared SR history in generation 1 for the presenter.
+            if label == "epoch" and not sr: data.encode_u32(56,2)
+            if label == "disabled": renderer.material_use_source = Callable()
+            var mode := "faithful" if label == "faithful" else "enhanced"
+            var issue := _draw_panel(renderer,route,data,mode,sr)
+            if not issue.is_empty(): return issue
+            var pixels := rd.texture_get_data(route._grid._resources[0] if sr else renderer.target,0)
+            var depth := rd.texture_get_data(route.device_depth if sr else renderer.zbuffer,0)
+            if pixels.size() != size.x*size.y*4 or depth.size() != pixels.size(): return "use size"
+            var p := 4*((size.y/2)*size.x+size.x/2)
+            if pixels[p+3] != 255 or depth.decode_float(p) != 0.75: return "use alpha/depth"
+            results[label] = pixels[p]
+        print("QR_RASTER_USE sr=",sr," taps=",results," calls=",calls)
+        var expected := [Vector2i(14,1),Vector2i(14,65535),Vector2i(13,1),
+                Vector2i(14,2),Vector2i(14,3)]
+        if not sr: expected.append(Vector2i(14,1))
+        if calls != expected: return "use admission"
+        for label in USE_CASES:
+            if label in ["flat","repeat","epoch"]:
+                if abs(results[label]-13) > 2: return "use flat " + label
+            elif label in ["mapped","other_image","legacy"]:
+                if abs(results[label]-52) > 3: return "use mapped " + label
+            elif results[label] != 0: return "use bypass " + label
     renderer.material_light = Vector4.ZERO
     return ""
 
@@ -1076,6 +1139,7 @@ int main(void) {
         self.assertEqual(result.stdout.count(b"QR_RASTER_RESPONSE sr="), 2)
         self.assertEqual(result.stdout.count(b"QR_RASTER_METAL sr="), 2)
         self.assertEqual(result.stdout.count(b"QR_RASTER_NORMAL sr="), 2)
+        self.assertEqual(result.stdout.count(b"QR_RASTER_USE sr="), 2)
         self.assertIn(b"QR_EFFECT_COVERAGE_OK", result.stdout)
         self.assertNotIn(b"ERROR:", result.stdout)
 

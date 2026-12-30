@@ -117,6 +117,7 @@ static char *COM_Parse(char **s) {
     *s = start + n + (quoted && start[n]);
     return token;
 }
+#define QR_MATERIAL_USE(shader) ((unsigned)(shader)->name[0])
 #include "world_extract.h"
 #include "sun_parser.h"
 #ifdef _WIN32
@@ -1586,6 +1587,58 @@ int main(void) {
         .points = {{0, 0, 7}, {4, 0, 7}, {0, 2, 7, -2.5f, 3.25f, 0.5f, 0.5f}},
         .indices = {2, 0, 1}
     };
+    // Two shader uses of the same image need separate response slots.
+    // Repeated and remapped instances of the first should still share.
+    {
+        shaderStage_t base = {.active = 1, .stateBits = GLS_DEPTHMASK_TRUE,
+            .bundle = {{.image = {&diffuse}, .tcGen = TCGEN_TEXTURE}}};
+        shader_t left = {.sort = SS_OPAQUE, .stages = {&base}, .numUnfoggedPasses = 1,
+                         .name = "A"};
+        shader_t right = left;
+        right.name[0] = 'B';
+        shader_t alias = {.remappedShader = &left};
+        msurface_t uses[] = {{&face.surfaceType, &left}, {&face.surfaceType, &right},
+                              {&face.surfaceType, &alias}};
+        bmodel_t section = {uses, 3};
+        assert(extract(&section) && world.materials == 2 && world.triangles == 3);
+        assert(world.table[0].texture == 0x0041a00cu && world.table[1].texture == 0x0042a00cu);
+        assert(world.vertices[0].material == 0 && world.vertices[3].material == 1 &&
+               world.vertices[6].material == 0);
+        assert(qr_draw_use(&left, texture_ids, 12, 0, 0, 7, 0, 0) == 0x51550041u);
+        assert(!qr_draw_use(&left, texture_ids, 12, 0, 0, 8, 0, 0));
+        assert(!qr_draw_use(&left, texture_ids, 12, 98, 1, 7, 8, GL_MODULATE));
+        left.multitextureEnv = GL_MODULATE;
+        base.bundle[1] = (textureBundle_t){.image = {&light}, .isLightmap = 1,
+                                          .tcGen = TCGEN_LIGHTMAP};
+        assert(qr_draw_use(&left, texture_ids, 12, 98, 1, 7, 8, GL_MODULATE) == 0x51550041u);
+        assert(!qr_draw_use(&left, texture_ids, 12, 98, 1, 7, 8, GL_ADD));
+        assert(!qr_draw_use(&left, texture_ids, 12, 98, 1, 7, 7, GL_MODULATE));
+        assert(!qr_draw_use(&left, texture_ids, 12, 12, 1, 7, 8, GL_MODULATE));
+        assert(!qr_draw_use(&left, texture_ids, 98, 12, 1, 8, 7, GL_MODULATE));
+        base.bundle[1].isLightmap = 0;
+        assert(!qr_world_use(&left, texture_ids, 12));
+        base.bundle[1] = (textureBundle_t){0};
+        left.multitextureEnv = 0;
+        base.alphaGen = AGEN_VERTEX;
+        assert(!qr_world_use(&left, texture_ids, 12));
+        base.alphaGen = AGEN_SKIP;
+        base.stateBits |= GLS_ATEST_GE_80;
+        assert(extract(&section) && world.materials == 1 && world.table[0].texture == 12);
+        base.stateBits = GLS_DEPTHMASK_TRUE | GLS_SRCBLEND_ONE;
+        assert(!qr_world_use(&left, texture_ids, 12));
+        base.stateBits = GLS_DEPTHMASK_TRUE;
+        left.numUnfoggedPasses = 2;
+        assert(!qr_world_use(&left, texture_ids, 12));
+        left.numUnfoggedPasses = 1;
+        left.stages[1] = &mask;
+        assert(!qr_world_use(&left, texture_ids, 12));
+        left.stages[1] = NULL;
+        left.qr_surface_light = 100;
+        assert(!qr_world_use(&left, texture_ids, 12));
+        left.qr_surface_light = 0;
+        left.name[0] = 0;
+        assert(extract(&section) && world.materials == 2 && world.table[0].texture == 12);
+    }
     shader_t portal = {.sort = SS_PORTAL};
     msurface_t window = {&face.surfaceType, &portal};
     bmodel_t room = {&window, 1};

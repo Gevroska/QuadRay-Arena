@@ -28,11 +28,27 @@ var samplers := {}
 # Before registration, provide a render-thread callback returning null, R8
 # roughness, or matching R8 roughness and metallic planes with optional
 # interleaved normal_xy (+U,+V, neutral 128). No CPU bytes are retained.
-# View-space direction toward a white light (right, up, forward), then intensity.
 var roughness_source: Callable
+# Optional render-thread override (image ID, original size, shader use ID).
+# Keep the provider stable for the generation. Null means no response.
+var material_use_source: Callable
+# View-space direction toward a white light (right, up, forward), then intensity.
 var material_light := Vector4.ZERO
 var _roughness: Dictionary[int, RID] = {}
 var _normal_maps: Dictionary[int, bool] = {}
+class MaterialUse:
+    var texture: RID
+    var binding: RID
+    var mapped := false
+
+var _uses: Dictionary[Vector2i, MaterialUse] = {}
+# Bound both rejected pairs and successful base-level response uploads by
+# the static scene limits. Mip chains use the original sampler policy.
+const MAX_USE_PAIRS := 8192
+const MAX_USE_TEXELS := 8192 * 8192
+var _use_texels := 0
+var _use_epoch := 0
+var _use_provider: Callable
 var cumulative := PackedInt64Array([0,0,0,0,0,0,0,0])
 var _reported_sky := false
 var _reported_detail := false
@@ -141,6 +157,7 @@ func register_image(id: int, b: PackedByteArray) -> bool:
     if w < 1 or h < 1 or w > 8192 or h > 8192 or b.size() != w*h*4+16: return false
     var edge := b.decode_u32(8)
     var mip := b.decode_u32(12)
+    if edge > 1 or mip > 1: return false
     var key := edge + 2*mip
     if not samplers.has(key):
         var state := RDSamplerState.new()
@@ -161,17 +178,11 @@ func register_image(id: int, b: PackedByteArray) -> bool:
     fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
     var tex := rd.texture_create(fmt,RDTextureView.new(),[img.get_data()])
     if not tex.is_valid(): return false
-    var u := RDUniform.new()
-    u.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
-    u.binding = 0
-    u.add_id(samplers[key])
-    u.add_id(tex)
-    var response := _roughness_image(id, w, h, mip != 0)
-    var r := RDUniform.new()
-    r.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
-    r.binding = 1
-    r.add_id(samplers[key])
-    r.add_id(response if response.is_valid() else tex)
+    var u := _sampled(0, samplers[key], tex)
+    var response := RID()
+    if not material_use_source.is_valid() and roughness_source.is_valid():
+        response = _response_image(roughness_source.call(id, Vector2i(w,h)), w, h, mip != 0)
+    var r := _sampled(1, samplers[key], response if response.is_valid() else tex)
     var a := rd.uniform_set_create([u,r],shader,0)
     var bset := rd.uniform_set_create([u],shader,1)
     if not a.is_valid() or not bset.is_valid():
@@ -182,8 +193,16 @@ func register_image(id: int, b: PackedByteArray) -> bool:
         _roughness[id] = response
         if rd.texture_get_format(response).format == RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM:
             _normal_maps[id] = true
-    images[id] = [tex,a,bset]
+    images[id] = [tex,a,bset,Vector3i(w,h,key)]
     return true
+
+static func _sampled(binding: int, sampler: RID, texture: RID) -> RDUniform:
+    var uniform := RDUniform.new()
+    uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+    uniform.binding = binding
+    uniform.add_id(sampler)
+    uniform.add_id(texture)
+    return uniform
 
 static func _pack_response(planes: Dictionary, count: int) -> PackedByteArray:
     var mapped := planes.has("normal_xy")
@@ -210,9 +229,7 @@ static func _pack_response(planes: Dictionary, count: int) -> PackedByteArray:
             bytes[offset+3] = xy[2*i+1]
     return bytes
 
-func _roughness_image(id: int, w: int, h: int, mip: bool) -> RID:
-    if not roughness_source.is_valid(): return RID()
-    var source: Variant = roughness_source.call(id, Vector2i(w,h))
+func _response_image(source: Variant, w: int, h: int, mip: bool) -> RID:
     var bytes: PackedByteArray
     var image_format := Image.FORMAT_R8
     var fmt := RDTextureFormat.new()
@@ -240,24 +257,94 @@ func _roughness_image(id: int, w: int, h: int, mip: bool) -> RID:
     if not rd.texture_is_format_supported_for_usage(fmt.format, fmt.usage_bits): return RID()
     return rd.texture_create(fmt,RDTextureView.new(),[img.get_data()])
 
-# Expand only the GPU copy. Leave the transport and both legacy layers intact.
-func material_push(pc: PackedByteArray, data: PackedByteArray, p: int, id: int, enhanced: bool) -> void:
-    pc.resize(128)
-    if not enhanced or not _roughness.has(id): return
-    if (not material_light.is_finite() or material_light.w <= 0.0
-            or material_light.w > 64.0 or not Vector3(material_light.x,
-            material_light.y,material_light.z).is_normalized()): return
+func _lit() -> bool:
+    return (material_light.is_finite() and material_light.w > 0.0
+            and material_light.w <= 64.0 and Vector3(material_light.x,
+            material_light.y,material_light.z).is_normalized())
+
+static func _material_draw(data: PackedByteArray, p: int) -> bool:
     if (data.decode_u32(60) != 0x51520404 or data.decode_u32(p+140) != 1
             or data.decode_u32(p+136) != 0 or data.decode_u32(p+92) != 0
             or data.decode_u32(p+80) != 0x100 or data.decode_u32(p+108) != 0
-            or not _full_world_view(data, p)): return
+            or not _full_world_view(data, p)): return false
     # The response is bound to the primary image. Modulation can retain
     # a separate lightmap without borrowing its sampler for the highlight.
     var combine := data.decode_u32(p + 84)
     var secondary := data.decode_u32(p + 100)
-    if not ((combine == 0 and secondary == 0) or (combine == 1 and secondary != 0)): return
-    pc.encode_u32(88, pc.decode_u32(88) | 8 | (16 if _normal_maps.has(id) else 0))
+    return (combine == 0 and secondary == 0) or (combine == 1 and secondary != 0)
+
+func _clear_uses() -> void:
+    for entry: MaterialUse in _uses.values():
+        if entry == null: continue
+        rd.free_rid(entry.binding)
+        rd.free_rid(entry.texture)
+    _uses.clear()
+    _use_texels = 0
+    _use_provider = Callable()
+    _use_epoch = 0
+
+# Run before either world draw list opens. Cache misses as well as successes.
+func prepare_material_uses(data: PackedByteArray, first: int, count: int) -> void:
+    if not material_use_source.is_valid() and _uses.is_empty(): return
+    var epoch := data.decode_u32(56)
+    if epoch != _use_epoch or material_use_source != _use_provider:
+        _clear_uses()
+        _use_provider = material_use_source
+        _use_epoch = epoch
+    if (not _use_provider.is_valid() or not epoch or epoch > 0x7fffffff
+            or data.decode_u32(60) != 0x51520404 or not _lit()): return
+    for i in count:
+        var p := first + i * 144
+        var tag := data.decode_u32(p+88)
+        if tag <= 0x51550000 or tag > 0x5155ffff: continue
+        var id := data.decode_u32(p+96)
+        var key := Vector2i(id, tag & 0xffff)
+        if (_uses.has(key) or not images.has(id) or not _material_draw(data,p)
+                or data.decode_u32(p+132) != 0): continue
+        if _uses.size() >= MAX_USE_PAIRS: break
+        _uses[key] = null
+        var info: Vector3i = images[id][3]
+        if info.x * info.y > MAX_USE_TEXELS - _use_texels: continue
+        var source: Variant = _use_provider.call(id,Vector2i(info.x,info.y),key.y)
+        var texture := _response_image(source, info.x, info.y, (info.z & 2) != 0)
+        if not texture.is_valid(): continue
+        var sampler: RID = samplers[info.z]
+        var binding := rd.uniform_set_create([_sampled(0,sampler,images[id][0]),
+                _sampled(1,sampler,texture)],shader,0)
+        if not binding.is_valid():
+            rd.free_rid(texture)
+            continue
+        var entry := MaterialUse.new()
+        entry.texture = texture
+        entry.binding = binding
+        entry.mapped = rd.texture_get_format(texture).format == RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+        _uses[key] = entry
+        _use_texels += info.x * info.y
+
+# Expand only the GPU copy. Byte 88 in the transport is never a GPU flag.
+func material_push(pc: PackedByteArray, data: PackedByteArray, p: int, id: int, enhanced: bool) -> void:
+    pc.resize(128)
+    if not enhanced: return
+    var tag := data.decode_u32(p+88)
+    var mapped := false
+    if tag:
+        if (tag <= 0x51550000 or tag > 0x5155ffff or data.decode_u32(p+132) != 0
+                or not material_use_source.is_valid() or _use_provider != material_use_source
+                or data.decode_u32(56) != _use_epoch): return
+        var entry: MaterialUse = _uses.get(Vector2i(id, tag & 0xffff))
+        if entry == null: return
+        mapped = entry.mapped
+    else:
+        if material_use_source.is_valid() or not _roughness.has(id): return
+        mapped = _normal_maps.has(id)
+    if not _lit() or not _material_draw(data,p): return
+    pc.encode_u32(88, pc.decode_u32(88) | 8 | (16 if mapped else 0))
     for k in 4: pc.encode_float(112 + k*4, material_light[k])
+
+func material_set(pc: PackedByteArray, data: PackedByteArray, p: int, id: int) -> RID:
+    if pc.decode_u32(88) & 8 and data.decode_u32(p+88):
+        return _uses[Vector2i(id, data.decode_u32(p+88) & 0xffff)].binding
+    return images[id][1]
 
 # A single-texture world glow has a spare sampler. Its full viewport
 # lets the draw carry the exact guide transform.
@@ -534,6 +621,8 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
         coverage = path_view.detail_coverage(shader)
         jitter = path_view.detail_jitter()
     raster_active = path_view == null and raster_sr != null and raster_sr.begin(self, data, mode, snapshot)
+    if not raster_active and mode == "enhanced":
+        prepare_material_uses(data, length+64, count)
     var dl := rd.draw_list_begin(fb,RenderingDevice.DRAW_CLEAR_ALL,PackedColorArray([Color(0.015,0.024,0.033,1),Color(0,0,0,0)]),1.0,0)
     if dl == RenderingDevice.INVALID_ID:
         fail("draw list")
@@ -586,7 +675,6 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
             rd.draw_list_bind_render_pipeline(dl,states[i])
             last = states[i]
             rd.draw_list_bind_uniform_set(dl,mesh_set,2)
-        rd.draw_list_bind_uniform_set(dl,images[first][1],0)
         var guided := traced and coverage.is_valid() and glow.has(i) and not layout.has(p)
         rd.draw_list_bind_uniform_set(dl,coverage if guided else images[second][2],1)
         var pc := data.slice(p,p+112)
@@ -601,6 +689,7 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
             pc.encode_float(68, pc.decode_float(68) * 0.0001)
         pc.encode_u32(88, 2 if status else int(mode!="faithful"))
         material_push(pc, data, p, first, mode == "enhanced" and not traced and not layout.has(p))
+        rd.draw_list_bind_uniform_set(dl,material_set(pc, data, p, first),0)
         if layout.has(p):
             for span: HudLayout.Span in layout[p]:
                 pc.encode_float(72, float(span.first))
@@ -674,6 +763,8 @@ func close() -> void:
     if path_view != null: path_view.close()
     if rt: rt.close()
     pipelines.close()
+    _clear_uses()
+    material_use_source = Callable()
     for id in images:
         for i in [1,2,0]: rd.free_rid(images[id][i])
     for rid: RID in _roughness.values(): rd.free_rid(rid)
