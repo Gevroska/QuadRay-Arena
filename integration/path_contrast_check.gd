@@ -25,6 +25,8 @@ static func check_roughness(probe) -> String:
     var size := Vector2i(64,64)
     var metallic_issue := _check_metallic(probe, world, size)
     if not metallic_issue.is_empty(): return "metallic_" + metallic_issue
+    var normal_issue := _check_normal_map(probe, world, size)
+    if not normal_issue.is_empty(): return "normal_" + normal_issue
     var center_light: Array[float] = []
     for pair: Array in [[], [64,192], [192,64], [64,64], [64,128,192,224]]:
         var tiled := pair.size() == 4
@@ -81,6 +83,104 @@ static func check_roughness(probe) -> String:
     print("QR_PATH_ROUGHNESS_OK center=", center_light)
     return ""
 
+# Reuse the metallic probe's clamped quad and direct lighting path. The
+# signed normal channels share the response tile, never the base alpha.
+static func _check_normal_map(probe, world: PackedByteArray, size: Vector2i) -> String:
+    const Atlas := preload("res://world_atlas.gd")
+    var fetch := func(_id):
+        var image := PackedInt32Array([2,1,1,0]).to_byte_array()
+        image.append_array(PackedByteArray([128,128,128,255, 128,128,128,255]))
+        return image
+    var source := func(_generation, _slot, _id, _size):
+        return {"roughness": PackedByteArray([128,128]), "metallic": PackedByteArray([0,0]),
+                "normal_xy": PackedByteArray([64,96, 192,160])}
+    var atlas := Atlas.new()
+    if not atlas.build_pair(world, PackedByteArray(), 1, fetch, null, source): return atlas.last_error
+    var fmt := RDTextureFormat.new()
+    fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+    fmt.width = atlas.atlas.get_width()
+    fmt.height = atlas.atlas.get_height()
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    var height := atlas.materials.decode_u32(44)
+    if not (height & NORMAL_TILE): return "missing_flag"
+    for field: Vector2i in [Vector2i(44,METALLIC_TILE), Vector2i(40,ROUGHNESS_TILE)]:
+        var bad: PackedByteArray = atlas.materials.duplicate()
+        bad.encode_u32(field.x, bad.decode_u32(field.x) & ~field.y)
+        if _valid_materials(bad, fmt): return "orphan_%d" % field.x
+    if _valid_mesh(atlas.world, 1, _kinds(atlas.materials)): return "actor"
+    var rd: RenderingDevice = probe.rd
+    fmt.usage_bits |= RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT
+    var tex := rd.texture_create(fmt, RDTextureView.new(), [atlas.atlas.get_data()])
+    if not tex.is_valid(): return "upload"
+    var issue := ""
+    for mode: String in ["mapped", "mirror_u", "degenerate", "disabled", "grazing"]:
+        if mode == "grazing":
+            # Tangent-only -V would pass the face and view tests on this smooth quad.
+            var origin := Vector2i(atlas.materials.decode_u32(32) >> 16, atlas.materials.decode_u32(36) >> 16)
+            for x in 2:
+                atlas.atlas.set_pixel(origin.x+x,origin.y,Color8(128,0,128,1))
+            if rd.texture_update(tex,0,atlas.atlas.get_data()) != OK:
+                issue = "grazing_upload"
+                break
+        var mesh: PackedByteArray = atlas.world.duplicate()
+        var table: PackedByteArray = atlas.materials.duplicate()
+        for p in range(0, mesh.size(), VERTEX_BYTES):
+            if mode == "mirror_u": mesh.encode_float(p+12, 1.0 - mesh.decode_float(p+12))
+            if mode == "degenerate": mesh.encode_float(p+16, 0.5)
+            if mode in ["degenerate", "grazing"]:
+                # Preserve the vertex normal even when it differs from the face.
+                mesh.encode_float(p+28, -0.8)
+                mesh.encode_float(p+36, 0.6)
+        if mode == "disabled": table.encode_u32(44, height & ~NORMAL_TILE)
+        if not probe.scene.start(1, size, mesh, 0, table, tex, atlas.uv, 1):
+            issue = "start_" + probe.scene.last_error
+        else:
+            issue = _normal_pixels(probe, size, mode)
+        probe.scene.close()
+        if probe.scene.last_error == "release_hit_range": issue = probe.scene.last_error
+        if not issue.is_empty():
+            issue = mode + "_" + issue
+            break
+    rd.free_rid(tex)
+    if issue.is_empty(): print("QR_PATH_NORMAL_MAP_OK")
+    return issue
+
+static func _normal_pixels(probe, size: Vector2i, mode: String) -> String:
+    var scene = probe.scene
+    var rd: RenderingDevice = probe.rd
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
+    # The +Y light is below the tilted shading horizon at x=48, but
+    # above the geometric horizon everywhere on the plane.
+    var point := PackedFloat32Array([0,20,0,0, 512,512,512,0]).to_byte_array()
+    if not scene.cast_frame(1, 1, camera, PackedByteArray(), point, Vector3.ZERO,
+            Vector2(0.5,0.5), Vector2(0.5,32)): return "cast_" + scene.last_error
+    var guide := rd.texture_get_data(scene.normals, 0)
+    var distance := rd.texture_get_data(scene.depth, 0)
+    var light := rd.texture_get_data(scene.radiance, 0)
+    if (guide.size() != size.x * size.y * 8 or distance.size() * 2 != guide.size()
+            or light.size() != guide.size()): return "readback"
+    var mapped := mode == "mapped" or mode == "mirror_u"
+    for x: int in [16,24,32,40,48]:
+        # U and V increase along +Y and +Z. Mirroring U reverses both
+        # texel order and tangent, so only the world Z tilt changes sign.
+        # At x=32 the two opposite texels interpolate to neutral (128,128).
+        var slope := Vector2(64,32) * ((32 - x) / (16.0 * 127.0)) if mapped else Vector2.ZERO
+        if mode == "mirror_u": slope.y = -slope.y
+        var expected := Vector3(-sqrt(1.0 - slope.length_squared()), slope.x, slope.y)
+        if mode in ["degenerate", "grazing"]: expected = Vector3(-0.8,0,0.6)
+        var offset := (32 * size.x + x) * 8
+        var actual := Vector3(guide.decode_half(offset), guide.decode_half(offset+2), guide.decode_half(offset+4))
+        var alpha := guide.decode_half(offset+6)
+        var z := distance.decode_float(offset >> 1)
+        var red := light.decode_half(offset)
+        if not actual.is_finite() or actual.distance_to(expected) > 0.001:
+            return "guide_%d_%s" % [x, actual]
+        if not is_finite(alpha) or absf(alpha - pow(128.0/255.0, 2)) > 0.001: return "roughness"
+        if not is_equal_approx(z, 8.0): return "depth_%d_%f" % [x, z]
+        if not is_finite(red) or red < 0.0 or (red == 0.0) != (mapped and x == 48):
+            return "light_%d_%f" % [x, red]
+    return ""
+
 # One clamped tile. Only metallic changes across the two texels.
 static func _check_metallic(probe, world: PackedByteArray, size: Vector2i) -> String:
     const Atlas := preload("res://world_atlas.gd")
@@ -103,9 +203,7 @@ static func _check_metallic(probe, world: PackedByteArray, size: Vector2i) -> St
         var bad: PackedByteArray = atlas.materials.duplicate()
         bad.encode_float(12, cutoff)
         if _valid_materials(bad, fmt): return "cutout"
-    var reserved: PackedByteArray = atlas.materials.duplicate()
-    reserved.encode_u32(44, reserved.decode_u32(44) | 0x8000)
-    if _valid_materials(reserved, fmt): return "reserved"
+    if atlas.materials.decode_u32(44) & NORMAL_TILE: return "unexpected_normal"
     var tex := rd.texture_create(fmt, RDTextureView.new(), [atlas.atlas.get_data()])
     if not tex.is_valid(): return "upload"
     var means: Array[Vector3] = []

@@ -13,6 +13,7 @@ const TRIANGLE_BYTES := 3 * VERTEX_BYTES
 const MATERIAL_BYTES := 48
 const ACTOR_UNLIT := 0x4000
 const ROUGHNESS_TILE := 0x8000 # Width bit 15, upper XY holds a second origin.
+const NORMAL_TILE := 0x8000 # Height bit 15, requires a metallic plane.
 const METALLIC_TILE := 0x4000 # Height bit 14, green is linear metallic.
 const PLANAR_MIRROR := 0x4000 # Width bit 14, static only.
 const ABSORBER := 0x8000
@@ -283,7 +284,7 @@ static func _valid_mesh(data: PackedByteArray, material_count: int,
 # X bits 30 and 31 hide actors from the camera and direct shadow rays respectively.
 # The atlas is RGBA8 UNORM, mip 0. Color uses sRGB and linear alpha.
 # Width bit 15 selects a linear data tile at upper XY instead of a cover.
-# Height bit 14 opts in to metallic on opaque data tiles. Height bit 15 is reserved.
+# Height bit 14 opts in to metallic on opaque data tiles. Height bit 15 adds tangent XY.
 static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> bool:
     if (fmt == null or fmt.texture_type != RenderingDevice.TEXTURE_TYPE_2D
             or fmt.samples != RenderingDevice.TEXTURE_SAMPLES_1
@@ -301,11 +302,11 @@ static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> boo
                     or data.decode_float(p+12) != 0.0 or data.decode_float(p+28) != 0.0
                     or _vector(data,p+16) != Vector3.ZERO or _vector(data,p) != Vector3.ONE):
                 return false
-        elif height & 0x8000: return false
+        elif (height & NORMAL_TILE) and not (height & METALLIC_TILE): return false
         if (height & METALLIC_TILE) and (not (width & ROUGHNESS_TILE) or data.decode_float(p+12) != 0.0):
             return false
         if width & ROUGHNESS_TILE:
-            # One linear roughness (R) and optional metallic (G) tile with the base dimensions.
+            # One base-sized response tile with optional metallic (G) and tangent XY (BA).
             # No covers, alternate coordinates or special shading in this layout.
             if ((width & 0x7fff0000) or (height & 0xffff0000) or ((x | y) & 0xc000c000)
                     or _vector(data,p+16) != Vector3.ZERO):

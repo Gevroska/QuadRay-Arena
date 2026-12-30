@@ -290,29 +290,35 @@ func _roughness() -> String:
     var ids: Array[int] = []
     var map := PackedByteArray([64])
     var metal := PackedByteArray([255])
-    var world := _packet(7, [1, 1, 1, 1])
+    var xy := PackedByteArray([31,177])
+    var world := _packet(7, [1, 1, 1, 1, 1])
     world.encode_float(72, 0.5)
     local.roughness_source = func(epoch, slot, id, size):
         if epoch != 7 or id != 1 or size != Vector2i.ONE: return false
         ids.append(slot)
         if slot == 1: return null
         if slot == 3: return {"metallic": metal, "roughness": map}
+        if slot == 4: return {"metallic": metal, "roughness": map, "normal_xy": xy}
         return map if slot == 0 else PackedByteArray([192])
     if not local.update(7, world, empty, _fetch): return "roughness_start"
     var initial := local.pack
-    if ids != [0,1,2,3]: return "roughness_slots"
+    if ids != [0,1,2,3,4]: return "roughness_slots"
     map[0] = 192
     metal[0] = 0
+    xy.fill(128)
     if not local.update(7, empty, _packet(7,[5]), _pixels): return "roughness_grow"
-    if ids != [0,1,2,3] or initial.atlas == local.pack.atlas: return "roughness_retry"
+    if ids != [0,1,2,3,4] or initial.atlas == local.pack.atlas: return "roughness_retry"
     for pack in [initial, local.pack]:
         var table: PackedByteArray = pack.materials
-        for slot in 4:
+        for slot in 5:
             var x := table.decode_u32(slot*48 + 32)
             var y := table.decode_u32(slot*48 + 36)
             var w := table.decode_u32(slot*48 + 40)
             var h := table.decode_u32(slot*48 + 44)
-            if h != (1 | Cache.Atlas.METALLIC_TILE if slot == 3 else 1):
+            var expected := 1
+            if slot >= 3: expected |= Cache.Atlas.METALLIC_TILE
+            if slot == 4: expected |= Cache.Atlas.NORMAL_TILE
+            if h != expected:
                 return "metallic_flag"
             if (w & Cache.Atlas.ROUGHNESS_TILE) != (0 if slot == 1 else Cache.Atlas.ROUGHNESS_TILE):
                 return "roughness_flag"
@@ -320,14 +326,20 @@ func _roughness() -> String:
             if slot == 1: continue
             var sample: Color = pack.atlas.get_pixel(x >> 16, y >> 16)
             if sample.r8 != (192 if slot == 2 else 64): return "roughness_value"
-            if sample.g8 != (255 if slot == 3 else 0): return "metallic_value"
-    if (local.pack.materials.decode_u32(4*48 + 40) & Cache.Atlas.ROUGHNESS_TILE
-            or local.pack.materials.decode_u32(4*48 + 44) & Cache.Atlas.METALLIC_TILE):
+            if sample.g8 != (255 if slot >= 3 else 0): return "metallic_value"
+            if slot == 4 and (sample.b8 != 31 or sample.a8 != 177): return "normal_value"
+    if (local.pack.materials.decode_u32(5*48 + 40) & Cache.Atlas.ROUGHNESS_TILE
+            or local.pack.materials.decode_u32(5*48 + 44) & (Cache.Atlas.METALLIC_TILE | Cache.Atlas.NORMAL_TILE)):
         return "roughness_actor"
     local.roughness_source = func(_epoch, _i, _id, _size): return PackedByteArray([1,2])
     if local.update(8, _packet(8,[1]), empty, _fetch) or local.last_error != "roughness_size":
         return "roughness_invalid"
     var invalid := [
+        [{"roughness": map, "normal_xy": xy}, "roughness_size"],
+        [{"roughness": map, "metallic": metal, "normal_xy": xy, "extra": 0}, "roughness_size"],
+        [{"roughness": map, "metallic": metal, "normal_xy": [0,128]}, "normal_size"],
+        [{"roughness": map, "metallic": metal, "normal_xy": metal}, "normal_size"],
+        [{"roughness": map, "metallic": metal, "normal_xy": null}, "normal_size"],
         [{"roughness": map}, "roughness_size"],
         [{"metallic": metal}, "roughness_size"],
         [{"roughness": map, "metallic": metal, "extra": 0}, "roughness_size"],

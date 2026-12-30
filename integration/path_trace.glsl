@@ -72,6 +72,7 @@ const uint NO_SHADOW = 0x80000000u;
 const uint ACTOR_UNLIT = 0x4000u; // Atlas X bit 14. No scene emission.
 const uint ABSORBER = 0x8000u; // Atlas X bit 15. Static, opaque, no scattering.
 const uint LIGHT_ONLY = 0x4000u; // Atlas Y bit 14, never part of a coordinate.
+const uint NORMAL_TILE = 0x8000u; // Height bit 15, signed tangent XY in BA.
 const uint METALLIC_TILE = 0x4000u; // Height bit 14, only on opaque response tiles.
 const float SPECULAR_CHANCE = 0.32;
 uint seed;
@@ -150,13 +151,13 @@ vec4 atlas_layer(vec2 st, uvec4 packed_rect, bool edge, bool cutout) {
 
 // Linear UNORM data, without tint or color transfer. Filter perceptual
 // roughness (R) before squaring it. Legacy RGBA8 tiles may have arbitrary G.
-vec2 response_tap(ivec2 p, ivec2 origin, ivec2 size, bool edge) {
+vec4 response_tap(ivec2 p, ivec2 origin, ivec2 size, bool edge) {
     ivec2 uv = edge ? clamp(p, ivec2(0), size - 1) : (p + size) % size;
-    return texelFetch(atlas, origin + uv, 0).rg;
+    return texelFetch(atlas, origin + uv, 0);
 }
 
-vec2 surface_response(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
-    if ((m.rect.z & 0x8000u) == 0u) return vec2(m.emission_roughness.a,0.0);
+vec4 surface_response(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
+    if ((m.rect.z & 0x8000u) == 0u) return vec4(m.emission_roughness.a,0.0,0.0,0.0);
     vec2 st = w.x*a.uv + w.y*b.uv + w.z*c.uv;
     bool edge = (m.rect.z & 0x80000000u) != 0u;
     ivec2 origin = ivec2(m.rect.xy >> 16u);
@@ -164,9 +165,9 @@ vec2 surface_response(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
     vec2 uv = (edge ? clamp(st, 0.0, 1.0) : fract(st)) * vec2(size) - 0.5;
     ivec2 p = ivec2(floor(uv));
     vec2 f = fract(uv);
-    vec2 lo = mix(response_tap(p,origin,size,edge), response_tap(p+ivec2(1,0),origin,size,edge), f.x);
-    vec2 hi = mix(response_tap(p+ivec2(0,1),origin,size,edge), response_tap(p+ivec2(1,1),origin,size,edge), f.x);
-    vec2 response = mix(lo,hi,f.y);
+    vec4 lo = mix(response_tap(p,origin,size,edge), response_tap(p+ivec2(1,0),origin,size,edge), f.x);
+    vec4 hi = mix(response_tap(p+ivec2(0,1),origin,size,edge), response_tap(p+ivec2(1,1),origin,size,edge), f.x);
+    vec4 response = mix(lo,hi,f.y);
     if ((m.rect.w & METALLIC_TILE) == 0u || m.tint_cutoff.a != 0.0) response.g = 0.0;
     return response;
 }
@@ -308,6 +309,29 @@ float projected_area(vec3 edge_cross, vec3 direction) {
     return 0.5 * float(emitter_count()) * abs(dot(edge_cross,direction));
 }
 
+// Build the frame from unwrapped UV differences, before any atlas addressing.
+// Only directions matter, so keep the sign of the inverse UV determinant.
+vec3 mapped_normal(Vertex a, Vertex b, Vertex c, vec2 encoded, vec3 n, vec3 g, vec3 outgoing) {
+    vec2 xy = clamp((encoded*255.0 - 128.0)/127.0,-1.0,1.0);
+    float z2 = 1.0-dot(xy,xy);
+    if (z2 <= 0.0 || all(lessThan(abs(xy),vec2(1e-6)))) return n;
+    vec2 ab = b.uv - a.uv, ac = c.uv - a.uv;
+    float det = ab.x*ac.y - ac.x*ab.y;
+    if (!(det*det > 1e-10*dot(ab,ab)*dot(ac,ac))) return n;
+    vec3 e = b.position - a.position, f = c.position - a.position;
+    vec3 du = sign(det)*(e*ac.y - f*ab.y);
+    vec3 dv = sign(det)*(f*ab.x - e*ac.x);
+    vec3 t = du - n*dot(n,du);
+    if (!(dot(t,t) > 1e-12*dot(du,du))) return n;
+    t = normalize(t);
+    vec3 bitangent = cross(n,t);
+    float handed = dot(bitangent,dv);
+    if (!(handed*handed > 1e-10*dot(dv,dv))) return n;
+    vec3 mapped = normalize(t*xy.x + bitangent*(sign(handed)*xy.y) + n*sqrt(z2));
+    // Keep offsets and visibility on the original geometric hemisphere.
+    return dot(mapped,g) > 1e-5 && dot(mapped,outgoing) > 1e-5 ? mapped : n;
+}
+
 Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf, bool camera_hit) {
     Vertex a = vertex(hit.id, 0u);
     Vertex b = vertex(hit.id, 1u);
@@ -347,7 +371,9 @@ Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf, bool camera_hit) {
             emission *= bsdf_term / (hit.distance*hit.distance + bsdf_term);
         }
     }
-    vec2 response = surface_response(a,b,c,w,m);
+    vec4 response = surface_response(a,b,c,w,m);
+    if ((m.rect.w & NORMAL_TILE) != 0u)
+        n = mapped_normal(a,b,c,response.ba,n,g,outgoing);
     return Surface(g, n, color, emission, response.r, response.g,
                    camera_hit && (m.rect.x & ACTOR_UNLIT) != 0u, false, false);
 }

@@ -222,8 +222,17 @@ func check() -> String:
     var planes := {"metallic":metal,"roughness":rough}
     var packed := Renderer._pack_response(planes,4)
     if packed != PackedByteArray([31,0,127,8,255,90,1,255]): return "response interleave"
+    var xy := PackedByteArray([128,128,255,0,19,53,98,170])
+    var mapped := {"roughness":rough,"metallic":metal,"normal_xy":xy}
+    if Renderer._pack_response(mapped,4) != PackedByteArray([
+            31,0,128,128,127,8,255,0,255,90,19,53,1,255,98,170]):
+        return "normal interleave"
     for bad in [{}, {"roughness":rough}, {"metallic":metal}, {"roughness":rough,"x":metal},
             {"roughness":rough,"metallic":metal,"extra":null},
+            {"roughness":rough,"normal_xy":xy}, {"roughness":rough,"metallic":metal,"normal_xy":null},
+            {"roughness":rough,"metallic":metal,"normal_xy":xy.slice(1)},
+            {"roughness":rough,"metallic":metal,"normal_xy":xy+xy},
+            {"roughness":rough,"metallic":metal,"normal_xy":xy,"extra":null},
             {"roughness":rough,"metallic":null}, {"roughness":[1,2,3,4],"metallic":metal},
             {"roughness":rough,"metallic":metal.slice(1)}, {"roughness":rough.slice(1),"metallic":metal}]:
         if not Renderer._pack_response(bad,4).is_empty(): return "malformed response accepted"
@@ -524,7 +533,10 @@ func _exercise(renderer: Renderer, route: Planner) -> String:
     if not issue.is_empty(): return issue
     issue = _metallic(renderer,route,cases.size()+12)
     if not issue.is_empty(): return issue
-    return _presentation(renderer, route, cases.size()+12+METAL_CASES.size())
+    var first := cases.size()+12+METAL_CASES.size()
+    issue = _normals(renderer,route,first)
+    if not issue.is_empty(): return issue
+    return _presentation(renderer, route, first+NORMAL_CASES.size())
 
 func _panel(wall: Array, frame: int, id: int) -> PackedByteArray:
     var data := _scene([wall],frame)
@@ -691,6 +703,68 @@ func _metallic(renderer: Renderer, route: Planner, frame: int) -> String:
             return "metallic backlight"
         for label in ["malformed","off","moving","additive"]:
             if results[label] != results.missing: return "metallic fallback " + label
+    renderer.material_light = Vector4.ZERO
+    return ""
+
+const NORMAL_CASES := ["flat","neutral","u","-u","v","-v","mirror_u","mirror_v",
+        "degenerate","grazing","malformed","faithful","back","mip"]
+
+func _normals(renderer: Renderer, route: Planner, frame: int) -> String:
+    var rd := renderer.rd
+    var tile := PackedInt32Array([2,1,1,1,-1,-1]).to_byte_array()
+    var samples := {13:[128,128],14:[185,128],15:[71,128],16:[128,185],17:[128,71],
+            18:[255,128],19:[185]}
+    renderer.roughness_source = func(id, _size):
+        var planes := {"roughness":PackedByteArray([144,144]),"metallic":PackedByteArray([0,0])}
+        if samples.has(id): planes["normal_xy"] = PackedByteArray(samples[id]+samples[id])
+        if id == 20: planes["normal_xy"] = PackedByteArray([185,128,71,128])
+        return planes
+    for id in range(12,21):
+        if not renderer.register_image(id,tile): return "normal upload"
+    renderer.roughness_source = Callable()
+    for sr in [false,true]:
+        var size := route.input_size if sr else renderer.extent
+        var results := {}
+        for i in NORMAL_CASES.size():
+            var label: String = NORMAL_CASES[i]
+            var id: int = {"flat":12,"neutral":13,"-u":15,"v":16,"-v":17,"mirror_v":16,
+                    "grazing":18,"malformed":19,"mip":20}.get(label,14)
+            var data := _panel([0x100,64.0,0.5,0xbf000000,1],frame+i,id)
+            # Increasing U points right and V points up before reflection.
+            if label != "degenerate":
+                data.encode_float(64+64+16,-1.5 if label == "mirror_v" else 2.5)
+            if label == "mirror_u": data.encode_float(64+32+12,-2.0)
+            if label == "mip": data.encode_float(64+32+12,4.0*size.x)
+            renderer.material_light = Vector4(0.8,0,-0.6,1)
+            if label in ["v","-v","mirror_v"]: renderer.material_light = Vector4(0,0.8,-0.6,1)
+            # This light faces the perturbed normal from behind the panel.
+            if label == "back": renderer.material_light = Vector4(0.96,0,0.28,32)
+            var mode := "faithful" if label == "faithful" else "enhanced"
+            var issue := _draw_panel(renderer,route,data,mode,sr)
+            if not issue.is_empty(): return issue
+            var pixels := rd.texture_get_data(route._grid._resources[0] if sr else renderer.target,0)
+            var depth := rd.texture_get_data(route.device_depth if sr else renderer.zbuffer,0)
+            if pixels.size() != size.x*size.y*4 or depth.size() != pixels.size(): return "normal size"
+            var tap := (size.y/2)*size.x+size.x/2
+            if pixels[4*tap+3] != 255 or depth.decode_float(4*tap) != 0.75: return "normal alpha/depth"
+            results[label] = pixels[4*tap]
+            if sr and label in ["u","v"]:
+                var clean := rd.texture_get_data(route.clean,0)
+                if clean.size() != size.x*size.y*8: return "normal SR size"
+                var red := clean.decode_half(8*tap)
+                if not is_finite(red) or red < 0.025 or red > 0.05: return "normal SR clean"
+        print("QR_RASTER_NORMAL sr=",sr," taps=",results)
+        # 57/127 almost aligns with the half vector's 1/sqrt(5) component.
+        # With black diffuse, GGX gives roughly 52, 13 and 2 display codes.
+        if abs(results.flat-13) > 2: return "normal baseline"
+        for label in ["neutral","degenerate","grazing","mip"]:
+            if abs(results[label]-results.flat) > 1: return "normal fallback " + label
+        for label in ["u","v"]:
+            if abs(results[label]-52) > 3: return "normal positive " + label
+        for label in ["-u","-v","mirror_u","mirror_v"]:
+            if results[label] > 5: return "normal negative " + label
+        for label in ["malformed","faithful","back"]:
+            if results[label] != 0: return "normal bypass " + label
     renderer.material_light = Vector4.ZERO
     return ""
 
@@ -1001,6 +1075,7 @@ int main(void) {
         self.assertEqual(result.stdout.count(b"QR_RASTER_PRESENT ticket="), 3)
         self.assertEqual(result.stdout.count(b"QR_RASTER_RESPONSE sr="), 2)
         self.assertEqual(result.stdout.count(b"QR_RASTER_METAL sr="), 2)
+        self.assertEqual(result.stdout.count(b"QR_RASTER_NORMAL sr="), 2)
         self.assertIn(b"QR_EFFECT_COVERAGE_OK", result.stdout)
         self.assertNotIn(b"ERROR:", result.stdout)
 

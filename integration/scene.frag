@@ -32,12 +32,32 @@ vec3 to_linear(vec3 c) {
 vec3 to_display(vec3 c) {
     return mix(1.055*pow(c,vec3(1.0/2.4))-0.055,12.92*c,lessThanEqual(c,vec3(0.0031308)));
 }
+// The packet has no vertex tangents. Invert the primary UV derivatives
+// before orthogonalizing, retaining the sign of increasing V on mirrors.
+vec3 mapped_normal(vec3 g,vec3 v,vec3 dx,vec3 dy,vec2 du,vec2 dv,vec2 encoded) {
+    vec2 xy=clamp((encoded*255.0-128.0)/127.0,-1.0,1.0);
+    float z2=1.0-dot(xy,xy);
+    if(z2<=0.0 || all(lessThan(abs(xy),vec2(1e-6))))return g;
+    float det=du.x*dv.y-du.y*dv.x;
+    if(!(det*det>1e-10*dot(du,du)*dot(dv,dv)))return g;
+    vec3 u=(dx*dv.y-dy*du.y)*sign(det);
+    vec3 w=(dy*du.x-dx*dv.x)*sign(det);
+    if(!(dot(u,u)>1e-20))return g;
+    vec3 t=normalize(u);
+    vec3 b=cross(g,t);
+    float orientation=dot(b,w);
+    if(!(orientation*orientation>1e-10*dot(w,w)))return g;
+    vec3 n=normalize(t*xy.x+b*(sign(orientation)*xy.y)+g*sqrt(z2));
+    return dot(n,v)>1e-5 ? n : g;
+}
 // Legacy R8 maps sample zero metallic. Use the unlit texture for metal
 // reflectance and keep the existing lighting on the diffuse component.
 vec3 highlight(vec3 base,vec3 albedo) {
-    vec2 response=texture(response_map,tex0).rg;
+    vec4 response=texture(response_map,tex0);
     float rough=response.r, metallic=response.g;
-    vec3 n=cross(dFdx(view_position),dFdy(view_position));
+    vec3 dx=dFdx(view_position), dy=dFdy(view_position);
+    vec2 du=dFdx(tex0), dv=dFdy(tex0);
+    vec3 n=cross(dx,dy);
     if(dot(n,n)<1e-20 || dot(view_position,view_position)<1e-12)return base;
     n=normalize(n);
     vec3 v=normalize(-view_position);
@@ -46,8 +66,14 @@ vec3 highlight(vec3 base,vec3 albedo) {
     float nv=dot(n,v), nl=dot(n,l);
     if(nv<1e-5)return base;
     vec3 linear=to_linear(base)*(1.0-metallic);
-    // With a valid backlight only the nonmetal diffuse remains.
+    // Both the geometric and shading normals must face the light.
     if(nl<1e-5)return metallic==0.0 ? base : to_display(linear);
+    if((pc.flags.z & 16u)!=0u){
+        n=mapped_normal(n,v,dx,dy,du,dv,response.ba);
+        nv=dot(n,v);
+        nl=dot(n,l);
+        if(nl<1e-5)return metallic==0.0 ? base : to_display(linear);
+    }
     vec3 h=normalize(v+l);
     float nh=clamp(dot(n,h),0.0,1.0);
     float alpha=max(0.01,rough*rough);

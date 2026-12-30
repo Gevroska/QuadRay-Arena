@@ -26,11 +26,13 @@ var pipelines := Pipelines.new()
 var images := {}
 var samplers := {}
 # Before registration, provide a render-thread callback returning null, R8
-# roughness, or matching R8 roughness and metallic planes. No bytes are retained.
+# roughness, or matching R8 roughness and metallic planes with optional
+# interleaved normal_xy (+U,+V, neutral 128). No CPU bytes are retained.
 # View-space direction toward a white light (right, up, forward), then intensity.
 var roughness_source: Callable
 var material_light := Vector4.ZERO
 var _roughness: Dictionary[int, RID] = {}
+var _normal_maps: Dictionary[int, bool] = {}
 var cumulative := PackedInt64Array([0,0,0,0,0,0,0,0])
 var _reported_sky := false
 var _reported_detail := false
@@ -176,43 +178,63 @@ func register_image(id: int, b: PackedByteArray) -> bool:
         for rid: RID in [a,bset,response,tex]:
             if rid.is_valid(): rd.free_rid(rid)
         return false
-    if response.is_valid(): _roughness[id] = response
+    if response.is_valid():
+        _roughness[id] = response
+        if rd.texture_get_format(response).format == RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM:
+            _normal_maps[id] = true
     images[id] = [tex,a,bset]
     return true
 
 static func _pack_response(planes: Dictionary, count: int) -> PackedByteArray:
-    if (planes.size() != 2 or not planes.get("roughness") is PackedByteArray
+    var mapped := planes.has("normal_xy")
+    if (planes.size() != 2 + int(mapped) or not planes.get("roughness") is PackedByteArray
             or not planes.get("metallic") is PackedByteArray):
         return PackedByteArray()
     var roughness: PackedByteArray = planes["roughness"]
     var metallic: PackedByteArray = planes["metallic"]
     if roughness.size() != count or metallic.size() != count: return PackedByteArray()
+    var xy: PackedByteArray
+    if mapped:
+        if not planes["normal_xy"] is PackedByteArray: return PackedByteArray()
+        xy = planes["normal_xy"]
+        if xy.size() != 2*count: return PackedByteArray()
+    var stride := 4 if mapped else 2
     var bytes := PackedByteArray()
-    if bytes.resize(2*count) != OK: return PackedByteArray()
+    if bytes.resize(stride*count) != OK: return PackedByteArray()
     for i in count:
-        bytes[2*i] = roughness[i]
-        bytes[2*i+1] = metallic[i]
+        var offset := stride*i
+        bytes[offset] = roughness[i]
+        bytes[offset+1] = metallic[i]
+        if mapped:
+            bytes[offset+2] = xy[2*i]
+            bytes[offset+3] = xy[2*i+1]
     return bytes
 
 func _roughness_image(id: int, w: int, h: int, mip: bool) -> RID:
     if not roughness_source.is_valid(): return RID()
     var source: Variant = roughness_source.call(id, Vector2i(w,h))
     var bytes: PackedByteArray
-    var paired := source is Dictionary
-    if paired:
+    var image_format := Image.FORMAT_R8
+    var fmt := RDTextureFormat.new()
+    fmt.format = RenderingDevice.DATA_FORMAT_R8_UNORM
+    if source is Dictionary:
         bytes = _pack_response(source, w*h)
         if bytes.is_empty(): return RID()
+        if source.has("normal_xy"):
+            image_format = Image.FORMAT_RGBA8
+            fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+        else:
+            image_format = Image.FORMAT_RG8
+            fmt.format = RenderingDevice.DATA_FORMAT_R8G8_UNORM
     elif source is PackedByteArray and source.size() == w*h:
         bytes = source
     else:
         return RID()
-    var img := Image.create_from_data(w,h,false,Image.FORMAT_RG8 if paired else Image.FORMAT_R8,bytes)
+    var img := Image.create_from_data(w,h,false,image_format,bytes)
     if img == null or img.is_empty(): return RID()
     if mip and img.generate_mipmaps() != OK: return RID()
-    var fmt := RDTextureFormat.new()
     fmt.width = w
     fmt.height = h
-    fmt.format = RenderingDevice.DATA_FORMAT_R8G8_UNORM if paired else RenderingDevice.DATA_FORMAT_R8_UNORM
     fmt.mipmaps = img.get_mipmap_count()+1
     fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
     if not rd.texture_is_format_supported_for_usage(fmt.format, fmt.usage_bits): return RID()
@@ -234,7 +256,7 @@ func material_push(pc: PackedByteArray, data: PackedByteArray, p: int, id: int, 
     var combine := data.decode_u32(p + 84)
     var secondary := data.decode_u32(p + 100)
     if not ((combine == 0 and secondary == 0) or (combine == 1 and secondary != 0)): return
-    pc.encode_u32(88, pc.decode_u32(88) | 8)
+    pc.encode_u32(88, pc.decode_u32(88) | 8 | (16 if _normal_maps.has(id) else 0))
     for k in 4: pc.encode_float(112 + k*4, material_light[k])
 
 # A single-texture world glow has a spare sampler. Its full viewport
@@ -656,6 +678,7 @@ func close() -> void:
         for i in [1,2,0]: rd.free_rid(images[id][i])
     for rid: RID in _roughness.values(): rd.free_rid(rid)
     _roughness.clear()
+    _normal_maps.clear()
     roughness_source = Callable()
     images.clear()
     for key in samplers: rd.free_rid(samplers[key])

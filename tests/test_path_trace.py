@@ -859,15 +859,15 @@ class PathTraceTests(unittest.TestCase):
             previous = r
 
     def test_metallic_transport_and_guides(self):
-        self.assertIn("texelFetch(atlas, origin + uv, 0).rg", SHADER)
-        self.assertIn("return vec2(m.emission_roughness.a,0.0);", SHADER)
+        self.assertIn("texelFetch(atlas, origin + uv, 0);", SHADER)
+        self.assertIn("return vec4(m.emission_roughness.a,0.0,0.0,0.0);", SHADER)
         self.assertIn("const uint METALLIC_TILE = 0x4000u;", SHADER)
         self.assertIn("if ((m.rect.w & METALLIC_TILE) == 0u || m.tint_cutoff.a != 0.0) response.g = 0.0;", SHADER)
         self.assertIn("const METALLIC_TILE := 0x4000", SCENE)
         self.assertIn("(height & METALLIC_TILE) and (not (width & ROUGHNESS_TILE) or data.decode_float(p+12) != 0.0)", SCENE)
         atlas = (SOURCE / "world_atlas.gd").read_text(encoding="utf-8")
         self.assertIn("const METALLIC_TILE := 0x4000", atlas)
-        self.assertIn("materials.decode_u32(i * 48 + 44) & ~METALLIC_TILE", atlas)
+        self.assertIn("materials.decode_u32(i * 48 + 44) & ~(METALLIC_TILE | NORMAL_TILE)", atlas)
         self.assertIn("if response.has_metallic: h |= METALLIC_TILE", atlas)
         self.assertIn("return mix(vec3(0.04),s.color,s.metallic);", SHADER)
         self.assertIn("return mix(visibility,1.0,s.metallic);", SHADER)

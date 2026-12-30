@@ -22,6 +22,7 @@ const LIGHT_ONLY := 0x8003 # Static v2 additive area source with no visible surf
 const POOL_BYTES := 256 * 1024 * 1024
 const MAX_SIDE := 8192
 const ROUGHNESS_TILE := 0x8000 # GPU width bit 15, never a transport flag.
+const NORMAL_TILE := 0x8000 # Height bit 15, interleaved tangent XY in BA.
 const METALLIC_TILE := 0x4000 # GPU height bit 14, opt in to green on a roughness tile.
 const MAX_WALL_TRIANGLES := 32768
 const FULL_REPEAT := 1.0 - 0.00001
@@ -41,6 +42,7 @@ class Tile:
     var edge_clamp := false
     var solid_black := false
     var has_metallic := false
+    var has_normal := false
     var size: Vector2i
     var origin: Vector2i
 
@@ -385,7 +387,7 @@ func _align_walls(table: PackedByteArray, base: int) -> void:
         var w := materials.decode_u32(i * 48 + 40) & ~ROUGHNESS_TILE
         if (table.decode_u32(i * 16 + 4) == 0 and table.decode_float(i * 16 + 8) == 0.0
                 and w > 2 and w <= MAX_SIDE and not (materials.decode_u32(i * 48 + 32) & 0x8000)):
-            sizes[i] = Vector2i(w, materials.decode_u32(i * 48 + 44) & ~METALLIC_TILE)
+            sizes[i] = Vector2i(w, materials.decode_u32(i * 48 + 44) & ~(METALLIC_TILE | NORMAL_TILE))
     if sizes.is_empty(): return
     # Construct strips only for materials and height bands with a phase jump.
     var edges: Dictionary[Vector4, int] = {}
@@ -561,6 +563,7 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
                 if not previous.lookup.has(id): continue
                 if previous.lookup[id].size != tile.size: return _fail("roughness_size")
                 tile.has_metallic = previous.lookup[id].has_metallic
+                tile.has_normal = previous.lookup[id].has_normal
                 if tile.has_metallic and table.decode_float(i * 16 + 8) != 0.0:
                     return _fail("roughness_material")
                 reused += 1
@@ -568,7 +571,9 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
                 var response: Variant = roughness_source.call(generation, i, image_id, tile.size)
                 if response == null: continue
                 var paired := response is Dictionary
-                if paired and (response.size() != 2 or not response.has_all(["roughness", "metallic"])):
+                tile.has_normal = paired and response.has("normal_xy")
+                if paired and (response.size() != (3 if tile.has_normal else 2)
+                        or not response.has_all(["roughness", "metallic"])):
                     return _fail("roughness_size")
                 var red: Variant = response["roughness"] if paired else response
                 if not red is PackedByteArray or red.size() != cost:
@@ -580,16 +585,25 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
                 # is reserved for ordinary opaque bases without emission.
                 if paired and table.decode_float(i * 16 + 8) != 0.0:
                     return _fail("roughness_material")
+                var xy: Variant = response["normal_xy"] if tile.has_normal else null
+                if tile.has_normal and (not xy is PackedByteArray or xy.size() != 2 * cost):
+                    return _fail("normal_size")
                 tile.has_metallic = paired
                 if 4 * cost > remaining: return _fail("roughness_capacity")
                 var bytes: PackedByteArray = red
+                var format := Image.FORMAT_R8
                 if paired:
+                    var stride := 4 if tile.has_normal else 2
+                    format = Image.FORMAT_RGBA8 if tile.has_normal else Image.FORMAT_RG8
                     bytes = PackedByteArray()
-                    if bytes.resize(2 * cost) != OK: return _fail("roughness_capacity")
+                    if bytes.resize(stride * cost) != OK: return _fail("roughness_capacity")
                     for pixel in cost:
-                        bytes[2 * pixel] = red[pixel]
-                        bytes[2 * pixel + 1] = green[pixel]
-                var format := Image.FORMAT_RG8 if paired else Image.FORMAT_R8
+                        var dst := stride * pixel
+                        bytes[dst] = red[pixel]
+                        bytes[dst + 1] = green[pixel]
+                        if tile.has_normal:
+                            bytes[dst + 2] = xy[2 * pixel]
+                            bytes[dst + 3] = xy[2 * pixel + 1]
                 tile.image = Image.create_from_data(tile.size.x, tile.size.y, false, format, bytes)
                 if tile.image == null or tile.image.is_empty(): return _fail("roughness_image")
                 tile.image.convert(Image.FORMAT_RGBA8)
@@ -684,6 +698,7 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
             y |= response.origin.y << 16
             w |= ROUGHNESS_TILE
             if response.has_metallic: h |= METALLIC_TILE
+            if response.has_normal: h |= NORMAL_TILE
         materials.encode_u32(dst + 32, x)
         materials.encode_u32(dst + 36, y)
         materials.encode_u32(dst + 40, w)

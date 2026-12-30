@@ -10,7 +10,8 @@ var pack := Atlas.new()
 var actors := PackedByteArray()
 # Called on first publication as (generation, slot, image_id, size). Return
 # null for scalar roughness, a perceptual R8 PackedByteArray, or for ordinary
-# opaque bases a dictionary with exactly "roughness" and "metallic" R8 arrays.
+# opaque bases a dictionary with "roughness" and "metallic" R8 arrays.
+# Optional "normal_xy" adds two interleaved bytes per texel (+U, +V).
 var roughness_source := Callable()
 var revision := 0
 var last_error := ""
