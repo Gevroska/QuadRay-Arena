@@ -634,6 +634,48 @@ class PathResolveTests(unittest.TestCase):
         self.assertRegex(MOTION, r"hit\.x\s*!=\s*0xffffffffu\s*\)\s*\{?\s*imageStore\s*\(\s*previous_depth")
         self.assertRegex(MOTION, r"pose\[\w+\]\.w\s*!=\s*1(?:\.0)?\s*\)\s*return\b")
 
+    def test_sky_direction_excludes_world_origin_and_far_plane(self):
+        # Frame two of the hardware fixture, horizontal coordinate at (8, 4).
+        # Even with an exact inverse, rounding the two homogeneous points in
+        # binary32 before subtracting them creates a false stationary velocity.
+        scalar = Struct("<f")
+
+        def f32(value):
+            return scalar.unpack(scalar.pack(value))[0]
+
+        x = f32((8.5 + .25) * 2 / 33 - 1)
+        eye = 65536
+        w = .5 + .5 / 16384
+        a = f32(eye - x)
+        b = f32(eye * w - x)
+        old_x = -(b - f32(a * w)) / (1 - w)
+        self.assertGreater(abs(old_x - x) * 16.5, .01)
+        code = "".join(MOTION.split())
+        self.assertIn("returnmat3(clip[0].xyw,clip[1].xyw,clip[2].xyw);", code)
+        self.assertIn("current=sky_projection(current_clip);", code)
+        self.assertIn("prior=sky_projection(previous_clip);", code)
+        self.assertIn("if(current!=prior)projected=prior*(inverse(current)*projected);", code)
+        self.assertNotIn("inverse(current_clip)", code)
+
+    def test_in_range_far_hit_reserves_depth_one_for_sky(self):
+        scalar = Struct("<f")
+        z = (1 - 1 / 16383) * 16384 / 16383
+        self.assertLess(z, 1)
+        self.assertEqual(scalar.unpack(scalar.pack(z))[0], 1)
+        limit = scalar.unpack(Struct("<I").pack(0x3f7fffff))[0]
+        self.assertEqual(limit, 1 - 2**-24)
+        code = "".join(MOTION.split())
+        # A translated camera can round a real primary hit above W.
+        a = scalar.unpack(scalar.pack(16384 / 16383))[0]
+        offset = scalar.unpack(scalar.pack(49134 * a - a))[0]
+        self.assertGreater(scalar.unpack(scalar.pack(-32751 * a + offset))[0], 16383)
+        clipped = code.index("clip.w<=0.0)return;")
+        store = code.index("imageStore(device_depth,px,vec4(clamp(z,0.0,uintBitsToFloat(0x3f7fffffu))))")
+        self.assertLess(code.index("imageStore(device_depth,px,vec4(1))"), clipped)
+        self.assertLess(clipped, store)
+        self.assertLess(store, code.index("if(reset!=0u||clip.z<0.0||clip.z>clip.w)return;"))
+        self.assertIn("if(old.z<0||old.z>old.w)return;", code)
+
     def test_temporal_descriptors(self):
         names = ["radiance", "depth", "normals", "diffuse", "motion", "validity", "expected_depth",
                  "primary", "previous_color", "previous_depth", "previous_normals", "previous_diffuse"]

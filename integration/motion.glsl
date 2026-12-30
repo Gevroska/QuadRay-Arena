@@ -36,6 +36,12 @@ float facing(mat4 projection, vec4 hit, vec3 a, vec3 b, vec3 c) {
     return dot(cross(u,v),hit.xyw);
 }
 
+// Map world directions to (clip X, Y, W). Exclude translation and the
+// depth row before inversion so a large eye position never enters the ray.
+mat3 sky_projection(mat4 clip) {
+    return mat3(clip[0].xyw, clip[1].xyw, clip[2].xyw);
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 extent = imageSize(primary);
@@ -54,10 +60,12 @@ void main() {
         // A sky direction rotates with the camera but has no translation parallax.
         if (reset != 0u) return;
         now = (vec2(px) + 0.5 - jitter_px) * 2.0 / vec2(extent) - 1.0;
-        mat4 unproject = inverse(current_clip);
-        vec4 a = unproject * vec4(now, 0, 1);
-        vec4 b = unproject * vec4(now, 0.5, 1);
-        old = previous_clip * vec4(b.xyz * a.w - a.xyz * b.w, 0);
+        mat3 current = sky_projection(current_clip);
+        mat3 prior = sky_projection(previous_clip);
+        // Preserve exactly zero velocity through translations and zFar changes.
+        vec3 projected = vec3(now, 1);
+        if (current != prior) projected = prior * (inverse(current) * projected);
+        old = vec4(projected.xy, 0, projected.z);
     } else {
         bool animated = hit.x >= world_count;
         uint index = animated ? hit.x - world_count : hit.x;
@@ -74,8 +82,11 @@ void main() {
         vec4 clip = current_clip * vec4(pos, 1);
         if (!finite4(clip) || clip.w <= 0.0) return;
         float z = clip.z / clip.w;
-        imageStore(device_depth, px, vec4(clamp(z, 0.0, 1.0)));
-        if (reset != 0u || z < 0.0 || z > 1.0) return;
+        // Match path_present.frag. Reserve one for sky even when a valid
+        // far hit rounds to or above it. The primary ray already clipped
+        // the hit. Reject ambiguous projections for history only.
+        imageStore(device_depth, px, vec4(clamp(z, 0.0, uintBitsToFloat(0x3f7fffffu))));
+        if (reset != 0u || clip.z < 0.0 || clip.z > clip.w) return;
         now = clip.xy / clip.w;
         if (animated) {
             uint j = index * 3u;

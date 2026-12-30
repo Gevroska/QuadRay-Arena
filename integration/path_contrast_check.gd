@@ -1565,8 +1565,83 @@ static func check_inverse_cutout(probe, camera: PackedByteArray, reverse: Packed
     print("QR_PATH_INVERSE_CUTOUT frames=", frame)
     return ""
 
+# Read the actual reconstruction guides before the presentation depth guard.
+# The center panel is one unit inside zFar, but its projected R32F rounds to one.
+static func _check_sky_guides(probe, origin_x: int) -> String:
+    var rd: RenderingDevice = probe.rd
+    var scene = probe.scene
+    var flow: Motion = probe.flow
+    var view := Camera.new()
+    var size := Vector2i(33, 33)
+    var panel: PackedByteArray = probe._quad(origin_x + 16383, 65536, 4096, -65536)
+    var material := PackedFloat32Array([1,1,1,0, 0,0,0,0.7, 0,0,0,0]).to_byte_array()
+    material.encode_u32(40, 1)
+    material.encode_u32(44, 1)
+    if not scene.start(1, size, panel, 0, material, probe.atlas, PackedByteArray(), 1):
+        return "start_" + scene.last_error
+    if not flow.start(scene): return "flow"
+    var camera := PackedFloat32Array([origin_x,65536,-65536, 1,0,0, 0,1,0, 0,0,1, 1,0.5625]).to_byte_array()
+    # At the second origin the projected depth can round above one.
+    # Check that a valid hit still retains surface depth on reset.
+    var frames := 6 if origin_x == 0 else 1
+    for frame in range(1, frames + 1):
+        if frame == 3: camera.encode_float(4, 65552)
+        if frame == 6:
+            camera.encode_float(12, 0.96)
+            camera.encode_float(16, 0.28)
+            camera.encode_float(24, -0.28)
+            camera.encode_float(28, 0.96)
+        var planes := Vector2(1, 8192 if frame == 4 else 16384)
+        if (not view.prepare(1, frame, frame * 16, camera, planes, scene.world_count, 0, size, size, 1)
+                or view.reset != (frame == 1)
+                or not scene.cast_frame(1, frame, camera, PackedByteArray(), PackedByteArray(),
+                        Vector3.ZERO, view.jitter, planes)
+                or not flow.dispatch(1, frame, view.params, view.poses) or not view.commit(frame)):
+            return "dispatch_%d" % frame
+        var linear := rd.texture_get_data(scene.depth, 0)
+        var device := rd.texture_get_data(flow.device_depth, 0)
+        var mask := rd.texture_get_data(flow.validity, 0)
+        var vectors := rd.texture_get_data(flow.motion, 0)
+        if (mask.size() != size.x * size.y or device.size() != mask.size() * 4
+                or linear.size() != device.size() or vectors.size() != device.size()):
+            return "readback_%d" % frame
+        if frame < 6:
+            # Frame four really clips the panel. Frame five sees it again,
+            # but its previous projection still lies beyond the old far plane.
+            # Sky in frame four has a valid direction even over a previous hit.
+            # The resolve pass checks depth to decide whether to reuse it.
+            var center := (size.x * size.y) / 2
+            var z := linear.decode_float(4 * center)
+            if (not is_finite(z) or absf(z - (0.0 if frame == 4 else 16383.0)) > 0.02
+                    or device.decode_u32(4 * center) != (0x3f800000 if frame == 4 else 0x3f7fffff)
+                    or mask[center] != (255 if frame in [2, 3, 4] else 0)):
+                return "panel_%d" % frame
+        for x: int in [3, 8, 24]:
+            var pixel := size.x * 4 + x
+            var offset := pixel * 4
+            var actual := Vector2(vectors.decode_half(offset), vectors.decode_half(offset + 2))
+            var expected := Vector2.ZERO
+            if frame == 6:
+                # Project the yawed ray onto the old +X camera without translation.
+                var ndc := (Vector2(x, 4) + Vector2(0.5, 0.5) - view.jitter) * 2.0 / Vector2(size) - Vector2.ONE
+                var old := Vector2(0.96 * ndc.x - 0.28, ndc.y) / (0.96 + 0.28 * ndc.x)
+                expected = (old - ndc) * Vector2(size) * 0.5
+            var valid := frame != 1 and not (frame == 6 and x == 3)
+            if (linear.decode_float(offset) != 0.0 or device.decode_float(offset) != 1.0
+                    or mask[pixel] != (255 if valid else 0) or not actual.is_finite()
+                    or actual.distance_to(expected) > (0.01 if frame == 6 else 0.0)):
+                return "ray_%d_%d" % [frame, x]
+    print("QR_PATH_SKY_GUIDES frames=", frames, " origin_x=", origin_x)
+    return ""
+
 # Test depth-one collision and mixed sky coverage independently of sky art.
 static func check_edge(probe) -> String:
+    for origin_x: int in [0, -49134]:
+        var guides := _check_sky_guides(probe, origin_x)
+        probe.flow.close()
+        probe.scene.close()
+        if probe.scene.last_error == "release_hit_range": return probe.scene.last_error
+        if not guides.is_empty(): return "sky_guides_%d_" % origin_x + guides
     var rd: RenderingDevice = probe.rd
     for route: String in ["native", "sr", "rr", "raw"]:
         var side := 32 if route in ["sr", "rr"] else 64
