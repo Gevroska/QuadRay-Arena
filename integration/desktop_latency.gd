@@ -10,6 +10,7 @@ var receipts := 0
 var _awaiting := true
 var _since := -1
 var _armed := false
+var _withdrawn := false
 var _cadence := false
 var _closed := false
 var _platform: RefCounted = preload("res://video_platform.gd").new()
@@ -95,6 +96,10 @@ func poll(frames: int, suspended: bool, now: int) -> void:
     receipts = count
     if suspended:
         if _cadence:
+            # The menu can keep receiving packets without submitting a draw.
+            # Withdraw demand once. Older hosts may decline this optional hint.
+            # Only a fresh receipt after resume can restore active status.
+            if frames >= 100: _withdrawn = transport.call("REFLEX SUSPEND") == "OK"
             RenderingServer.render_loop_enabled = true
             _cadence = false
             _pace(0)
@@ -103,6 +108,11 @@ func poll(frames: int, suspended: bool, now: int) -> void:
         _awaiting = true
         _since = -1
         return
+    if _withdrawn:
+        _withdrawn = false
+        if transport.call("REFLEX RESUME") != "OK":
+            _unavailable(frames)
+            return
     if _since < 0: _since = now
     if fields[1] != "1" or (fields[2] == "1") != requested:
         _awaiting = true

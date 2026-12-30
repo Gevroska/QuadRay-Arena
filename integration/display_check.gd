@@ -286,8 +286,14 @@ func _check_polling() -> void:
     var saved := Engine.max_fps
     var display := Platform.new()
     var host := preload("res://desktop_latency.gd").new()
-    var report := {"count": 0}
+    var report := {"count": 0, "suspensions": 0, "resumes": 0}
     var transport := func(command: String) -> String:
+        if command == "REFLEX RESUME":
+            report.resumes += 1
+            return "OK"
+        if command == "REFLEX SUSPEND":
+            report.suspensions += 1
+            return "OK" if report.suspensions == 1 else "SKIP"
         return "%d 1 1 1" % report.count if command == "REFLEX POLL" else "OK"
     host.setup(transport, true, display)
     display.apply_cap(0)
@@ -332,9 +338,40 @@ func _check_polling() -> void:
     report.count = 2
     host.poll(102, false, 2000)
     check(host.status == "On", "fresh receipt recovers tracking")
+    check(report.suspensions == 0, "no active grant during warm-up pauses")
+    for cycle in [1, 2]:
+        var start: int = 2000 + cycle * 100
+        host.poll(102, true, start)
+        host.poll(102, true, start + 1)
+        check(report.suspensions == cycle and Engine.max_fps == 1, "one suspension per menu")
+        report.count += 1
+        host.poll(102, false, start + 2)
+        check(report.resumes == 1, "resume only an acknowledged withdrawal")
+        check(host.status == "Waiting", "late pre-pause receipt cannot resume tracking")
+        host.submitted(102, true, packet, true)
+        host.poll(103, false, start + 3)
+        check(host.status == "Waiting", "resume needs a fresh presentation")
+        report.count += 1
+        host.poll(104, false, start + 4)
+        check(host.status == "On", "resume also works with a legacy host")
     host.close()
     host.free()
     check(Engine.max_fps == 1, "shutdown restores cap")
+    for failure in ["REFLEX POLL", "REFLEX RESUME"]:
+        var test := preload("res://desktop_latency.gd").new()
+        var state := {"paused": false}
+        var unavailable := func(command: String) -> String:
+            if command == "REFLEX SUSPEND": state.paused = true
+            if state.paused and command == failure: return "FAULT"
+            return "0 0 0 1" if command == "REFLEX POLL" else "OK"
+        test.setup(unavailable, true, display)
+        test.poll(100, false, 100)
+        test.poll(100, true, 200)
+        test.poll(100, false, 300)
+        check(test.status == "Unavailable" and test.draw_due(300000) and
+                RenderingServer.render_loop_enabled and Engine.max_fps == 1,
+                "failed suspension transport restores ordinary rendering")
+        test.free()
     display.apply_cap(saved)
 
 func _first_edit(dir: String) -> void:
