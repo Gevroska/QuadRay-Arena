@@ -702,20 +702,31 @@ class PathResolveTests(unittest.TestCase):
         dim = replace(WALL, diffuse=(.01, .01, .01))
         self.assertEqual(limit_peak(spark, support + [(dim, 2)], dark), (8.25, 2.0625, .515625))
 
-    def test_adjacent_texture_weight_protects_dark_channels(self):
+    def test_spatial_texture_weight_protects_dark_channels(self):
         code = re.sub(r"\s+", "", SPATIAL)
-        self.assertIn("if(stride==1&&min(n.w,m.w)>=0.40)", code)
+        self.assertIn("if(min(n.w,m.w)>=0.40&&(adjacent||wide_trust>0.0))", code)
+        self.assertIn("wide_trust=albedo_depth_tile[center].w>0.0?1.0-smoothstep(2.0,4.0,age):0.0", code)
+        self.assertIn("floattrust=1.0;if(!adjacent){", code)
+        self.assertIn("contrast=peak(abs(base.rgb-c)/(base.rgb+c+vec3(0.04)))", code)
+        self.assertIn("trust=wide_trust*(1.0-smoothstep(0.30,0.80,contrast))", code)
         self.assertIn("smoothstep(vec3(DIFFUSE_FLOOR),vec3(4.0*DIFFUSE_FLOOR),min(a,b))", code)
-        self.assertIn("cost=mix(cost,vec3(8.0),support)", code)
+        self.assertIn("cost=mix(cost,vec3(8.0),trust*support)", code)
         self.assertIn("peak(cost*texture_edge*texture_edge)", code)
 
-        def weight(a, b, step=1, roughness=.40):
+        def weight(a, b, step=1, roughness=.40, age=4, world=True, contrast=0.):
             # Relative weight for a valid tap, before normal and color terms.
+            def ramp(t):
+                t = min(1., max(0., t))
+                return t * t * (3 - 2 * t)
+
+            trust = 1.
+            if step > 1:
+                trust = (1 - ramp((age - 2.) / 2.)) * (1 - ramp((contrast - .30) / .50)) if world else 0.
+
             def penalty(x, y):
-                t = min(1., max(0., (min(x, y) - .01) / .03))
                 cost = 64.
-                if step == 1 and roughness >= .40:
-                    cost -= 56 * t * t * (3 - 2 * t)
+                if roughness >= .40:
+                    cost -= 56 * trust * ramp((min(x, y) - .01) / .03)
                 return cost * ((x - y) / (x + y + .04)) ** 2
 
             return 2 ** -max(penalty(x, y) for x, y in zip(a, b))
@@ -728,6 +739,14 @@ class PathResolveTests(unittest.TestCase):
             self.assertEqual(weight(a, b), weight(b, a))
             for step, roughness in ((1, .399), (2, .40), (4, 1.)):
                 self.assertAlmostEqual(weight(a, b, step, roughness), 2 ** (-64 * edge ** 2))
+            for step in (2, 4):
+                for age, contrast, trust in ((1, .30, 1.), (2, 0., 1.), (3, .30, .5),
+                                             (2, .55, .5), (3, .55, .25), (1, .80, 0.), (4, 0., 0.)):
+                    expected = 64 - (64 - cost) * trust
+                    self.assertAlmostEqual(weight(a, b, step, age=age, contrast=contrast),
+                                           2 ** (-expected * edge ** 2))
+                self.assertAlmostEqual(weight(a, b, step, age=1, world=False), 2 ** (-64 * edge ** 2))
+                self.assertAlmostEqual(weight(a, b, step, .399, age=1), 2 ** (-64 * edge ** 2))
 
     def test_transport_bounds_and_glossy_bypass(self):
         for center, neighbor, factor in ((0, .01, .5), (.01, 0, 2)):

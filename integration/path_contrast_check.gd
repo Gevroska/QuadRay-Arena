@@ -734,6 +734,73 @@ func _check_rotation(rd: RenderingDevice, vectors: Motion, target: Resolve) -> S
                     or not is_finite(resolved) or absf(resolved - expected[k]) > 0.002):
                 return "rotation_%d_%d_age%f_temporal%f_output%f" % [i, k, age, accumulated, resolved]
     print("QR_PATH_TURN_HISTORY frames=10 rates=3 controls=2")
+    return _check_wide_texture(rd, target, guide, light)
+
+# Reuse the flat, rough world and translating actor in the first two
+# columns of the rotation probe. Horizontal motion leaves the rows intact.
+# Red carries correlated lighting noise or a strong HDR edge. In the
+# second strip bright blue is constant after diffuse compensation and
+# can mask the red edge in a shared color gate. Green stays evenly lit.
+func _check_wide_texture(rd: RenderingDevice, target: Resolve, guide: Image, light: Image) -> String:
+    var size := extent()
+    for y in size.y:
+        var width := 2 if y < 16 else 4
+        var high := (y & width) == 0
+        var a := 0.16 if high else 0.09
+        var row := Rect2i(0, y, size.x, 1)
+        guide.fill_rect(row, Color(a, a, a))
+        var red := 0.208 if high else 0.063
+        if (y & 16) != 0: red = 8.0 if high else 0.01
+        var blue := 400.0 * (a + 0.01) if y >= 16 and y < 32 else a
+        light.fill_rect(row, Color(red, a, blue))
+    if (rd.texture_update(diffuse, 0, guide.get_data()) != OK
+            or rd.texture_update(radiance, 0, light.get_data()) != OK):
+        return "wide_texture_upload"
+    for age in range(1, 5):
+        sample_frame += 1
+        if not target.resolve(generation(), sample_frame, Vector2.ZERO, age == 1):
+            return "wide_texture_dispatch_%d" % age
+        var history := rd.texture_get_data(target.history_for_check(), 0)
+        var output := rd.texture_get_data(target.color, 0)
+        if history.size() != size.x * size.y * 8 or output.size() != history.size():
+            return "wide_texture_readback"
+        for x: int in [16, 48]:
+            for y: int in [8, 24, 40, 56]:
+                var hdr := y == 24 or y == 56
+                var p := ((y - 1) * size.x + x) * 8
+                var q := p + size.x * 8
+                var before := Vector2(history.decode_half(p), history.decode_half(q))
+                var expected := Vector2(0.01, 8.0) if hdr else Vector2(0.063, 0.208)
+                if (history.decode_half(p + 6) != age or history.decode_half(q + 6) != age
+                        or not before.is_finite() or absf(before.x - expected.x) > 0.001
+                        or absf(before.y - expected.y) > (1.0 / 256.0 if hdr else 0.001)):
+                    return "wide_texture_input_%d_%d_%d" % [age, x, y]
+                if y == 24:
+                    var blue := Vector2(history.decode_half(p + 4), history.decode_half(q + 4))
+                    if not blue.is_finite() or blue.distance_to(Vector2(40, 68)) > 0.1:
+                        return "wide_texture_blue_%d_%d" % [age, x]
+                # Normalize by the same diffuse floor as the transport.
+                var low := output.decode_half(p) / 0.10
+                var high := output.decode_half(q) / 0.17
+                var gap := high - low
+                var mean := (high + low) * 0.5
+                var green := Vector2(output.decode_half(p + 2), output.decode_half(q + 2))
+                var preserved := gap >= 0.27 and gap <= 0.42
+                if x == 16 and age <= 2: preserved = absf(gap) <= 0.12
+                if x == 16 and age == 3: preserved = gap >= 0.15 and gap <= 0.30
+                if hdr: preserved = gap >= 25.0 and gap <= 47.0
+                if hdr and x == 16:
+                    # The actor shares the ordinary color penalty and first
+                    # pass. Bound extra leakage on each side independently.
+                    var actor_low := output.decode_half(p + 32 * 8) / 0.10
+                    var actor_high := output.decode_half(q + 32 * 8) / 0.17
+                    if absf(low - actor_low) > 2.0 or absf(high - actor_high) > 2.0:
+                        return "wide_texture_leak_%d_%d_%f_%f" % [age, y, low - actor_low, high - actor_high]
+                var report := "age=%d x=%d y=%d gap=%.6f mean=%.6f green=%s" % [age, x, y, gap, mean, green]
+                print("QR_PATH_WIDE_TEXTURE ", report)
+                if (not preserved or (not hdr and absf(mean - 0.927) > 0.02) or not green.is_finite()
+                        or absf(green.x - 0.09) > 0.005 or absf(green.y - 0.16) > 0.005):
+                    return "wide_texture_" + report
     return ""
 
 # Pass reconstructed red over a moving green column, adjacent to a blue

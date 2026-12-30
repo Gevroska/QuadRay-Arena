@@ -179,6 +179,7 @@ void main() {
     float total = 4.0;
     vec3 a = albedo_depth_tile[center].rgb;
     vec4 n = normal_tile[center];
+    float wide_trust = albedo_depth_tile[center].w > 0.0 ? 1.0-smoothstep(2.0,4.0,age) : 0.0;
     // Each first step also guards two diagonals. The clamped halo covers
     // all four directions even at the image boundary. Keep tap order below.
     float center_z = abs(albedo_depth_tile[center].w);
@@ -202,13 +203,20 @@ void main() {
         vec3 texture_edge = abs(a-b)/(a+b+vec3(0.04));
         float color_edge = peak(abs(base.rgb-c))/(peak(base.rgb+c)+0.04);
         vec3 dn = n.xyz-m.xyz;
-        // Adjacent rough taps already compensate for diffuse texture.
-        // Keep the strong penalty per channel where the stabilizing floor
-        // dominates that correction, even beside a brighter channel.
+        // Rough taps compensate for diffuse texture before averaging. On
+        // static surfaces, let the wider passes use that correction while
+        // history is short. Fade back to the tighter texture gate as the
+        // estimate converges. Keep near-black channels protected at all ages.
         vec3 cost = vec3(64.0);
-        if (stride == 1 && min(n.w,m.w) >= 0.40) {
+        if (min(n.w,m.w) >= 0.40 && (adjacent || wide_trust > 0.0)) {
+            float trust = 1.0;
+            if (!adjacent) {
+                // A bright channel must not mask a lighting edge in another.
+                float contrast = peak(abs(base.rgb-c)/(base.rgb+c+vec3(0.04)));
+                trust = wide_trust*(1.0-smoothstep(0.30,0.80,contrast));
+            }
             vec3 support = smoothstep(vec3(DIFFUSE_FLOOR),vec3(4.0*DIFFUSE_FLOOR),min(a,b));
-            cost = mix(cost,vec3(8.0),support);
+            cost = mix(cost,vec3(8.0),trust*support);
         }
         float penalty = peak(cost*texture_edge*texture_edge) + 24.0*dot(dn,dn)
                       + 0.5*age*color_edge*color_edge;
