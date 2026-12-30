@@ -327,9 +327,14 @@ func show_fault(code: String, message: String, catalog := false, roster := false
 # Only the host can report an applied pause. Changing pages never implies one.
 func set_paused(applied: bool, route := "", sizes := Vector4i.ZERO) -> void:
     var scaling := ""
-    if (applied and route in ["DLSS SR", "DLSS RR", "Trace", "SR requested"] and sizes.x > 0 and sizes.y > 0
-            and sizes.z >= sizes.x and sizes.w >= sizes.y):
-        scaling = "%s  %dx%d to %dx%d" % [route, sizes.x, sizes.y, sizes.z, sizes.w]
+    if applied and sizes.x > 0 and sizes.y > 0 and sizes.z >= sizes.x and sizes.w >= sizes.y:
+        if route in ["DLSS SR", "DLSS RR", "Trace", "SR requested"]:
+            scaling = "%s  %dx%d to %dx%d" % [route, sizes.x, sizes.y, sizes.z, sizes.w]
+        elif route in ["SR unconfirmed", "RR unconfirmed"]:
+            scaling = "%s  %d×%d → %d×%d" % [route, sizes.x, sizes.y, sizes.z, sizes.w]
+        elif (route.left(3) in ["SR ", "RR "] and route.substr(3) in ["unavailable", "size mismatch",
+                "setup failed", "recording failed", "frame failed", "binding failed"]):
+            scaling = "Native denoising (%s)" % route
     if scaling != _paused_scaling:
         _paused_scaling = scaling
         queue_redraw()

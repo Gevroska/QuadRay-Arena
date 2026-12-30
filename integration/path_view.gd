@@ -50,6 +50,16 @@ func presented_route() -> String:
     if _route_mode == Images.RR: return "DLSS RR"
     return ""
 
+# Render thread, only after a traced draw. This note is never a receipt.
+# The GPU can still choose the clean image for a deferred submission.
+var _route_note := ""
+
+func reconstruction_note() -> String:
+    if not desktop or raw_path: return ""
+    if _completion.is_valid() and _ticket and _route_mode:
+        return "SR unconfirmed" if _route_mode == Images.SR else "RR unconfirmed"
+    return _route_note
+
 func presented_input() -> Vector2i:
     return _scene.extent()
 
@@ -319,9 +329,12 @@ var _target_fps := 0
 # must retain the requested quality, runtime and model and revalidate them
 # against the live device in configure() and on any subsequent SR resize.
 func bind_launch(plan: Dictionary, factory: Callable) -> bool:
-    if (not desktop or raw_path or _provider or _generation or not factory.is_valid()
+    if (not desktop or raw_path or _provider or _generation
             or plan.get("renderer") != "path" or plan.get("raw_path") != false): return false
-    if not _read_profile(plan): return false
+    _route_note = ""
+    if plan.get("requested") in ["sr", "rr"]:
+        _route_note = "SR unavailable" if plan.requested == "sr" else "RR unavailable"
+    if not factory.is_valid() or not _read_profile(plan): return false
     var provider: Variant = factory.call(plan.duplicate(true))
     if not provider is ReconstructionProvider:
         _launch_mode = 0
@@ -420,12 +433,13 @@ func _can_continue() -> bool:
 func set_provider(next: ReconstructionProvider) -> void:
     _end_route()
     _failed_output = Vector2i.ZERO
+    _route_note = ""
     _provider = next
     _camera.discard()
 
 # Keep the rejection across a rebuild at the native trace limit. That
 # smaller grid might itself be a valid SR pair, but it was never agreed.
-func _retire_provider(failed := true) -> void:
+func _retire_provider(failed := true, reason := "frame failed") -> void:
     _reset_adaptive()
     if _target_fps: agreed_input = _launch_input
     _clear_resize_delays()
@@ -434,7 +448,11 @@ func _retire_provider(failed := true) -> void:
     _recovery_hold = RECOVERY_HOLD
     _sample_count = 0
     _reversals.clear()
-    if failed: _failed_output = _route_output
+    if failed:
+        _failed_output = _route_output
+        var feature := _launch_mode if _launch_mode else _route_mode
+        if feature in [Images.SR, Images.RR]:
+            _route_note = ("SR " if feature == Images.SR else "RR ") + reason
     if _bound_color.is_valid():
         _present.release_inputs()
         _bound_color = RID()
@@ -501,11 +519,14 @@ func _camera_output(rd: RenderingDevice, input: Vector2i, framebuffer: Vector2i)
     if not desktop or not _provider: return input
     if framebuffer == _failed_output: return input
     _failed_output = Vector2i.ZERO
+    _route_note = ""
     var negotiated := input == agreed_input and framebuffer == agreed_output
     # A smaller framebuffer may also be a valid legacy pair. It has no
     # approval for this launch, even if the input happens to be 720p.
     if (_launch_mode and not negotiated) or not Images.valid_extents(input, framebuffer, negotiated):
         _end_route()
+        if _launch_mode:
+            _route_note = "SR size mismatch" if _launch_mode == Images.SR else "RR size mismatch"
         return input
     if _route_device != rd or _route_output != framebuffer or _route_input != input:
         _end_route()
@@ -516,9 +537,9 @@ func _camera_output(rd: RenderingDevice, input: Vector2i, framebuffer: Vector2i)
         if (_route_mode not in [Images.SR, Images.RR] or (_launch_mode and _route_mode != _launch_mode) or not
                 (_targets.start(rd, framebuffer, input, true) if negotiated else _targets.start(rd, framebuffer))
                 or not _open_completion()):
-            _retire_provider()
+            _retire_provider(true, "setup failed")
     elif not _can_continue():
-        _retire_provider()
+        _retire_provider(true, "recording failed")
     return framebuffer if _route_mode else input
 
 # The resolve remains available even on RR. A failed evaluation keeps the
@@ -589,7 +610,7 @@ func _bind_color(rd: RenderingDevice, fb: RID, color: RID, clean := RID()) -> bo
 func _bind_frame(rd: RenderingDevice, fb: RID, color: RID, clean: RID) -> bool:
     if _bind_color(rd, fb, color, clean): return true
     if not _route_mode: return false
-    _retire_provider()
+    _retire_provider(true, "binding failed")
     return _bind_color(rd, fb, clean)
 
 # One RenderingDevice report covers one device frame. Never splice incomplete

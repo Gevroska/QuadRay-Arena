@@ -534,6 +534,8 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
         actual_input = raster_sr.input_size
     elif traced and path_view.has_method("presented_route"):
         frame_route = path_view.presented_route()
+        if frame_route.is_empty() and path_view.has_method(&"reconstruction_note"):
+            frame_route = path_view.reconstruction_note()
         # A deferred provider cannot yet confirm which image the GPU used.
         # The completed trace size is known independently of that decision.
         if frame_route.is_empty() and path_view.has_method(&"adaptive_status"):

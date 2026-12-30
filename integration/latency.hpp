@@ -264,26 +264,42 @@ struct DriverIntervals {
 // detach. A stable interval earns back one retry. Never accumulate credit
 // while healthy or count a simulation-only marker, polling or a stale receipt.
 class RecoveryBudget {
-    unsigned used_{}, progress_{}, cooldown_{};
+    unsigned used_{}, progress_{}, cooldown_{}, warmups_{};
+    uint64_t drained_us_{}, last_us_{};
 public:
     static constexpr unsigned limit = 8;
     static constexpr unsigned interval = 64;
     static constexpr unsigned slots = 8192;
     bool available() const noexcept { return used_ < limit; }
-    unsigned charge() noexcept {
+    // Pass a nonzero monotonic stamp only after confirmed timeout recovery.
+    unsigned charge(uint64_t recovered_timeout_us = 0) noexcept {
         if (available()) {
             ++used_;
             // A burst of slow scenes must not consume all callbacks in a
             // few frames. Leave the first retry immediate, then let normal
             // presentation continue for 4, 8, 16, 32 or 64 fresh scenes.
             cooldown_ = used_ < 2 ? 0 : 1u << std::min(used_, 6u);
+            warmups_ = 0;
+            drained_us_ = last_us_ = (used_ == 2 || used_ == 3) ? recovered_timeout_us : 0;
         }
         return used_;
     }
     // Called only for a successful, fresh, untagged main-chain warmup.
     // This never repays debt or changes the simulation cadence.
-    bool ready_after_warmup() noexcept {
+    bool ready_after_warmup(uint64_t now_us = 0) noexcept {
         if (!cooldown_) return true;
+        if (drained_us_) {
+            // Missing or regressing stamps disable early retry for this charge.
+            if (now_us < last_us_) {
+                drained_us_ = 0;
+            } else {
+                last_us_ = now_us;
+                if (++warmups_ >= 3 && now_us - drained_us_ >= 200000) {
+                    cooldown_ = 0;
+                    return true;
+                }
+            }
+        }
         --cooldown_;
         return false;
     }

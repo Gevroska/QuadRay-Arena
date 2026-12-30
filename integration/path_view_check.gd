@@ -124,6 +124,7 @@ func _check_launch() -> String:
     for dst: Vector2i in [QHD, UHD]:
         var other := UHD if dst == QHD else QHD
         for feature: String in ["sr", "rr"]:
+            var name := feature.to_upper()
             var quality := "performance" if dst == QHD else "ultra_performance"
             var expected := View.Images.SR if feature == "sr" else View.Images.RR
             var request := {"feature": feature, "quality": quality, "input": HD, "output": dst,
@@ -149,24 +150,36 @@ func _check_launch() -> String:
                 var dynamic := request.merged({"levels": [HD, Vector2i(1536, 864)], "target_fps": 60}, true)
                 if view.bind_launch(plan.merged({"supported": dynamic}, true), factory): return "launch_rr_resize"
             if (not calls.is_empty() or view.bind_launch(plan, Callable())
+                    or view.reconstruction_note() != name + " unavailable"
                     or not view.bind_launch(plan, factory) or calls.size() != 1
-                    or calls[0] != plan or provider.configured or not view.presented_route().is_empty()):
+                    or calls[0] != plan or provider.configured or not view.presented_route().is_empty()
+                    or not view.reconstruction_note().is_empty()):
                 return "launch_factory"
             request.levels.clear()
             request.preset = ""
             if (calls[0].supported.preset.is_empty() or calls[0].supported.levels != [HD]
                     or view._launch_levels != [HD] or view._camera_output(null, HD, other) != HD
-                    or provider.configured): return "launch_snapshot"
+                    or view.reconstruction_note() != name + " size mismatch" or provider.configured):
+                return "launch_snapshot"
             provider.mode = View.Images.RR if feature == "sr" else View.Images.SR
             if (view._camera_output(null, HD, dst) != HD or provider.configured != 1
-                    or provider.retired != 1 or view._route_mode or view._targets.created):
+                    or provider.retired != 1 or view._route_mode or view._targets.created
+                    or view.reconstruction_note() != name + " setup failed" or not view.presented_route().is_empty()):
                 return "launch_wrong_mode"
             view.set_provider(provider)
             provider.mode = expected
             if (view._camera_output(null, HD, dst) != dst or view._route_mode != expected or view._active_target()
-                    or not view.presented_route().is_empty()): return "launch_configure"
+                    or not view.reconstruction_note().is_empty() or not view.presented_route().is_empty()):
+                return "launch_configure"
+            view._completion = rid_from_int64(123)
+            view._ticket = 1
+            if view.reconstruction_note() != name + " unconfirmed" or not view.presented_route().is_empty():
+                return "launch_deferred"
+            view._ticket = 2
+            if (view._camera_output(null, HD, dst) != HD or view.reconstruction_note() != name + " recording failed"
+                    or not view.presented_route().is_empty()): return "launch_recording"
             view.set_provider(null)
-            if provider.retired != 2: return "launch_retire"
+            if provider.retired != 2 or not view.reconstruction_note().is_empty(): return "launch_retire"
     return ""
 
 func _sr_pair(view: View, frame: int, elapsed: int) -> Array[Dictionary]:
@@ -445,6 +458,12 @@ func _check_failed_grid() -> String:
                 return "provider_grid_retry"
             if view._trace_extent(UHD, 8) != source or view._trace_extent(UHD, 7) != HD:
                 return "provider_grid_prepass"
+            if not reject:
+                # Advance the map through begin without allocating a real device.
+                if view.reconstruction_note() != "SR frame failed": return "provider_grid_note"
+                if (view.begin(null, RID(), UHD, {"epoch": 8, "error": "packet"})
+                        or view._camera_output(null, source, UHD) != UHD
+                        or not view.reconstruction_note().is_empty()): return "provider_grid_new_map"
             view.set_provider(provider)
             if view._trace_extent(UHD, 7) != source: return "provider_grid_reinstall"
             view.set_provider(null)
@@ -546,16 +565,19 @@ func _check_reconstruction() -> String:
             provider.expected_params = view._camera.params
             if (view._frame_color(packet, clean) != clean or provider.retired != attempts
                     or provider.configured != attempts or provider.evaluated != calls + 1
+                    or view.reconstruction_note() != "RR frame failed"
                     or not view._camera.commit(packet.seq)): return "provider_fallback_" + fault
         if (provider.pending.is_valid() or provider.freed_early or view._route_mode
                 or provider.orders != ordered + int(fault in ["queued", "lost_on_order"])
                 or provider.cancelled != cancelled + int(fault != "lost_on_order")
                 or not view.presented_route().is_empty()): return "provider_order_" + fault
         view.set_provider(provider)
-        if view._camera_output(null, HD, UHD) != UHD: return "provider_retry"
+        if view._camera_output(null, HD, UHD) != UHD or not view.reconstruction_note().is_empty():
+            return "provider_retry"
     present.rejected = provider.targets._output
     var before_bind := provider.evaluated
     if (not view._bind_frame(null, bound, present.rejected, clean)
+            or view.reconstruction_note() != "RR binding failed"
             or view._bound_color != clean or view._route_mode or not present.last_error.is_empty()
             or provider.evaluated != before_bind or provider.retired != provider.configured
             or present.events.slice(-2) != [present.rejected.get_id(), 1]):

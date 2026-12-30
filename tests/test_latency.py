@@ -276,6 +276,78 @@ static void diagnostics(Device d) {
     assert(!run.poll() && r.close_after_device_loss(d.device, Reflex::HostAccess::quiescent));
 }
 
+static void timed_recovery() {
+    constexpr uint64_t start = 1000000;
+    RecoveryBudget budget;
+    assert(budget.charge(start) == 1 && budget.ready_after_warmup(start));
+    assert(budget.charge(start) == 2);
+    assert(!budget.ready_after_warmup(start + 200000));
+    assert(!budget.ready_after_warmup(start + 200001));
+    assert(budget.ready_after_warmup(start + 200002));
+    assert(budget.ready_after_warmup()); // Early success clears the remaining delay.
+
+    constexpr uint64_t next = start + 300000;
+    assert(budget.charge(next) == 3);
+    assert(!budget.ready_after_warmup(next));
+    assert(!budget.ready_after_warmup(next + 100000));
+    assert(!budget.ready_after_warmup(next + 199999));
+    assert(budget.ready_after_warmup(next + 200000));
+    // Warmups did not repay debt. Later charges retain the full backoff.
+    for (unsigned i = 4; i <= RecoveryBudget::limit; ++i) {
+        const uint64_t drain = next + i * 1000000;
+        assert(budget.charge(drain) == i);
+        const unsigned delay = i == 4 ? 16 : i == 5 ? 32 : 64;
+        for (unsigned n = 0; n < delay; ++n)
+            assert(!budget.ready_after_warmup(drain + 200000 + n));
+        assert(budget.ready_after_warmup(drain + 200000 + delay));
+    }
+    assert(!budget.available());
+
+    // A missing stamp or either kind of clock regression invalidates this
+    // charge even when later warmups would satisfy the elapsed time.
+    for (uint64_t bad : {uint64_t{0}, start - 1, start + 210000}) {
+        budget = {};
+        assert(budget.charge() == 1 && budget.charge(start) == 2);
+        assert(!budget.ready_after_warmup(start + 220000));
+        assert(!budget.ready_after_warmup(start + 230000));
+        assert(!budget.ready_after_warmup(bad));
+        assert(!budget.ready_after_warmup(start + 240000));
+        assert(budget.ready_after_warmup(start + 250000));
+    }
+
+    // A new charge starts its own warmup sequence and clock.
+    budget = {};
+    assert(budget.charge() == 1 && budget.charge(start) == 2);
+    assert(!budget.ready_after_warmup(start + 100000));
+    assert(!budget.ready_after_warmup(start + 150000));
+    assert(budget.charge(next) == 3);
+    assert(!budget.ready_after_warmup(next + 200000));
+    assert(!budget.ready_after_warmup(next + 200001));
+    assert(budget.ready_after_warmup(next + 200002));
+
+    // Fast warmups still qualify by count. An ordinary charge forgets the drain.
+    budget = {};
+    assert(budget.charge() == 1 && budget.charge(start) == 2);
+    for (unsigned n = 0; n < 4; ++n) assert(!budget.ready_after_warmup(start + n));
+    assert(budget.ready_after_warmup(start + 4));
+    assert(budget.charge() == 3);
+    for (unsigned n = 0; n < 8; ++n) assert(!budget.ready_after_warmup(next + n));
+    assert(budget.ready_after_warmup(next + 8));
+
+    // The first warmup coincides with the drain. Zero is an offset here.
+    constexpr uint64_t offsets[] = {0, 20000, 100000, 199000, 300000, 400000, 500000, 600000, 700000};
+    for (bool timed : {false, true}) {
+        budget = {};
+        assert(budget.charge() == 1 && budget.charge() == 2);
+        assert(budget.charge(timed ? start : 0) == 3);
+        unsigned i = 0;
+        for (uint64_t offset : offsets) {
+            assert(budget.ready_after_warmup(start + offset) == (i >= (timed ? 4u : 8u)));
+            ++i;
+        }
+    }
+}
+
 static void discard_simulation(Device d) {
     RecoveryBudget budget;
     for (unsigned i = 0; i < 2 * RecoveryBudget::interval; ++i) budget.presented();
@@ -488,6 +560,7 @@ static void vulkan() {
     for (unsigned i = 0; i < unsigned(Stage::count); ++i) assert(r.mark(100, Stage(i)));
     assert(!r.begin(100, 1) && !r.available() && r.close());
     diagnostics(d);
+    timed_recovery();
     discard_simulation(d);
 }
 #endif

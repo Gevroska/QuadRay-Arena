@@ -965,6 +965,21 @@ func _run() -> void:
     menu.set_paused(true, "Trace", Vector4i(1792, 1008, 2560, 1440))
     _check(menu._pause_status() == "Paused  /  Trace  1792x1008 to 2560x1440",
             "a known trace size does not assert deferred reconstruction success")
+    for feature: String in ["SR", "RR"]:
+        var sizes := Vector4i(1280, 720, 3840, 2160)
+        menu.set_paused(true, feature + " unconfirmed", sizes)
+        _check(menu._pause_status() == "Paused  /  %s unconfirmed  1280×720 → 3840×2160" % feature,
+                "fixed deferred trace shows sizes without claiming reconstruction")
+        for reason: String in ["unavailable", "size mismatch", "setup failed", "recording failed",
+                "frame failed", "binding failed"]:
+            menu.set_paused(true, feature + " " + reason, sizes)
+            _check(menu._pause_status() == "Paused  /  Native denoising (%s %s)" % [feature, reason],
+                    "native fallback replaces the previous request")
+        menu.set_paused(true, "DLSS " + feature, sizes)
+        _check(menu._pause_status() == "Paused  /  DLSS %s  1280x720 to 3840x2160" % feature,
+                "a verified recovery clears the failure")
+    menu.set_paused(true, "RR unknown", Vector4i(1280, 720, 3840, 2160))
+    _check(menu._pause_status() == "Match paused.", "ignore arbitrary provider text")
     menu.set_paused(true, "DLSS SR", Vector4i.ZERO)
     _check(menu._pause_status() == "Match paused.", "missing input clears the previous result")
     menu.set_paused(false, "DLSS SR", Vector4i(1280, 720, 2560, 1440))
