@@ -486,9 +486,10 @@ func _gui_input(event: InputEvent) -> void:
             hit += "-" if step < 0 else "+"
         break
     mouse_default_cursor_shape = CURSOR_ARROW if hit.is_empty() else CURSOR_POINTING_HAND
+    # Stationary pointer events after scrolling must not redirect keyboard input.
     # Resizing can move the cursor over Keep. Hover never arms it for Enter.
     if (not _editing_cap and not is_confirming() and event is InputEventMouseMotion
-            and not row.is_empty() and _focus != row):
+            and event.relative != Vector2.ZERO and not row.is_empty() and _focus != row):
         _focus = row
         queue_redraw()
     if not event is InputEventMouseButton:

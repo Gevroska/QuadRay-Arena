@@ -42,6 +42,13 @@ func _mouse(x: int, y: int, down: bool, double := false, button := MOUSE_BUTTON_
     event.double_click = double
     viewport.push_input(event, true)
 
+func _hover(point: Vector2, delta: Vector2) -> void:
+    var motion := InputEventMouseMotion.new()
+    motion.position = point
+    motion.global_position = point
+    motion.relative = delta
+    viewport.push_input(motion, true)
+
 func _click(x: int, y: int, double := false) -> void:
     _mouse(x, y, true, double)
     _mouse(x, y, false)
@@ -116,6 +123,42 @@ func _debug_path() -> void:
     for i in menu._actions.find("raw_path"): _key(KEY_TAB)
     _key(KEY_ENTER)
     _check(not menu.raw_path and menu._focus == "raw_path" and previews.is_empty(), "keyboard restore")
+
+func _shadow_focus() -> void:
+    var page := Video.Graphics.new()
+    var prefs := preload("res://profile.gd").DLSS_DEFAULTS
+    page.show_dlss(page.upgrade(prefs), {}, preload("res://dlss_model.gd").evaluate)
+    menu.graphics = page
+    menu.path_supported = true
+    menu.renderer_choice = "path"
+    menu.show_video(Display.DEFAULTS, SCREENS)
+    menu._layout("rt_effects")
+    _key(KEY_ENTER)
+    menu._layout("monitor")
+    for i in menu._actions.size():
+        if menu._focus == "shadow_rt": break
+        _key(KEY_TAB)
+    _check(menu._focus == "shadow_rt", "Tab reaches the shadow switch")
+    var offset := menu._offset
+    _key(KEY_TAB)
+    _check(menu._focus == "shadow_samples" and menu._offset == offset + 1,
+            "Tab scrolls to shadow samples")
+    var point := menu._bounds.shadow_rt.get_center()
+    _hover(point, Vector2.ZERO)
+    _check(menu._focus == "shadow_samples", "stationary pointer preserves keyboard focus")
+    _key(KEY_RIGHT)
+    _check(page._draft.shadow_rt and page._draft.shadow_samples == 2, "Right adjusts shadow samples")
+    point.x += 16
+    _hover(point, Vector2(16, 0))
+    _check(menu._focus == "shadow_rt", "moving the pointer restores hover focus")
+    _key(KEY_TAB)
+    _click(roundi(point.x), roundi(point.y))
+    _check(not page._draft.shadow_rt and page._draft.shadow_samples == 2,
+            "click toggles shadows under the pointer and preserves the sample count")
+    menu.graphics = null
+    menu.renderer_choice = "faithful"
+    menu.path_supported = false
+    page.free()
 
 func _render_options() -> void:
     var page := Video.Graphics.new()
@@ -616,10 +659,7 @@ func _custom_cap() -> void:
     _key(KEY_8, false, true)
     _key(KEY_PERIOD)
     _key(KEY_A)
-    var motion := InputEventMouseMotion.new()
-    motion.position = Vector2(825, 441)
-    motion.global_position = motion.position
-    viewport.push_input(motion, true)
+    _hover(Vector2(825, 441), Vector2(16, 0))
     _click(825, 441)
     _mouse(536, 281, true, false, MOUSE_BUTTON_WHEEL_UP)
     _key(KEY_TAB)
@@ -759,10 +799,7 @@ func _confirmation() -> void:
     _mouse(600, 330, false)
     _click(600, 330, true)
     _click(825, 441)
-    var motion := InputEventMouseMotion.new()
-    motion.position = Vector2(600, 330)
-    motion.global_position = motion.position
-    viewport.push_input(motion, true)
+    _hover(Vector2(600, 330), Vector2(16, 0))
     _key(KEY_TAB, false, true)
     _key(KEY_ENTER, false, true)
     _key(KEY_ESCAPE, false, true)
@@ -818,11 +855,14 @@ func _run() -> void:
     await _welcome()
     _reflex()
     _debug_path()
+    viewport.notify_mouse_entered()
+    _shadow_focus()
     _render_options()
     _choices()
     await _custom_cap()
     _unavailable()
     _confirmation()
+    viewport.notify_mouse_exited()
     viewport.size = Vector2i(1600, 720)
     menu.show()
     menu.show_video(Display.DEFAULTS, SCREENS)
