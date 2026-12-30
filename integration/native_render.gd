@@ -217,6 +217,15 @@ static func _can_guide_glow(data: PackedByteArray, p: int) -> bool:
             and data.decode_s32(p + 116) == 0 and data.decode_s32(p + 120) == 0
             and data.decode_s32(p + 124) == 960 and data.decode_s32(p + 128) == 540)
 
+# Projected impact marks share depth with the receiver. A single display
+# pixel of slope bias can lose alternating rows to a coarser traced sample.
+static func _projected_mark(data: PackedByteArray, p: int) -> bool:
+    var state := data.decode_u32(p + 80)
+    return ((state == 0x41 or state == 0x65) and data.decode_u32(p + 92) == 0
+            and data.decode_u32(p + 96) != 0 and data.decode_u32(p + 108) == 1
+            and data.decode_u32(p + 132) == 0 and data.decode_u32(p + 136) == 1
+            and data.decode_u32(p + 140) == 7 and _can_guide_glow(data, p))
+
 # The native animation pass uses the same triangles as the opaque surface.
 # Raster and ray depths round differently even on a flat panel. Reuse the
 # polygon-offset pipeline only for an immediate same-surface additive pass.
@@ -441,8 +450,11 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
                         replay[index] = 1
                         masks[index] = cover
                         detail_states[index] = inner
-        if kind == 3 and not sky and _surface_detail(data,p,first_primary):
-            if _can_guide_glow(data, p):
+        if (kind == 3 and not sky and _surface_detail(data,p,first_primary)) or (
+                kind == 0 and bias and _projected_mark(data, p)):
+            # A biased decal may sit slightly above its receiver. Only
+            # paired surface glows guarantee matching guide depth.
+            if kind == 3 and _can_guide_glow(data, p):
                 glow[i] = true
             var detail := pipelines.pipeline(state, cull, true, footprint)
             if detail.is_valid(): detail_states[i] = detail

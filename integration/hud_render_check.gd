@@ -429,6 +429,23 @@ func _panel_layers() -> String:
     print("QR_PANEL_LAYER_OK")
     return ""
 
+func _mark_policy() -> String:
+    var data := PackedByteArray()
+    data.resize(144)
+    for pair in [[68, 0x3f800000], [96, 1], [108, 1], [124, 960], [128, 540], [136, 1], [140, 7]]:
+        data.encode_u32(pair[0], pair[1])
+    for blend in [0x41, 0x65]:
+        data.encode_u32(80, blend)
+        if not Renderer._projected_mark(data, 0): return "projected mark %d" % blend
+        for pair in [[64, 0x3f800000], [68, 0], [80, 0x22], [80, blend | 0x10000],
+                [80, blend | 0x100], [84, 1], [92, 1], [96, 0], [100, 1], [108, 0],
+                [116, 1], [120, 1], [124, 320], [128, 240], [132, 1], [136, 0], [136, 2],
+                [140, 6], [140, 0]]:
+            var changed := data.duplicate()
+            changed.encode_u32(pair[0], pair[1])
+            if Renderer._projected_mark(changed, 0): return "mark exclusion %s" % str(pair)
+    return ""
+
 func _split_panel() -> String:
     # Classification only. Let the last vertex end exactly at the draw table.
     # The lightmap, diffuse and pulse share positions but not UVs or colors.
@@ -741,6 +758,7 @@ func _replay_fallback() -> String:
             packet.encode_u32(p + 80, 0x41)
             packet.encode_u32(p + 108, 1)
             packet.encode_u32(p + 132, int(i == 3))
+            packet.encode_u32(p + 140, 7)
     var trace := ReplayFilter.new()
     trace.target = renderer.target
     trace.reject_after_draw = true
@@ -780,11 +798,56 @@ func _replay_fallback() -> String:
     print("QR_REPLAY_FALLBACK_OK")
     return ""
 
+# A sloped receiver sampled one output pixel plus 0.4 trace pixels
+# toward the camera at 3:1. One pixel of bias should fail this case.
+func _mark_slope() -> String:
+    var packet := _packet(43, 32, false)
+    packet.encode_u32(4, 3)
+    packet.encode_u32(60, 0x51520403)
+    var mark := DRAWS + 288
+    var slope := 0.001
+    for i in 3:
+        var p := DRAWS + 144 * i
+        for word in range(p, p + 144, 4): packet.encode_u32(word, 0)
+        _draw(packet, i, 6 * i, 6, 7)
+        packet.encode_u32(p + 80, 0x100)
+        packet.encode_u32(p + 92, 0)
+        packet.encode_u32(p + 136, 1)
+        packet.encode_float(p + 24, slope)
+        packet.encode_float(p + 56, -0.75 if i == 1 else -0.25)
+    _quad(packet, 0, Rect2(0, 0, 640, 480), 0xff0000ff)
+    _quad(packet, 1, Rect2(320, 0, 320, 480), 0xffff0000)
+    _quad(packet, 2, Rect2(0, 0, 640, 480), 0xffffffff)
+    packet.encode_u32(mark + 108, 1)
+    var step := slope * 540.0 / renderer.extent.y
+    packet.encode_float(DRAWS + 56, -0.25 - step * (1.0 + 0.4 * 3.0))
+    renderer.path_view = TraceFilter.new()
+    for i in 4:
+        # Legacy untagged mark, darkening, alpha, then a closer overlay.
+        packet.encode_u32(52, 43 + i)
+        packet.encode_u32(mark + 140, 0 if i == 0 else 7)
+        packet.encode_u32(mark + 80, 0x41 if i < 2 else 0x65)
+        if i == 3: packet.encode_float(mark + 56, -0.35)
+        RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "faithful"))
+        var drawn: int = await completed
+        if drawn != 43 + i: return "mark slope draw"
+        canvas.render_target_update_mode = SubViewport.UPDATE_ONCE
+        await process_frame
+        await RenderingServer.frame_post_draw
+        var image := canvas.get_texture().get_image()
+        if image == null or image.get_size() != renderer.extent: return "mark slope readback"
+        var expected: Color = [Color.RED, Color.BLACK, Color.WHITE, Color.WHITE][i]
+        for y in range(300, 364):
+            if image.get_pixel(340, y) != expected or image.get_pixel(1020, y) != Color.BLUE:
+                return "mark slope %d/%d" % [i, y]
+    print("QR_MARK_SLOPE_OK")
+    return ""
+
 func _sky_replay() -> String:
     var probe := ReplayFilter.new()
     probe.target = renderer.target
     renderer.path_view = probe
-    var packet := _packet(43, 32, false)
+    var packet := _packet(47, 32, false)
     packet.encode_u32(4, 1)
     _quad(packet, 0, Rect2(0, 0, 640, 480), 0x800000ff)
     _draw(packet, 0, 0, 6, 0)
@@ -794,7 +857,7 @@ func _sky_replay() -> String:
     for i in 4:
         # Additive cloud, source alpha, opaque sky, depth-disabled control.
         var state: int = [0x22, 0x65, 0x100, 0x10000][i]
-        packet.encode_u32(52, 43 + i)
+        packet.encode_u32(52, 47 + i)
         packet.encode_u32(DRAWS + 80, state)
         packet.encode_u32(DRAWS + 92, 3 if i == 0 else 0)
         if i == 2:
@@ -805,7 +868,7 @@ func _sky_replay() -> String:
         RenderingServer.call_on_render_thread(renderer.draw.bind(packet, {}, "faithful"))
         var drawn: int = await completed
         var rgb := probe.pixels
-        if (drawn != 43 + i or not probe.rendered or probe.has_sky != (i == 2)
+        if (drawn != 47 + i or not probe.rendered or probe.has_sky != (i == 2)
                 or rgb.size() != renderer.extent.x * renderer.extent.y * 4):
             return "sky replay draw %d" % i
         if i == 2:
@@ -858,6 +921,8 @@ func _exercise() -> String:
     if not issue.is_empty(): return issue
     issue = await _panel_layers()
     if not issue.is_empty(): return issue
+    issue = _mark_policy()
+    if not issue.is_empty(): return issue
     issue = _split_panel()
     if not issue.is_empty(): return issue
     issue = await _alpha_layers()
@@ -867,6 +932,8 @@ func _exercise() -> String:
     issue = await _glow_coverage()
     if not issue.is_empty(): return issue
     issue = await _replay_fallback()
+    if not issue.is_empty(): return issue
+    issue = await _mark_slope()
     if not issue.is_empty(): return issue
     return await _sky_replay()
 
