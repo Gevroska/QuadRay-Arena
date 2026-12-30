@@ -614,7 +614,8 @@ func _roughness(renderer: Renderer, route: Planner, frame: int) -> String:
     renderer.material_light = Vector4.ZERO
     return ""
 
-const METAL_CASES := ["legacy","ramp","mip","lit","missing","malformed","off","moving","back","faithful"]
+const METAL_CASES := ["legacy","ramp","mip","lit","missing","malformed","off","moving","back","faithful",
+        "modulate","additive","replace"]
 
 func _metallic(renderer: Renderer, route: Planner, frame: int) -> String:
     var rd := renderer.rd
@@ -630,6 +631,8 @@ func _metallic(renderer: Renderer, route: Planner, frame: int) -> String:
     for id in [7,8,9,10]:
         if not renderer.register_image(id,tile): return "metallic upload"
     renderer.roughness_source = Callable()
+    if not renderer.register_image(11,PackedInt32Array([1,1,1,0,0xff000000]).to_byte_array()):
+        return "black lightmap upload"
     for sr in [false,true]:
         var size := route.input_size if sr else renderer.extent
         var results := {}
@@ -640,6 +643,11 @@ func _metallic(renderer: Renderer, route: Planner, frame: int) -> String:
             # lighting to check that the metal end rejects baked diffuse.
             var tint := 0xff000000 if label in ["legacy","ramp","mip"] else 0xffffffff
             var data := _panel([0x100,64.0,0.5,tint,1],frame+i,id)
+            # A black lightmap isolates the primary texture's specular
+            # response under modulation. Other combine modes stay legacy.
+            if label in ["modulate","additive","replace"]:
+                data.encode_u32(64+96+84,{"modulate":1,"additive":2,"replace":3}[label])
+                data.encode_u32(64+96+100,11)
             if label == "mip": data.encode_float(64+32+12,4.0*size.x)
             if label == "moving": data.encode_u32(64+96+140,2)
             renderer.material_light = Vector4(0,0,-1,1)
@@ -657,7 +665,7 @@ func _metallic(renderer: Renderer, route: Planner, frame: int) -> String:
                 if pixels[index+3] != 255 or depth.decode_float(index) != 0.75: return "metallic alpha/depth"
                 row.append(Vector3i(pixels[index],pixels[index+1],pixels[index+2]))
             results[label] = row
-            if sr and label == "ramp":
+            if sr and label in ["ramp","modulate"]:
                 var clean := rd.texture_get_data(route.clean,0)
                 var tap := 8*((size.y/2)*size.x+3*size.x/4)
                 if (clean.size() != size.x*size.y*8 or clean.decode_half(tap) < 0.32
@@ -674,12 +682,14 @@ func _metallic(renderer: Renderer, route: Planner, frame: int) -> String:
         for k in 3:
             for c in 3:
                 if abs(results.ramp[k][c]-expected[k][c]) > 2: return "metallic ramp"
+                if abs(results.modulate[k][c]-expected[k][c]) > 2: return "metallic lightmap"
+            if results.replace[k] != Vector3i.ZERO: return "metallic replace"
             if results.faithful[k] != Vector3i(192,96,24): return "metallic faithful"
         # A valid light behind the panel leaves only the nonmetal diffuse.
         if (abs(results.back[0].x-results.missing[0].x) > 1
                 or abs(results.back[1].x-140) > 3 or results.back[2] != Vector3i.ZERO):
             return "metallic backlight"
-        for label in ["malformed","off","moving"]:
+        for label in ["malformed","off","moving","additive"]:
             if results[label] != results.missing: return "metallic fallback " + label
     renderer.material_light = Vector4.ZERO
     return ""

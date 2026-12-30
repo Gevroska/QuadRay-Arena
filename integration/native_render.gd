@@ -228,7 +228,12 @@ func material_push(pc: PackedByteArray, data: PackedByteArray, p: int, id: int, 
     if (data.decode_u32(60) != 0x51520404 or data.decode_u32(p+140) != 1
             or data.decode_u32(p+136) != 0 or data.decode_u32(p+92) != 0
             or data.decode_u32(p+80) != 0x100 or data.decode_u32(p+108) != 0
-            or not _can_guide_glow(data,p)): return
+            or not _full_world_view(data, p)): return
+    # The response is bound to the primary image. Modulation can retain
+    # a separate lightmap without borrowing its sampler for the highlight.
+    var combine := data.decode_u32(p + 84)
+    var secondary := data.decode_u32(p + 100)
+    if not ((combine == 0 and secondary == 0) or (combine == 1 and secondary != 0)): return
     pc.encode_u32(88, pc.decode_u32(88) | 8)
     for k in 4: pc.encode_float(112 + k*4, material_light[k])
 
@@ -236,7 +241,10 @@ func material_push(pc: PackedByteArray, data: PackedByteArray, p: int, id: int, 
 # lets the draw carry the exact guide transform.
 static func _can_guide_glow(data: PackedByteArray, p: int) -> bool:
     return (data.decode_u32(p + 84) == 0 and data.decode_u32(p + 100) == 0
-            and data.decode_float(p + 64) == 0.0 and data.decode_float(p + 68) == 1.0
+            and _full_world_view(data, p))
+
+static func _full_world_view(data: PackedByteArray, p: int) -> bool:
+    return (data.decode_float(p + 64) == 0.0 and data.decode_float(p + 68) == 1.0
             and data.decode_s32(p + 116) == 0 and data.decode_s32(p + 120) == 0
             and data.decode_s32(p + 124) == 960 and data.decode_s32(p + 128) == 540)
 
