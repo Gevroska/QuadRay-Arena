@@ -403,7 +403,7 @@ func start(generation: int, extent: Vector2i, world: PackedByteArray, dynamic_ca
         materials: PackedByteArray, atlas: RID, uv := PackedByteArray(),
         path_vertices: int = MAX_PATH_VERTICES, path_samples: int = 1,
         reflection_depth: int = 4, shadow_samples: int = 1, gi_depth: int = 3,
-        dynamic_samples: int = 1, emissive_samples: int = 1) -> bool:
+        dynamic_samples: int = 1, emissive_samples: int = 1, direct_samples: int = 1) -> bool:
     if _rd != null:
         return _fail("already_started")
     last_error = ""
@@ -421,6 +421,8 @@ func start(generation: int, extent: Vector2i, world: PackedByteArray, dynamic_ca
         return _fail("dynamic_samples")
     if emissive_samples not in [0, 1, 2, 4]:
         return _fail("emissive_samples")
+    if direct_samples not in [0, 1, 2, 4]:
+        return _fail("direct_samples")
     if (generation <= 0 or extent.x <= 0 or extent.y <= 0 or extent.x > 3840 or extent.y > 2160
             or world.is_empty() or world.size() > MAX_TRIANGLES * TRIANGLE_BYTES
             or dynamic_capacity < 0 or dynamic_capacity > MAX_TRIANGLES
@@ -450,7 +452,7 @@ func start(generation: int, extent: Vector2i, world: PackedByteArray, dynamic_ca
     world_count = world.size()/TRIANGLE_BYTES
     _capacity = dynamic_capacity
     if not _setup(world,materials,atlas,uv,path_vertices,path_samples,
-            reflection_depth,shadow_samples,gi_depth,dynamic_samples,emissive_samples):
+            reflection_depth,shadow_samples,gi_depth,dynamic_samples,emissive_samples,direct_samples):
         close()
         return false
     _world_snapshot = world
@@ -580,7 +582,7 @@ static func _kinds(materials: PackedByteArray) -> PackedByteArray:
 func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID,
         uv: PackedByteArray, path_vertices: int, path_samples: int,
         reflection_depth: int, shadow_samples: int, gi_depth: int, dynamic_samples: int,
-        emissive_samples: int) -> bool:
+        emissive_samples: int, direct_samples: int) -> bool:
     var source := RDShaderSource.new()
     source.source_compute = FileAccess.get_file_as_string("res://path_trace.glsl")
     if source.source_compute.is_empty():
@@ -612,7 +614,10 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID,
     var emission := RDPipelineSpecializationConstant.new()
     emission.constant_id = 6
     emission.value = emissive_samples
-    _pipeline = _own(_rd.compute_pipeline_create(shader, [limit, samples, reflections, shadows, gi, effects, emission]))
+    var direct := RDPipelineSpecializationConstant.new()
+    direct.constant_id = 7
+    direct.value = direct_samples
+    _pipeline = _own(_rd.compute_pipeline_create(shader, [limit, samples, reflections, shadows, gi, effects, emission, direct]))
     if not _pipeline.is_valid():
         return _fail("compute_pipeline")
     if not _setup_hit_range():

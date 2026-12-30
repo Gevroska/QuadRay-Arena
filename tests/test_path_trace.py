@@ -125,14 +125,16 @@ def sample_lights(strata, importance, visible_response, key):
     return response / ((1 - len(strata) / 128) * weighted_pdf + 1 / 128)
 
 
-def local_terms(dynamic_count, importance, response, key, dynamic_samples=1):
+def local_terms(dynamic_count, importance, response, key, dynamic_samples=1, direct_samples=1):
     """Sample map and dynamic lights from one local array. The sun is separate."""
     lamps = list(light_strata(len(importance) - dynamic_count, dynamic_count))
     moving = list(light_strata(dynamic_count))
     draws = min(dynamic_samples, 1) if dynamic_count == 1 else dynamic_samples
     effects = [sample_lights(moving, importance, response, scramble(key ^ 0x85ebca6b ^ (i * 0xc2b2ae35)))
                for i in range(draws)]
-    return sample_lights(lamps, importance, response, key), sum(effects) / draws if draws else 0
+    fixed = [sample_lights(lamps, importance, response, key if not i else scramble(key ^ (i * 0x27d4eb2d)))
+             for i in range(direct_samples)]
+    return (sum(fixed) / direct_samples if direct_samples else 0, sum(effects) / draws if draws else 0)
 
 
 def emitter_mean(half_width, source_x=-2):
@@ -643,7 +645,7 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("return bsdf * sun.intensity.rgb;", direct)
         self.assertNotRegex(direct, r"choose_light|random|falloff|previous_pdf")
         loop = SHADER.split("for (int bounce =")[1].rsplit("if (!continuation) break;", 1)[0]
-        self.assertIn("if (view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);", loop)
+        self.assertIn("if (DIRECT_SAMPLES > 0 && view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);", loop)
         self.assertIn("trace_scene(origin, wi, 0.001, MAX_DISTANCE, NO_SHADOW, SKY, false)", direct)
         self.assertIn("if (!sky_aperture(visible.id)) return vec3(0.0);", direct)
 
@@ -693,14 +695,15 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("path_samples not in [1, 2, 4]", SCENE)
         self.assertIn("samples.constant_id = 1", SCENE)
         self.assertIn("samples.value = path_samples", SCENE)
-        self.assertIn("compute_pipeline_create(shader, [limit, samples, reflections, shadows, gi, effects, emission])", SCENE)
+        self.assertIn("compute_pipeline_create(shader, [limit, samples, reflections, shadows, gi, effects, emission, direct])", SCENE)
 
     def test_effects_specializations(self):
         for slot, name, setting, default in [(2, "reflections", "reflection_depth", 4),
                                             (3, "shadows", "shadow_samples", 1),
                                             (4, "gi", "gi_depth", 3),
                                             (5, "effects", "dynamic_samples", 1),
-                                            (6, "emission", "emissive_samples", 1)]:
+                                            (6, "emission", "emissive_samples", 1),
+                                            (7, "direct", "direct_samples", 1)]:
             self.assertIn(f"{setting}: int = {default}", SCENE)
             self.assertIn(f"layout(constant_id = {slot}) const int {setting.upper()} = {default};", SHADER)
             self.assertIn(f"{name}.constant_id = {slot}", SCENE)
@@ -710,7 +713,8 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("gi_depth < 0 or gi_depth > 3", SCENE)
         self.assertIn("dynamic_samples not in [0, 1, 2, 4]", SCENE)
         self.assertIn("emissive_samples not in [0, 1, 2, 4]", SCENE)
-        self.assertIn("reflection_depth,shadow_samples,gi_depth,dynamic_samples,emissive_samples):", SCENE)
+        self.assertIn("direct_samples not in [0, 1, 2, 4]", SCENE)
+        self.assertIn("reflection_depth,shadow_samples,gi_depth,dynamic_samples,emissive_samples,direct_samples):", SCENE)
 
     def test_emissive_samples_preserve_other_draws_and_visible_sources(self):
         path = SHADER.split("vec3 trace_path(")[1].split("void main()")[0]
@@ -950,14 +954,23 @@ class PathTraceTests(unittest.TestCase):
                         direct.index("uint key = random_word()"))
         self.assertIn("uint moving = view.groups.x;", direct)
         self.assertEqual(direct.count("light_group("), 2)
-        self.assertRegex(direct, r"vec3 result = light_group\(s,origin,wo,moving,count-moving,key\);\s+"
-                                 r"if \(moving == 0u \|\| DYNAMIC_SAMPLES == 0\) return result;")
+        self.assertIn("result += light_group(s,origin,wo,moving,count-moving,fixture_key);", direct)
+        self.assertLess(direct.index("result /= float(samples)"),
+                        direct.index("if (moving == 0u || DYNAMIC_SAMPLES == 0) return result;"))
         self.assertIn("effects += light_group(s,origin,wo,0u,moving,effect_key);", direct)
         self.assertLess(group.index("if (count == 0u) return vec3(0.0)"), group.index("choose_light("))
         self.assertRegex(selection, r"if \(count == 1u\) \{\s+selected = lights\[base\];\s+"
                                     r"selected_index = base;\s+return 1.0;")
         self.assertNotIn("random", re.sub(r"//.*", "", selection))
-        self.assertEqual((selection + group + direct).count("random_word()"), 1)
+        self.assertEqual(direct.count("random_word()"), 1)
+        disabled = group.split("DIRECT_SAMPLES == 0 && selected_index >= view.groups.x")[1].split("vec3 wi =")[0]
+        self.assertIn("(tag & SPOT) == 0u && r > 0.0", disabled)
+        self.assertEqual(disabled.count("random_word()"), 2)
+        self.assertEqual(group.count("random_word()"), 2)
+        self.assertIn("return vec3(0.0);", disabled)
+        self.assertNotIn("trace_scene(", disabled)
+        self.assertIn("if (i == 0) fixture_resume = seed;", direct)
+        self.assertLess(direct.index("seed = fixture_resume;"), direct.index("uint effect_key ="))
         self.assertEqual(group.count("trace_scene("), 1)
         self.assertNotIn("trace_scene(", selection + direct)
         self.assertIn("uint first = base + i*extent/LIMIT;", selection)
@@ -1020,6 +1033,20 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("return result + effects / float(draws);", direct)
         self.assertIn("s.emission + direct_light(s,origin,wo)", after)
         self.assertIn("direct_emitter(s,origin,wo,throughput,emitter_mis,true)", after)
+
+    def test_direct_quality_preserves_flashes_and_fixture_energy(self):
+        # One visible fixture and one occluded fixture, plus a separate flash.
+        samples = {n: [] for n in (0, 1, 2, 4)}
+        for i in range(4096):
+            key = scramble(i)
+            for n, values in samples.items():
+                lamps, flash = local_terms(1, [1] * 3, [5, 4, 0], key, direct_samples=n)
+                self.assertEqual(flash, 5)
+                values.append(lamps)
+        self.assertEqual(max(samples[0]), 0)
+        for n in (1, 2, 4):
+            self.assertAlmostEqual(mean(samples[n]), 4, delta=.25)
+            self.assertAlmostEqual(pvariance(samples[n]), 16 / n, delta=.5)
 
     def test_dynamic_light_quality_preserves_map_samples_and_mean(self):
         # Two equally likely flashes, one occluded. A map point and the

@@ -57,6 +57,7 @@ layout(constant_id = 3) const int SHADOW_SAMPLES = 1;
 layout(constant_id = 4) const int GI_DEPTH = 3;
 layout(constant_id = 5) const int DYNAMIC_SAMPLES = 1;
 layout(constant_id = 6) const int EMISSIVE_SAMPLES = 1;
+layout(constant_id = 7) const int DIRECT_SAMPLES = 1;
 const uint SKY = 0xffffffffu;
 // Dynamic material rect.x reserves these bits above both atlas coordinates.
 const uint CAMERA_HIDDEN = 0x40000000u;
@@ -547,10 +548,19 @@ vec3 light_group(Surface s, vec3 origin, vec3 wo, uint base, uint count, uint ke
     float d = sqrt(d2);
     float r = source.center_radius.w;
     if (d <= 2.0*BIAS) return vec3(0.0);
+    uint tag = floatBitsToUint(source.intensity.w);
+    if (DIRECT_SAMPLES == 0 && selected_index >= view.groups.x) {
+        // Only a selected sphere past the near cutoff consumes cosine and
+        // azimuth. Preserve those draws for emitters and the next bounce.
+        if ((tag & SPOT) == 0u && r > 0.0) {
+            random_word();
+            random_word();
+        }
+        return vec3(0.0);
+    }
     vec3 wi = offset / d;
     float distance_to_light = d;
     float falloff = inverse_area(source,selected_index,d2);
-    uint tag = floatBitsToUint(source.intensity.w);
     if ((tag & SPOT) != 0u) {
         falloff *= spot_factor(tag,-offset,r);
         if (falloff == 0.0) return vec3(0.0);
@@ -586,11 +596,33 @@ vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
     if (count == 0u) return vec3(0.0);
     uint key = random_word();
     uint moving = view.groups.x;
-    vec3 result = light_group(s,origin,wo,moving,count-moving,key);
+    vec3 result = vec3(0.0);
+    if (count > moving) {
+        // Keep the first map draw on the original stream, even when Off.
+        // Extra estimates resample both the fixture and its sphere direction.
+        int samples = max(1, DIRECT_SAMPLES);
+        if (samples > 1 && count - moving == 1u) {
+            Light only = lights[moving];
+            if (only.center_radius.w == 0.0 || (floatBitsToUint(only.intensity.w) & SPOT) != 0u)
+                samples = 1;
+        }
+        uint fixture_resume = seed;
+        for (int i = 0; i < samples; ++i) {
+            uint fixture_key = key;
+            if (i != 0) {
+                fixture_key = scramble(key ^ (uint(i)*0x27d4eb2du));
+                seed = fixture_key ^ 0x165667b1u;
+            }
+            result += light_group(s,origin,wo,moving,count-moving,fixture_key);
+            if (i == 0) fixture_resume = seed;
+        }
+        seed = fixture_resume;
+        result /= float(samples);
+    }
     if (moving == 0u || DYNAMIC_SAMPLES == 0) return result;
 
-    // Only the gameplay prefix gets extra draws. A lone point has no
-    // sampling variance. Isolate sphere draws from emitters and continuation.
+    // A lone gameplay point has no sampling variance. Isolate sphere draws
+    // from emitters and continuation.
     int draws = moving == 1u && lights[0].center_radius.w == 0.0 ? 1 : DYNAMIC_SAMPLES;
     uint resume = seed;
     vec3 effects = vec3(0.0);
@@ -820,7 +852,7 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool prim
         // Keep the original continuation stream, including secondary hits.
         seed = resume;
         result += direct / float(draws);
-        if (view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);
+        if (DIRECT_SAMPLES > 0 && view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);
         if (!continuation) break;
         camera_chain = false;
         bool specular_draw;

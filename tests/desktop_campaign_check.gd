@@ -155,7 +155,7 @@ func _check_handoff() -> void:
         saved.shadow_samples = 4
         # Verify each older effects bank through the on-disk digest check.
         var additions := [{"gi_rt": false, "gi_depth": 2}, {"dynamic_rt": false, "dynamic_samples": 2},
-                {"emissive_rt": false, "emissive_samples": 4}]
+                {"emissive_rt": false, "emissive_samples": 4}, {"direct_rt": false, "direct_samples": 2}]
         for pair: Dictionary in additions:
             for field in pair: saved.erase(field)
         for pair: Dictionary in additions:
@@ -344,7 +344,8 @@ func _check_handoff() -> void:
                 or not plan.settings.shadow_rt or plan.settings.shadow_samples != 4
                 or plan.settings.gi_rt or plan.settings.gi_depth != 2
                 or plan.settings.dynamic_rt or plan.settings.dynamic_samples != 2
-                or plan.settings.emissive_rt or plan.settings.emissive_samples != 4):
+                or plan.settings.emissive_rt or plan.settings.emissive_samples != 4
+                or plan.settings.direct_rt or plan.settings.direct_samples != 2):
             quit(47)
             return
         if visit == "path":

@@ -683,13 +683,16 @@ func _effect_banks() -> void:
     current.dynamic_samples = 2
     current.emissive_rt = false
     current.emissive_samples = 4
+    current.direct_rt = false
+    current.direct_samples = 2
     var fields := ["reflection_rt", "reflection_depth", "shadow_rt", "shadow_samples",
-            "gi_rt", "gi_depth", "dynamic_rt", "dynamic_samples", "emissive_rt", "emissive_samples"]
+            "gi_rt", "gi_depth", "dynamic_rt", "dynamic_samples", "emissive_rt", "emissive_samples",
+            "direct_rt", "direct_samples"]
     for mask in (1 << fields.size()):
         var bank := current.duplicate()
         for i in fields.size():
             if not (mask & (1 << i)): bank.erase(fields[i])
-        var valid := mask in [0, 15, 63, 255, 1023]
+        var valid := mask in [0, 15, 63, 255, 1023, 4095]
         var original := bank.duplicate()
         var upgraded := Menu.upgrade(bank)
         _check(profile.valid_dlss(bank) == valid and profile.valid_dlss(upgraded) == valid,
@@ -723,6 +726,8 @@ func _launch_plans() -> void:
     v.dynamic_samples = 4
     v.emissive_rt = true
     v.emissive_samples = 2
+    v.direct_rt = false
+    v.direct_samples = 4
     v.trace = "output"
     var c := _context()
     c.gpu = "NVIDIA GeForce RTX 4090"

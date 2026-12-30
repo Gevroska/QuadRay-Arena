@@ -1082,9 +1082,19 @@ static func _check_effects(probe, size: Vector2i, mirror: PackedByteArray, wall:
         if not scene.start(17, size, world, 2, table, probe.atlas, PackedByteArray(),
                 1, 1, 1, 1, 3, samples):
             return "dynamic_start_" + scene.last_error
-        var issue := _dynamic_steps(probe, size, samples, reference)
+        var issue := _local_steps(probe, size, samples, reference, false)
         if not issue.is_empty(): return "dynamic_%d_%s" % [samples, issue]
     print("QR_PATH_DYNAMIC_OK budgets=4")
+    reference.clear()
+    for samples: int in [0, 1, 2, 4]:
+        scene.close()
+        if scene.last_error == "release_hit_range": return scene.last_error
+        if not scene.start(17, size, world, 2, table, probe.atlas, PackedByteArray(),
+                1, 1, 1, 1, 3, 1, 1, samples):
+            return "direct_start_" + scene.last_error
+        var issue := _local_steps(probe, size, samples, reference, true)
+        if not issue.is_empty(): return "direct_%d_%s" % [samples, issue]
+    print("QR_PATH_DIRECT_OK budgets=4")
     return _emissive_steps(probe, size, mirror, wall, blue)
 
 # Duplicate each panel behind the receiver. Both the ordinary red draw and
@@ -1179,9 +1189,11 @@ static func _emissive_steps(probe, size: Vector2i, mirror: PackedByteArray,
     print("QR_PATH_EMISSIVE_OK budgets=4")
     return ""
 
-# Red comes from a half-covered sphere, then a pair of gameplay points.
-# A green map point and blue area emitter must retain their exact samples.
-static func _dynamic_steps(probe, size: Vector2i, samples: int, reference: PackedByteArray) -> String:
+# Red comes from a half-covered sphere, then a pair of points. Swap the
+# static and gameplay groups. The other group (green) and area emitter
+# (blue) must retain their exact samples across all four budgets.
+static func _local_steps(probe, size: Vector2i, samples: int, reference: PackedByteArray,
+        fixtures: bool) -> String:
     var scene = probe.scene
     var rd: RenderingDevice = probe.rd
     var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 0.001,0.001]).to_byte_array()
@@ -1191,9 +1203,10 @@ static func _dynamic_steps(probe, size: Vector2i, samples: int, reference: Packe
         var lights := PackedFloat32Array([-4,0,0,0.125, 144,0,0,0]).to_byte_array()
         if count == 2:
             lights = PackedFloat32Array([-4,1,0,0, 72,0,0,0, -4,-1,0,0, 72,0,0,0]).to_byte_array()
-        lights.append_array(PackedFloat32Array([4,0,0,0, 0,16,0,0]).to_byte_array())
+        var fixed := PackedFloat32Array([4,0,0,0, 0,16,0,0]).to_byte_array()
+        lights = fixed + lights if fixtures else lights + fixed
         if not scene.cast_frame(17, count, camera, blocker, lights, Vector3.ZERO,
-                Vector2.ZERO, Vector2(1,32), 0, false, count, count == 2):
+                Vector2.ZERO, Vector2(1,32), 0, false, 1 if fixtures else count, not fixtures and count == 2):
             return "cast_" + scene.last_error
         var hdr := rd.texture_get_data(scene.radiance, 0)
         if hdr.size() != size.x * size.y * 8: return "readback"
@@ -1204,7 +1217,7 @@ static func _dynamic_steps(probe, size: Vector2i, samples: int, reference: Packe
         var lit_blue := 0
         # The gameplay pair has unit lateral offsets and bounded falloff.
         # The narrow view keeps its angular correction within two percent.
-        var scale: float = full_red if count == 1 else probe.SUN_RED * 144.0 / (pow(12.0 - 1.0 / 64.0, 2) + 1.0 + 72.0)
+        var scale: float = full_red if count == 1 or fixtures else probe.SUN_RED * 144.0 / (pow(12.0 - 1.0 / 64.0, 2) + 1.0 + 72.0)
         for pixel in size.x * size.y:
             var p := pixel * 8
             var red := hdr.decode_half(p)
@@ -1229,7 +1242,19 @@ static func _dynamic_steps(probe, size: Vector2i, samples: int, reference: Packe
         var variance := squares / (size.x * size.y) - fraction * fraction
         if samples > 0 and absf(variance - 0.25 / samples) > 0.025: return "variance_%f" % variance
         if samples > 0 and absf(fraction - 0.5) > 0.05: return "mean_%f" % fraction
-        print("QR_PATH_DYNAMIC lights=", count, " samples=", samples, " fraction=", fraction, " variance=", variance)
+        print("QR_PATH_DIRECT" if fixtures else "QR_PATH_DYNAMIC", " lights=", count,
+                " samples=", samples, " fraction=", fraction, " variance=", variance)
+    if fixtures:
+        var sun := PackedFloat32Array([-1,0,0,0, 1,0,0,0]).to_byte_array()
+        sun.encode_u32(28, 1)
+        if not scene.cast_frame(17, 3, camera, PackedByteArray(), sun, Vector3.ZERO,
+                Vector2.ZERO, Vector2(1,32)): return "sun_" + scene.last_error
+        var lit := rd.texture_get_data(scene.radiance, 0)
+        if lit.size() != size.x * size.y * 8: return "sun_readback"
+        var expected: float = probe.SUN_RED if samples else 0.0
+        for pixel in size.x * size.y:
+            var r := lit.decode_half(pixel * 8)
+            if not is_finite(r) or absf(r - expected) > 0.001: return "sun_energy_%f" % r
     return ""
 
 static func _reflection_steps(probe, size: Vector2i, vertices: int, reflections: int) -> String:

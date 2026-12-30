@@ -41,6 +41,7 @@ const TITLES := {
     "gi_rt": "Global illumination", "gi_depth": "Diffuse bounces",
     "dynamic_rt": "Dynamic effects lighting", "dynamic_samples": "Dynamic light samples",
     "emissive_rt": "Emissive lighting", "emissive_samples": "Emissive samples",
+    "direct_rt": "Direct lighting", "direct_samples": "Direct light samples",
     "renderer": "Renderer", "bounces": "Indirect bounces", "jump": "Graphics",
     "monitor": "Monitor", "mode": "Display mode", "resolution": "Window size",
     "fps": "Frame limit", "sync": "Vertical sync", "reflex": "NVIDIA Reflex", "defaults": "Display defaults",
@@ -152,6 +153,8 @@ func _layout(focus: String = "") -> void:
                 if graphics._draft.dynamic_rt: _rows.append("dynamic_samples")
                 _rows.append("emissive_rt")
                 if graphics._draft.emissive_rt: _rows.append("emissive_samples")
+                _rows.append("direct_rt")
+                if graphics._draft.direct_rt: _rows.append("direct_samples")
                 _rows.append("rt_defaults")
     _offset = clampi(_offset, 0, _rows.size() - 5)
     var selected := _rows.find(focus)
@@ -735,7 +738,7 @@ func _draw_details() -> void:
             help = "Fixed grid for this session. No denoising, Super Resolution or Ray Reconstruction."
         match _focus:
             "rt_effects":
-                help = "Adjust reflections, shadows, global illumination, dynamic effects and emissive lighting. Each remembers its quality when off."
+                help = "Adjust reflections, shadows and lighting, including direct light from fixtures and the sun. Each effect keeps its quality when off."
             "reflection_rt":
                 help = "Off skips traced reflections. Direct highlights and diffuse light remain."
                 if graphics._draft.reflection_rt and graphics._draft.bounces == 0:
@@ -756,6 +759,10 @@ func _draw_details() -> void:
                 help = "Off stops glowing surfaces from lighting the scene. The glow remains visible on the surface and in mirrors."
             "emissive_samples":
                 help = "Samples of glowing surfaces per direct lighting draw. Higher values reduce noise at a GPU cost. Other lights, sky and flashes are unchanged."
+            "direct_rt":
+                help = "Off skips light from fixed lamps and the sun at every hit. The sky stays visible. Glowing surfaces and dynamic lights still work."
+            "direct_samples":
+                help = "Extra samples only affect fixed local lights. They can reduce noise at a higher GPU cost. Sunlight stays unchanged."
             "rt_defaults":
                 help = "Reset only the Ray Tracing effects. Choose Apply graphics to save or Cancel to discard."
         if _focus in ["output", "output_scale"]:

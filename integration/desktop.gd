@@ -2145,6 +2145,7 @@ func open_match() -> void:
         active.gi_depth = plan.settings.gi_depth if plan.settings.gi_rt else 0
         active.dynamic_samples = plan.settings.dynamic_samples if plan.settings.dynamic_rt else 0
         active.emissive_samples = plan.settings.emissive_samples if plan.settings.emissive_rt else 0
+        active.direct_samples = plan.settings.direct_samples if plan.settings.direct_rt else 0
         active.trace_limit = plan.trace_limit
     active.selected = preset
     active.world_attached = preset == "path" and control("PATH_STATUS") == "READY"

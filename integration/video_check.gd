@@ -292,21 +292,26 @@ func _render_options() -> void:
             ["dynamic_rt", 1], ["dynamic_samples", 0], ["dynamic_samples", 3],
             ["dynamic_samples", 2.5], ["dynamic_samples", true], ["emissive_rt", 1],
             ["emissive_rt", "false"], ["emissive_samples", 0], ["emissive_samples", 3],
-            ["emissive_samples", 8], ["emissive_samples", 2.5], ["emissive_samples", true]]:
+            ["emissive_samples", 8], ["emissive_samples", 2.5], ["emissive_samples", true],
+            ["direct_rt", 1], ["direct_rt", "false"], ["direct_samples", 0], ["direct_samples", 3],
+            ["direct_samples", 8], ["direct_samples", 2.5], ["direct_samples", true]]:
         var malformed := prior.duplicate()
         malformed[pair[0]] = pair[1]
         _check(not profile.valid_dlss(malformed), "invalid " + str(pair[0]))
     menu._layout("rt_effects")
     _check("shadow_rt" not in menu._rows and "gi_rt" not in menu._rows
-            and "dynamic_rt" not in menu._rows and "emissive_rt" not in menu._rows,
+            and "dynamic_rt" not in menu._rows and "emissive_rt" not in menu._rows
+            and "direct_rt" not in menu._rows and "direct_samples" not in menu._rows,
             "effects initially collapsed")
     _key(KEY_ENTER)
-    _check(menu._rows.slice(-8) == ["shadow_samples", "gi_rt", "gi_depth",
-            "dynamic_rt", "dynamic_samples", "emissive_rt", "emissive_samples", "rt_defaults"]
+    _check(menu._rows.slice(-10) == ["shadow_samples", "gi_rt", "gi_depth",
+            "dynamic_rt", "dynamic_samples", "emissive_rt", "emissive_samples",
+            "direct_rt", "direct_samples", "rt_defaults"]
             and menu._value("gi_rt") == "On" and menu._value("gi_depth") == "3"
             and menu._value("dynamic_rt") == "On" and menu._value("dynamic_samples") == "1×"
-            and menu._value("emissive_rt") == "On" and menu._value("emissive_samples") == "1×",
-            "dynamic and emissive lighting defaults after GI")
+            and menu._value("emissive_rt") == "On" and menu._value("emissive_samples") == "1×"
+            and menu._value("direct_rt") == "On" and menu._value("direct_samples") == "1×",
+            "dynamic, emissive and direct lighting defaults after GI")
     _key(KEY_DOWN)
     _key(KEY_DOWN)
     _key(KEY_RIGHT)
@@ -348,17 +353,31 @@ func _render_options() -> void:
     _key(KEY_UP)
     _key(KEY_ENTER)
     _key(KEY_DOWN)
+    _key(KEY_DOWN)
+    _check(menu._focus == "direct_samples" and menu._bounds.direct_samples.has_area(),
+            "direct samples stay reachable with all other effects off")
+    for count in [2, 4, 1, 2]:
+        _key(KEY_RIGHT)
+        _check(page._draft.direct_samples == count and page._draft.emissive_samples == 4
+                and page._draft.dynamic_samples == 2 and page._draft.shadow_samples == 4
+                and page._draft.samples == prior.samples, "independent direct sample cycle")
+    _key(KEY_UP)
+    _key(KEY_ENTER)
+    _key(KEY_DOWN)
     _check(menu._focus == "rt_defaults" and menu._bounds.rt_defaults.has_area(),
             "reset stays reachable with all effects off")
     _key(KEY_LEFT)
-    _check(menu._focus == "emissive_rt", "left leaves reset without activating it")
+    _check(menu._focus == "direct_rt" and menu._value("direct_rt") == "Off",
+            "left leaves reset without activating it")
     var mixed := menu.graphics_to_save()
     _check("shadow_samples" not in menu._rows and not mixed.shadow_rt and mixed.shadow_samples == 4
             and "gi_depth" not in menu._rows and not mixed.gi_rt and mixed.gi_depth == 2
             and "dynamic_samples" not in menu._rows and not mixed.dynamic_rt and mixed.dynamic_samples == 2
             and "emissive_samples" not in menu._rows and not mixed.emissive_rt and mixed.emissive_samples == 4
+            and "direct_samples" not in menu._rows and not mixed.direct_rt and mixed.direct_samples == 2
             and not mixed.reflection_rt and mixed.reflection_depth == 1 and profile.valid_dlss(mixed),
             "disabled effects retain quality")
+    menu._change("direct_rt", 1)
     menu._change("emissive_rt", 1)
     menu._change("dynamic_rt", 1)
     menu._change("gi_rt", 1)
@@ -366,7 +385,8 @@ func _render_options() -> void:
     menu._change("reflection_rt", 1)
     _check(menu._value("shadow_samples") == "4×" and menu._value("reflection_depth") == "1"
             and menu._value("gi_depth") == "2" and menu._value("dynamic_samples") == "2×"
-            and menu._value("emissive_samples") == "4×", "re-enable restores all five values")
+            and menu._value("emissive_samples") == "4×" and menu._value("direct_samples") == "2×",
+            "re-enable restores all six values")
     menu._change("bounces", 1)
     _check("Direct only" in menu._gi_help() and page._draft.gi_depth == 2, "direct only suspends GI")
     menu._change("bounces", 1)
@@ -375,6 +395,7 @@ func _render_options() -> void:
     menu._change("gi_rt", 1)
     menu._change("dynamic_rt", 1)
     menu._change("emissive_rt", 1)
+    menu._change("direct_rt", 1)
     menu._layout("rt_defaults")
     _key(KEY_ENTER)
     _check(page._draft == prior and menu._focus == "rt_defaults"
@@ -386,15 +407,29 @@ func _render_options() -> void:
     menu._change("dynamic_rt", 1)
     menu._change("emissive_samples", 1)
     menu._change("emissive_rt", 1)
+    menu._change("direct_samples", -1)
+    menu._change("direct_rt", 1)
     _key(KEY_ESCAPE)
     _check(decisions == ["back"] and page._saved == prior and not page._draft.gi_rt
             and not page._draft.dynamic_rt and page._draft.dynamic_samples == 4
-            and not page._draft.emissive_rt and page._draft.emissive_samples == 2,
-            "cancel leaves GI, dynamic lighting and emissive lighting unsaved")
+            and not page._draft.emissive_rt and page._draft.emissive_samples == 2
+            and not page._draft.direct_rt and page._draft.direct_samples == 4,
+            "cancel leaves lighting changes unsaved")
     decisions.clear()
     page.show_dlss(page._saved, {}, preload("res://dlss_model.gd").evaluate)
     menu.show_video(Display.DEFAULTS, SCREENS)
-    _check(page._draft == prior and "gi_rt" not in menu._rows, "reopen restores saved effects")
+    _check(page._draft == prior and "gi_rt" not in menu._rows and "direct_rt" not in menu._rows,
+            "reopen restores saved effects")
+    var applied: Array[Dictionary] = []
+    menu.dlss_requested.connect(func() -> void: applied.append(menu.graphics_to_save()), CONNECT_ONE_SHOT)
+    menu._change("rt_effects", 1)
+    menu._change("direct_samples", -1)
+    menu._change("direct_rt", 1)
+    _click(480, 441)
+    _check(applied == [prior.merged({"direct_rt": false, "direct_samples": 4}, true)]
+            and page._saved == prior, "Apply graphics submits the retained count and changes only direct lighting")
+    page.show_dlss(prior, {}, preload("res://dlss_model.gd").evaluate)
+    menu.show_video(Display.DEFAULTS, SCREENS)
     menu._change("bounces", 1)
     for count in [2, 4, 1]:
         menu._change("samples", 1)

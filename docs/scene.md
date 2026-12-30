@@ -67,6 +67,8 @@ The optional `dynamic_samples` argument sets specialization constant 5. Zero dis
 
 The optional `emissive_samples` argument sets specialization constant 6. Zero skips emission as a light source while keeping the visible surface and its image through ideal mirrors. One, two or four estimates sample ordinary and additive area emitters per direct draw. Each uses the existing balance weight against one continuation. Averaging the estimates keeps the same expected brightness. Extra estimates use separate random streams. Disabling emission advances the original random stream without issuing emitter visibility queries. Local lights, the sun and gameplay flashes keep their own budgets.
 
+The optional `direct_samples` argument sets specialization constant 7. It defaults to one. Zero omits the static analytic group and directional sun at every hit, including their contribution to indirect light. The sky remains visible. Glowing geometry and dynamic lights use their own settings. The static group includes the optional camera light. Two or four samples average additional local fixture estimates per lighting draw. A directional sun has a fixed direction and needs only one evaluation per hit. The first estimate preserves the original random stream for the remaining effects.
+
 The renderer creates these pipeline specializations with the scene. The same choices apply before native denoising, Super Resolution or Ray Reconstruction and in the raw view. The GPU check exercises direct visibility, sample counts, mirror depth, reflection guides and diffuse return.
 
 ## Independent denoising
