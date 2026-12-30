@@ -138,6 +138,9 @@ func configure(values: Array) -> bool:
 func reset() -> void:
     _held.clear()
 
+func has_holds() -> bool:
+    return not _held.is_empty()
+
 func route(event: InputEvent) -> Array:
     var value := code(event)
     if value == 0:

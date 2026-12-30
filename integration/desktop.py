@@ -340,7 +340,13 @@ func step() -> bool:''')
     first = text.index("const KEYS :=")
     last = text.index("func emit_packet(", first)
     text = text[:first] + 'var router := preload("res://bindings.gd").new()\n\n' + text[last:]
-    edit("func release_cursor() -> void:", "func release_cursor() -> void:\n    router.reset()")
+    # The binding exercise can hold actions without capturing the pointer.
+    edit("""func release_cursor() -> void:
+    if not released:
+        emit_packet(3, 0, 0)""", """func release_cursor() -> void:
+    if not released or router.has_holds():
+        emit_packet(3, 0, 0)
+    router.reset()""")
     first = text.index("        var key := KEYS.find(event.physical_keycode)")
     last = text.index("    if event is InputEventMouseMotion", first)
     text = text[:first] + """    if released:

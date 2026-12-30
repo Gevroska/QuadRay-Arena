@@ -2093,9 +2093,11 @@ func run() -> void:
     var side := InputEventMouseButton.new()
     side.button_index = MOUSE_BUTTON_XBUTTON1
     side.pressed = true
+    root.focus_exited.connect(session.release_cursor)
     session.handle(key)
     session.handle(side)
-    session.release_cursor()
+    root.focus_exited.emit()
+    root.focus_exited.emit()
     session.handle(key)
     session.released = false
     session.handle(key)
@@ -2109,7 +2111,26 @@ func run() -> void:
     if session.packets != [[1, 8, 1], [1, 1, 1], [3, 0, 0], [1, 8, 1], [1, 8, 0]]:
         quit(24)
         return
+    # Release both actions once, even with a free cursor and late keyups.
+    session.released = true
     session.packets.clear()
+    for cycle in range(2):
+        key.pressed = true
+        side.pressed = true
+        session.route_control(key)
+        session.route_control(side)
+        root.focus_exited.emit()
+        root.focus_exited.emit()
+        key.pressed = false
+        side.pressed = false
+        session.route_control(key)
+        session.route_control(side)
+        if session.packets != [[1, 8, 1], [1, 1, 1], [3, 0, 0]]:
+            quit(236)
+            return
+        session.packets.clear()
+    root.focus_exited.disconnect(session.release_cursor)
+    session.released = false
     session.router.reset()
     session.binding_test = true
     session.exercise()
