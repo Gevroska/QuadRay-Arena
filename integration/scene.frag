@@ -8,7 +8,7 @@ layout(push_constant,std430,column_major) uniform Draw {
     vec4 material_light;
 } pc;
 layout(set=0,binding=0) uniform sampler2D diffuse;
-layout(set=0,binding=1) uniform sampler2D roughness_map;
+layout(set=0,binding=1) uniform sampler2D response_map;
 layout(location=5) in vec3 view_position;
 layout(set=1,binding=0) uniform sampler2D secondary;
 layout(location=0) in vec2 tex0;
@@ -26,10 +26,17 @@ float detail(vec2 uv,vec3 center) {
     vec3 local=textureGrad(diffuse,uv,vec2(radius/size.x,0),vec2(0,radius/size.y)).rgb;
     return clamp(luma(center-local),-0.18,0.18)*(1.0-smoothstep(0.8,3.0,footprint));
 }
-// Add only the directional dielectric highlight. Legacy diffuse already
-// carries its own lighting. Evaluate the extra energy in linear space.
-vec3 highlight(vec3 base) {
-    float rough=texture(roughness_map,tex0).r;
+vec3 to_linear(vec3 c) {
+    return mix(pow((c+0.055)/1.055,vec3(2.4)),c/12.92,lessThanEqual(c,vec3(0.04045)));
+}
+vec3 to_display(vec3 c) {
+    return mix(1.055*pow(c,vec3(1.0/2.4))-0.055,12.92*c,lessThanEqual(c,vec3(0.0031308)));
+}
+// Legacy R8 maps sample zero metallic. Use the unlit texture for metal
+// reflectance and keep the existing lighting on the diffuse component.
+vec3 highlight(vec3 base,vec3 albedo) {
+    vec2 response=texture(response_map,tex0).rg;
+    float rough=response.r, metallic=response.g;
     vec3 n=cross(dFdx(view_position),dFdy(view_position));
     if(dot(n,n)<1e-20 || dot(view_position,view_position)<1e-12)return base;
     n=normalize(n);
@@ -37,7 +44,10 @@ vec3 highlight(vec3 base) {
     if(dot(n,v)<0.0)n=-n;
     vec3 l=pc.material_light.xyz;
     float nv=dot(n,v), nl=dot(n,l);
-    if(min(nv,nl)<1e-5)return base;
+    if(nv<1e-5)return base;
+    vec3 linear=to_linear(base)*(1.0-metallic);
+    // With a valid backlight only the nonmetal diffuse remains.
+    if(nl<1e-5)return metallic==0.0 ? base : to_display(linear);
     vec3 h=normalize(v+l);
     float nh=clamp(dot(n,h),0.0,1.0);
     float alpha=max(0.01,rough*rough);
@@ -45,10 +55,10 @@ vec3 highlight(vec3 base) {
     float q=1.0-nh*nh+a2*nh*nh;
     float distribution=a2/(3.14159265*q*q);
     float visibility=0.5/(nl*sqrt(a2+(1.0-a2)*nv*nv)+nv*sqrt(a2+(1.0-a2)*nl*nl));
-    float fresnel=0.04+0.96*pow(1.0-clamp(dot(v,h),0.0,1.0),5.0);
-    vec3 linear=mix(pow((base+0.055)/1.055,vec3(2.4)),base/12.92,lessThanEqual(base,vec3(0.04045)));
+    vec3 f0=mix(vec3(0.04),to_linear(albedo),metallic);
+    vec3 fresnel=f0+(1.0-f0)*pow(1.0-clamp(dot(v,h),0.0,1.0),5.0);
     linear=min(vec3(1),linear+pc.material_light.w*nl*fresnel*distribution*visibility);
-    return mix(1.055*pow(linear,vec3(1.0/2.4))-0.055,12.92*linear,lessThanEqual(linear,vec3(0.0031308)));
+    return to_display(linear);
 }
 void main() {
     vec4 first=texture(diffuse,tex0);
@@ -66,7 +76,7 @@ void main() {
         if(pc.flags.w==3u)gain=0.42*smoothstep(0.05,0.75,max(max(s.r,s.g),s.b));
         s.rgb=clamp(s.rgb+gain*s.rgb*(1.0-s.rgb),0.0,1.0);
     }
-    if((pc.flags.z & 8u)!=0u)s.rgb=highlight(s.rgb);
+    if((pc.flags.z & 8u)!=0u)s.rgb=highlight(s.rgb,first.rgb);
     // A coplanar glow can pass the depth test on a sky miss. Match the
     // presenter's nearest hit even at subpixel jitter and reduced input.
     if(pc.flags.y==5u){

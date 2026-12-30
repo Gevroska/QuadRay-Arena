@@ -25,7 +25,8 @@ var mesh_set: RID
 var pipelines := Pipelines.new()
 var images := {}
 var samplers := {}
-# Configure before drawing. The render thread resolves a map once per image.
+# Before registration, provide a render-thread callback returning null, R8
+# roughness, or matching R8 roughness and metallic planes. No bytes are retained.
 # View-space direction toward a white light (right, up, forward), then intensity.
 var roughness_source: Callable
 var material_light := Vector4.ZERO
@@ -179,20 +180,42 @@ func register_image(id: int, b: PackedByteArray) -> bool:
     images[id] = [tex,a,bset]
     return true
 
+static func _pack_response(planes: Dictionary, count: int) -> PackedByteArray:
+    if (planes.size() != 2 or not planes.get("roughness") is PackedByteArray
+            or not planes.get("metallic") is PackedByteArray):
+        return PackedByteArray()
+    var roughness: PackedByteArray = planes["roughness"]
+    var metallic: PackedByteArray = planes["metallic"]
+    if roughness.size() != count or metallic.size() != count: return PackedByteArray()
+    var bytes := PackedByteArray()
+    if bytes.resize(2*count) != OK: return PackedByteArray()
+    for i in count:
+        bytes[2*i] = roughness[i]
+        bytes[2*i+1] = metallic[i]
+    return bytes
+
 func _roughness_image(id: int, w: int, h: int, mip: bool) -> RID:
     if not roughness_source.is_valid(): return RID()
-    var bytes: Variant = roughness_source.call(id, Vector2i(w,h))
-    if bytes == null: return RID()
-    if not bytes is PackedByteArray or bytes.size() != w*h: return RID()
-    var img := Image.create_from_data(w,h,false,Image.FORMAT_R8,bytes)
+    var source: Variant = roughness_source.call(id, Vector2i(w,h))
+    var bytes: PackedByteArray
+    var paired := source is Dictionary
+    if paired:
+        bytes = _pack_response(source, w*h)
+        if bytes.is_empty(): return RID()
+    elif source is PackedByteArray and source.size() == w*h:
+        bytes = source
+    else:
+        return RID()
+    var img := Image.create_from_data(w,h,false,Image.FORMAT_RG8 if paired else Image.FORMAT_R8,bytes)
     if img == null or img.is_empty(): return RID()
     if mip and img.generate_mipmaps() != OK: return RID()
     var fmt := RDTextureFormat.new()
     fmt.width = w
     fmt.height = h
-    fmt.format = RenderingDevice.DATA_FORMAT_R8_UNORM
+    fmt.format = RenderingDevice.DATA_FORMAT_R8G8_UNORM if paired else RenderingDevice.DATA_FORMAT_R8_UNORM
     fmt.mipmaps = img.get_mipmap_count()+1
     fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    if not rd.texture_is_format_supported_for_usage(fmt.format, fmt.usage_bits): return RID()
     return rd.texture_create(fmt,RDTextureView.new(),[img.get_data()])
 
 # Expand only the GPU copy. Leave the transport and both legacy layers intact.

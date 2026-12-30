@@ -23,6 +23,8 @@ static func check_roughness(probe) -> String:
     world.append_array(probe._quad(8, 0, 8))
     var rd: RenderingDevice = probe.rd
     var size := Vector2i(64,64)
+    var metallic_issue := _check_metallic(probe, world, size)
+    if not metallic_issue.is_empty(): return "metallic_" + metallic_issue
     var center_light: Array[float] = []
     for pair: Array in [[], [64,192], [192,64], [64,64], [64,128,192,224]]:
         var tiled := pair.size() == 4
@@ -45,8 +47,20 @@ static func check_roughness(probe) -> String:
         fmt.width = atlas.atlas.get_width()
         fmt.height = atlas.atlas.get_height()
         fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
-        if not pair.is_empty():
+        var pixels := atlas.atlas.get_data()
+        if pair.is_empty():
+            var orphan: PackedByteArray = atlas.materials.duplicate()
+            orphan.encode_u32(44, orphan.decode_u32(44) | METALLIC_TILE)
+            if _valid_materials(orphan, fmt): return "orphan_metallic"
+        else:
             if _valid_mesh(atlas.world, 1, _kinds(atlas.materials)): return "actor"
+            if atlas.materials.decode_u32(44) & METALLIC_TILE: return "legacy_flag"
+            if pair == [64,64]:
+                # Direct RGBA8 callers may supply a grayscale response.
+                # Nonzero green must not change its dielectric guides.
+                var x: int = atlas.materials.decode_u32(32) >> 16
+                var y: int = atlas.materials.decode_u32(36) >> 16
+                for i in 2: pixels.encode_u32(4 * (y * fmt.width + x + i), 0xff404040)
             var bad: PackedByteArray = atlas.materials.duplicate()
             for offset in [32,36]:
                 var origin := bad.decode_u32(offset) & 0x3fff
@@ -54,7 +68,7 @@ static func check_roughness(probe) -> String:
             if _valid_materials(bad, fmt): return "overlap"
             bad.encode_u32(32, fmt.width << 16)
             if _valid_materials(bad, fmt): return "range"
-        var tex := rd.texture_create(fmt, RDTextureView.new(), [atlas.atlas.get_data()])
+        var tex := rd.texture_create(fmt, RDTextureView.new(), [pixels])
         if not tex.is_valid(): return "upload"
         var issue := _check_response(probe, size, atlas, tex, pair, center_light)
         probe.scene.close()
@@ -65,6 +79,110 @@ static func check_roughness(probe) -> String:
             or center_light[3] <= center_light[1]):
         return "light_%s" % [center_light]
     print("QR_PATH_ROUGHNESS_OK center=", center_light)
+    return ""
+
+# One clamped tile. Only metallic changes across the two texels.
+static func _check_metallic(probe, world: PackedByteArray, size: Vector2i) -> String:
+    const Atlas := preload("res://world_atlas.gd")
+    var fetch := func(_id):
+        var image := PackedInt32Array([2,1,1,0]).to_byte_array()
+        image.append_array(PackedByteArray([128,48,16,255, 128,48,16,255]))
+        return image
+    var source := func(_generation, _slot, _id, _size):
+        return {"roughness": PackedByteArray([128,128]), "metallic": PackedByteArray([0,255])}
+    var atlas := Atlas.new()
+    if not atlas.build_pair(world, PackedByteArray(), 1, fetch, null, source): return atlas.last_error
+    var rd: RenderingDevice = probe.rd
+    var fmt := RDTextureFormat.new()
+    fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+    fmt.width = atlas.atlas.get_width()
+    fmt.height = atlas.atlas.get_height()
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    if not (atlas.materials.decode_u32(44) & METALLIC_TILE): return "missing_flag"
+    for cutoff in [0.5,-0.5]:
+        var bad: PackedByteArray = atlas.materials.duplicate()
+        bad.encode_float(12, cutoff)
+        if _valid_materials(bad, fmt): return "cutout"
+    var reserved: PackedByteArray = atlas.materials.duplicate()
+    reserved.encode_u32(44, reserved.decode_u32(44) | 0x8000)
+    if _valid_materials(reserved, fmt): return "reserved"
+    var tex := rd.texture_create(fmt, RDTextureView.new(), [atlas.atlas.get_data()])
+    if not tex.is_valid(): return "upload"
+    var means: Array[Vector3] = []
+    var issue := ""
+    for mode: Vector2i in [Vector2i(0,1), Vector2i(1,0), Vector2i(1,1)]:
+        issue = _metallic_energy(probe, size, atlas, tex, mode, means)
+        probe.scene.close()
+        if probe.scene.last_error == "release_hit_range": issue = probe.scene.last_error
+        if not issue.is_empty(): break
+    rd.free_rid(tex)
+    if not issue.is_empty(): return issue
+    # Unit environment at normal incidence. Independent hemispherical GGX
+    # quadrature in test_path_trace.py, with sampling and half-float tolerance.
+    const EXPECTED := Vector3(0.197408,0.027054,0.004766)
+    if means[0] != Vector3.ZERO or not means[1].is_equal_approx(means[2]):
+        return "lobes_%s" % [means]
+    for channel in 3:
+        if absf(means[1][channel] - EXPECTED[channel]) > 0.04 * EXPECTED[channel]:
+            return "sky_%s" % [means]
+    print("QR_PATH_METALLIC_OK sky=", means)
+    return ""
+
+static func _metallic_energy(probe, size: Vector2i, atlas, tex: RID, mode: Vector2i,
+        means: Array[Vector3]) -> String:
+    var scene = probe.scene
+    var rd: RenderingDevice = probe.rd
+    if not scene.start(1, size, atlas.world, 0, atlas.materials, tex, atlas.uv, 2, 1, mode.x, 1, mode.y):
+        return "start_" + scene.last_error
+    const BASE := Vector3(0.215861,0.029557,0.005182)
+    # Luminance 0.067405 falls below the dielectric cavity threshold.
+    # Full metal must reflect the unattenuated linear base instead.
+    const DIELECTRIC_VISIBILITY := 0.656491
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 0.001,0.001]).to_byte_array()
+    var point := PackedFloat32Array([0,0,0,0, 64,64,64,0]).to_byte_array()
+    var alpha := pow(128.0/255.0, 2)
+    var offset := (32 * size.x + 32) * 8
+    for i in 3:
+        # Move the eye and light together, keeping exact normal incidence.
+        var y := (i - 1) * 6.0
+        camera.encode_float(4, y)
+        point.encode_float(4, y)
+        if not scene.cast_frame(1, i + 1, camera, PackedByteArray(), point, Vector3.ZERO,
+                Vector2(0.5,0.5), Vector2(0.5,32)): return "direct_" + scene.last_error
+        var diffuse_data := rd.texture_get_data(scene.diffuse, 0)
+        var specular_data := rd.texture_get_data(scene.specular, 0)
+        var normal_data := rd.texture_get_data(scene.normals, 0)
+        var light := rd.texture_get_data(scene.radiance, 0)
+        for data: PackedByteArray in [diffuse_data, specular_data, normal_data, light]:
+            if data.size() != size.x * size.y * 8: return "readback"
+        var rough := normal_data.decode_half(offset + 6)
+        if not is_finite(rough) or absf(rough - alpha) > 0.001: return "roughness"
+        if diffuse_data.decode_half(offset + 6) != (1.0 if i == 0 else 0.0): return "filter"
+        for channel in 3:
+            var m := 0.5 * i
+            var f0 := lerpf(0.04, BASE[channel], m)
+            var spec := lerpf(DIELECTRIC_VISIBILITY, 1.0, m) * f0
+            var albedo := (1.0 - f0) * (1.0 - m) * BASE[channel]
+            var irradiance := 64.0 / pow(8.0 - 1.0/64.0, 2)
+            var expected := irradiance * (albedo + spec / (4.0 * alpha * alpha)) / PI
+            var p := offset + 2 * channel
+            var d := diffuse_data.decode_half(p)
+            var s := specular_data.decode_half(p)
+            var e := light.decode_half(p)
+            if (not is_finite(d) or not is_finite(s) or not is_finite(e)
+                    or absf(d - albedo) > 0.001 or absf(s - spec) > 0.001 or absf(e - expected) > 0.001):
+                return "direct_%d_%d_%s" % [i, channel, Vector3(d,s,e)]
+    # All rays now hit the pure metal. With reflections off no diffuse
+    # continuation may survive. GI must not change the glossy draw or PDF.
+    if not scene.cast_frame(1, 4, camera, PackedByteArray(), PackedByteArray(), Vector3.ONE,
+            Vector2(0.5,0.5), Vector2(0.5,32)): return "sky_" + scene.last_error
+    var sky := rd.texture_get_data(scene.radiance, 0)
+    if sky.size() != size.x * size.y * 8: return "sky_readback"
+    var total := Vector3.ZERO
+    for p in range(0, sky.size(), 8):
+        total += Vector3(sky.decode_half(p), sky.decode_half(p+2), sky.decode_half(p+4))
+    if not total.is_finite(): return "sky_nonfinite"
+    means.append(total / (size.x * size.y))
     return ""
 
 static func _check_response(probe, size: Vector2i, atlas, tex: RID, pair: Array,

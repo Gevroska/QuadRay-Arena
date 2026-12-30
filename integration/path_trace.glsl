@@ -64,7 +64,7 @@ const uint NO_SHADOW = 0x80000000u;
 const uint ACTOR_UNLIT = 0x4000u; // Atlas X bit 14. No scene emission.
 const uint ABSORBER = 0x8000u; // Atlas X bit 15. Static, opaque, no scattering.
 const uint LIGHT_ONLY = 0x4000u; // Atlas Y bit 14, never part of a coordinate.
-const vec3 F0 = vec3(0.04);
+const uint METALLIC_TILE = 0x4000u; // Height bit 14, only on opaque response tiles.
 const float SPECULAR_CHANCE = 0.32;
 uint seed;
 
@@ -140,15 +140,15 @@ vec4 atlas_layer(vec2 st, uvec4 packed_rect, bool edge, bool cutout) {
     return color;
 }
 
-// This tile stores perceptual roughness directly in UNORM red. It has
-// no color transfer, alpha, tint or lighting. Square only after filtering.
-float roughness_tap(ivec2 p, ivec2 origin, ivec2 size, bool edge) {
+// Linear UNORM data, without tint or color transfer. Filter perceptual
+// roughness (R) before squaring it. Legacy RGBA8 tiles may have arbitrary G.
+vec2 response_tap(ivec2 p, ivec2 origin, ivec2 size, bool edge) {
     ivec2 uv = edge ? clamp(p, ivec2(0), size - 1) : (p + size) % size;
-    return texelFetch(atlas, origin + uv, 0).r;
+    return texelFetch(atlas, origin + uv, 0).rg;
 }
 
-float surface_roughness(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
-    if ((m.rect.z & 0x8000u) == 0u) return m.emission_roughness.a;
+vec2 surface_response(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
+    if ((m.rect.z & 0x8000u) == 0u) return vec2(m.emission_roughness.a,0.0);
     vec2 st = w.x*a.uv + w.y*b.uv + w.z*c.uv;
     bool edge = (m.rect.z & 0x80000000u) != 0u;
     ivec2 origin = ivec2(m.rect.xy >> 16u);
@@ -156,9 +156,11 @@ float surface_roughness(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
     vec2 uv = (edge ? clamp(st, 0.0, 1.0) : fract(st)) * vec2(size) - 0.5;
     ivec2 p = ivec2(floor(uv));
     vec2 f = fract(uv);
-    float lo = mix(roughness_tap(p,origin,size,edge), roughness_tap(p+ivec2(1,0),origin,size,edge), f.x);
-    float hi = mix(roughness_tap(p+ivec2(0,1),origin,size,edge), roughness_tap(p+ivec2(1,1),origin,size,edge), f.x);
-    return mix(lo,hi,f.y);
+    vec2 lo = mix(response_tap(p,origin,size,edge), response_tap(p+ivec2(1,0),origin,size,edge), f.x);
+    vec2 hi = mix(response_tap(p+ivec2(0,1),origin,size,edge), response_tap(p+ivec2(1,1),origin,size,edge), f.x);
+    vec2 response = mix(lo,hi,f.y);
+    if ((m.rect.w & METALLIC_TILE) == 0u || m.tint_cutoff.a != 0.0) response.g = 0.0;
+    return response;
 }
 
 vec2 background_uv(Vertex v, LayerUV uv, vec2 scroll, float phase) {
@@ -280,6 +282,7 @@ struct Surface {
     vec3 color;
     vec3 emission;
     float roughness;
+    float metallic;
     bool unlit;
     bool absorber;
     bool mirror;
@@ -317,11 +320,11 @@ Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf, bool camera_hit) {
         // Planar mirrors have no base texture. Keep an opaque neutral panel
         // on camera with reflections off, without making it an indirect light.
         if (camera_hit && REFLECTION_DEPTH == 0)
-            return Surface(g, g, vec3(0.18), vec3(0.0), 1.0, true, false, false);
-        return Surface(g, g, vec3(0.0), vec3(0.0), 0.0, false, false, true);
+            return Surface(g, g, vec3(0.18), vec3(0.0), 1.0, 0.0, true, false, false);
+        return Surface(g, g, vec3(0.0), vec3(0.0), 0.0, 0.0, false, false, true);
     }
     if ((m.rect.x & ABSORBER) != 0u)
-        return Surface(g, n, vec3(0.0), vec3(0.0), m.emission_roughness.a, true, true, false);
+        return Surface(g, n, vec3(0.0), vec3(0.0), m.emission_roughness.a, 0.0, true, true, false);
     vec3 color = surface_color(a,b,c,w,m).rgb;
     // The native additive stage draws the visible glow after tone mapping.
     // The background still reflects light. Keep the compiler's area source
@@ -336,11 +339,12 @@ Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf, bool camera_hit) {
             emission *= bsdf_term / (hit.distance*hit.distance + bsdf_term);
         }
     }
-    return Surface(g, n, color, emission, surface_roughness(a,b,c,w,m),
+    vec2 response = surface_response(a,b,c,w,m);
+    return Surface(g, n, color, emission, response.r, response.g,
                    camera_hit && (m.rect.x & ACTOR_UNLIT) != 0u, false, false);
 }
 
-// Dielectric GGX and Lambert diffuse share a mixture PDF for path sampling.
+// GGX and Lambert diffuse share a mixture PDF for path sampling.
 // The same BSDF evaluates next-event estimates and indirect transport.
 float smith(float cosine, float a2) {
     return 2.0*cosine / (cosine + sqrt(a2 + (1.0-a2)*cosine*cosine));
@@ -357,10 +361,19 @@ float alpha_squared(float roughness) {
 
 // Legacy textures have no separate cavity map. Approximate visibility of
 // the broad reflection lobe from dark detail below linear middle gray.
-// Keep smooth reflections, diffuse transport and authored emission intact.
+// Fade this approximation out for metals whose base color is reflectance.
 float specular_visibility(Surface s) {
     float luminance = dot(s.color,vec3(0.2126,0.7152,0.0722));
-    return mix(1.0,smoothstep(0.0,0.18,luminance),s.roughness);
+    float visibility = mix(1.0,smoothstep(0.0,0.18,luminance),s.roughness);
+    return mix(visibility,1.0,s.metallic);
+}
+
+vec3 reflectance(Surface s) {
+    return mix(vec3(0.04),s.color,s.metallic);
+}
+
+vec3 diffuse_color(Surface s) {
+    return (1.0-s.metallic)*s.color;
 }
 
 const int MIXED = 0;
@@ -380,11 +393,12 @@ vec3 scatter(Surface s, vec3 wo, vec3 wi, int lobe, out float pdf, out float mix
     h = normalize(h);
     float nh = clamp(dot(s.normal,h), 0.0, 1.0);
     float vh = clamp(dot(wo,h), 0.00001, 1.0);
-    vec3 f = F0 + (1.0-F0)*pow(1.0-vh,5.0);
+    vec3 f0 = reflectance(s);
+    vec3 f = f0 + (1.0-f0)*pow(1.0-vh,5.0);
     if (lobe == DIFFUSE_ONLY) {
         pdf = nl/PI;
         mixture_pdf = pdf;
-        return (1.0-f)*s.color*pdf;
+        return (1.0-f)*diffuse_color(s)*pdf;
     }
     float a2 = alpha_squared(s.roughness);
     float den = (a2-1.0)*nh*nh + 1.0;
@@ -397,7 +411,7 @@ vec3 scatter(Surface s, vec3 wo, vec3 wi, int lobe, out float pdf, out float mix
     mixture_pdf = mix(nl/PI, ggx_pdf, SPECULAR_CHANCE);
     if (lobe == DRAW_DIFFUSE) {
         pdf = (1.0-SPECULAR_CHANCE)*(nl/PI);
-        return (1.0-f)*s.color*(nl/PI);
+        return (1.0-f)*diffuse_color(s)*(nl/PI);
     }
     if (lobe == DRAW_GGX || lobe == GGX_ONLY) {
         pdf = lobe == GGX_ONLY ? ggx_pdf : SPECULAR_CHANCE*ggx_pdf;
@@ -405,13 +419,13 @@ vec3 scatter(Surface s, vec3 wo, vec3 wi, int lobe, out float pdf, out float mix
         return specular_visibility(s)*f*d*g/(4.0*nv);
     }
     pdf = mixture_pdf;
-    return (1.0-f)*s.color*(nl/PI) + specular_visibility(s)*f*d*g/(4.0*nv);
+    return (1.0-f)*diffuse_color(s)*(nl/PI) + specular_visibility(s)*f*d*g/(4.0*nv);
 }
 
 // Direct lighting retains both lobes even when their continuations are off.
 vec3 scatter(Surface s, vec3 wo, vec3 wi, out float pdf) {
     float mixture_pdf;
-    return scatter(s,wo,wi,MIXED,pdf,mixture_pdf);
+    return scatter(s,wo,wi,s.metallic == 1.0 ? GGX_ONLY : MIXED,pdf,mixture_pdf);
 }
 
 vec3 sample_direction(Surface s, vec3 wo, bool glossy, bool matte, out bool specular_draw) {
@@ -707,10 +721,13 @@ void write_guides(ivec2 p, Hit hit, vec3 ray, vec3 origin, Surface s, out Hit re
     }
     imageStore(depth, p, vec4(hit.distance * dot(ray,view.forward_tan_y.xyz)));
     imageStore(normals, p, vec4(s.normal,s.mirror ? 0.0 : linear_roughness(s.roughness)));
-    // Diffuse alpha marks filter eligibility. Keep primary emitters sharp.
-    float filterable = s.mirror || s.unlit || any(greaterThan(s.emission,vec3(0.0))) ? 0.0 : 1.0;
-    imageStore(diffuse, p, vec4(s.color*(1.0-F0),filterable));
-    imageStore(specular, p, vec4(s.mirror ? vec3(1.0) : s.absorber ? vec3(0.0) : specular_visibility(s)*F0,1.0));
+    // The native filters compensate lighting with diffuse albedo only.
+    // Do not divide reflected radiance by a fading or zero diffuse guide.
+    float filterable = s.mirror || s.unlit || s.metallic > 0.0
+        || any(greaterThan(s.emission,vec3(0.0))) ? 0.0 : 1.0;
+    vec3 f0 = reflectance(s);
+    imageStore(diffuse, p, vec4(diffuse_color(s)*(1.0-f0),filterable));
+    imageStore(specular, p, vec4(s.mirror ? vec3(1.0) : s.absorber ? vec3(0.0) : specular_visibility(s)*f0,1.0));
     imageStore(hit_distance, p, vec4(length_spec));
 }
 
@@ -718,7 +735,7 @@ void write_guides(ivec2 p, Hit hit, vec3 ray, vec3 origin, Surface s, out Hit re
 // luminance code zero for unfiltered hits. Do not tag reflected emitters,
 // other mirrors, absorbers or sharp specular lobes as diffuse lighting.
 uint mirror_tap(uint id, Surface s) {
-    if (s.unlit || s.mirror || any(greaterThan(s.emission,vec3(0.0)))
+    if (s.unlit || s.mirror || s.metallic > 0.0 || any(greaterThan(s.emission,vec3(0.0)))
         || s.roughness < 0.4 || id >= (1u << 21)) return 0u;
     float y = clamp(dot(s.color,vec3(0.2126,0.7152,0.0722)),0.0,1.0);
     uint code = 1u + uint(round(254.0*sqrt(y)));
@@ -752,7 +769,7 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool prim
         if (s.absorber) break;
         int remaining = MAX_BOUNCES - bounce - 1;
         bool glossy = reflections < REFLECTION_DEPTH;
-        bool matte = diffuse_events < GI_DEPTH;
+        bool matte = diffuse_events < GI_DEPTH && s.metallic < 1.0;
         bool continuation = remaining > 0 && (glossy || matte);
         if (s.mirror) {
             // Secondary mirrors consume a vertex and have no competing
@@ -771,9 +788,10 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool prim
             continue;
         }
         vec3 wo = -ray;
-        // A single lobe cannot compete with the full direct BSDF. In that
-        // case use light sampling alone and suppress BSDF-hit emission below.
-        bool emitter_mis = continuation && glossy && matte && SHADOW_SAMPLES > 0 && EMISSIVE_SAMPLES > 0;
+        // Compete only when the continuation samples the full direct BSDF.
+        // On a pure metal the GGX PDF alone covers the entire response.
+        bool emitter_mis = continuation && glossy && (matte || s.metallic == 1.0)
+            && SHADOW_SAMPLES > 0 && EMISSIVE_SAMPLES > 0;
         // Multiply the moving primary's existing four draws across paths.
         // Each draw keeps the same MIS partition against one continuation.
         int draws = moving_primary && bounce == 0 ? 4 / PATH_SAMPLES : 1;

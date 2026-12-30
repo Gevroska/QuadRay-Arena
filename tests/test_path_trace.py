@@ -380,7 +380,7 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("atlas_layer(st,m.rect >> 16u,", color)
         self.assertIn("surface_color(a,b,c,visible.weights,m).rgb", SHADER)
         self.assertIn("vec3 color = surface_color(a,b,c,w,m).rgb", SHADER)
-        self.assertIn("imageStore(diffuse, p, vec4(s.color*(1.0-F0),filterable))", SHADER)
+        self.assertIn("imageStore(diffuse, p, vec4(diffuse_color(s)*(1.0-f0),filterable))", SHADER)
 
     def test_layer_uv_negative_time_and_vertex_interpolation(self):
         vertices = [(0, 0, 0, .125, .375), (128, 0, 128, .625, .125), (0, -256, 0, .875, .625)]
@@ -736,7 +736,7 @@ class PathTraceTests(unittest.TestCase):
         path = SHADER.split("vec3 trace_path(")[1].split("void main()")[0]
         self.assertIn("int reflections = primary_mirror ? 1 : 0;", path)
         self.assertIn("int diffuse_events = 0;", path)
-        self.assertIn("bool matte = diffuse_events < GI_DEPTH;", path)
+        self.assertIn("bool matte = diffuse_events < GI_DEPTH && s.metallic < 1.0;", path)
         self.assertIn("bool continuation = remaining > 0 && (glossy || matte);", path)
         mirror = path.split("if (s.mirror) {")[1].split("continue;")[0]
         self.assertIn("++reflections;", mirror)
@@ -745,7 +745,8 @@ class PathTraceTests(unittest.TestCase):
         for sample in ("direct_light(", "direct_emitter(", "direct_sun("):
             self.assertLess(path.index(sample), stop)
         self.assertLess(stop, path.index("sample_direction("))
-        self.assertIn("continuation && glossy && matte && SHADOW_SAMPLES > 0", path)
+        self.assertIn("continuation && glossy && (matte || s.metallic == 1.0) "
+                      "&& SHADOW_SAMPLES > 0 && EMISSIVE_SAMPLES > 0", " ".join(path.split()))
         self.assertIn("if (!emitter_mis) s.emission = vec3(0.0);", path)
         self.assertIn("(random01() < SPECULAR_CHANCE || !matte) && glossy", SHADER)
         self.assertIn("else if (!matte) lobe = GGX_ONLY;", path)
@@ -805,8 +806,8 @@ class PathTraceTests(unittest.TestCase):
     def test_rough_texel_reflections_and_guides(self):
         self.assertIn("float luminance = dot(s.color,vec3(0.2126,0.7152,0.0722));", SHADER)
         self.assertIn("mix(1.0,smoothstep(0.0,0.18,luminance),s.roughness)", SHADER)
-        self.assertIn("(1.0-f)*s.color*(nl/PI) + specular_visibility(s)*f*d*g/(4.0*nv)", SHADER)
-        self.assertIn("s.absorber ? vec3(0.0) : specular_visibility(s)*F0", SHADER)
+        self.assertIn("(1.0-f)*diffuse_color(s)*(nl/PI) + specular_visibility(s)*f*d*g/(4.0*nv)", SHADER)
+        self.assertIn("s.absorber ? vec3(0.0) : specular_visibility(s)*f0", SHADER)
 
         luma = (.2126, .7152, .0722)
 
@@ -841,6 +842,52 @@ class PathTraceTests(unittest.TestCase):
             self.assertEqual(r, b)
             self.assertGreater(r, previous)
             previous = r
+
+    def test_metallic_transport_and_guides(self):
+        self.assertIn("texelFetch(atlas, origin + uv, 0).rg", SHADER)
+        self.assertIn("return vec2(m.emission_roughness.a,0.0);", SHADER)
+        self.assertIn("const uint METALLIC_TILE = 0x4000u;", SHADER)
+        self.assertIn("if ((m.rect.w & METALLIC_TILE) == 0u || m.tint_cutoff.a != 0.0) response.g = 0.0;", SHADER)
+        self.assertIn("const METALLIC_TILE := 0x4000", SCENE)
+        self.assertIn("(height & METALLIC_TILE) and (not (width & ROUGHNESS_TILE) or data.decode_float(p+12) != 0.0)", SCENE)
+        atlas = (SOURCE / "world_atlas.gd").read_text(encoding="utf-8")
+        self.assertIn("const METALLIC_TILE := 0x4000", atlas)
+        self.assertIn("materials.decode_u32(i * 48 + 44) & ~METALLIC_TILE", atlas)
+        self.assertIn("if response.has_metallic: h |= METALLIC_TILE", atlas)
+        self.assertIn("return mix(vec3(0.04),s.color,s.metallic);", SHADER)
+        self.assertIn("return mix(visibility,1.0,s.metallic);", SHADER)
+        self.assertIn("return (1.0-s.metallic)*s.color;", SHADER)
+        self.assertIn("return (1.0-f)*diffuse_color(s)*pdf;", SHADER)
+        self.assertIn("return (1.0-f)*diffuse_color(s)*(nl/PI);", SHADER)
+        self.assertIn("scatter(s,wo,wi,s.metallic == 1.0 ? GGX_ONLY : MIXED,pdf,mixture_pdf)", SHADER)
+        self.assertIn("float filterable = s.mirror || s.unlit || s.metallic > 0.0", SHADER)
+        self.assertIn("if (s.unlit || s.mirror || s.metallic > 0.0", SHADER)
+        self.assertEqual(SHADER.count("vec3 f0 = reflectance(s);"), 2)
+
+        # Unit sky, normal view. Integrate the projected microfacet BRDF
+        # over outgoing cosine and azimuth, independently of the GPU sampler.
+        probe = (SOURCE / "path_contrast_check.gd").read_text(encoding="utf-8")
+        sample = re.search(r"const EXPECTED := Vector3\(([0-9.,]+)\)", probe)
+        self.assertIsNotNone(sample)
+        expected = tuple(map(float, sample[1].split(",")))
+        self.assertEqual(len(expected), 3)
+        a2 = (128 / 255)**4
+        steps = 4096
+        base = tuple(((byte / 255 + .055) / 1.055)**2.4 for byte in (128, 48, 16))
+        x = sum(c * w for c, w in zip(base, (.2126, .7152, .0722))) / .18
+        self.assertLess(x, 1)
+        visibility = 1 - (128 / 255) * (1 - x*x*(3 - 2*x))
+        self.assertIn(f"const DIELECTRIC_VISIBILITY := {visibility:.6f}", probe)
+        for f0, reference in zip(base, expected):
+            total = 0
+            for i in range(steps):
+                nl = (i + .5) / steps
+                nh = math.sqrt((1 + nl) / 2)
+                d = a2 / (math.pi * ((a2 - 1) * nh**2 + 1)**2)
+                g = 2 * nl / (nl + math.sqrt(a2 + (1 - a2) * nl**2))
+                f = f0 + (1 - f0) * (1 - nh)**5
+                total += 2 * math.pi * d * g * f / 4
+            self.assertAlmostEqual(total / steps, reference, delta=1e-6)
 
     def test_reflection_and_multiple_bounces_reach_hidden_emitter(self):
         front = square(8, 0, 0, 10)

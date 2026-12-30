@@ -8,8 +8,9 @@ const Atlas := preload("res://world_atlas.gd")
 
 var pack := Atlas.new()
 var actors := PackedByteArray()
-# Called on first publication for static single-layer materials. Return
-# one perceptual roughness byte per texel, or null for the scalar default.
+# Called on first publication as (generation, slot, image_id, size). Return
+# null for scalar roughness, a perceptual R8 PackedByteArray, or for ordinary
+# opaque bases a dictionary with exactly "roughness" and "metallic" R8 arrays.
 var roughness_source := Callable()
 var revision := 0
 var last_error := ""

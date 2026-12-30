@@ -217,6 +217,17 @@ func depth_reset_check() -> String:
 
 func check() -> String:
     if RenderingServer.get_rendering_device() != null: return "expected a dummy renderer"
+    var rough := PackedByteArray([31,127,255,1])
+    var metal := PackedByteArray([0,8,90,255])
+    var planes := {"metallic":metal,"roughness":rough}
+    var packed := Renderer._pack_response(planes,4)
+    if packed != PackedByteArray([31,0,127,8,255,90,1,255]): return "response interleave"
+    for bad in [{}, {"roughness":rough}, {"metallic":metal}, {"roughness":rough,"x":metal},
+            {"roughness":rough,"metallic":metal,"extra":null},
+            {"roughness":rough,"metallic":null}, {"roughness":[1,2,3,4],"metallic":metal},
+            {"roughness":rough,"metallic":metal.slice(1)}, {"roughness":rough.slice(1),"metallic":metal}]:
+        if not Renderer._pack_response(bad,4).is_empty(): return "malformed response accepted"
+    if not Renderer._pack_response(planes,3).is_empty(): return "oversized response accepted"
     var depth_issue := depth_reset_check()
     if not depth_issue.is_empty(): return depth_issue
     for target in [QHD,UHD]:
@@ -511,7 +522,40 @@ func _exercise(renderer: Renderer, route: Planner) -> String:
     if not issue.is_empty(): return issue
     issue = _roughness(renderer,route,cases.size()+3)
     if not issue.is_empty(): return issue
-    return _presentation(renderer, route, cases.size()+12)
+    issue = _metallic(renderer,route,cases.size()+12)
+    if not issue.is_empty(): return issue
+    return _presentation(renderer, route, cases.size()+12+METAL_CASES.size())
+
+func _panel(wall: Array, frame: int, id: int) -> PackedByteArray:
+    var data := _scene([wall],frame)
+    var p := 64+96
+    data.encode_u32(p+96,id)
+    # Symmetric perspective, W = forward position.
+    data.encode_float(p,4.0)
+    data.encode_float(p+20,4.0)
+    data.encode_float(p+44,1.0)
+    data.encode_float(p+60,0.0)
+    for k in 3:
+        var pos := 64+32*k
+        data.encode_float(pos,16.0*data.decode_float(pos))
+        data.encode_float(pos+4,16.0*data.decode_float(pos+4))
+        data.encode_float(pos+8,64.0)
+        data.encode_float(pos+12,2.0 if k == 1 else 0.0)
+        data.encode_float(pos+16,0.5)
+    return data
+
+func _draw_panel(renderer: Renderer, route: Planner, data: PackedByteArray, mode: String, sr: bool) -> String:
+    var original := data.duplicate()
+    if sr:
+        if renderer.rd.buffer_update(renderer.mesh,0,64+96,data) != OK: return "response mesh"
+        if not route.prepare(data,mode) or not route._world(renderer,data) or not route._guides(data):
+            return "response dispatch"
+        if not route.camera.commit(data.decode_u32(52)): return "response commit"
+    else:
+        renderer.draw(data,{},mode)
+        if renderer.failed: return "response draw"
+    if original != data: return "response packet"
+    return ""
 
 func _roughness(renderer: Renderer, route: Planner, frame: int) -> String:
     var rd := renderer.rd
@@ -531,35 +575,13 @@ func _roughness(renderer: Renderer, route: Planner, frame: int) -> String:
         for i in 9:
             var mode := "faithful" if i < 2 else "enhanced"
             var id: int = [3,6,3,4,5,6,3,3,3][i]
-            var data := _scene([wall],frame+i)
-            var p := 64+96
-            data.encode_u32(p+96,id)
-            # Symmetric perspective, W = forward position.
-            data.encode_float(p,4.0)
-            data.encode_float(p+20,4.0)
-            data.encode_float(p+44,1.0)
-            data.encode_float(p+60,0.0)
-            for k in 3:
-                var pos := 64+32*k
-                data.encode_float(pos,16.0*data.decode_float(pos))
-                data.encode_float(pos+4,16.0*data.decode_float(pos+4))
-                data.encode_float(pos+8,64.0)
-                data.encode_float(pos+12,2.0 if k == 1 else 0.0)
-                data.encode_float(pos+16,0.5)
-            if i == 6: data.encode_u32(p+140,2)
+            var data := _panel(wall,frame+i,id)
+            if i == 6: data.encode_u32(64+96+140,2)
             # Force the final mip. Its mean must match the filtered center.
             if i == 7: data.encode_float(64+32+12,4.0*size.x)
             if i == 8: renderer.material_light = Vector4(0,0,1,1)
-            var original := data.duplicate()
-            if sr:
-                if rd.buffer_update(renderer.mesh,0,p,data) != OK: return "response mesh"
-                if not route.prepare(data,mode) or not route._world(renderer,data) or not route._guides(data):
-                    return "response dispatch"
-                if not route.camera.commit(5+frame+i): return "response commit"
-            else:
-                renderer.draw(data,{},mode)
-                if renderer.failed: return "response draw"
-            if original != data: return "response packet"
+            var issue := _draw_panel(renderer,route,data,mode,sr)
+            if not issue.is_empty(): return issue
             var pixels := rd.texture_get_data(route._grid._resources[0] if sr else renderer.target,0)
             var depth := rd.texture_get_data(route.device_depth if sr else renderer.zbuffer,0)
             if pixels.size() != size.x*size.y*4 or depth.size() != pixels.size(): return "response size"
@@ -589,6 +611,76 @@ func _roughness(renderer: Renderer, route: Planner, frame: int) -> String:
     var copy := legacy.slice(64+96,64+96+112)
     renderer.material_push(copy,legacy,64+96,3,true)
     if copy.decode_u32(88) & 8: return "response unclassified"
+    renderer.material_light = Vector4.ZERO
+    return ""
+
+const METAL_CASES := ["legacy","ramp","mip","lit","missing","malformed","off","moving","back","faithful"]
+
+func _metallic(renderer: Renderer, route: Planner, frame: int) -> String:
+    var rd := renderer.rd
+    var tile := PackedInt32Array([2,1,1,1,0xff1860c0,0xff1860c0]).to_byte_array()
+    var rough := PackedByteArray([144,144])
+    var metal := PackedByteArray([0,255])
+    renderer.roughness_source = func(id, size):
+        if size != Vector2i(2,1): return null
+        if id == 7: return rough
+        if id == 8: return {"roughness":rough,"metallic":metal}
+        if id == 9: return {"roughness":rough,"metallic":metal.slice(1)}
+        return null
+    for id in [7,8,9,10]:
+        if not renderer.register_image(id,tile): return "metallic upload"
+    renderer.roughness_source = Callable()
+    for sr in [false,true]:
+        var size := route.input_size if sr else renderer.extent
+        var results := {}
+        for i in METAL_CASES.size():
+            var label: String = METAL_CASES[i]
+            var id: int = {"legacy":7,"malformed":9,"missing":10}.get(label,8)
+            # Black vertex lighting isolates the specular term. Restore white
+            # lighting to check that the metal end rejects baked diffuse.
+            var tint := 0xff000000 if label in ["legacy","ramp","mip"] else 0xffffffff
+            var data := _panel([0x100,64.0,0.5,tint,1],frame+i,id)
+            if label == "mip": data.encode_float(64+32+12,4.0*size.x)
+            if label == "moving": data.encode_u32(64+96+140,2)
+            renderer.material_light = Vector4(0,0,-1,1)
+            if label == "off": renderer.material_light = Vector4.ZERO
+            if label == "back": renderer.material_light = Vector4(0,0,1,1)
+            var mode := "faithful" if label == "faithful" else "enhanced"
+            var issue := _draw_panel(renderer,route,data,mode,sr)
+            if not issue.is_empty(): return issue
+            var pixels := rd.texture_get_data(route._grid._resources[0] if sr else renderer.target,0)
+            var depth := rd.texture_get_data(route.device_depth if sr else renderer.zbuffer,0)
+            if pixels.size() != size.x*size.y*4 or depth.size() != pixels.size(): return "metallic size"
+            var row: Array[Vector3i] = []
+            for x in [size.x/4,size.x/2,3*size.x/4]:
+                var index: int = 4*((size.y/2)*size.x+x)
+                if pixels[index+3] != 255 or depth.decode_float(index) != 0.75: return "metallic alpha/depth"
+                row.append(Vector3i(pixels[index],pixels[index+1],pixels[index+2]))
+            results[label] = row
+            if sr and label == "ramp":
+                var clean := rd.texture_get_data(route.clean,0)
+                var tap := 8*((size.y/2)*size.x+3*size.x/4)
+                if (clean.size() != size.x*size.y*8 or clean.decode_half(tap) < 0.32
+                        or clean.decode_half(tap+2) < 0.06 or clean.decode_half(tap+2) > 0.11
+                        or clean.decode_half(tap+4) > 0.012): return "metallic SR clean"
+        print("QR_RASTER_METAL sr=",sr," taps=",results.ramp," lit=",results.lit," back=",results.back)
+        # GGX at roughness 144/255 gives D*V of 0.737 at each side and
+        # 0.783 at center. Allow quantization and subpixel jitter.
+        var expected := [Vector3i(48,48,48),Vector3i(130,70,38),Vector3i(167,83,19)]
+        for c in 3:
+            if abs(results.mip[1][c]-expected[1][c]) > 2: return "metallic mip"
+            if abs(results.lit[2][c]-results.ramp[2][c]) > 2: return "metallic diffuse"
+            if abs(results.legacy[0][c]-results.ramp[0][c]) > 2: return "metallic dielectric"
+        for k in 3:
+            for c in 3:
+                if abs(results.ramp[k][c]-expected[k][c]) > 2: return "metallic ramp"
+            if results.faithful[k] != Vector3i(192,96,24): return "metallic faithful"
+        # A valid light behind the panel leaves only the nonmetal diffuse.
+        if (abs(results.back[0].x-results.missing[0].x) > 1
+                or abs(results.back[1].x-140) > 3 or results.back[2] != Vector3i.ZERO):
+            return "metallic backlight"
+        for label in ["malformed","off","moving"]:
+            if results[label] != results.missing: return "metallic fallback " + label
     renderer.material_light = Vector4.ZERO
     return ""
 
@@ -894,6 +986,7 @@ int main(void) {
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=120)
         self.assertEqual(result.stdout.count(b"QR_RASTER_PRESENT ticket="), 3)
         self.assertEqual(result.stdout.count(b"QR_RASTER_RESPONSE sr="), 2)
+        self.assertEqual(result.stdout.count(b"QR_RASTER_METAL sr="), 2)
         self.assertIn(b"QR_EFFECT_COVERAGE_OK", result.stdout)
         self.assertNotIn(b"ERROR:", result.stdout)
 
