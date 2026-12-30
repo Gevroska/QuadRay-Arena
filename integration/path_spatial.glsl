@@ -76,7 +76,7 @@ bool compatible(int center, int i, float previous_z, bool adjacent) {
 
 // Even the widest pass checks every intervening pixel. A sparse kernel
 // checking only its endpoints would jump across one-pixel fences.
-bool connected(int center, ivec2 dir, int stride, float center_z, bvec4 sides) {
+bool ordinary_path(int center, ivec2 dir, int stride, float center_z, bvec4 sides) {
     if ((dir.x < 0 && !sides.x) || (dir.x > 0 && !sides.y)
         || (dir.y < 0 && !sides.z) || (dir.y > 0 && !sides.w)) return false;
     bool diagonal = dir.x != 0 && dir.y != 0;
@@ -90,6 +90,48 @@ bool connected(int center, ivec2 dir, int stride, float center_z, bvec4 sides) {
                      || !compatible(center,i+dir.y*SIDE,z,false))) return false;
         i += offset;
         if (!compatible(center,i,z,false)) return false;
+    }
+    return true;
+}
+
+// Recover wider taps on rough world planes only. Validate every visited
+// cell against one reciprocal-depth fit anchored at the center. A series
+// of individually small changes must not turn a corner on the way out.
+bool plane_cell(int center, int i, float z, float predicted) {
+    float d = albedo_depth_tile[i].w;
+    return d > 0.0 && normal_tile[i].w >= 0.40
+        && abs(z - predicted*d) <= 0.0001*d && same_surface(center,i);
+}
+
+bool plane_axis(int center, int step, float z, out float gradient) {
+    gradient = 0.0;
+    if (step == 0) return true;
+    float d = albedo_depth_tile[center+step].w;
+    float back = albedo_depth_tile[center-step].w;
+    if (abs(d-z) > 0.03*z || abs(back-z) > 0.03*z) return false;
+    gradient = 0.5*(z/d-z/back);
+    return plane_cell(center,center+step,z,1.0+gradient)
+        && plane_cell(center,center-step,z,1.0-gradient);
+}
+
+bool connected(int center, ivec2 dir, int stride, float center_z, bvec4 sides) {
+    if (ordinary_path(center,dir,stride,center_z,sides)) return true;
+    if (stride == 1 || albedo_depth_tile[center].w <= 0.0 || normal_tile[center].w < 0.40) return false;
+    int x = dir.x;
+    int y = dir.y*SIDE;
+    float dx, dy;
+    if (!plane_axis(center,x,center_z,dx) || !plane_axis(center,y,center_z,dy)) return false;
+    bool diagonal = x != 0 && y != 0;
+    float slope = dx + dy;
+    float previous = center_z;
+    for (int k=1; k<=stride; ++k) {
+        int i = center + k*(x+y);
+        float predicted = 1.0 + float(k)*slope;
+        if (diagonal && k > 1 && (!plane_cell(center,i-y,center_z,predicted-dy)
+                || !plane_cell(center,i-x,center_z,predicted-dx))) return false;
+        float d = albedo_depth_tile[i].w;
+        if (abs(d-previous) > 0.03*previous || !plane_cell(center,i,center_z,predicted)) return false;
+        previous = d;
     }
     return true;
 }

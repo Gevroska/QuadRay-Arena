@@ -368,6 +368,22 @@ vec3 mirror_resolve(ivec2 p, ivec2 size, float z, vec3 normal, uint word, vec3 c
     return min(sum/weight,vec3(MAX_HDR));
 }
 
+// A rough floor at a shallow viewing angle can lose six of eight taps
+// to the flat depth threshold. Confirm its slope on the other side of
+// the center before using a distant world tap for this frame's moments.
+// Reprojection and the actor boundary checks keep their own thresholds.
+bool neighborhood_match(ivec2 opposite, ivec2 size, bool moving, float z, vec4 n, vec4 a,
+        float d, vec4 m, vec4 b) {
+    if (matches(z,n,a,d,m,b)) return true;
+    if (moving || n.w < PLANE_ROUGHNESS || m.w < PLANE_ROUGHNESS
+        || !(d > 0.0 && abs(d-z) <= PLANE_LIMIT*z) || !valid_guides(d,m,b)
+        || !same_material(n,a,m,b) || any(lessThan(opposite,ivec2(0)))
+        || any(greaterThanEqual(opposite,size))) return false;
+    float back;
+    return support(opposite,z,n,a,vec2(0.0),false,back)
+        && abs(z/d - 1.0 + back) <= 2.0*PLANE_ERROR;
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(accumulated);
@@ -430,7 +446,8 @@ void main() {
             if (any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size))) continue;
             vec4 other_n = texelFetch(normals,q,0);
             vec4 other_a = texelFetch(diffuse,q,0);
-            if (!matches(z,n,a,texelFetch(depth,q,0).r,other_n,other_a)) continue;
+            if (!neighborhood_match(p-dir,size,id >= pc.world_count,z,n,a,
+                    texelFetch(depth,q,0).r,other_n,other_a)) continue;
             // Compatible guides alone can mix a pickup with a nearby wall,
             // widening the variance box enough to retain a stale highlight.
             // Both are positive-depth hits. Compare classes, never mesh IDs.

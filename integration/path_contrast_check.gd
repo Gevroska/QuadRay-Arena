@@ -492,6 +492,20 @@ func check_reveal(rd: RenderingDevice, vectors: Motion, target: Resolve) -> Stri
             if i == 0: color.fill_rect(patch, Color(8, 8, 8))
             if i == 1: color.set_pixel(12, y, Color(64, 64, 64))
         if i == 1: color.set_pixel(13, 56, Color(64, 64, 64))
+        # Isolated spikes on rough planes in both directions. Neither a
+        # depth step nor an actor continuing the slope can support a tap.
+        if i == 0:
+            for row: int in [6, 14, 22, 44, 56]:
+                for dy in range(-1, 2):
+                    for dx in range(-1, 2):
+                        var slope := dx if row == 14 else dy
+                        if row == 22 and dy < 0: slope = 1
+                        if row == 44 and dy > 0:
+                            ids.encode_u32(((row + dy) * size.x + 25 + dx) * 16, 1)
+                        var z := 8.0 / (1.0 + slope / 64.0)
+                        distance.set_pixel(25 + dx, row + dy, Color(z, 0, 0))
+                color.set_pixel(25, row, Color(64, 32, 16))
+            color.set_pixel(25, 57, Color(64, 32, 16))
         var projected := distance.get_data()
         for y in size.y:
             for x in range(left, left + 4):
@@ -539,6 +553,15 @@ func check_reveal(rd: RenderingDevice, vectors: Motion, target: Resolve) -> Stri
         var output := rd.texture_get_data(target.color, 0)
         if history.size() != size.x * size.y * 8 or output.size() != history.size():
             return "reveal_readback_%d" % i
+        if i == 0:
+            for row: int in [6, 14, 22, 44, 56]:
+                var offset := (row * size.x + 25) * 8
+                var expected := 1.25 if row in [6, 14] else 64.0
+                for channel in 3:
+                    var actual := history.decode_half(offset + channel * 2)
+                    if actual != expected / float(1 << channel):
+                        return "tilted_spike_%d_%d_%f" % [row, channel, actual]
+            print("QR_PATH_TILTED_SPIKE planes=2 controls=3")
         if i == 1:
             for y in range(7, 10):
                 for x in range(11, 14):
@@ -599,7 +622,60 @@ func check_reveal(rd: RenderingDevice, vectors: Motion, target: Resolve) -> Stri
     print("QR_PATH_ROTATING_EDGE frames=3 sides=2")
     print("QR_PATH_ACTOR_SEAMS frames=3 motion=4 projection=2 shear=1")
     print("QR_PATH_SPATIAL_REVEAL frames=3 controls=2")
+    var issue := _check_wide_floor(rd, target, distance, color)
+    if not issue.is_empty(): return issue
     return _check_rotation(rd, vectors, target)
+
+# Identical four-row bands on flat and tilted receivers need the same
+# filtering. At right, a single row interrupts the slope with a depth
+# break or a flush actor. Neither permits color from across the fence.
+func _check_wide_floor(rd: RenderingDevice, target: Resolve, distance: Image, color: Image) -> String:
+    var size := extent()
+    var ids := PackedByteArray()
+    ids.resize(size.x * size.y * 16)
+    ids.fill(0)
+    for y in size.y:
+        var z := 8.0 / (1.0 + (y - 32) / 96.0)
+        var v := 0.125 if (y & 4) == 0 else 0.5
+        for x in size.x:
+            var value := v if x < 64 else (0.125 if y < 32 else 0.5)
+            var d := 8.0 if x < 32 else z
+            if y == 32 and x >= 64:
+                if x < 96: d = 8.125
+                elif x < 128: ids.encode_u32((y * size.x + x) * 16, 1)
+                else: d = 0.0
+            distance.set_pixel(x, y, Color(d, 0, 0))
+            color.set_pixel(x, y, Color(value, value, value))
+    # Only the (+4,+4) final tap can reach these patches from row 9.
+    # An actor or step on either flank leaves the diagonal itself clear.
+    for x: int in [80, 112, 144]:
+        color.fill_rect(Rect2i(x + 5, 14, 3, 3), Color(0.5, 0.5, 0.5))
+    ids.encode_u32((12 * size.x + 114) * 16, 1)
+    distance.set_pixel(147, 11, Color(8, 0, 0))
+    if (rd.texture_update(primary, 0, ids) != OK
+            or rd.texture_update(depth, 0, distance.get_data()) != OK
+            or rd.texture_update(radiance, 0, color.get_data()) != OK):
+        return "wide_floor_upload"
+    sample_frame += 1
+    if not target.resolve(generation(), sample_frame, Vector2.ZERO, true): return "wide_floor_dispatch"
+    var output := rd.texture_get_data(target.color, 0)
+    if output.size() != size.x * size.y * 8: return "wide_floor_readback"
+    for y in range(24, 40):
+        var start := y * size.x
+        var flat := output.decode_half((start + 16) * 8)
+        var tilted := output.decode_half((start + 48) * 8)
+        if not is_finite(flat) or flat <= 0.2 or flat >= 0.425 or tilted != flat:
+            return "wide_floor_%d_%f_%f" % [y, flat, tilted]
+        for x: int in [80, 112, 144]:
+            var value := output.decode_half((start + x) * 8)
+            if y != 32 and value != (0.125 if y < 32 else 0.5):
+                return "wide_fence_%d_%d_%f" % [x, y, value]
+    for x: int in [80, 112, 144]:
+        var v := output.decode_half((9 * size.x + x) * 8)
+        if not is_finite(v) or (v <= 0.125 if x == 80 else v != 0.125):
+            return "diagonal_flank_%d_%f" % [x, v]
+    print("QR_PATH_WIDE_FLOOR rows=16 fences=3 flanks=2")
+    return ""
 
 # Isolate lighting lag at a stationary pickup pivot. Adjacent normals
 # all pass the ordinary 0.95 gate, even for the 64 ms sample. Stop after
