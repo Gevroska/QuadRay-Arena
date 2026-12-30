@@ -12,6 +12,7 @@ const VERTEX_BYTES := 40
 const TRIANGLE_BYTES := 3 * VERTEX_BYTES
 const MATERIAL_BYTES := 48
 const ACTOR_UNLIT := 0x4000
+const ROUGHNESS_TILE := 0x8000 # Width bit 15, upper XY holds a second origin.
 const PLANAR_MIRROR := 0x4000 # Width bit 14, static only.
 const ABSORBER := 0x8000
 const ACTOR_VISIBILITY := 0xc0000000
@@ -263,7 +264,8 @@ static func _valid_mesh(data: PackedByteArray, material_count: int,
 # primary emission for a separately composited animation.
 # X bit 15 marks a static black absorber. It still occludes all rays.
 # X bits 30 and 31 hide actors from the camera and direct shadow rays respectively.
-# The atlas is RGBA8 UNORM with sRGB-encoded RGB and linear alpha, mip 0.
+# The atlas is RGBA8 UNORM, mip 0. Color uses sRGB and linear alpha.
+# Width bit 15 selects a linear data tile at upper XY instead of a cover.
 static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> bool:
     if (fmt == null or fmt.texture_type != RenderingDevice.TEXTURE_TYPE_2D
             or fmt.samples != RenderingDevice.TEXTURE_SAMPLES_1
@@ -281,7 +283,18 @@ static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> boo
                     or data.decode_float(p+12) != 0.0 or data.decode_float(p+28) != 0.0
                     or _vector(data,p+16) != Vector3.ZERO or _vector(data,p) != Vector3.ONE):
                 return false
-        elif (width | height) & 0xc000: return false
+        elif height & 0xc000: return false
+        if width & ROUGHNESS_TILE:
+            # One independent red-channel tile with the base dimensions.
+            # No covers, alternate coordinates or special shading in this layout.
+            if ((width & 0x7fff0000) or (height & 0xffff0000) or ((x | y) & 0xc000c000)
+                    or _vector(data,p+16) != Vector3.ZERO):
+                return false
+            var size := Vector2i(width & 0x3fff, height & 0x3fff)
+            var tile := Rect2i(Vector2i(x >> 16, y >> 16), size)
+            if (tile.end.x > fmt.width or tile.end.y > fmt.height
+                    or tile.intersects(Rect2i(Vector2i(x & 0x3fff, y & 0x3fff), size))):
+                return false
         var light_only := (y & LIGHT_ONLY) != 0
         var composited := (y & 0x80000000) != 0
         var sky := (height & 0x80000000) != 0
@@ -312,7 +325,8 @@ static func _valid_materials(data: PackedByteArray, fmt: RDTextureFormat) -> boo
             if (cutoff != 0.0 or w == 0 or h == 0
                     or (x >> 16) + w > fmt.width or (y >> 16) + h > fmt.height):
                 return false
-        elif ((x | y | width | height) & 0x3fff0000) or (height & 0x40000000):
+        elif not (width & ROUGHNESS_TILE) and (((x | y | width | height) & 0x3fff0000)
+                or (height & 0x40000000)):
             return false
         width &= 0x3fff
         height &= 0x3fff
@@ -550,7 +564,7 @@ static func _kinds(materials: PackedByteArray) -> PackedByteArray:
         if materials.decode_u32(offset + 44) & 0x80000000:
             kinds[i] = SKY_APERTURE
         elif ((materials.decode_u32(offset + 32) & ABSORBER)
-                or (materials.decode_u32(offset + 40) & (0x40000000 | PLANAR_MIRROR))
+                or (materials.decode_u32(offset + 40) & (0x40000000 | PLANAR_MIRROR | ROUGHNESS_TILE))
                 or (materials.decode_u32(offset + 36) & (0xc0000000 | LIGHT_ONLY))):
             kinds[i] = STATIC_ONLY
         elif _vector(materials, offset + 16) != Vector3.ZERO:

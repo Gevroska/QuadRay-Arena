@@ -285,11 +285,51 @@ func _repack() -> String:
         return "tile_generation"
     return ""
 
+func _roughness() -> String:
+    var local := Cache.new()
+    var ids: Array[int] = []
+    var map := PackedByteArray([64])
+    var world := _packet(7, [1, 1, 1])
+    world.encode_float(72, 0.5)
+    local.roughness_source = func(epoch, slot, id, size):
+        if epoch != 7 or id != 1 or size != Vector2i.ONE: return false
+        ids.append(slot)
+        if slot == 1: return null
+        return map if slot == 0 else PackedByteArray([192])
+    if not local.update(7, world, empty, _fetch): return "roughness_start"
+    var initial := local.pack
+    if ids != [0,1,2]: return "roughness_slots"
+    map[0] = 192
+    if not local.update(7, empty, _packet(7,[5]), _pixels): return "roughness_grow"
+    if ids != [0,1,2] or initial.atlas == local.pack.atlas: return "roughness_retry"
+    for pack in [initial, local.pack]:
+        var table: PackedByteArray = pack.materials
+        for slot in 3:
+            var x := table.decode_u32(slot*48 + 32)
+            var y := table.decode_u32(slot*48 + 36)
+            var w := table.decode_u32(slot*48 + 40)
+            if (w & Cache.Atlas.ROUGHNESS_TILE) != (0 if slot == 1 else Cache.Atlas.ROUGHNESS_TILE):
+                return "roughness_flag"
+            if pack.atlas.get_pixel(x & 0x3fff, y & 0x3fff).r8 != 1: return "roughness_color"
+            if slot == 1: continue
+            if pack.atlas.get_pixel(x >> 16, y >> 16).r8 != (64 if slot == 0 else 192):
+                return "roughness_value"
+    if local.pack.materials.decode_u32(3*48 + 40) & Cache.Atlas.ROUGHNESS_TILE:
+        return "roughness_actor"
+    local.roughness_source = func(_epoch, _i, _id, _size): return PackedByteArray([1,2])
+    if local.update(8, _packet(8,[1]), empty, _fetch) or local.last_error != "roughness_size":
+        return "roughness_invalid"
+    local.roughness_source = Callable()
+    if not local.update(8, empty, empty, _fetch) or local.pack.materials.decode_u32(40) != 1:
+        return "roughness_default"
+    return ""
+
 func _initialize() -> void:
     var failure := _run()
     if failure.is_empty(): failure = _actor_masks()
     if failure.is_empty(): failure = _inverse_cutout()
     if failure.is_empty(): failure = _repack()
+    if failure.is_empty(): failure = _roughness()
     if failure.is_empty():
         print("QR_PATH_MATERIALS_OK")
         quit(0)

@@ -8,6 +8,9 @@ const Atlas := preload("res://world_atlas.gd")
 
 var pack := Atlas.new()
 var actors := PackedByteArray()
+# Called on first publication for static single-layer materials. Return
+# one perceptual roughness byte per texel, or null for the scalar default.
+var roughness_source := Callable()
 var revision := 0
 var last_error := ""
 
@@ -116,7 +119,7 @@ func update(generation: int, packet: PackedByteArray, moving: PackedByteArray,
                 merged.encode_s32(p + word * 4, key[word])
         _rebase(merged, Atlas.PREFIX, 0, indices)
     # Actor additions reuse the static vertices aligned on first publication.
-    if not candidate.build_pair(world, merged, generation, fetch, pack.packed_tiles):
+    if not candidate.build_pair(world, merged, generation, fetch, pack.packed_tiles, roughness_source):
         return _fail(candidate.last_error)
 
     _source = world.slice(0, Atlas.prefix(world))

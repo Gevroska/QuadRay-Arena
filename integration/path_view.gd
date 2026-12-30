@@ -9,6 +9,10 @@ const Scene := preload("res://path_scene.gd")
 const Images := preload("res://reconstruction_images.gd")
 const Targets := preload("res://path_targets.gd")
 var _cache := preload("res://path_materials.gd").new()
+# Set before prepare(). Changes take effect on the next map generation.
+var roughness_source: Callable:
+    get: return _cache.roughness_source
+    set(value): _cache.roughness_source = value
 var _received := 0
 var _retired := 0
 var _exercise := "--exercise" in OS.get_cmdline_user_args()

@@ -21,6 +21,7 @@ const PLANAR_MIRROR := 2 # Static v2, no base texture or emission.
 const LIGHT_ONLY := 0x8003 # Static v2 additive area source with no visible surface.
 const POOL_BYTES := 256 * 1024 * 1024
 const MAX_SIDE := 8192
+const ROUGHNESS_TILE := 0x8000 # GPU width bit 15, never a transport flag.
 const MAX_WALL_TRIANGLES := 32768
 const FULL_REPEAT := 1.0 - 0.00001
 const MIN_PHASE_JUMP := 1.0 / 16.0
@@ -47,6 +48,7 @@ class PackedTiles:
     var generation: int
     var image: Image
     var lookup: Dictionary[int, Tile] = {}
+    var has_roughness := false
 
 var packed_tiles: PackedTiles
 
@@ -212,7 +214,7 @@ func build(packet: PackedByteArray, generation: int, fetch: Callable) -> bool:
 # Only pass previous for an extension of the same map with its already
 # aligned vertices. Texture IDs are immutable until the transport resets.
 func build_pair(packet: PackedByteArray, moving: PackedByteArray, generation: int,
-        fetch: Callable, previous: PackedTiles = null) -> bool:
+        fetch: Callable, previous: PackedTiles = null, roughness_source := Callable()) -> bool:
     if previous != null and (previous == packed_tiles or previous.generation != generation
             or previous.image == null or previous.image.is_empty()):
         return _fail("texture_source")
@@ -229,7 +231,7 @@ func build_pair(packet: PackedByteArray, moving: PackedByteArray, generation: in
         count += extra
     if table.size() != count * 16:
         return _fail("material_table")
-    if not _build_atlas(table, count, base, fetch, previous):
+    if not _build_atlas(table, count, base, fetch, previous, generation, roughness_source):
         return false
 
     var start := prefix(packet)
@@ -378,7 +380,7 @@ func _align_run(walls: Array[Wall], start: int, size: Vector2i) -> void:
 func _align_walls(table: PackedByteArray, base: int) -> void:
     var sizes: Dictionary[int, Vector2i] = {}
     for i in base:
-        var w := materials.decode_u32(i * 48 + 40)
+        var w := materials.decode_u32(i * 48 + 40) & ~ROUGHNESS_TILE
         if (table.decode_u32(i * 16 + 4) == 0 and table.decode_float(i * 16 + 8) == 0.0
                 and w > 2 and w <= MAX_SIDE and not (materials.decode_u32(i * 48 + 32) & 0x8000)):
             sizes[i] = Vector2i(w, materials.decode_u32(i * 48 + 44))
@@ -488,7 +490,7 @@ func _align_walls(table: PackedByteArray, base: int) -> void:
             _align_run(walls, i, sizes[walls[i].material])
 
 func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable,
-        previous: PackedTiles = null) -> bool:
+        previous: PackedTiles, generation: int, roughness_source: Callable) -> bool:
     var tiles: Array[Tile] = []
     var lookup: Dictionary[int, Tile] = {}
     var reused := 0
@@ -537,6 +539,42 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
             tiles.append(tile)
             lookup[id] = tile
 
+    # A response belongs to a material use, even when two uses share color.
+    # Negative IDs are atlas-local and can never alias a transport texture.
+    var mapped := false
+    if (previous.has_roughness if previous != null else roughness_source.is_valid()):
+        for i in base:
+            var id := -1 - i
+            var image_id := table.decode_u32(i * 16)
+            var color := lookup[image_id]
+            var flags := table.decode_u32(i * 16 + 4)
+            if (not image_id or flags != 0
+                    or (color.solid_black and table.decode_float(i * 16 + 8) == 0.0)):
+                continue
+            var tile := Tile.new()
+            tile.id = id
+            tile.size = color.size
+            var cost := tile.size.x * tile.size.y
+            if previous != null:
+                if not previous.lookup.has(id): continue
+                if previous.lookup[id].size != tile.size: return _fail("roughness_size")
+                reused += 1
+            else:
+                var bytes: Variant = roughness_source.call(generation, i, image_id, tile.size)
+                if bytes == null: continue
+                if not bytes is PackedByteArray or bytes.size() != cost:
+                    return _fail("roughness_size")
+                if 4 * cost > remaining: return _fail("roughness_capacity")
+                tile.image = Image.create_from_data(tile.size.x, tile.size.y, false, Image.FORMAT_R8, bytes)
+                if tile.image == null or tile.image.is_empty(): return _fail("roughness_image")
+                tile.image.convert(Image.FORMAT_RGBA8)
+            remaining -= 4 * cost
+            if remaining < 0: return _fail("roughness_capacity")
+            mapped = true
+            area += cost
+            tiles.append(tile)
+            lookup[id] = tile
+
     if previous != null and reused == tiles.size() and reused == previous.lookup.size():
         # A new material may only change flags, cutoff or roughness.
         atlas = previous.image
@@ -564,6 +602,7 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
                 atlas.blit_rect(previous.image, Rect2i(source.origin, tile.size), tile.origin)
     packed_tiles = PackedTiles.new()
     packed_tiles.image = atlas
+    packed_tiles.has_roughness = mapped
     packed_tiles.lookup = lookup
 
     materials = PackedByteArray()
@@ -614,6 +653,11 @@ func _build_atlas(table: PackedByteArray, count: int, base: int, fetch: Callable
             y |= top.origin.y << 16
             w |= (top.size.x << 16) | 0x40000000
             h |= (top.size.y << 16) | (0x40000000 if top.edge_clamp else 0)
+        elif mapped and i < base and lookup.has(-1 - i):
+            var response := lookup[-1 - i]
+            x |= response.origin.x << 16
+            y |= response.origin.y << 16
+            w |= ROUGHNESS_TILE
         materials.encode_u32(dst + 32, x)
         materials.encode_u32(dst + 36, y)
         materials.encode_u32(dst + 40, w)

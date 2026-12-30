@@ -140,6 +140,27 @@ vec4 atlas_layer(vec2 st, uvec4 packed_rect, bool edge, bool cutout) {
     return color;
 }
 
+// This tile stores perceptual roughness directly in UNORM red. It has
+// no color transfer, alpha, tint or lighting. Square only after filtering.
+float roughness_tap(ivec2 p, ivec2 origin, ivec2 size, bool edge) {
+    ivec2 uv = edge ? clamp(p, ivec2(0), size - 1) : (p + size) % size;
+    return texelFetch(atlas, origin + uv, 0).r;
+}
+
+float surface_roughness(Vertex a, Vertex b, Vertex c, vec3 w, Material m) {
+    if ((m.rect.z & 0x8000u) == 0u) return m.emission_roughness.a;
+    vec2 st = w.x*a.uv + w.y*b.uv + w.z*c.uv;
+    bool edge = (m.rect.z & 0x80000000u) != 0u;
+    ivec2 origin = ivec2(m.rect.xy >> 16u);
+    ivec2 size = ivec2(m.rect.zw & 0x3fffu);
+    vec2 uv = (edge ? clamp(st, 0.0, 1.0) : fract(st)) * vec2(size) - 0.5;
+    ivec2 p = ivec2(floor(uv));
+    vec2 f = fract(uv);
+    float lo = mix(roughness_tap(p,origin,size,edge), roughness_tap(p+ivec2(1,0),origin,size,edge), f.x);
+    float hi = mix(roughness_tap(p+ivec2(0,1),origin,size,edge), roughness_tap(p+ivec2(1,1),origin,size,edge), f.x);
+    return mix(lo,hi,f.y);
+}
+
 vec2 background_uv(Vertex v, LayerUV uv, vec2 scroll, float phase) {
     vec2 st = v.uv + scroll;
     if (uv.wave.x != 0.0) {
@@ -315,7 +336,7 @@ Surface evaluate(Hit hit, vec3 outgoing, float previous_pdf, bool camera_hit) {
             emission *= bsdf_term / (hit.distance*hit.distance + bsdf_term);
         }
     }
-    return Surface(g, n, color, emission, m.emission_roughness.a,
+    return Surface(g, n, color, emission, surface_roughness(a,b,c,w,m),
                    camera_hit && (m.rect.x & ACTOR_UNLIT) != 0u, false, false);
 }
 

@@ -10,6 +10,105 @@ const CONTRAST_SIZE := Vector2i(160, 64)
 
 var sample_frame := 0
 
+# Vary one linear data tile on an unchanged gray receiver. Test both
+# the guide consumed by reconstruction and the actual direct GGX lobe.
+static func check_roughness(probe) -> String:
+    const Atlas := preload("res://world_atlas.gd")
+    var world := PackedByteArray()
+    world.resize(Atlas.PREFIX)
+    world.fill(0)
+    var header := PackedInt32Array([3, Atlas.VERSION, 1, 2, 1, 1, 0, 0, 1])
+    for i in header.size(): world.encode_u32(i*4, header[i])
+    world.encode_float(44, 0.7)
+    world.append_array(probe._quad(8, 0, 8))
+    var rd: RenderingDevice = probe.rd
+    var size := Vector2i(64,64)
+    var center_light: Array[float] = []
+    for pair: Array in [[], [64,192], [192,64], [64,64], [64,128,192,224]]:
+        var tiled := pair.size() == 4
+        var fetch := func(_id):
+            var color := PackedInt32Array([2,2 if tiled else 1,int(not tiled),0]).to_byte_array()
+            for pixel in (4 if tiled else 2):
+                color.append_array(PackedByteArray([128,128,128,255]))
+            return color
+        if tiled:
+            for v in range(Atlas.PREFIX, world.size(), VERTEX_BYTES):
+                for offset in [12,16]:
+                    world.encode_float(v+offset, 2.0 * world.decode_float(v+offset) - 1.0)
+        var atlas := Atlas.new()
+        var source := func(_generation, _slot, _id, _size):
+            return null if pair.is_empty() else PackedByteArray(pair)
+        if not atlas.build_pair(world, PackedByteArray(), 1, fetch, null, source):
+            return atlas.last_error
+        var fmt := RDTextureFormat.new()
+        fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+        fmt.width = atlas.atlas.get_width()
+        fmt.height = atlas.atlas.get_height()
+        fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+        if not pair.is_empty():
+            if _valid_mesh(atlas.world, 1, _kinds(atlas.materials)): return "actor"
+            var bad: PackedByteArray = atlas.materials.duplicate()
+            for offset in [32,36]:
+                var origin := bad.decode_u32(offset) & 0x3fff
+                bad.encode_u32(offset, origin | (origin << 16))
+            if _valid_materials(bad, fmt): return "overlap"
+            bad.encode_u32(32, fmt.width << 16)
+            if _valid_materials(bad, fmt): return "range"
+        var tex := rd.texture_create(fmt, RDTextureView.new(), [atlas.atlas.get_data()])
+        if not tex.is_valid(): return "upload"
+        var issue := _check_response(probe, size, atlas, tex, pair, center_light)
+        probe.scene.close()
+        rd.free_rid(tex)
+        if probe.scene.last_error == "release_hit_range": return probe.scene.last_error
+        if not issue.is_empty(): return issue
+    if (center_light[1] <= center_light[0] or center_light[1] != center_light[2]
+            or center_light[3] <= center_light[1]):
+        return "light_%s" % [center_light]
+    print("QR_PATH_ROUGHNESS_OK center=", center_light)
+    return ""
+
+static func _check_response(probe, size: Vector2i, atlas, tex: RID, pair: Array,
+        center_light: Array[float]) -> String:
+    var scene = probe.scene
+    var rd: RenderingDevice = probe.rd
+    if not scene.start(1, size, atlas.world, 0, atlas.materials, tex, atlas.uv, 1):
+        return "start_" + scene.last_error
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
+    var point := PackedFloat32Array([0,0,0,0, 64,64,64,0]).to_byte_array()
+    if not scene.cast_frame(1, 1, camera, PackedByteArray(), point, Vector3.ZERO,
+            Vector2(0.5,0.5), Vector2(0.5,32)): return "cast_" + scene.last_error
+    var guide := rd.texture_get_data(scene.normals, 0)
+    var color := rd.texture_get_data(scene.diffuse, 0)
+    var light := rd.texture_get_data(scene.radiance, 0)
+    if guide.size() != 64*64*8 or color.size() != guide.size() or light.size() != guide.size():
+        return "readback"
+    if pair.size() == 4:
+        # Texel centers across two periods of U and V, including negative UVs.
+        for y in [8,24,40,56]:
+            for x in [8,24,40,56]:
+                var index: int = (1 - (x >> 4) % 2) + 2 * (1 - (y >> 4) % 2)
+                var value: float = pair[index] / 255.0
+                var observed := guide.decode_half((64*y+x)*8 + 6)
+                if not is_finite(observed) or absf(observed - value*value) > 0.001:
+                    return "repeat_%d_%d_%f" % [x,y,observed]
+        return ""
+    for x in [4,16,24,32,40,48,60]:
+        # Screen right points along negative Y. Vertex U increases along +Y.
+        var mix_weight := clampf((48.0 - x) / 32.0, 0.0, 1.0)
+        var r := 0.7 if pair.is_empty() else lerpf(pair[0],pair[1],mix_weight) / 255.0
+        var offset: int = (32*64+x)*8
+        var alpha := guide.decode_half(offset + 6)
+        var diffuse_red := color.decode_half(offset)
+        if not is_finite(alpha) or absf(alpha - r*r) > 0.001:
+            return "guide_%s_%d_%f" % [pair,x,alpha]
+        if not is_finite(diffuse_red) or absf(diffuse_red - 0.207226) > 0.001:
+            return "color_%d_%f" % [x,diffuse_red]
+        if x == 32:
+            var energy := light.decode_half(offset)
+            if not is_finite(energy): return "finite"
+            center_light.append(energy)
+    return ""
+
 func generation() -> int: return 1
 func frame_id() -> int: return sample_frame
 func extent() -> Vector2i: return CONTRAST_SIZE

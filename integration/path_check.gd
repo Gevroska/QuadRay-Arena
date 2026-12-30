@@ -102,6 +102,10 @@ func _start() -> void:
     if not Scene.supported(rd):
         _finish("unsupported")
         return
+    var issue := ContrastScene.check_roughness(self)
+    if not issue.is_empty():
+        _finish("roughness_" + issue)
+        return
     var fmt := RDTextureFormat.new()
     fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
     fmt.width = 1
