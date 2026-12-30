@@ -1961,3 +1961,144 @@ func _contrast_tile(history: PackedByteArray, resolved: PackedByteArray, frame: 
     if (retained < 0.80 or absf(bias) > 0.001 or rms > 0.005):
         return report
     return ""
+
+# Compare the two real pipelines at identical frame IDs and sample counts.
+# Use odd dimensions so the center ray is exactly normal to the surface.
+static func check_split(probe) -> String:
+    if not supported(probe.rd, true): return "split_unsupported"
+    for kind in ["direct", "mixed", "capped", "mirror", "sky", "saturated", "actor", "area", "sun"]:
+        var original: Array[PackedByteArray] = []
+        for split in [false, true]:
+            var issue := _split_case(probe, kind, split, original)
+            probe.scene.close()
+            if probe.scene.last_error == "release_hit_range": return probe.scene.last_error
+            if not issue.is_empty(): return "split_" + kind + "_" + issue
+    print("QR_PATH_SPLIT cases=9 pairs=20")
+    return "ok"
+
+static func _split_case(probe, kind: String, split: bool, original: Array[PackedByteArray]) -> String:
+    var scene = probe.scene
+    var rd: RenderingDevice = probe.rd
+    var size := Vector2i(33, 33)
+    var world: PackedByteArray = probe._quad(8, 0, 10)
+    var material := PackedFloat32Array([1,1,1,0, 0,0,0,0.7, 0,0,0,0]).to_byte_array()
+    material.encode_u32(40, 1)
+    material.encode_u32(44, 1)
+    if kind == "mirror":
+        material.encode_float(28, 0.0)
+        material.encode_u32(40, PLANAR_MIRROR | 1)
+    if kind == "direct": material.encode_float(20, 0.25)
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1]).to_byte_array()
+    if kind == "sky": camera.encode_float(0, 10.0)
+    var lights := PackedByteArray()
+    if kind in ["direct", "saturated", "actor"]:
+        # Match the 1/64 unit origin offset so the center sees unit irradiance.
+        lights = PackedFloat32Array([-1.0/64.0,0,0,0, 64,64,64,0]).to_byte_array()
+        if kind == "saturated": lights.encode_float(16, 1e9)
+    var sky := Vector3.ZERO if kind in ["direct", "saturated"] else Vector3(0.5, 0.25, 1)
+    var moving := PackedByteArray()
+    if kind == "actor": moving = probe._quad(4, 0, 1)
+    if kind == "area":
+        # Off-camera two-sided emitter illuminates the wall. Exercise both
+        # direct emitter sampling and paths hitting this moving light.
+        material.append_array(material.duplicate())
+        material.encode_float(MATERIAL_BYTES + 16, 8.0)
+        moving = probe._quad(-2, 0, 3)
+        for pos in range(20, moving.size(), VERTEX_BYTES): moving.encode_u32(pos, 1)
+        sky = Vector3.ZERO
+    if kind == "sun":
+        material.append_array(material.duplicate())
+        material.encode_u32(MATERIAL_BYTES + 44, 0x80000001)
+        var aperture: PackedByteArray = probe._quad(-2, 0, 20)
+        for pos in range(20, aperture.size(), VERTEX_BYTES): aperture.encode_u32(pos, 1)
+        world.append_array(aperture)
+        lights = PackedFloat32Array([-1,0,0,0, 1,1,1,0]).to_byte_array()
+        lights.encode_u32(28, 1)
+        sky = Vector3.ZERO
+    if not scene.start(1, size, world, 2, material, probe.atlas, PackedByteArray(),
+            4, 4 if kind == "mixed" else 1, 1 if kind == "capped" else 4, 1, 3, 1, 1, 1, split):
+        return scene.last_error
+    var frames := 4 if kind == "actor" else 2
+    for frame in range(1, frames + 1):
+        if (scene.diffuse_light.is_valid() != split or scene.specular_light.is_valid() != split
+                or scene.emission_light.is_valid() != split): return "layout"
+        if not scene.cast_frame(1, frame, camera, moving, lights, sky, Vector2.ZERO, Vector2(1,32)):
+            return scene.last_error
+        var raw := rd.texture_get_data(scene.radiance, 0)
+        if raw.size() != size.x * size.y * 8: return "raw"
+        if not split:
+            original.append(raw)
+        else:
+            if original[frame-1] != raw: return "changed_raw"
+            var d := rd.texture_get_data(scene.diffuse_light, 0)
+            var s := rd.texture_get_data(scene.specular_light, 0)
+            var e := rd.texture_get_data(scene.emission_light, 0)
+            if d.size() != raw.size() or s.size() != raw.size() or e.size() != raw.size():
+                return "size"
+            var check := "unlit" if kind == "actor" and frame >= 2 else kind
+            # Three pixels right of center, the actor moves off the ray at growth.
+            if check == "unlit" and frame in [2, 3]:
+                var edge := (raw.size() / 16 + 3) * 8
+                if (e.decode_half(edge) > 0) != (frame == 2): return "stale_actor"
+            var issue := _split_pixels(check, raw, d, s, e)
+            if not issue.is_empty(): return issue
+        var old: RID = scene.diffuse_light
+        var next_size := Vector2i(25, 17)
+        if frame == 1:
+            if (scene.resize_outputs(next_size, func(_size): return false) or scene.diffuse_light != old
+                    or scene.frame_id() != frame): return "rollback"
+        # Draw once after each rebind. A later resize would mask a stale set.
+        if kind == "actor" and frame == 1:
+            var more := material.duplicate()
+            more.append_array(material)
+            more.encode_u32(MATERIAL_BYTES + 32, ACTOR_UNLIT)
+            more.encode_float(MATERIAL_BYTES, 0.125)
+            var uv := PackedByteArray()
+            uv.resize(64)
+            uv.fill(0)
+            if not scene.extend_materials(1, world, more, probe.atlas, uv): return "extend"
+            for pos in range(20, moving.size(), VERTEX_BYTES): moving.encode_u32(pos, 1)
+        elif kind == "actor" and frame == 2:
+            if not scene.grow_actors(1, 4, func(_scene, _buffer, _capacity): return true):
+                return "growth"
+            moving = probe._quad(4, 0.5, 1)
+            for pos in range(20, moving.size(), VERTEX_BYTES): moving.encode_u32(pos, 1)
+        elif frame == frames - 1:
+            size = next_size
+            if not scene.resize_outputs(size, func(_size): return true): return "resize"
+            if split and scene.diffuse_light == old: return "stale"
+    return ""
+
+static func _split_pixels(kind: String, raw: PackedByteArray, d: PackedByteArray,
+        s: PackedByteArray, e: PackedByteArray) -> String:
+    var dual := 0
+    for pos in range(0, raw.size(), 8):
+        if d.decode_half(pos) > 0 and s.decode_half(pos) > 0: dual += 1
+        for offset in [0, 2, 4]:
+            var i: int = pos + offset
+            var a := d.decode_half(i)
+            var b := s.decode_half(i)
+            var c := e.decode_half(i)
+            var total := raw.decode_half(i)
+            if not is_finite(a+b+c+total) or minf(minf(a,b),c) < 0: return "invalid"
+            if absf(a+b+c-total) > maxf(0.0000003, 0.0011 * total): return "sum"
+            if kind == "mirror" and (a != 0 or c != 0 or b != total or b <= 0): return "mirror"
+            if kind == "sky" and (a != 0 or b != 0 or c != total or c <= 0): return "sky"
+            # Allow one half-float step for barycentric color interpolation.
+            if kind == "direct" and offset == 2:
+                if absf(c - 0.25) > 0.000123: return "emission_%d_%f" % [pos, c]
+            elif kind == "unlit" and c != 0.0:
+                if a != 0 or b != 0 or c != total: return "filtered_actor"
+            elif kind != "sky" and c != 0.0:
+                return "leak_%d_%f" % [i, c]
+    var center := (raw.size() / 16) * 8
+    if kind == "area" and dual < raw.size() / 16: return "area"
+    if kind in ["direct", "sun"]:
+        if (absf(d.decode_half(center) - 0.96 / PI) > 0.0004
+                or absf(s.decode_half(center) - 0.01 / (PI * pow(0.7,4))) > 0.00004):
+            return "lobes"
+    if kind == "unlit" and absf(e.decode_half(center) - 0.125) > 0.00007: return "actor"
+    if kind == "saturated" and raw.decode_half(center) != 65504.0: return "ceiling"
+    if kind == "mixed" and dual < raw.size() / 16: return "mixed"
+    if kind == "capped" and dual != 0: return "budget"
+    return ""

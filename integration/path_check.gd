@@ -112,6 +112,9 @@ func _start() -> void:
     fmt.height = 1
     fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
     atlas = rd.texture_create(fmt, RDTextureView.new(), [PackedByteArray([255, 255, 255, 255])])
+    if "--split" in OS.get_cmdline_user_args():
+        _finish(ContrastScene.check_split(self))
+        return
     var material := PackedFloat32Array([1, 1, 1, 0, 0, 0, 0, 0.7, 0, 0, 0, 0]).to_byte_array()
     material.encode_u32(40, 1)
     material.encode_u32(44, 1)

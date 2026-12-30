@@ -73,6 +73,38 @@ The renderer creates these pipeline specializations with the scene. The same cho
 
 ## Independent denoising
 
+### Optional lighting signals v1
+
+The render owner can request `split_lighting` when starting a scene. Check
+`supported(device, true)` first. The ordinary path keeps seven output images.
+The split variant needs ten and adds three linear RGBA16F images at the trace
+extent. Only RGB is defined for consumers. The extra 24 bytes per pixel cost
+21.1 MiB at 1280 × 720 before any filter history. No denoiser is selected by
+requesting these signals.
+
+| Binding | Output | Contribution |
+| --- | --- | --- |
+| 15 | `diffuse_light` | Diffuse response at the first visible surface |
+| 16 | `specular_light` | Glossy response there, including the full return of planar mirrors |
+| 17 | `emission_light` | Visible emission, unlit color and the camera background that bypass filtering |
+
+Keep the original combined radiance and material guides for raw viewing and
+Ray Reconstruction. The two lighting outputs include their material response.
+For mixed continuation draws, the first BSDF's per-channel contributions split
+all later returns, including secondary light sources and sky. Preserve the
+sampling PDF and emitter weighting. Apply saturation to the combined energy
+and share the reduction across signals. Add the three images in linear space
+to recover the raw image within half-float precision.
+
+Read only after an accepted cast for the current frame and generation.
+These RIDs belong to the scene and follow the other outputs through resize
+and rollback. Rebind consumers on a successful resize. A scene started
+without the feature exposes invalid RIDs for these outputs. The existing
+ideal reflection distance remains a separate guide. Sampled hit distances
+and filter-specific encoding require additional work.
+
+### Native filter
+
 For an independent resolve, start [the denoiser](../integration/path_resolve.gd) after the scene and motion pass. Supply the same jitter as the current camera and reset on cuts, content changes and discontinuities. The temporal shader reprojects previous radiance using motion and the jitter difference. Both filters bypass primary emitters, absorbers and identity-colored actor images and exclude them from neighboring taps. The temporal shader checks all contributing taps against projected depth, material and orientation, limits outliers and rejects old illumination outside the current neighborhood. Three spatial passes use spacings of one, two and four pixels. Separate compute lists let the rendering graph track storage writes and sampled reads.
 
 The diffuse guide helps separate texture from lighting noise. Temporal history, neighborhood statistics and spatial filtering all compare taps in the receiving texel's color range. For each channel, add 0.01 to both diffuse values and divide the center by the neighbor. Reject a tap outside the inclusive range 0.5 to 2 or with an absolute diffuse difference above 0.08. Multiply the incoming radiance by this ratio on rough surfaces. Fade both diffuse values toward their common midpoint before division as the smaller linear roughness falls from 0.40 to 0.10. Swapping the two texels then inverts the correction at every roughness. This approximates a common incident light field. Rough specular highlights can still pick up some surface color. History and outputs remain ordinary linear radiance. No additional image is needed.
@@ -274,5 +306,12 @@ Run the focused Python suites for view packets, path tracing, latency, DLSS and 
 For a headless atlas and frame check, copy `world_atlas.gd`, `world_atlas_check.gd`, `world_trace.gd` and `path_scene.gd` to an empty external Godot project. Run the pinned executable with `--headless --path . --script world_atlas_check.gd` and require `QR_WORLD_ATLAS_OK`.
 
 For headless continuous checks, copy the diagnostic scripts and the `path_*`, `reconstruction_images.gd`, `reconstruction_images_check.gd`, `motion_pass.gd` and `motion.glsl` files from the integration directory into the external project. Run `path_camera_check.gd`, `path_materials_check.gd` and `path_view_check.gd` individually with the same headless command. Require the corresponding `QR_PATH_CAMERA_OK`, `QR_PATH_MATERIALS_OK` and `QR_PATH_VIEW_OK` markers. The view check intentionally supplies a null device and checks retirement of a disabled generation. Also run `path_targets_check.gd` and require `QR_PATH_TARGETS_OK`. This checks allocation and stale bindings with synthetic handles. See [resource checks](dlss.md#resource-checks) for the hardware exercise.
+
+Run the same hardware probe with `--path . --script path_check.gd -- --split`
+to compare raw and split pipelines. This separate check covers direct light,
+emission, mixed and constrained paths, mirrors, sky, saturation, actor
+replacement, a moving emitter and sunlight. It verifies both failed and
+successful resizes. Require `QR_PATH_SPLIT cases=9 pairs=20` and
+`QR_PATH_CHECK ok`.
 
 For the optional hardware probe, copy only `path_camera.gd`, `world_atlas.gd`, `reconstruction_images.gd`, `path_scene.gd`, `path_trace.glsl`, `motion_pass.gd`, `motion.glsl`, `path_resolve.gd`, `path_temporal.glsl`, `path_spatial.glsl`, `path_present.gd`, `path_present.vert`, `path_present.frag`, `path_exposure.glsl`, `path_contrast_check.gd` and `path_check.gd` into an empty external Godot project. From that directory run the pinned Godot executable with `--path . --script path_check.gd`. An unsupported device does not qualify. The roughness check compares a constant gray surface with reversed and uniform data tiles, checks direct illumination and the reconstruction guide, and verifies clamped and repeated UVs. The absorber check verifies a black primary hit with finite depth, a blocked shadow ray and a lit receiver with a black secondary hit. The test reads a small central region, moves an occluder behind the camera, removes it and checks illumination recovery. Further samples exercise linear and device depth, camera motion, supplied dynamic poses, reordered moving brushes across a snapshot change, an unmatched spawn, near-plane clipping, history reset and stale packet rejection. Explicit readbacks also check previous depth, finite resolved color, history age, a jittered view and whether the filtered shadow appears and clears. A sky intensity step verifies that linear radiance moves from 1.00 to 1.05 with accumulation and to 1.10 after a reset. Two more scenes remove the analytical sources and sky light. They require a red emitter behind the camera to illuminate at least 240 of 256 central samples, a moving blocker to extinguish the signal and its removal to restore it. Half-widths of 1 and 8 give different chances of hitting the emitter on a continuation ray. Compare the raw mean red radiance to independent direct-light integration with bounds of 80% to 125% to allow for noise and indirect return. Repeat with moving geometry and with the two emitting triangles split between static and moving geometry. Remove the moving set, restore it, move it away from the receiver and check the new mean against the corresponding area integral. Only the static half should remain after removing a moving half. Finally the probe checks horizontal and vertical ramps at all eight camera jitter phases and reads back both depth attachments. The exposure tests check the transition from an empty sky to 128 surface hits, the same hits against a different sky, a 127-hit hold and recovery when coverage returns. A separate 128 × 128 color fixture over 64 × 64 depth uses changing jitter at a sky edge to check coverage and clamping. A fixed gray patch has to dim and recover within one display code of the expected response when the surrounding field flashes and input images are replaced. The sunlight cases then check a white receiver under unit red irradiance, a missing sky opening, opaque and cutout blockers, recovery, geometry beyond the sky and the camera sky guides. The normal-incidence reference is 0.31883488 red. The contrast probe feeds the real resolve with one- and four-pixel stripes. The top half varies both diffuse color and radiance from 0.10 to 0.12. The bottom half has the same radiance variation but a constant 0.11 diffuse guide. Test a reset, half-pixel reprojection and a stationary frame. Require at least 80% stripe contrast, at most 0.001 mean bias and at most 0.005 RMS error on the flat control. Check history age and ensure that a bright texel surrounded by a much darker material survives temporal outlier rejection. No actual gameplay, provider evaluation or performance measurement is included.

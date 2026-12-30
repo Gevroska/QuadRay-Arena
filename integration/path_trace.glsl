@@ -34,6 +34,13 @@ struct LayerUV {
     vec4 wave; // amplitude, whole and fractional phase slots, active flag
 };
 layout(set=0, binding=14, std430) readonly buffer Transforms { LayerUV transforms[]; };
+#ifdef QR_SPLIT_LIGHTING
+// Linear scene radiance before filtering, separate from the material guides.
+// Alpha is reserved. The raw color and all reconstruction inputs stay intact.
+layout(set=0, binding=15, rgba16f) uniform writeonly image2D diffuse_light;
+layout(set=0, binding=16, rgba16f) uniform writeonly image2D specular_light;
+layout(set=0, binding=17, rgba16f) uniform writeonly image2D emission_light;
+#endif
 layout(push_constant, std430) uniform View {
     vec4 eye_tan_x;
     vec4 forward_tan_y;
@@ -383,7 +390,8 @@ const int DRAW_DIFFUSE = 2;
 const int DRAW_GGX = 3;
 const int GGX_ONLY = 4;
 
-vec3 scatter(Surface s, vec3 wo, vec3 wi, int lobe, out float pdf, out float mixture_pdf) {
+vec3 scatter(Surface s, vec3 wo, vec3 wi, int lobe, out float pdf, out float mixture_pdf, out vec3 gloss) {
+    gloss = vec3(0.0);
     pdf = 0.0;
     mixture_pdf = 0.0;
     float nv = max(dot(s.normal, wo), 0.00001);
@@ -417,16 +425,18 @@ vec3 scatter(Surface s, vec3 wo, vec3 wi, int lobe, out float pdf, out float mix
     if (lobe == DRAW_GGX || lobe == GGX_ONLY) {
         pdf = lobe == GGX_ONLY ? ggx_pdf : SPECULAR_CHANCE*ggx_pdf;
         if (lobe == GGX_ONLY) mixture_pdf = pdf;
-        return specular_visibility(s)*f*d*g/(4.0*nv);
+        gloss = specular_visibility(s)*f*d*g/(4.0*nv);
+        return gloss;
     }
     pdf = mixture_pdf;
-    return (1.0-f)*diffuse_color(s)*(nl/PI) + specular_visibility(s)*f*d*g/(4.0*nv);
+    gloss = specular_visibility(s)*f*d*g/(4.0*nv);
+    return (1.0-f)*diffuse_color(s)*(nl/PI) + gloss;
 }
 
 // Direct lighting retains both lobes even when their continuations are off.
-vec3 scatter(Surface s, vec3 wo, vec3 wi, out float pdf) {
+vec3 scatter(Surface s, vec3 wo, vec3 wi, out float pdf, out vec3 gloss) {
     float mixture_pdf;
-    return scatter(s,wo,wi,s.metallic == 1.0 ? GGX_ONLY : MIXED,pdf,mixture_pdf);
+    return scatter(s,wo,wi,s.metallic == 1.0 ? GGX_ONLY : MIXED,pdf,mixture_pdf,gloss);
 }
 
 vec3 sample_direction(Surface s, vec3 wo, bool glossy, bool matte, out bool specular_draw) {
@@ -537,7 +547,8 @@ float choose_light(Surface s, vec3 origin, uint base, uint count, uint key,
 // Sample a point, a focused point or a uniformly radiant sphere. Intensity is
 // specified at one unit. Radius softens shadows without changing far-field power.
 // Do not duplicate these analytical lights as emissive triangles.
-vec3 light_group(Surface s, vec3 origin, vec3 wo, uint base, uint count, uint key) {
+vec3 light_group(Surface s, vec3 origin, vec3 wo, uint base, uint count, uint key, out vec3 gloss) {
+    gloss = vec3(0.0);
     if (count == 0u) return vec3(0.0);
     Light source;
     uint selected_index;
@@ -580,18 +591,21 @@ vec3 light_group(Surface s, vec3 origin, vec3 wo, uint base, uint count, uint ke
         }
     }
     float pdf;
-    vec3 bsdf = scatter(s,wo,wi,pdf);
+    vec3 spec;
+    vec3 bsdf = scatter(s,wo,wi,pdf,spec);
     if (pdf <= 0.0) return vec3(0.0);
     uint skip_mask = NO_SHADOW;
     if (selected_index + 1u == uint(view.sky.w)) skip_mask |= CAMERA_HIDDEN;
     if (SHADOW_SAMPLES > 0 && distance_to_light > 2.0*BIAS &&
         trace_scene(origin, wi, 0.001, distance_to_light-BIAS, skip_mask, SKY, true).id != SKY) return vec3(0.0);
+    gloss = spec * source.intensity.rgb * (correction*falloff);
     return bsdf * source.intensity.rgb * (correction*falloff);
 }
 
 // A one-frame flash must not compete with hundreds of map fixtures for
 // inclusion. Keep the map's key and draw order stable when points appear.
-vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
+vec3 direct_light(Surface s, vec3 origin, vec3 wo, out vec3 gloss) {
+    gloss = vec3(0.0);
     uint count = view.counts.y;
     if (count == 0u) return vec3(0.0);
     uint key = random_word();
@@ -613,11 +627,14 @@ vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
                 fixture_key = scramble(key ^ (uint(i)*0x27d4eb2du));
                 seed = fixture_key ^ 0x165667b1u;
             }
-            result += light_group(s,origin,wo,moving,count-moving,fixture_key);
+            vec3 spec;
+            result += light_group(s,origin,wo,moving,count-moving,fixture_key,spec);
+            gloss += spec;
             if (i == 0) fixture_resume = seed;
         }
         seed = fixture_resume;
         result /= float(samples);
+        gloss /= float(samples);
     }
     if (moving == 0u || DYNAMIC_SAMPLES == 0) return result;
 
@@ -626,12 +643,16 @@ vec3 direct_light(Surface s, vec3 origin, vec3 wo) {
     int draws = moving == 1u && lights[0].center_radius.w == 0.0 ? 1 : DYNAMIC_SAMPLES;
     uint resume = seed;
     vec3 effects = vec3(0.0);
+    vec3 highlights = vec3(0.0);
     for (int i = 0; i < draws; ++i) {
         uint effect_key = scramble(key ^ 0x85ebca6bu ^ (uint(i)*0xc2b2ae35u));
         seed = effect_key ^ 0xa511e9b3u;
-        effects += light_group(s,origin,wo,0u,moving,effect_key);
+        vec3 spec;
+        effects += light_group(s,origin,wo,0u,moving,effect_key,spec);
+        highlights += spec;
     }
     seed = resume;
+    gloss += highlights / float(draws);
     return result + effects / float(draws);
 }
 
@@ -651,7 +672,8 @@ uint additive_emitter(uint count, out float inverse_probability) {
     return emitter_words[2u + 2u*lo];
 }
 
-vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool continuation, bool additive) {
+vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool continuation, bool additive, out vec3 gloss) {
+    gloss = vec3(0.0);
     uint count = emitter_count();
     uint extra = emitter_words[1];
     float inverse_probability;
@@ -692,7 +714,8 @@ vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool conti
     float projected = 0.5 * inverse_probability * abs(dot(cross(ab,ac),wi));
     if (projected <= 0.0) return vec3(0.0);
     float pdf;
-    vec3 bsdf = scatter(s,wo,wi,pdf);
+    vec3 spec;
+    vec3 bsdf = scatter(s,wo,wi,pdf,spec);
     if (pdf <= 0.0) return vec3(0.0);
     Material m = materials[a.material];
     bool competing = false;
@@ -719,22 +742,27 @@ vec3 direct_emitter(Surface s, vec3 origin, vec3 wo, vec3 throughput, bool conti
     // A very close, large emitter can have a tiny PDF. Saturate only values
     // that would exceed the output range before multiplying by its reciprocal.
     if (scale > 1.0) weighted = min(weighted,vec3(65504.0 / scale));
+    // Partition the already bounded sample, including its original MIS weight.
+    gloss = (weighted * scale) * (spec / max(bsdf,vec3(1e-30)));
     return weighted * scale;
 }
 
 // The optional last record gives a unit surface-to-sun direction and normal
 // irradiance. A delta direction needs neither area sampling nor MIS.
-vec3 direct_sun(Surface s, vec3 origin, vec3 wo) {
+vec3 direct_sun(Surface s, vec3 origin, vec3 wo, out vec3 gloss) {
+    gloss = vec3(0.0);
     Light sun = lights[view.counts.y];
     vec3 wi = sun.center_radius.xyz;
     float pdf;
-    vec3 bsdf = scatter(s,wo,wi,pdf);
+    vec3 spec;
+    vec3 bsdf = scatter(s,wo,wi,pdf,spec);
     if (pdf <= 0.0) return vec3(0.0);
     // Require the closest accepted triangle, independent of traversal order.
     if (SHADOW_SAMPLES > 0) {
         Hit visible = trace_scene(origin, wi, 0.001, MAX_DISTANCE, NO_SHADOW, SKY, false);
         if (!sky_aperture(visible.id)) return vec3(0.0);
     }
+    gloss = spec * sun.intensity.rgb;
     return bsdf * sun.intensity.rgb;
 }
 
@@ -788,7 +816,17 @@ void sky_guides(ivec2 p) {
 }
 
 // Each path starts from a copy of the same jittered primary surface.
-vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool primary_mirror) {
+// Secondary emission and sky arrive through the first surface's BSDF.
+// Both lobes may contribute even when only one proposal generated the ray.
+struct Lighting {
+    vec3 matte;
+    vec3 gloss;
+};
+
+vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool primary_mirror,
+        inout Lighting lighting) {
+    vec3 indirect = vec3(0.0);
+    vec3 spec_fraction = vec3(0.0);
     vec3 result = vec3(0.0);
     vec3 throughput = vec3(1.0);
     int reflections = primary_mirror ? 1 : 0;
@@ -812,6 +850,7 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool prim
             Hit next_hit = trace_scene(origin, ray, 0.001, MAX_DISTANCE, 0u, SKY, false);
             if (next_hit.id == SKY || sky_aperture(next_hit.id)) {
                 result += throughput * view.sky.rgb;
+                indirect += throughput * view.sky.rgb;
                 break;
             }
             s = evaluate(next_hit,-ray,0.0,false);
@@ -831,9 +870,17 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool prim
         uint start = seed;
         uint resume = seed;
         vec3 direct = vec3(0.0);
+        vec3 primary_direct = vec3(0.0);
+        vec3 primary_gloss = vec3(0.0);
         for (int i = 0; i < draws; ++i) {
             if (i != 0) seed = scramble(start ^ (uint(i)*0xd1b54a35u));
-            direct += throughput * (s.emission + direct_light(s,origin,wo));
+            vec3 spec;
+            vec3 local = direct_light(s,origin,wo,spec);
+            direct += throughput * (s.emission + local);
+            if (bounce == 0) {
+                primary_direct += local;
+                primary_gloss += spec;
+            }
             // Average extra light estimates with the same MIS partition
             // against one BSDF draw. Only the first estimate advances seed.
             uint area_start = seed;
@@ -841,9 +888,20 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool prim
             int samples = max(1, EMISSIVE_SAMPLES);
             for (int j = 0; j < samples; ++j) {
                 if (j != 0) seed = scramble(area_start ^ (uint(j)*0x94d049bbu));
-                direct += direct_emitter(s,origin,wo,throughput,emitter_mis,false) / float(samples);
-                if (emitter_words[1] != 0u)
-                    direct += direct_emitter(s,origin,wo,throughput,emitter_mis,true) / float(samples);
+                vec3 area = direct_emitter(s,origin,wo,throughput,emitter_mis,false,spec);
+                direct += area / float(samples);
+                if (bounce == 0) {
+                    primary_direct += area / float(samples);
+                    primary_gloss += spec / float(samples);
+                }
+                if (emitter_words[1] != 0u) {
+                    area = direct_emitter(s,origin,wo,throughput,emitter_mis,true,spec);
+                    direct += area / float(samples);
+                    if (bounce == 0) {
+                        primary_direct += area / float(samples);
+                        primary_gloss += spec / float(samples);
+                    }
+                }
                 if (j == 0) area_resume = seed;
             }
             seed = area_resume;
@@ -852,7 +910,23 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool prim
         // Keep the original continuation stream, including secondary hits.
         seed = resume;
         result += direct / float(draws);
-        if (DIRECT_SAMPLES > 0 && view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);
+        if (bounce == 0) {
+            lighting.matte += max(primary_direct - primary_gloss,vec3(0.0)) / float(draws);
+            lighting.gloss += primary_gloss / float(draws);
+        } else {
+            indirect += direct / float(draws);
+        }
+        if (DIRECT_SAMPLES > 0 && view.planes.w == 1.0) {
+            vec3 spec;
+            vec3 sun = direct_sun(s,origin,wo,spec);
+            result += throughput * sun;
+            if (bounce == 0) {
+                lighting.matte += max(sun - spec,vec3(0.0));
+                lighting.gloss += spec;
+            } else {
+                indirect += throughput * sun;
+            }
+        }
         if (!continuation) break;
         camera_chain = false;
         bool specular_draw;
@@ -867,18 +941,23 @@ vec3 trace_path(Surface s, vec3 origin, vec3 ray, bool moving_primary, bool prim
         if (specular_draw) ++reflections;
         else ++diffuse_events;
         float pdf, mixture_pdf;
-        vec3 weighted = scatter(s,wo,ray,lobe,pdf,mixture_pdf);
+        vec3 spec;
+        vec3 weighted = scatter(s,wo,ray,lobe,pdf,mixture_pdf,spec);
+        if (bounce == 0) spec_fraction = spec / max(weighted,vec3(1e-30));
         if (pdf <= 0.0) break;
         throughput *= weighted / pdf;
         Hit hit = trace_scene(origin, ray, 0.001, MAX_DISTANCE, 0u, SKY, false);
         if (hit.id == SKY || sky_aperture(hit.id)) {
             result += throughput * view.sky.rgb;
+            indirect += throughput * view.sky.rgb;
             break;
         }
         s = evaluate(hit,-ray,mixture_pdf,false);
         if (!emitter_mis) s.emission = vec3(0.0);
         origin += ray*hit.distance + s.geometric*BIAS;
     }
+    lighting.matte += indirect * (1.0 - spec_fraction);
+    lighting.gloss += indirect * spec_fraction;
     return result;
 }
 
@@ -895,11 +974,14 @@ void main() {
     vec2 bounds = view.planes.xy / dot(ray,view.forward_tan_y.xyz);
     Hit hit = trace_scene(origin, ray, bounds.x, bounds.y, CAMERA_HIDDEN, SKY, false);
     vec3 result = vec3(0.0);
+    Lighting lighting = Lighting(vec3(0.0), vec3(0.0));
+    vec3 bypass = vec3(0.0);
     if (hit.id == SKY || sky_aperture(hit.id)) {
         sky_guides(p);
         // Opaque sky replaces the camera background after reconstruction.
         // Blended-only skies and secondary paths still need the environment.
         result = view.groups.z != 0u ? vec3(0.0) : view.sky.rgb;
+        bypass = result;
     } else {
         Surface s = evaluate(hit,-ray,0.0,true);
         origin += ray*hit.distance + s.geometric*BIAS;
@@ -927,16 +1009,31 @@ void main() {
         } else if (s.unlit) {
             // Identity-colored actors and black absorbers need no scattering.
             result = s.color;
+            bypass = result;
         } else {
+            bypass = s.emission;
             // Two unused pixel-index bits separate the four streams.
             // Path zero retains the original seed and random draw order.
             uint key = uint(p.y * size.x + p.x) ^ scramble(view.counts.z) ^ scramble(view.counts.w + 17u);
             for (int path = 0; path < PATH_SAMPLES; ++path) {
                 seed = scramble(key ^ (uint(path) << 30));
-                result += trace_path(s,origin,ray,hit.id >= view.counts.x,primary_mirror);
+                result += trace_path(s,origin,ray,hit.id >= view.counts.x,primary_mirror,lighting);
             }
             result /= float(PATH_SAMPLES);
+            lighting.matte /= float(PATH_SAMPLES);
+            lighting.gloss /= float(PATH_SAMPLES);
+        }
+        if (primary_mirror) {
+            lighting = Lighting(vec3(0.0), result);
+            bypass = vec3(0.0);
         }
     }
+#ifdef QR_SPLIT_LIGHTING
+    // Share the final half-float ceiling across channels of the same signal.
+    vec3 gain = vec3(65504.0) / max(result,vec3(65504.0));
+    imageStore(diffuse_light,p,vec4(lighting.matte * gain,0.0));
+    imageStore(specular_light,p,vec4(lighting.gloss * gain,0.0));
+    imageStore(emission_light,p,vec4(bypass * gain,0.0));
+#endif
     imageStore(radiance,p,vec4(clamp(result,vec3(0.0),vec3(65504.0)),1.0));
 }

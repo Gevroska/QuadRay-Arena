@@ -420,17 +420,24 @@ class PathTraceTests(unittest.TestCase):
                     ("rgba16f", "diffuse"), ("rgba16f", "specular"), ("r32f", "hit_distance"),
                     ("rgba32ui", "primary")]
         outputs = re.findall(r"binding=(\d+), (\w+)\) uniform writeonly u?image2D (\w+);", SHADER)
-        self.assertEqual(outputs, [(str(i), fmt, name) for i, (fmt, name) in enumerate(expected, 6)])
+        extra = ("diffuse_light", "specular_light", "emission_light")
+        self.assertEqual(outputs, [(str(i), fmt, name) for i, (fmt, name) in enumerate(expected, 6)]
+                         + [(str(i), "rgba16f", name) for i, name in enumerate(extra, 15)])
         allocation = SCENE.split("func _make_outputs(")[1].split("func _use_outputs(")[0]
         kinds = {"rgba16f": "HDR", "r32f": "SCALAR", "rgba32ui": "IDS"}
-        self.assertIn("for format_id in [" + ", ".join(kinds[fmt] for fmt, _ in expected) + "]", allocation)
+        self.assertIn("var formats := [" + ", ".join(kinds[fmt] for fmt, _ in expected) + "]", allocation)
         self.assertIn("var image := _output(size, format_id)", allocation)
         self.assertIn("group.append(image)", allocation)
         self.assertIn("_uniform(uniforms.size(), RenderingDevice.UNIFORM_TYPE_IMAGE, image)", allocation)
         assigned = SCENE.split("func _use_outputs(")[1].split("func resize_outputs(")[0]
         for index, (_, name) in enumerate(expected):
             self.assertIn(f"{name} = group[{index}]", assigned)
-        self.assertIn(f"_bindings = group[{len(expected)}]", assigned)
+        self.assertIn("if _split_lighting: formats.append_array([HDR, HDR, HDR])", allocation)
+        self.assertIn("for format_id in formats:", allocation)
+        self.assertIn("_bindings = group[-1]", assigned)
+        for index, name in enumerate(extra, len(expected)):
+            self.assertIn(f"{name} = group[{index}] if _split_lighting else RID()", assigned)
+            self.assertIn("imageStore(" + name, SHADER.split("void main()")[1])
         miss = SHADER.split("void sky_guides")[1].split("void main")[0]
         for _, name in expected:
             if name != "radiance":
@@ -641,11 +648,13 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("uint count = view.counts.y;", SHADER)
         self.assertIn("Light sun = lights[view.counts.y];", direct)
         self.assertIn("vec3 wi = sun.center_radius.xyz;", direct)
-        self.assertIn("vec3 bsdf = scatter(s,wo,wi,pdf);", direct)
+        self.assertIn("vec3 bsdf = scatter(s,wo,wi,pdf,spec);", direct)
         self.assertIn("return bsdf * sun.intensity.rgb;", direct)
         self.assertNotRegex(direct, r"choose_light|random|falloff|previous_pdf")
         loop = SHADER.split("for (int bounce =")[1].rsplit("if (!continuation) break;", 1)[0]
-        self.assertIn("if (DIRECT_SAMPLES > 0 && view.planes.w == 1.0) result += throughput * direct_sun(s,origin,wo);", loop)
+        sun = loop.split("if (DIRECT_SAMPLES > 0 && view.planes.w == 1.0) {")[1]
+        self.assertIn("vec3 sun = direct_sun(s,origin,wo,spec);", sun)
+        self.assertIn("result += throughput * sun;", sun)
         self.assertIn("trace_scene(origin, wi, 0.001, MAX_DISTANCE, NO_SHADOW, SKY, false)", direct)
         self.assertIn("if (!sky_aperture(visible.id)) return vec3(0.0);", direct)
 
@@ -724,7 +733,8 @@ class PathTraceTests(unittest.TestCase):
         self.assertLess(path.index("direct_light("), path.index("uint area_start = seed;"))
         inner, rest = path.split("for (int j = 0; j < samples; ++j)")[1].split("seed = area_resume;")
         self.assertEqual(inner.count("direct_emitter("), 2)
-        self.assertEqual(inner.count("/ float(samples)"), 2)
+        self.assertEqual(inner.count(" direct += area / float(samples)"), 2)
+        self.assertEqual(inner.count("primary_gloss += spec / float(samples)"), 2)
         self.assertIn("if (j == 0) area_resume = seed;", inner)
         self.assertIn("if (i == 0) resume = seed;", rest)
         self.assertIn("direct_sun(", rest)
@@ -788,7 +798,7 @@ class PathTraceTests(unittest.TestCase):
 
     def test_extra_draws_leave_continuation_stream_intact(self):
         path, main = SHADER.split("vec3 trace_path(")[1].split("void main()")
-        self.assertIn("trace_path(s,origin,ray,hit.id >= view.counts.x,primary_mirror)", main)
+        self.assertIn("trace_path(s,origin,ray,hit.id >= view.counts.x,primary_mirror,lighting)", main)
         self.assertIn("moving_primary && bounce == 0 ? 4 / PATH_SAMPLES : 1", path)
         self.assertIn("if (i != 0) seed = scramble(start ^", path)
         self.assertLess(path.index("direct_emitter("), path.index("if (i == 0) resume = seed"))
@@ -810,7 +820,8 @@ class PathTraceTests(unittest.TestCase):
     def test_rough_texel_reflections_and_guides(self):
         self.assertIn("float luminance = dot(s.color,vec3(0.2126,0.7152,0.0722));", SHADER)
         self.assertIn("mix(1.0,smoothstep(0.0,0.18,luminance),s.roughness)", SHADER)
-        self.assertIn("(1.0-f)*diffuse_color(s)*(nl/PI) + specular_visibility(s)*f*d*g/(4.0*nv)", SHADER)
+        self.assertIn("gloss = specular_visibility(s)*f*d*g/(4.0*nv);", SHADER)
+        self.assertIn("return (1.0-f)*diffuse_color(s)*(nl/PI) + gloss;", SHADER)
         self.assertIn("s.absorber ? vec3(0.0) : specular_visibility(s)*f0", SHADER)
 
         luma = (.2126, .7152, .0722)
@@ -863,7 +874,7 @@ class PathTraceTests(unittest.TestCase):
         self.assertIn("return (1.0-s.metallic)*s.color;", SHADER)
         self.assertIn("return (1.0-f)*diffuse_color(s)*pdf;", SHADER)
         self.assertIn("return (1.0-f)*diffuse_color(s)*(nl/PI);", SHADER)
-        self.assertIn("scatter(s,wo,wi,s.metallic == 1.0 ? GGX_ONLY : MIXED,pdf,mixture_pdf)", SHADER)
+        self.assertIn("scatter(s,wo,wi,s.metallic == 1.0 ? GGX_ONLY : MIXED,pdf,mixture_pdf,gloss)", SHADER)
         self.assertIn("float filterable = s.mirror || s.unlit || s.metallic > 0.0", SHADER)
         self.assertIn("if (s.unlit || s.mirror || s.metallic > 0.0", SHADER)
         self.assertEqual(SHADER.count("vec3 f0 = reflectance(s);"), 2)
@@ -907,7 +918,7 @@ class PathTraceTests(unittest.TestCase):
             direction = sub(direction, scale(normal, 2 * dot(direction, normal)))
         self.assertEqual(distances, [(0, 8), (1, 12 - 1/64), (0, 12 - 1/64)])
         self.assertGreaterEqual(int(re.search(r"MAX_BOUNCES = (\d+)", SHADER)[1]), 3)
-        self.assertIn("throughput * (s.emission + direct_light", SHADER)
+        self.assertIn("throughput * (s.emission + local)", SHADER)
         self.assertIn("throughput *= weighted / pdf", SHADER)
         self.assertIn("trace_scene(origin, reflection", SHADER)
 
@@ -954,10 +965,10 @@ class PathTraceTests(unittest.TestCase):
                         direct.index("uint key = random_word()"))
         self.assertIn("uint moving = view.groups.x;", direct)
         self.assertEqual(direct.count("light_group("), 2)
-        self.assertIn("result += light_group(s,origin,wo,moving,count-moving,fixture_key);", direct)
+        self.assertIn("result += light_group(s,origin,wo,moving,count-moving,fixture_key,spec);", direct)
         self.assertLess(direct.index("result /= float(samples)"),
                         direct.index("if (moving == 0u || DYNAMIC_SAMPLES == 0) return result;"))
-        self.assertIn("effects += light_group(s,origin,wo,0u,moving,effect_key);", direct)
+        self.assertIn("effects += light_group(s,origin,wo,0u,moving,effect_key,spec);", direct)
         self.assertLess(group.index("if (count == 0u) return vec3(0.0)"), group.index("choose_light("))
         self.assertRegex(selection, r"if \(count == 1u\) \{\s+selected = lights\[base\];\s+"
                                     r"selected_index = base;\s+return 1.0;")
@@ -1031,8 +1042,9 @@ class PathTraceTests(unittest.TestCase):
         self.assertLess(direct.index("uint resume = seed;"), direct.index("seed = effect_key ^"))
         self.assertLess(direct.index("effects += light_group("), direct.index("seed = resume;"))
         self.assertIn("return result + effects / float(draws);", direct)
-        self.assertIn("s.emission + direct_light(s,origin,wo)", after)
-        self.assertIn("direct_emitter(s,origin,wo,throughput,emitter_mis,true)", after)
+        self.assertIn("vec3 local = direct_light(s,origin,wo,spec);", after)
+        self.assertIn("s.emission + local", after)
+        self.assertIn("direct_emitter(s,origin,wo,throughput,emitter_mis,true,spec)", after)
 
     def test_direct_quality_preserves_flashes_and_fixture_energy(self):
         # One visible fixture and one occluded fixture, plus a separate flash.

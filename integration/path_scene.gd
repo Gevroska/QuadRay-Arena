@@ -54,6 +54,11 @@ var hit_distance: RID
 # A skipped guide is zeroed for this frame and cannot be submitted to RR.
 var mirror_guide_skipped := false
 var primary: RID
+# Optional raw scene-linear diffuse and specular path radiance, plus emission
+# that bypasses filtering. RGB only, alpha reserved. Invalid unless requested.
+var diffuse_light: RID
+var specular_light: RID
+var emission_light: RID
 var world_vertices: RID
 var moving_vertices: RID
 var world_count := 0
@@ -99,6 +104,8 @@ var _atlas: RID
 var _shader: RID
 var _surfaces: RID
 var _sampler: RID
+var _split_lighting := false
+# Images in shader order, followed by their uniform set for reverse retirement.
 var _attachments: Array[RID] = []
 
 # A failed or closed pass exposes no consumable frame. Keep the sequence
@@ -161,6 +168,10 @@ func close() -> void:
     hit_distance = RID()
     mirror_guide_skipped = false
     primary = RID()
+    diffuse_light = RID()
+    specular_light = RID()
+    emission_light = RID()
+    _split_lighting = false
     _sbt = RID()
     _bindings = RID()
     _pipeline = RID()
@@ -178,12 +189,17 @@ func close() -> void:
     _source_offset = 0
     _material_kind.clear()
 
-static func supported(device: RenderingDevice) -> bool:
+static func _image_count(split_lighting: bool) -> int:
+    return 10 if split_lighting else 7
+
+static func supported(device: RenderingDevice, split_lighting: bool = false) -> bool:
+    var required := _image_count(split_lighting)
     return (device != null and OS.get_environment("QR_DENY") != "1"
         and device.has_feature(RenderingDevice.SUPPORTS_RAY_QUERY)
         and device.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE)
         and device.has_feature(RenderingDevice.SUPPORTS_BUFFER_DEVICE_ADDRESS)
-        and device.limit_get(RenderingDevice.LIMIT_MAX_STORAGE_IMAGES_PER_SHADER_STAGE) >= 7
+        and device.limit_get(RenderingDevice.LIMIT_MAX_STORAGE_IMAGES_PER_SHADER_STAGE) >= required
+        and device.limit_get(RenderingDevice.LIMIT_MAX_STORAGE_IMAGES_PER_UNIFORM_SET) >= required
         and device.limit_get(RenderingDevice.LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 6
         and device.texture_is_format_supported_for_usage(HDR, OUTPUT_USAGE)
         and device.texture_is_format_supported_for_usage(SCALAR, OUTPUT_USAGE)
@@ -403,7 +419,8 @@ func start(generation: int, extent: Vector2i, world: PackedByteArray, dynamic_ca
         materials: PackedByteArray, atlas: RID, uv := PackedByteArray(),
         path_vertices: int = MAX_PATH_VERTICES, path_samples: int = 1,
         reflection_depth: int = 4, shadow_samples: int = 1, gi_depth: int = 3,
-        dynamic_samples: int = 1, emissive_samples: int = 1, direct_samples: int = 1) -> bool:
+        dynamic_samples: int = 1, emissive_samples: int = 1, direct_samples: int = 1,
+        split_lighting: bool = false) -> bool:
     if _rd != null:
         return _fail("already_started")
     last_error = ""
@@ -438,7 +455,7 @@ func start(generation: int, extent: Vector2i, world: PackedByteArray, dynamic_ca
         return _fail("uv_size")
     if not _valid_uv(materials, uv): return _fail("uv_range")
     var device := RenderingServer.get_rendering_device()
-    if not supported(device):
+    if not supported(device, split_lighting):
         return _fail("unsupported")
     if not device.texture_is_valid(atlas) or not _valid_materials(materials,device.texture_get_format(atlas)):
         return _fail("materials")
@@ -446,6 +463,7 @@ func start(generation: int, extent: Vector2i, world: PackedByteArray, dynamic_ca
             PackedInt32Array(), materials):
         return _fail("world")
     _rd = device
+    _split_lighting = split_lighting
     _extent = extent
     _generation = generation
     _material_count = materials.size()/MATERIAL_BYTES
@@ -587,6 +605,11 @@ func _setup(world: PackedByteArray, materials: PackedByteArray, atlas: RID,
     source.source_compute = FileAccess.get_file_as_string("res://path_trace.glsl")
     if source.source_compute.is_empty():
         return _fail("source")
+    if _split_lighting:
+        var newline := source.source_compute.find("\n")
+        if newline < 0 or not source.source_compute.begins_with("#version "):
+            return _fail("source_version")
+        source.source_compute = source.source_compute.insert(newline + 1, "#define QR_SPLIT_LIGHTING 1\n")
     var code := _rd.shader_compile_spirv_from_source(source,false)
     if code == null or not code.compile_error_compute.is_empty():
         return _fail("compute_compile")
@@ -680,7 +703,9 @@ func _free_outputs(group: Array[RID]) -> void:
 
 func _make_outputs(size: Vector2i) -> Array[RID]:
     var group: Array[RID] = []
-    for format_id in [HDR, SCALAR, HDR, HDR, HDR, SCALAR, IDS]:
+    var formats := [HDR, SCALAR, HDR, HDR, HDR, SCALAR, IDS]
+    if _split_lighting: formats.append_array([HDR, HDR, HDR])
+    for format_id in formats:
         var image := _output(size, format_id)
         if not image.is_valid():
             _free_outputs(group)
@@ -694,17 +719,19 @@ func _make_outputs(size: Vector2i) -> Array[RID]:
 
 func _bind_outputs(images: Array[RID], surfaces: RID, atlas: RID, transforms: RID,
         vertices: RID, sources: RID, tlas: RID) -> RID:
-    if images.size() != 7: return RID()
+    if images.size() != _image_count(_split_lighting): return RID()
     var uniforms: Array[RDUniform] = [_uniform(0, RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE, tlas)]
     for buffer: RID in [world_vertices, vertices, surfaces, _lights]:
         uniforms.append(_uniform(uniforms.size(), RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, buffer))
     var texture := _uniform(5, RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, _sampler)
     texture.add_id(atlas)
     uniforms.append(texture)
-    for image in images:
+    for image in images.slice(0, 7):
         uniforms.append(_uniform(uniforms.size(), RenderingDevice.UNIFORM_TYPE_IMAGE, image))
     uniforms.append(_uniform(13, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, sources))
     uniforms.append(_uniform(14, RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, transforms))
+    for i in range(7, images.size()):
+        uniforms.append(_uniform(uniforms.size(), RenderingDevice.UNIFORM_TYPE_IMAGE, images[i]))
     return _rd.uniform_set_create(uniforms, _shader, 0)
 
 func _use_outputs(group: Array[RID], size: Vector2i) -> void:
@@ -717,13 +744,20 @@ func _use_outputs(group: Array[RID], size: Vector2i) -> void:
     specular = group[4]
     hit_distance = group[5]
     primary = group[6]
-    _bindings = group[7]
+    diffuse_light = group[7] if _split_lighting else RID()
+    specular_light = group[8] if _split_lighting else RID()
+    emission_light = group[9] if _split_lighting else RID()
+    _bindings = group[-1]
+
+func _outputs_bound() -> bool:
+    return (_attachments.size() == _image_count(_split_lighting) + 1
+            and _attachments[-1] == _bindings and _rd.uniform_set_is_valid(_bindings))
 
 # Render owner only, outside command lists. The callback sees the staged
 # outputs and must close all dependants of the losing set before returning.
 # Neither the sequence watermark nor scene acceleration structures change.
 func resize_outputs(size: Vector2i, commit: Callable) -> bool:
-    if (not _rd or _rd != RenderingServer.get_rendering_device() or _attachments.size() != 8
+    if (not _rd or _rd != RenderingServer.get_rendering_device() or not _outputs_bound()
             or not last_error.is_empty() or not commit.is_valid() or size == _extent
             or size.x < 1 or size.y < 1 or size.x > 3840 or size.y > 2160): return false
     var staged := _make_outputs(size)
@@ -772,8 +806,7 @@ func grow_actors(generation: int, capacity: int, rebind: Callable) -> bool:
     if (not _rd or _rd != RenderingServer.get_rendering_device() or generation != _generation
             or not last_error.is_empty() or _last_frame <= 0 or _capacity <= 0
             or capacity <= _capacity or capacity > MAX_TRIANGLES or not rebind.is_valid()
-            or _attachments.size() != 8 or _attachments[7] != _bindings
-            or not _rd.uniform_set_is_valid(_bindings)): return false
+            or not _outputs_bound()): return false
     var old: Array[RID] = [moving_vertices, _source_buffer, _moving_blas, _tlas]
     for handle in old:
         if not handle.is_valid() or not _resources.has(handle): return false
@@ -783,7 +816,7 @@ func grow_actors(generation: int, capacity: int, rebind: Callable) -> bool:
         return false
     var vertices := next[0]
     var sources := next[1]
-    var images: Array[RID] = _attachments.slice(0, 7)
+    var images: Array[RID] = _attachments.slice(0, -1)
     var bindings := _bind_outputs(images, _surfaces, _atlas, _uv_buffer, vertices, sources, next[3])
     if not bindings.is_valid():
         _free_outputs(next)
@@ -801,7 +834,7 @@ func grow_actors(generation: int, capacity: int, rebind: Callable) -> bool:
     _source_buffer = sources
     _moving_blas = next[2]
     _tlas = next[3]
-    _attachments[7] = bindings
+    _attachments[-1] = bindings
     _bindings = bindings
     _capacity = capacity
     _awaiting_cast = true
@@ -833,8 +866,7 @@ func _extends_materials(materials: PackedByteArray, uv: PackedByteArray) -> bool
 func extend_materials(generation: int, world: PackedByteArray, materials: PackedByteArray,
         atlas: RID, uv: PackedByteArray) -> bool:
     if (not _rd or _rd != RenderingServer.get_rendering_device() or generation != _generation
-            or frame_id() <= 0 or world != _world_snapshot or _attachments.size() != 8
-            or _attachments[7] != _bindings or not _rd.uniform_set_is_valid(_bindings)
+            or frame_id() <= 0 or world != _world_snapshot or not _outputs_bound()
             or not atlas.is_valid() or not _rd.texture_is_valid(atlas)
             or not _extends_materials(materials, uv)
             or not _valid_materials(materials, _rd.texture_get_format(atlas))): return false
@@ -849,7 +881,7 @@ func extend_materials(generation: int, world: PackedByteArray, materials: Packed
     var next_materials := materials.duplicate()
     var next_uv := uv.duplicate()
     if next_materials.size() != materials.size() or next_uv.size() != uv.size(): return false
-    var images: Array[RID] = _attachments.slice(0, 7)
+    var images: Array[RID] = _attachments.slice(0, -1)
     var surfaces := _rd.storage_buffer_create(materials.size(), materials)
     if not surfaces.is_valid(): return false
     var transforms := _rd.storage_buffer_create(uv.size(), uv)
@@ -864,12 +896,12 @@ func extend_materials(generation: int, world: PackedByteArray, materials: Packed
         return false
 
     # Release the old set before its dependencies. The view can now retire
-    # the previous atlas. All seven guides and their consumers stay bound.
+    # the previous atlas. All output images and their consumers stay bound.
     _rd.free_rid(_bindings)
     _rd.free_rid(_surfaces)
     _rd.free_rid(_uv_buffer)
     _bindings = bindings
-    _attachments[7] = bindings
+    _attachments[-1] = bindings
     _surfaces = surfaces
     _resources[surface_slot] = surfaces
     _uv_buffer = transforms
