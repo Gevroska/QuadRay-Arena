@@ -120,6 +120,191 @@ class MockProvider extends View.ReconstructionProvider:
             cancelled += 1
         retired += 1
 
+# Only the allocation is synthetic. Observe the actual full _start path at
+# the headless device check, then let its ordinary fallback retire the route.
+class RoundView extends View:
+    var start_ticket := -1
+    var started_at := Vector2i.ZERO
+    var adaptations := 0
+
+    func adapt_sr(rd: RenderingDevice, output: Vector2i, packet: Dictionary) -> void:
+        adaptations += 1
+        super(rd, output, packet)
+
+    func _start(rd: RenderingDevice, extent: Vector2i, packet: Dictionary, moving: int,
+            framebuffer := Vector2i.ZERO) -> bool:
+        started_at = extent
+        return super(rd, extent, packet, moving, framebuffer)
+
+    func _open_completion() -> bool:
+        _completion = rid_from_int64(31)
+        return true
+
+    func _fallback(reason: String, disable_epoch := 0) -> bool:
+        if reason == "unsupported": start_ticket = _ticket
+        return super(reason, disable_epoch)
+
+class RoundMotion extends MockMotion:
+    func is_current(scene: Scene, generation: int, frame: int) -> bool:
+        return generation == scene.generation() and frame == _last
+
+class RoundProvider extends MockProvider:
+    func deferred_contract() -> int:
+        return 0 if fault == "contract" else 1
+
+    func recorded_deferred(word: RID, ticket: int) -> bool:
+        return word.get_id() == 31 and super(word, ticket) and fault != "recording"
+
+    func enqueue_deferred(manifest: PackedByteArray, textures: Array[RID],
+            params: PackedByteArray, _camera: PackedByteArray, _planes: Vector2,
+            reset_id: int, word: RID, ticket: int) -> View.Submission:
+        var epoch := manifest.decode_u64(16)
+        var seq := manifest.decode_u64(8)
+        if (word.get_id() != 31 or ticket != evaluated + 1 or reset_id != history + 1
+                or params.decode_u32(144) != 1 or epoch != ticket + 6 or seq != ticket + 40
+                or textures.size() != 10 or textures[4].get_id() != 21 or textures[5].get_id() != 22):
+            return null
+        # The exposure scalar and output survive. All eight scene inputs change.
+        for slot in [0, 1, 2, 3, 6, 7, 8, 9]:
+            if textures[slot].get_id() != epoch * 100 + slot: return null
+        evaluated += 1
+        history = reset_id
+        var receipt := View.Submission.new(textures[5], seq, epoch, reset_id)
+        receipt.completion_word = word
+        receipt.completion_ticket = ticket
+        return receipt
+
+func _round_frame(view: RoundView, ticket: int) -> bool:
+    var epoch := view._generation
+    var seq := ticket + 40
+    var base := epoch * 100
+    var scene := view._scene
+    scene._generation = epoch
+    scene._extent = HD
+    scene.radiance = rid_from_int64(base)
+    scene.diffuse = rid_from_int64(base + 6)
+    scene.specular = rid_from_int64(base + 7)
+    scene.normals = rid_from_int64(base + 8)
+    scene.hit_distance = rid_from_int64(base + 9)
+    view._motion._last = seq
+    view._motion.device_depth = rid_from_int64(base + 1)
+    view._motion.motion = rid_from_int64(base + 2)
+    view._motion.validity = rid_from_int64(base + 3)
+    var output := view._camera_output(null, HD, view.agreed_output)
+    var camera := PackedFloat32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1, 2,1]).to_byte_array()
+    var packet := {"epoch": epoch, "seq": seq, "camera": camera, "planes": Vector2(4, 256)}
+    if (output != view.agreed_output or not view._camera.prepare(epoch, seq, seq * 10,
+            camera, packet.planes, 1, 0, HD, output, 1, PackedByteArray(), PackedByteArray(), false, true)):
+        return false
+    view._bound_color = view._frame_color(packet, rid_from_int64(1))
+    view._bound_fb = rid_from_int64(14)
+    return (view._bound_color.get_id() == 22 and view._camera.commit(seq)
+            and view._ticket == ticket and view._history_epoch == ticket)
+
+func _check_rounds() -> String:
+    for fault: String in ["", "4k", "recording", "release", "device", "output", "input",
+            "contract", "target", "empty", "sr", "raw", "retry_size", "retry_device",
+            "wrap", "no_word", "native", "coverage", "dynamic"]:
+        var dst := UHD if fault == "4k" else QHD
+        var quality := "performance" if dst == QHD else "ultra_performance"
+        var feature := "sr" if fault in ["sr", "dynamic"] else "rr"
+        var plan := {"renderer": "path", "raw_path": false, "requested": feature, "quality": quality,
+                "output": dst, "supported": {"feature": feature, "quality": quality, "input": HD,
+                "output": dst, "runtime": "test", "preset": "", "target_fps": 0, "levels": [HD]}}
+        var provider := RoundProvider.new()
+        provider.mode = View.Images.SR if feature == "sr" else View.Images.RR
+        var larger := Vector2i(1536, 864)
+        if fault == "dynamic":
+            plan.supported.levels.append(larger)
+            plan.supported.target_fps = 60
+        provider.retain = fault not in ["release", "coverage"]
+        provider.targets = MockTargets.new()
+        provider.retiring_motion = RoundMotion.new()
+        var view := RoundView.new()
+        view.desktop = true
+        view._targets = provider.targets
+        view._motion = provider.retiring_motion
+        var present := MockPresent.new()
+        view._present = present
+        if fault != "native" and not view.bind_launch(plan, func(_plan: Dictionary) -> RoundProvider: return provider):
+            return "round_launch"
+        view._generation = 7
+        if fault == "native":
+            view._scene._generation = 7
+            view._scene.radiance = rid_from_int64(11)
+        elif fault == "dynamic":
+            # A new map returns to the launch grid after a prior SR resize.
+            view.agreed_input = larger
+            provider.accepted = larger
+            if view._camera_output(null, larger, dst) != dst: return "round_dynamic_setup"
+            var first := {"epoch": 8, "seq": 42, "actors": PackedByteArray(), "revision": 1, "pack": Atlas.new()}
+            view.adapt_sr(null, dst, first)
+            if (view._trace_extent(dst, 7) != larger or view._trace_extent(dst, 8) != HD
+                    or view.begin(null, RID(), dst, first) or view.started_at != HD
+                    or view.agreed_input != HD or provider.retired != 1 or view.adaptations != 1):
+                return "round_dynamic"
+            continue
+        elif fault in ["sr", "empty"]:
+            if view._camera_output(null, HD, dst) != dst: return "round_configure"
+            if fault == "sr": view._ticket = 1
+        elif not _round_frame(view, 1): return "round_first"
+        provider.fault = fault
+        match fault:
+            "wrap": view._ticket = 0xffffffff
+            "no_word": view._completion = RID()
+            "device": provider.targets.connected = false
+            "target": provider.targets.lost = provider.targets._output
+            "input": view.agreed_input = Vector2i(1536, 864)
+            "raw": view.raw_path = true
+        if fault == "coverage":
+            view.trace_limit = Vector2i(960, 540)
+            var grid := view._trace_extent(dst, 8)
+            var valid := {"epoch": 8, "seq": 42, "actors": PackedByteArray(), "revision": 1, "pack": Atlas.new()}
+            if (grid != HD or view.begin(null, RID(), dst, valid) or view.started_at != grid
+                    or view._trace_extent(dst, 8) != view.trace_limit or provider.retired != 1
+                    or view._camera_output(null, view.trace_limit, dst) != view.trace_limit
+                    or provider.configured != 1 or view._route_mode):
+                return "round_coverage"
+            continue
+        # A missing first packet must still tear down the old scene and meter.
+        var fb := UHD if fault == "output" else dst
+        if (view.begin(null, RID(), fb, {"epoch": 8, "error": "packet"})
+                or view._bound_color.is_valid() or view._bound_fb.is_valid() or present.events != [-2]
+                or view._scene.radiance.is_valid() or view._motion._last or view._scene.generation()
+                or not view._camera.params.is_empty() or not view._camera._clip.is_empty()
+                or not view._targets.textures.is_empty() or not view._targets.manifest.is_empty()):
+            return "round_clear_" + fault
+        if fault == "native":
+            if (view._camera_output(null, HD, dst) != HD or provider.configured or provider.retired
+                    or view._route_mode or view._ticket or view._completion.is_valid()):
+                return "round_native"
+            continue
+        if fault not in ["", "4k", "retry_size", "retry_device"]:
+            if (provider.retired != 1 or view._route_mode or view._completion.is_valid()
+                    or view._ticket or provider.drains != ([41] if fault == "release" else [])):
+                return "round_retire_" + fault
+            if fault in ["recording", "release", "wrap"] and (view._camera_output(null, HD, dst) != HD
+                    or provider.configured != 1 or not view.reconstruction_note().ends_with("failed")):
+                return "round_reopen_" + fault
+            continue
+        if (provider.retired or provider.drains != [41] or provider.recordings != 1
+                or view._ticket != 1 or view._recorded_ticket != 1 or not provider.targets.freed.is_empty()):
+            return "round_lease"
+        var retry := fault.begins_with("retry")
+        if not retry:
+            if (not _round_frame(view, 2) or provider.configured != 1 or provider.recordings != 1
+                    or provider.evaluated != 2 or view.reconstruction_note() != "RR unconfirmed"):
+                return "round_second"
+        if fault == "retry_device": provider.targets.connected = false
+        if fault == "retry_size": fb = UHD
+        var packet := {"epoch": 8 if retry else 9, "seq": 43, "actors": PackedByteArray(),
+                "revision": 1, "pack": Atlas.new()}
+        if (view.begin(null, RID(), fb, packet) or view.start_ticket != (0 if retry else 2)
+                or provider.drains != ([41] if retry else [41, 42]) or provider.retired != 1
+                or view._ticket or view._completion.is_valid() or view._route_mode):
+            return "round_start_" + fault
+    return ""
+
 func _check_launch() -> String:
     for dst: Vector2i in [QHD, UHD]:
         var other := UHD if dst == QHD else QHD
@@ -858,6 +1043,8 @@ func _run() -> String:
     if not desktop_error.is_empty(): return desktop_error
     var launch_error := _check_launch()
     if not launch_error.is_empty(): return launch_error
+    var rounds_error := _check_rounds()
+    if not rounds_error.is_empty(): return rounds_error
     var adaptive_error := _check_adaptive()
     if not adaptive_error.is_empty(): return adaptive_error
     var refusal_error := _check_sr_refusals()

@@ -311,7 +311,7 @@ class ReconstructionProvider extends RefCounted:
     func recorded_deferred(_completion: RID, _ticket: int) -> bool:
         return false
 
-    # Same-map scene growth can replace every input at once. Return true
+    # Scene growth or a new map can replace every input at once. Return true
     # only if all reads are ordered through resource retirement and the
     # provider can accept replacement inputs on the next reset.
     func release_inputs() -> bool:
@@ -925,7 +925,17 @@ func end_timing(packet: Dictionary) -> void:
     _queue_time(_timing_key, index)
     _timing_key = ""
 
-func _release(keep_meter := false) -> void:
+# A fixed RR lease belongs to the launch, not to the map. Only a live
+# deferred route can keep its output and monotonically increasing tickets.
+func _fixed_rr(rd: RenderingDevice, framebuffer: Vector2i) -> bool:
+    return (desktop and not raw_path and _route_mode == Images.RR and _launch_mode == Images.RR
+            and not _target_fps and _route_input == agreed_input and agreed_input == _launch_input
+            and framebuffer == agreed_output and _route_output == framebuffer
+            and rd == _device and rd == _route_device and _targets._device_current(rd)
+            and _targets._live(_targets._output) and _targets._live(_targets._exposure)
+            and _completion.is_valid() and _ticket > 0 and _provider.deferred_contract() == 1)
+
+func _release(keep_meter := false, keep_rr := false) -> void:
     _status = "WAITING"
     if keep_meter:
         _present.release_inputs()
@@ -936,7 +946,16 @@ func _release(keep_meter := false) -> void:
     _bound_color = RID()
     # Drain borrowed inputs before the scene, motion and resolve free them.
     # Preserve a failed preflight across atlas changes on this map.
-    if not keep_meter or (_route_mode and not _provider.release_inputs()):
+    if keep_rr:
+        # A registration is not a recording. Never carry a refused write
+        # into the new history or immediately reopen a draining lease.
+        if not _can_continue():
+            _retire_provider(true, "recording failed")
+        elif _scene.generation() and not _provider.release_inputs():
+            _retire_provider(true, "input release failed")
+        else:
+            _targets.clear()
+    elif not keep_meter or (_route_mode and not _provider.release_inputs()):
         _end_route()
     _resolve.close()
     _motion.close()
@@ -985,7 +1004,8 @@ func _upload_atlas(rd: RenderingDevice, pack: Atlas) -> RID:
     fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
     return rd.texture_create(fmt, RDTextureView.new(), [pack.atlas.get_data()])
 
-func _start(rd: RenderingDevice, extent: Vector2i, packet: Dictionary, moving: int) -> bool:
+func _start(rd: RenderingDevice, extent: Vector2i, packet: Dictionary, moving: int,
+        framebuffer := Vector2i.ZERO) -> bool:
     var current_map: bool = rd == _device and _scene.generation() == packet.epoch
     var same_map: bool = current_map and _scene.extent() == extent
     var pack: Atlas = packet.pack
@@ -1015,7 +1035,10 @@ func _start(rd: RenderingDevice, extent: Vector2i, packet: Dictionary, moving: i
         return true
     # Map or input changes and rejected extensions use the full
     # rebuild. Never cast the new packet against the old material table.
-    _release(same_map)
+    # begin() already closed the previous scene, even if the first packet
+    # of this epoch was rejected. Recheck the device and sizes on retry.
+    if _scene.generation() or extent != _route_input or not _fixed_rr(rd, framebuffer):
+        _release(same_map)
     if not Scene.supported(rd): return _fallback("unsupported", packet.epoch)
     _device = rd
     _image = _upload_atlas(rd, pack)
@@ -1091,9 +1114,13 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary,
         return false
     var epoch: int = packet.epoch
     if epoch < _generation: return _fallback("stale")
+    # Match the coverage prepass even if releasing the old inputs now
+    # fails. Switch to the native trace limit on the next frame.
+    var framebuffer := extent
+    extent = _trace_extent(extent, epoch, rd)
     if epoch != _generation or rd != _device: _failed_output = Vector2i.ZERO
     if epoch != _generation:
-        if _generation: _release()
+        if _generation: _release(false, _fixed_rr(rd, framebuffer))
         _pending_times.clear()
         _report()
         _generation = epoch
@@ -1105,12 +1132,9 @@ func begin(rd: RenderingDevice, fb: RID, extent: Vector2i, packet: Dictionary,
     if packet.has("issue"): return _fallback("packet_" + packet.issue)
     if packet.has("error"): return _fallback(packet.error)
     var seq: int = packet.seq
-    # Keep the actual allocation, including any framebuffer fallback.
-    var framebuffer := extent
-    extent = _trace_extent(extent, epoch, rd)
     var moving: int = packet.actors.size() / 120
     if rd != _device or _revision != packet.revision or moving > _capacity or _scene.extent() != extent:
-        if not _start(rd, extent, packet, moving): return false
+        if not _start(rd, extent, packet, moving, framebuffer): return false
     var output := _camera_output(rd, extent, framebuffer)
     # An intentional skip before this native draw keeps the true frame ID.
     # Reuse still requires matching map, view, time, poses and the last resolve.
