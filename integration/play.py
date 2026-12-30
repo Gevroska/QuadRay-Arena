@@ -108,7 +108,7 @@ def engine_args(mode, run, data, replay):
     config = {"fs_basepath": data, "fs_homepath": home, "net_enabled": 0, "cl_motd": 0,
               "cl_allowDownload": 0, "sv_allowDownload": 0, "sv_public": 0, "com_introplayed": 1,
               "r_fullscreen": 0, "r_mode": -1, "r_customWidth": 960, "r_customHeight": 540,
-              "r_ignorehwgamma": 1, "r_swapInterval": 0, "cl_renderer": "opengl1",
+              "r_ignorehwgamma": 1, "r_swapInterval": 0, "r_picmip": 0, "cl_renderer": "opengl1",
               "s_initsound": int(not replay), "vm_game": 2, "vm_cgame": 2, "vm_ui": 2,
               "com_maxfps": 85, "com_maxfpsUnfocused": 85, "com_maxfpsMinimized": 85,
               "cl_maxpackets": 30, "sv_fps": 20, "g_gametype": 0, "fraglimit": 5 if replay else 3,

@@ -222,6 +222,8 @@ int main(void) {
                 for key in ("vm_game", "vm_cgame", "vm_ui"):
                     self.assertEqual(config[key], "2", key)
                 self.assertEqual(config["s_initsound"], "1")
+                self.assertEqual(config["r_picmip"], "0")
+                self.assertLessEqual(sum(a.startswith("+") for a in args), 31)
                 lines = (run / "home" / game / "local.cfg").read_text(encoding="ascii").splitlines()
                 for setting in ("set g_gravity 800", "set g_speed 320", "set pmove_fixed 0",
                                 "set pmove_msec 8", 'bind MOUSE1 "+attack"'):
@@ -232,6 +234,8 @@ int main(void) {
         self.assertNotIn("+exec", args)
         self.assertFalse((self.root / "home/baseq3/local.cfg").exists())
         self.assertEqual(args[args.index("s_initsound")+1], "0")
+        self.assertEqual(args[args.index("r_picmip")+1], "0")
+        self.assertLessEqual(sum(a.startswith("+") for a in args), 31)
 
     def test_world_trace_verification(self):
         opts = SimpleNamespace(mode="classic", preset="faithful", deny_rt=False, warm=False,

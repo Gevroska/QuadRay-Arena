@@ -159,6 +159,7 @@ int main(int argc, char **argv) {
 
 
 DESKTOP = r"""// SPDX-License-Identifier: GPL-2.0-or-later
+#include <algorithm>
 #include <cassert>
 #include "native_bus.h"
 #define QR_WORLD_TRANSPORT
@@ -180,7 +181,56 @@ static HANDLE create_bus(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect, D
 #include "desktop.hpp"
 #undef CreateFileMappingW
 
+static void check_launch(int mode, const desktop::StageRequest &stage, int protocol,
+                         const std::wstring &last) {
+    const auto cmd = desktop::launch_command(L"fixture inputs", mode, stage, protocol);
+    // The engine reserves the first of its 32 startup lines before the first plus.
+    assert(std::count(cmd.begin(), cmd.end(), L'+') <= 31);
+    const auto config = cmd.find(L" +exec local.cfg ");
+    assert(config != std::wstring::npos);
+    const auto picmip = cmd.find(L" +set r_picmip 0 ");
+    assert(picmip < config && cmd.rfind(L" +set r_picmip ") == picmip);
+    const auto final = cmd.rfind(L" +");
+    assert(final != std::wstring::npos && final > config && cmd.substr(final) == last);
+    const auto skill = cmd.rfind(L" +set g_spSkill ");
+    if (stage.index >= 0) {
+        assert(skill < final && skill == cmd.find(L" +set g_spSkill " + std::to_wstring(stage.skill) + L" "));
+    } else {
+        assert(skill == std::wstring::npos);
+    }
+}
+
+static void check_launches() {
+    desktop::StageRequest campaign;
+    campaign.index = 0;
+    campaign.map = "fixture_stage";
+    for (int skill = 1; skill <= 5; ++skill) {
+        campaign.skill = skill;
+        check_launch(1, campaign, 0, L" +spmap fixture_stage");
+    }
+    // Simulate one more startup token without launching an engine.
+    try {
+        campaign.map += " +extra";
+        desktop::launch_command(L"fixture inputs", 1, campaign, 0);
+        assert(false);
+    } catch (const qr::Fault &e) {
+        assert(!strcmp(e.what(), "STAGE_INVALID"));
+    }
+    check_launch(1, {}, 0, L" +map q3dm1");
+    check_launch(2, {}, 0, L" +map relay");
+    check_launch(3, {}, 0, L" +map campgrounds");
+    desktop::StageRequest custom;
+    custom.map = "fixture_custom";
+    custom.rules.bots.push_back({0, 3, 0});
+    check_launch(1, custom, 0, L" +map fixture_custom");
+    desktop::StageRequest replay;
+    replay.demo_id = "fixture";
+    check_launch(1, replay, 68, L" +demo qrplay.dm_68");
+    check_launch(1, replay, 71, L" +demo qrplay.dm_71");
+}
+
 int main() {
+    check_launches();
     const auto name = L"Local\\QRArena" + desktop::random_id();
     const std::string id(name.begin(), name.end());
     assert(!desktop::StageRequest{}.path_view);

@@ -6,6 +6,7 @@
 #include "runtime_check.hpp"
 #include "peer_content.hpp"
 #include "demo_store.hpp"
+#include <algorithm>
 #include <array>
 #include <runtime_hashes.h>
 #include "skirmish.hpp"
@@ -588,6 +589,40 @@ struct StageRequest {
     std::vector<std::string> names, characters;
 };
 
+// The caller validates the input directory and catalog selection before launch.
+// Fresh match homes use the engine's enabled sound default. Reserve the startup
+// slot for full-size textures before the renderer registers its first image.
+inline std::wstring launch_command(const std::wstring &base, int mode, const StageRequest &stage, int protocol) {
+    if (mode < 1 || mode > 3) throw Fault("INPUT_MODE");
+    // A wide working directory and relative private paths keep ANSI engine names short.
+    std::wstring cmd = L".\\ioquake3.exe +set fs_basepath \"" + base +
+        L"\" +set fs_homepath home +set net_enabled 0 +set cl_motd 0 +set cl_allowDownload 0"
+        L" +set sv_allowDownload 0 +set sv_public 0 +set com_introplayed 1 +set r_fullscreen 0"
+        L" +set r_mode -1 +set r_customWidth 960 +set r_customHeight 540 +set r_ignorehwgamma 1"
+        L" +set r_swapInterval 0 +set cl_renderer opengl1 +set r_picmip 0"
+        L" +set vm_game 2 +set vm_cgame 2 +set vm_ui 2 +set com_maxfps 85"
+        L" +set com_maxfpsUnfocused 85 +set com_maxfpsMinimized 85 +set cl_maxpackets 30"
+        L" +set sv_fps 20 +set g_gametype " + std::to_wstring(launch_defaults::rule) +
+        L" +set fraglimit " + std::to_wstring(launch_defaults::frags) +
+        L" +set sv_maxclients " + std::to_wstring(launch_defaults::slots) +
+        L" +set bot_enable 1 +exec local.cfg";
+    if (!stage.demo_id.empty()) {
+        cmd += protocol == 71 ? L" +demo qrplay.dm_71" : L" +demo qrplay.dm_68";
+    } else if (stage.index >= 0) {
+        // Only a validated catalog identifier reaches the engine console.
+        cmd += L" +set g_spSkill " + std::to_wstring(stage.skill) + L" +spmap " +
+               std::wstring(stage.map.begin(), stage.map.end());
+    } else if (!stage.rules.bots.empty()) {
+        cmd += L" +map " + std::wstring(stage.map.begin(), stage.map.end());
+    } else {
+        const auto map = launch_defaults::maps[mode];
+        cmd += L" +map " + std::wstring(map.begin(), map.end());
+    }
+    // The initial line uses one of 32 slots. Overflow silently drops the map.
+    if (std::count(cmd.begin(), cmd.end(), L'+') > 31) throw Fault("STAGE_INVALID");
+    return cmd;
+}
+
 inline Game start(int mode, const fs::path &root, const fs::path &selection, const StageRequest &stage) {
     if (mode < 1 || mode > 3) throw Fault("INPUT_MODE");
     const wchar_t *names[] = {L"", L"classic", L"free", L"live"};
@@ -720,30 +755,7 @@ inline Game start(int mode, const fs::path &root, const fs::path &selection, con
         env += item.first + L"=" + item.second;
         env.push_back(0);
     }
-    // A wide working directory and relative private paths keep ANSI engine names short.
-    std::wstring cmd = L".\\ioquake3.exe +set fs_basepath \"" + base +
-        L"\" +set fs_homepath home +set net_enabled 0 +set cl_motd 0 +set cl_allowDownload 0"
-        L" +set sv_allowDownload 0 +set sv_public 0 +set com_introplayed 1 +set r_fullscreen 0"
-        L" +set r_mode -1 +set r_customWidth 960 +set r_customHeight 540 +set r_ignorehwgamma 1"
-        L" +set r_swapInterval 0 +set cl_renderer opengl1 +set s_initsound 1"
-        L" +set vm_game 2 +set vm_cgame 2 +set vm_ui 2 +set com_maxfps 85"
-        L" +set com_maxfpsUnfocused 85 +set com_maxfpsMinimized 85 +set cl_maxpackets 30"
-        L" +set sv_fps 20 +set g_gametype " + std::to_wstring(launch_defaults::rule) +
-        L" +set fraglimit " + std::to_wstring(launch_defaults::frags) +
-        L" +set sv_maxclients " + std::to_wstring(launch_defaults::slots) +
-        L" +set bot_enable 1 +exec local.cfg";
-    if (session->replay) {
-        cmd += protocol == 71 ? L" +demo qrplay.dm_71" : L" +demo qrplay.dm_68";
-    } else if (single) {
-        // Only a validated catalog identifier reaches the engine console.
-        cmd += L" +set g_spSkill " + std::to_wstring(stage.skill) + L" +spmap " +
-               std::wstring(stage.map.begin(), stage.map.end());
-    } else if (custom) {
-        cmd += L" +map " + std::wstring(stage.map.begin(), stage.map.end());
-    } else {
-        const auto map = launch_defaults::maps[mode];
-        cmd += L" +map " + std::wstring(map.begin(), map.end());
-    }
+    auto cmd = launch_command(base, mode, stage, protocol);
     session->job = CreateJobObjectW(nullptr, nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION policy{};
     policy.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
