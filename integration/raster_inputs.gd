@@ -359,7 +359,8 @@ func _world(renderer: Variant, data: PackedByteArray) -> bool:
         _rd.draw_list_bind_uniform_set(dl, renderer.images[b][2], 1)
         _rd.draw_list_bind_uniform_set(dl, renderer.mesh_set, 2)
         var pc := world_push(data, p, shift, _mode != "faithful")
-        _rd.draw_list_set_push_constant(dl, pc, 112)
+        renderer.material_push(pc, data, p, a, _mode == "enhanced")
+        _rd.draw_list_set_push_constant(dl, pc, 128)
         _rd.draw_list_draw(dl, false, 1, data.decode_u32(p + 112))
     _rd.draw_list_end()
     return true

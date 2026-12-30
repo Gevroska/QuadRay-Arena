@@ -249,6 +249,14 @@ The hardware probe below reports `QR_PATH_GI` for two parallel squares. A white 
 - The `QR_PATH_LIGHT_ONLY` fixture puts two additive panels between a receiver and a green point light. Over four frames, each panel's mean in the central 16 by 16 pixels must agree with its independent area integral within 8%. The point must remain visible through both panels. A solid blocker must remove all three contributions. Reverse the camera to check that the panels leave sky depth unchanged.
 - Compare the default four-interaction result with a separate 48-frame mean within 5% per channel. Remove the light and require black, then restore it and check recovery. The longer run checks sampling stability. Among the rear-facing spotlight runs, only the two-interaction case has an independent numerical reference.
 
+## Raster roughness calibration
+
+Before image registration, an optional render-thread callable in the native renderer's `roughness_source` receives the image ID and dimensions. Return row-major R8 perceptual roughness at that size, or null. The renderer copies the map, follows the base sampler and mip policy and releases both descriptor sets before the images. Missing, malformed or unavailable maps retain the previous shading. No caller supplies a map by default.
+
+For controlled comparisons, set `material_light` on the same thread before the draw. XYZ is the unit direction toward a white light in view space (right, up, forward). W is linear intensity above zero and at most 64. Zero disables the light. The probe adds the GGX dielectric highlight in linear space to the existing Enhanced shading on plain, opaque static primary draws. It uses a symmetric perspective camera and a geometric normal. GPU push constants extend the original 112 bytes to 128, with bit 3 in the word at byte 88 enabling the final light vector. Neither the original packet nor the secondary sampler changes.
+
+The test uses the classified raster camera packet for both an unsplit draw and an SR input draw. Unclassified packets, Faithful, overlays and moving models retain their previous shading. Embedded career startup enables raster camera metadata for non-path sessions independently of SR. A separate simulation process needs an explicit camera request. Neither path supplies original material maps by default. This check covers the input image before vendor reconstruction. Original game material assignments, per-use overrides, actual scene lighting and playable validation remain open.
+
 ## Checks
 
 Run the focused Python suites for view packets, path tracing, latency, DLSS and reconstruction as described in [setup](setup.md). The optional Vulkan dispatch harness needs `QUADRAY_VULKAN_INCLUDE` pointing to an external public header tree. No vendor library or account is required for the synthetic tests.

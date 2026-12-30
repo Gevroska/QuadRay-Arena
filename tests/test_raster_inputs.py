@@ -509,7 +509,88 @@ func _exercise(renderer: Renderer, route: Planner) -> String:
         if not route.camera.commit(5+cases.size()+j): return "background commit"
     var issue := _depth_isolation(renderer,route,cases.size()+2)
     if not issue.is_empty(): return issue
-    return _presentation(renderer, route, cases.size()+3)
+    issue = _roughness(renderer,route,cases.size()+3)
+    if not issue.is_empty(): return issue
+    return _presentation(renderer, route, cases.size()+12)
+
+func _roughness(renderer: Renderer, route: Planner, frame: int) -> String:
+    var rd := renderer.rd
+    var tile := PackedInt32Array([2,1,1,1,-1,-1]).to_byte_array()
+    var samples := {3: [112,208], 4: [208,112], 5: [112]}
+    renderer.roughness_source = func(id, size):
+        if size != Vector2i(2,1) or not samples.has(id): return null
+        return PackedByteArray(samples[id])
+    for id in [3,4,5,6]:
+        if not renderer.register_image(id,tile): return "roughness upload"
+    renderer.roughness_source = Callable()
+    renderer.material_light = Vector4(0,0,-1,1)
+    var wall := [0x100,64.0,0.5,0xbf808080,1]
+    for sr in [false,true]:
+        var size := route.input_size if sr else renderer.extent
+        var results := []
+        for i in 9:
+            var mode := "faithful" if i < 2 else "enhanced"
+            var id: int = [3,6,3,4,5,6,3,3,3][i]
+            var data := _scene([wall],frame+i)
+            var p := 64+96
+            data.encode_u32(p+96,id)
+            # Symmetric perspective, W = forward position.
+            data.encode_float(p,4.0)
+            data.encode_float(p+20,4.0)
+            data.encode_float(p+44,1.0)
+            data.encode_float(p+60,0.0)
+            for k in 3:
+                var pos := 64+32*k
+                data.encode_float(pos,16.0*data.decode_float(pos))
+                data.encode_float(pos+4,16.0*data.decode_float(pos+4))
+                data.encode_float(pos+8,64.0)
+                data.encode_float(pos+12,2.0 if k == 1 else 0.0)
+                data.encode_float(pos+16,0.5)
+            if i == 6: data.encode_u32(p+140,2)
+            # Force the final mip. Its mean must match the filtered center.
+            if i == 7: data.encode_float(64+32+12,4.0*size.x)
+            if i == 8: renderer.material_light = Vector4(0,0,1,1)
+            var original := data.duplicate()
+            if sr:
+                if rd.buffer_update(renderer.mesh,0,p,data) != OK: return "response mesh"
+                if not route.prepare(data,mode) or not route._world(renderer,data) or not route._guides(data):
+                    return "response dispatch"
+                if not route.camera.commit(5+frame+i): return "response commit"
+            else:
+                renderer.draw(data,{},mode)
+                if renderer.failed: return "response draw"
+            if original != data: return "response packet"
+            var pixels := rd.texture_get_data(route._grid._resources[0] if sr else renderer.target,0)
+            var depth := rd.texture_get_data(route.device_depth if sr else renderer.zbuffer,0)
+            if pixels.size() != size.x*size.y*4 or depth.size() != pixels.size(): return "response size"
+            var row := []
+            for x in [size.x/4,size.x/2,3*size.x/4]:
+                var index: int = 4*((size.y/2)*size.x+x)
+                # Both scene attachments preserve opaque clear alpha even with translucent tint.
+                if pixels[index+3] != 255 or depth.decode_float(index) != 0.75: return "response alpha/depth"
+                row.append(pixels[index])
+            results.append(row)
+        renderer.material_light = Vector4(0,0,-1,1)
+        print("QR_RASTER_RESPONSE sr=",sr," taps=",results)
+        if results[0] != [128,128,128] or results[1] != results[0]: return "faithful changed"
+        for k in [4,6,8]:
+            if results[k] != results[5]: return "response fallback %d" % k
+        var a: Array = results[2]
+        var b: Array = results[3]
+        if abs(results[7][1]-a[1]) > 1 or abs(results[7][0]-results[7][2]) > 1:
+            return "response mip"
+        if (a[0] < a[1]+4 or a[1] <= a[2] or a[2] <= results[5][2]
+                or b[2] < b[1]+4 or b[1] <= b[0] or abs(a[1]-b[1]) > 1):
+            return "response lighting"
+    # Native without camera classification must retain its old image.
+    var legacy := _scene([wall],frame+9)
+    legacy.encode_u32(60,0x51520402)
+    legacy.encode_u32(64+96+96,3)
+    var copy := legacy.slice(64+96,64+96+112)
+    renderer.material_push(copy,legacy,64+96,3,true)
+    if copy.decode_u32(88) & 8: return "response unclassified"
+    renderer.material_light = Vector4.ZERO
+    return ""
 
 # Allow a synthetic SR writer to clear slot 5 without an additional shader.
 class ClearTargets extends "res://path_targets.gd":
@@ -812,6 +893,7 @@ int main(void) {
                                  "--log-file", self.work / "effects.log"], cwd=self.work, env=self.env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=120)
         self.assertEqual(result.stdout.count(b"QR_RASTER_PRESENT ticket="), 3)
+        self.assertEqual(result.stdout.count(b"QR_RASTER_RESPONSE sr="), 2)
         self.assertIn(b"QR_EFFECT_COVERAGE_OK", result.stdout)
         self.assertNotIn(b"ERROR:", result.stdout)
 

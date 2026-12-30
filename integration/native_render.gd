@@ -25,6 +25,11 @@ var mesh_set: RID
 var pipelines := Pipelines.new()
 var images := {}
 var samplers := {}
+# Configure before drawing. The render thread resolves a map once per image.
+# View-space direction toward a white light (right, up, forward), then intensity.
+var roughness_source: Callable
+var material_light := Vector4.ZERO
+var _roughness: Dictionary[int, RID] = {}
 var cumulative := PackedInt64Array([0,0,0,0,0,0,0,0])
 var _reported_sky := false
 var _reported_detail := false
@@ -127,7 +132,7 @@ func init(cb: Callable, window_pixels := Vector2i(960, 540)) -> void:
     callback.call_deferred(target,0)
 
 func register_image(id: int, b: PackedByteArray) -> bool:
-    if b.size() < 20: return false
+    if images.has(id) or b.size() < 20: return false
     var w := b.decode_u32(0)
     var h := b.decode_u32(4)
     if w < 1 or h < 1 or w > 8192 or h > 8192 or b.size() != w*h*4+16: return false
@@ -158,10 +163,51 @@ func register_image(id: int, b: PackedByteArray) -> bool:
     u.binding = 0
     u.add_id(samplers[key])
     u.add_id(tex)
-    var a := rd.uniform_set_create([u],shader,0)
+    var response := _roughness_image(id, w, h, mip != 0)
+    var r := RDUniform.new()
+    r.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+    r.binding = 1
+    r.add_id(samplers[key])
+    r.add_id(response if response.is_valid() else tex)
+    var a := rd.uniform_set_create([u,r],shader,0)
     var bset := rd.uniform_set_create([u],shader,1)
+    if not a.is_valid() or not bset.is_valid():
+        for rid: RID in [a,bset,response,tex]:
+            if rid.is_valid(): rd.free_rid(rid)
+        return false
+    if response.is_valid(): _roughness[id] = response
     images[id] = [tex,a,bset]
-    return a.is_valid() and bset.is_valid()
+    return true
+
+func _roughness_image(id: int, w: int, h: int, mip: bool) -> RID:
+    if not roughness_source.is_valid(): return RID()
+    var bytes: Variant = roughness_source.call(id, Vector2i(w,h))
+    if bytes == null: return RID()
+    if not bytes is PackedByteArray or bytes.size() != w*h: return RID()
+    var img := Image.create_from_data(w,h,false,Image.FORMAT_R8,bytes)
+    if img == null or img.is_empty(): return RID()
+    if mip and img.generate_mipmaps() != OK: return RID()
+    var fmt := RDTextureFormat.new()
+    fmt.width = w
+    fmt.height = h
+    fmt.format = RenderingDevice.DATA_FORMAT_R8_UNORM
+    fmt.mipmaps = img.get_mipmap_count()+1
+    fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    return rd.texture_create(fmt,RDTextureView.new(),[img.get_data()])
+
+# Expand only the GPU copy. Leave the transport and both legacy layers intact.
+func material_push(pc: PackedByteArray, data: PackedByteArray, p: int, id: int, enhanced: bool) -> void:
+    pc.resize(128)
+    if not enhanced or not _roughness.has(id): return
+    if (not material_light.is_finite() or material_light.w <= 0.0
+            or material_light.w > 64.0 or not Vector3(material_light.x,
+            material_light.y,material_light.z).is_normalized()): return
+    if (data.decode_u32(60) != 0x51520404 or data.decode_u32(p+140) != 1
+            or data.decode_u32(p+136) != 0 or data.decode_u32(p+92) != 0
+            or data.decode_u32(p+80) != 0x100 or data.decode_u32(p+108) != 0
+            or not _can_guide_glow(data,p)): return
+    pc.encode_u32(88, pc.decode_u32(88) | 8)
+    for k in 4: pc.encode_float(112 + k*4, material_light[k])
 
 # A single-texture world glow has a spare sampler. Its full viewport
 # lets the draw carry the exact guide transform.
@@ -489,12 +535,13 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
             pc.encode_float(64, pc.decode_float(64) * 0.0001)
             pc.encode_float(68, pc.decode_float(68) * 0.0001)
         pc.encode_u32(88, 2 if status else int(mode!="faithful"))
+        material_push(pc, data, p, first, mode == "enhanced" and not traced and not layout.has(p))
         if layout.has(p):
             for span: HudLayout.Span in layout[p]:
                 pc.encode_float(72, float(span.first))
                 for k in 4:
                     pc.encode_float(96+k*4, span.viewport[k])
-                rd.draw_list_set_push_constant(dl,pc,112)
+                rd.draw_list_set_push_constant(dl,pc,128)
                 rd.draw_list_draw(dl,false,1,span.count)
         else:
             if guided:
@@ -506,7 +553,7 @@ func draw(data: PackedByteArray, new_images: Dictionary, mode: String, snapshot:
             else:
                 for k in 4:
                     pc.encode_float(96+k*4,float(data.decode_s32(p+116+k*4)))
-            rd.draw_list_set_push_constant(dl,pc,112)
+            rd.draw_list_set_push_constant(dl,pc,128)
             rd.draw_list_draw(dl,false,1,data.decode_u32(p+112))
         p += 144
     rd.draw_list_end()
@@ -564,6 +611,10 @@ func close() -> void:
     pipelines.close()
     for id in images:
         for i in [1,2,0]: rd.free_rid(images[id][i])
+    for rid: RID in _roughness.values(): rd.free_rid(rid)
+    _roughness.clear()
+    roughness_source = Callable()
+    images.clear()
     for key in samplers: rd.free_rid(samplers[key])
     _free_targets()
     for rid: RID in [mesh_set,mesh,shader]:
