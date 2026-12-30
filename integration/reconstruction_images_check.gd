@@ -35,6 +35,9 @@ static func _selection() -> bool:
     scene.hit_distance = rid_from_int64(10)
     scene.radiance = rid_from_int64(11)
     scene.depth = rid_from_int64(12)
+    scene.diffuse_light = rid_from_int64(13)
+    scene.specular_light = rid_from_int64(14)
+    scene.emission_light = rid_from_int64(15)
     var sr := Images._select(scene, flow, 7, 22, 1, exposure, output, clean)
     var rr := Images._select(scene, flow, 7, 22, 2, exposure, output, RID())
     if sr.size() != 6 or rr.size() != 10 or rr[0] != scene.radiance: return false
@@ -47,9 +50,18 @@ static func _selection() -> bool:
         if sr[i].get_id() != i + 1: return false
     for i in range(1, 10):
         if rr[i].get_id() != i + 1: return false
-    for wrong: RID in [RID(), scene.radiance, scene.diffuse, scene.specular, scene.normals]:
-        if not Images._select(scene, flow, 7, 22, 1, exposure, output, wrong).is_empty():
+    for wrong: RID in [RID(), scene.radiance, scene.diffuse, scene.specular, scene.normals,
+            scene.diffuse_light, scene.specular_light, scene.emission_light]:
+        if (not Images._select(scene, flow, 7, 22, 1, exposure, output, wrong).is_empty()
+                or not Images._select(scene, flow, 7, 22, 1, exposure, wrong, clean).is_empty()
+                or not Images._select(scene, flow, 7, 22, 2, exposure, wrong, RID()).is_empty()):
             return false
+    scene.diffuse_light = RID()
+    scene.specular_light = RID()
+    scene.emission_light = RID()
+    if (Images._select(scene, flow, 7, 22, 1, exposure, output, clean) != sr
+            or Images._select(scene, flow, 7, 22, 2, exposure, output, RID()) != rr):
+        return false
     var batch := Images.new()
     batch.textures = sr
     batch.manifest = fixture(1, QHD)

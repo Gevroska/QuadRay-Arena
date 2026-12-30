@@ -51,10 +51,13 @@ static func _select(scene: Scene, motion: Motion, generation: int, frame: int,
     if (not scene or not motion or scene.extent() != input_extent
             or not motion.is_current(scene, generation, frame)):
         return []
+    # Split lighting is still noisy. Keep every trace attachment intact
+    # for the independent fallback, including at a 1:1 reconstruction size.
+    var trace_hdr: Array[RID] = [scene.radiance, scene.diffuse, scene.specular, scene.normals,
+            scene.diffuse_light, scene.specular_light, scene.emission_light]
+    if not output.is_valid() or output in trace_hdr: return []
     if mode == SR:
-        # A same-format guide or noisy radiance cannot stand in for a resolve.
-        if not clean_color.is_valid() or clean_color in [
-                scene.radiance, scene.diffuse, scene.specular, scene.normals]:
+        if not clean_color.is_valid() or clean_color in trace_hdr:
             return []
     elif mode != RR or clean_color.is_valid() or scene.mirror_guide_skipped:
         return []
