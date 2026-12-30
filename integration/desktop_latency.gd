@@ -151,5 +151,10 @@ func submitted(frames: int, camera: bool, packet: PackedByteArray, recorded: boo
             packet.decode_u32(52), packet.decode_u32(56), int(requested)])
     if result == "OK":
         _armed = true
-    elif result != "SKIP":
+    elif result == "SKIP":
+        # A late receipt may belong to the previous scene. Require another
+        # accepted submission without extending the existing stale deadline.
+        _armed = false
+        _awaiting = true
+    else:
         _unavailable(frames)

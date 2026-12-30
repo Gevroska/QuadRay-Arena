@@ -37,8 +37,8 @@ const Display := preload("res://display.gd")
 enum Bank { PROFILE, SETUP, BINDINGS, DISPLAY, AUDIO, APPEARANCE, CONFIGS, DLSS }
 var _bank := Bank.PROFILE
 var _career_slot := -1
-# The last validated inactive bank can belong to a different play history.
-var _career_backup := {}
+# Remember the other validated identity or career, even at a lower generation.
+var _profile_backup := {}
 var career_slot: int:
     get: return _career_slot
 var _dir: DirAccess
@@ -175,6 +175,13 @@ func matches_career(folder: String, slot: int, version_key: String) -> bool:
 # Keep the open snapshot intact. A match still needs fresh checks at commit time.
 func career_is_current(folder: String, slot: int, version_key: String) -> bool:
     return matches_career(folder, slot, version_key) and _check_banks(_next_bank()) == OK
+
+# Menu identities have no content key. Never reuse a snapshot for a
+# different mode, slot or folder when saving a confirmed selection.
+func identity_is_current(folder: String, mode: String, slot: int) -> bool:
+    return (_dir != null and _valid_root(folder) and _bank == Bank.PROFILE
+            and _dir.get_current_dir().replace("\\", "/") == folder.replace("\\", "/")
+            and _prefix == "profile-%s-%d" % [mode, slot] and _check_banks(_next_bank()) == OK)
 
 func has_career_results() -> bool:
     # A validated nonempty history always points to a played row, even after a loss.
@@ -460,7 +467,7 @@ func open_audio(folder: String) -> Error:
 func _open(folder: String, mode: String, slot: int, version_key: String, bank: Bank) -> Error:
     _bank = bank
     _career_slot = -1
-    _career_backup = {}
+    _profile_backup = {}
     _last_rank = 0
     _retry_unconfirmed = false
     _dir = null
@@ -504,7 +511,7 @@ func _open(folder: String, mode: String, slot: int, version_key: String, bank: B
         if version_key != "":
             _prefix += "-" + version_key
     var career := bank == Bank.PROFILE and mode == "classic" and version_key != ""
-    var status := _load_banks(career)
+    var status := _load_banks()
     if status != OK:
         _dir = null
         _progress = {}
@@ -521,7 +528,7 @@ static func _empty_profile(generation: int) -> Dictionary:
     return {"generation": generation, "rows": rows, "medals": EMPTY.duplicate(),
             "last_stage": 0, "last_skill": 1, "settings": DEFAULTS.duplicate()}
 
-func _load_banks(career: bool) -> Error:
+func _load_banks() -> Error:
     for suffix in [".a.json", ".b.json"]:
         var file_name: String = _prefix + suffix
         var state := {}
@@ -536,11 +543,11 @@ func _load_banks(career: bool) -> Error:
         if not _progress.is_empty() and state.generation == _progress.generation and state != _progress:
             return ERR_FILE_CORRUPT
         if _progress.is_empty() or state.generation > _progress.generation:
-            if career: _career_backup = _progress
+            if _bank == Bank.PROFILE: _profile_backup = _progress
             _progress = state
             _current = file_name
-        elif career:
-            _career_backup = state
+        elif _bank == Bank.PROFILE:
+            _profile_backup = state
     if _progress.is_empty():
         if _damaged != "":
             return ERR_FILE_CORRUPT
@@ -598,9 +605,9 @@ func _check_banks(target: String, require_missing := false) -> Error:
         return OK
     if status != OK:
         return status
-    # A restored bank can contain wins absent from the current career even
-    # when its generation is lower. The player can move it aside and retry.
-    if _career_slot >= 0 and state != _career_backup:
+    # An older bank may have been restored after selection. Reload before
+    # replacing a different identity or a different history of wins.
+    if _bank == Bank.PROFILE and state != _profile_backup:
         return ERR_BUSY
     if target == _damaged or state.generation > _progress.generation:
         return ERR_BUSY
@@ -738,7 +745,7 @@ func _commit(next: Dictionary, attempt := 0) -> Error:
     status = _dir.rename(scratch, target)
     if status == OK:
         _damaged = ""
-        if _career_slot >= 0 and _current != "": _career_backup = _progress
+        if _bank == Bank.PROFILE and _current != "": _profile_backup = _progress
         _current = target
         _progress = next
         if _career_slot >= 0:

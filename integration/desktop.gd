@@ -57,6 +57,8 @@ var loading_looks := false
 var choices: Array[String] = []
 var player_slots := {"classic": 0, "live": 0, "free": 0}
 var player_name := "Player"
+var campaign_identity := Profile.new()
+var reload_identity_slot := -1
 var profile := preload("res://profile.gd").new()
 var active: Play
 var selected := "classic"
@@ -581,6 +583,9 @@ func play_stage(index: int, difficulty: int) -> void:
         return
     stage = index
     skill = difficulty
+    if not campaign_identity.identity_is_current(save_folder, "classic", player_slots.classic):
+        fault("PLAYER_CHANGED")
+        return
     if not profile.career_is_current(save_folder, player_slots.classic, version_key):
         fault("CAREER_CHANGED")
         return
@@ -727,7 +732,10 @@ func control(request: String) -> String:
 func _ready() -> void:
     get_tree().auto_accept_quit = false
     menu.path_supported = preload("res://path_scene.gd").supported(RenderingServer.get_rendering_device())
-    menu.preset_chosen.connect(func(): preserve_path = false)
+    menu.preset_chosen.connect(func():
+        preserve_path = false
+        if selected == "classic" and reload_identity_slot == player_slots.classic:
+            reload_identity_slot = -1)
     if ProjectSettings.get_setting("quadray/embedded_career", false):
         supported = ["classic"]
         menu.career_only = true
@@ -1809,11 +1817,19 @@ func preference_for_match(saved: String) -> String:
     return preset
 
 func prepare_player() -> bool:
-    var prefs := preload("res://profile.gd").new()
+    var prefs := campaign_identity if reading_catalog and not selecting_roster else Profile.new()
     if prefs.open_profile(save_folder, selected, player_slots[selected]) != OK:
         fault("PROFILE_READ")
         return false
     player_name = prefs.settings.name
+    if prefs == campaign_identity:
+        menu.player_labels.classic = player_name
+        if reload_identity_slot == player_slots.classic:
+            reload_identity_slot = -1
+            preserve_path = not menu.path_supported and prefs.settings.preset == "path"
+            retry_faithful = preserve_path
+            preset = "faithful" if preserve_path else prefs.settings.preset
+            menu._preset = preset
     stored_graphics = preference_for_match(prefs.settings.preset)
     if (test_campaign or test_skirmish) and player_name != "Test Pilot":
         fault("PLAYER_INVALID")
@@ -2170,6 +2186,29 @@ func training_input() -> void:
         active.tick = 0
         active.suspended = false
 
+func accept_match() -> bool:
+    var career := (stage >= 0 and selected == "classic" and not selecting_roster
+            and not playing_demo and not test_first_tier)
+    if career and not campaign_identity.identity_is_current(save_folder, selected, player_slots.classic):
+        fault("PLAYER_CHANGED")
+        return false
+    var answer := control("ACCEPT")
+    if answer != "READY":
+        fault(answer)
+        return false
+    if (not testing or test_path) and not playing_demo and after_epoch == 0:
+        var status := Slots.choose(save_folder, selected, player_slots[selected], player_name, stored_graphics,
+                supported, campaign_identity if career else null)
+        if status != OK:
+            var changed := career and (status == ERR_BUSY or not campaign_identity.identity_is_current(
+                    save_folder, selected, player_slots.classic))
+            fault("PLAYER_CHANGED" if changed else "STATE_WRITE")
+            return false
+        if test_path and Slots.latest(save_folder, supported).get("preset") != "path":
+            fault("SAVE_REPLAY")
+            return false
+    return true
+
 func _process(_delta: float) -> void:
     update_video()
     update_sound()
@@ -2253,17 +2292,7 @@ func _process(_delta: float) -> void:
         return
     update_server_panel(epoch)
     if not ready_for_play:
-        var answer := control("ACCEPT")
-        if answer != "READY":
-            fault(answer)
-            return
-        if (not testing or test_path) and not playing_demo and after_epoch == 0:
-            if Slots.choose(save_folder, selected, player_slots[selected], player_name, stored_graphics, supported) != OK:
-                fault("STATE_WRITE")
-                return
-            if test_path and Slots.latest(save_folder, supported).get("preset") != "path":
-                fault("SAVE_REPLAY")
-                return
+        if not accept_match(): return
         ready_for_play = true
         if selecting_roster and rotation_next >= 0: rotation_start = epoch
         menu.hide()
@@ -2823,6 +2852,9 @@ func fault(code: String, already_stopped := false) -> void:
         if menu.career_only: message = "Check your Classic installation and reopen the campaign launcher."
     elif code == "PROFILE_READ":
         message = "Could not read the selected player or campaign. Choose another player slot, or restore a backup and retry."
+    elif code == "PLAYER_CHANGED":
+        reload_identity_slot = player_slots.classic
+        message = "The player profile changed or could not be read. Retry to reload the player and choose the arena again."
     elif code == "CAREER_CHANGED":
         message = "The campaign save changed or could not be read. Retry to reload progress before choosing an arena."
     elif code in ["STATE_WRITE", "ROOT_UNSAFE"]:

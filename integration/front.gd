@@ -667,6 +667,7 @@ func _activate(action: String) -> void:
     elif action in ["play", "retry", "safe"]:
         if action == "safe":
             _preset = "faithful"
+            if retry_catalog: preset_chosen.emit()
         if retry_roster: skirmish_requested.emit(_preset)
         elif retry_catalog: single_player.emit(_preset)
         else: launch.emit(_profile, _preset)

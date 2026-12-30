@@ -5,12 +5,17 @@ extends SceneTree
 # native boundary. No game, renderer or real player bank participates.
 class Career extends "res://profile.gd":
     var fail_next := false
+    var move_current := false
 
     func _write_new(file_name: String, text: String) -> Error:
         if fail_next:
             fail_next = false
             return ERR_FILE_CANT_WRITE
-        return super._write_new(file_name, text)
+        var status := super._write_new(file_name, text)
+        if move_current and status == OK:
+            move_current = false
+            return _dir.rename(_current, _current + ".aside")
+        return status
 
 class Host extends "res://desktop.gd":
     var bank := Career.new()
@@ -19,6 +24,8 @@ class Host extends "res://desktop.gd":
     var stops := 0
     var finalizes := 0
     var fail_setup := false
+    var before_accept: Callable
+    var accepts := 0
     var catalog_key := "a".repeat(64)
     var catalog := []
 
@@ -41,7 +48,13 @@ class Host extends "res://desktop.gd":
             return "SETUP_INVALID"
         if player_slots.classic == 6 and request.begins_with("PLAYER "):
             return "READY" if request == "PLAYER Player" else "PLAYER_INVALID"
-        if request in ["WINDOW", "CLEAR_CATALOG", "PLAYER Pilot"] or request.begins_with("SETUP "):
+        if request == "ACCEPT":
+            accepts += 1
+            if before_accept.is_valid():
+                before_accept.call()
+                before_accept = Callable()
+            return "READY"
+        if request in ["WINDOW", "CLEAR_CATALOG", "PLAYER Pilot", "PLAYER NewPilot"] or request.begins_with("SETUP "):
             return "READY"
         if request == "CATALOG ": return "CHECKING"
         if request == "CATALOG_STATUS": return "CATALOG " + JSON.stringify(catalog)
@@ -577,6 +590,10 @@ func _run() -> void:
         host.free()
     var status := await _check_careers()
     if status == 0: status = await _check_stale_selection(folder)
+    if status == 0: status = _check_restored_identity_backup(folder)
+    if status == 0: status = await _check_identity_move(folder)
+    for phase in ["browsing", "loading", "accept", "safe"]:
+        if status == 0: status = await _check_identity_restore(folder, phase)
     if status == 0: status = await _check_renderer_save(folder)
     if status != 0:
         quit(status)
@@ -656,6 +673,117 @@ func _check_stale_selection(folder: String) -> int:
         return 65
     _key(KEY_ENTER)
     if not host.connecting or host.launches != ["PATH 0", "STAGE 0 1"]: return 66
+    host.free()
+    return 0
+
+# A valid backup remains if the selected bank is moved during the write.
+func _check_identity_move(folder: String) -> int:
+    var slots := preload("res://slots.gd")
+    if (slots.choose(folder, "classic", 7, "NewPilot", "path") != OK
+            or slots.choose(folder, "classic", 7, "Pilot", "faithful") != OK):
+        return 99
+    var host := Host.new()
+    var identity := Career.new()
+    host.campaign_identity = identity
+    root.add_child(host)
+    await process_frame
+    host.menu.path_supported = true
+    host.menu._activate("campaign")
+    host.poll_catalog()
+    if not host.campaign.visible or host.player_name != "Pilot": return 100
+    _key(KEY_ENTER)
+    if not host.connecting: return 101
+    identity.move_current = true
+    if host.accept_match() or identity.move_current or host.menu._code != "PLAYER_CHANGED": return 102
+    _key(KEY_ENTER)
+    if not host.reading_catalog: return 103
+    host.poll_catalog()
+    if not host.campaign.visible or host.player_name != "NewPilot" or host.stored_graphics != "path":
+        return 104
+    host.free()
+    return 0
+
+# An older backup can be restored without changing the displayed identity.
+func _check_restored_identity_backup(folder: String) -> int:
+    var slots := preload("res://slots.gd")
+    var snapshot := preload("res://profile.gd").new()
+    var isolated := folder.path_join("identity")
+    if DirAccess.make_dir_absolute(isolated) != OK: return 94
+    if slots.choose(isolated, "classic", 0, "First", "faithful") != OK: return 95
+    var first := FileAccess.get_file_as_bytes(isolated.path_join("profile-classic-0.a.json"))
+    if (first.is_empty() or slots.choose(isolated, "classic", 0, "Second", "enhanced") != OK
+            or slots.choose(isolated, "classic", 0, "Third", "path") != OK
+            or snapshot.open_profile(isolated, "classic", 0) != OK):
+        return 96
+    var backup := isolated.path_join("profile-classic-0.b.json")
+    var file := FileAccess.open(backup, FileAccess.WRITE)
+    if not file: return 97
+    file.store_buffer(first)
+    file.close()
+    if (slots.choose(isolated, "classic", 0, "Third", "path", ["classic"], snapshot) != ERR_BUSY
+            or FileAccess.get_file_as_bytes(backup) != first):
+        return 98
+    return 0
+
+# Restoring only the menu profile must not copy a stale name or renderer
+# into either bank, even when the arena was already selected.
+func _check_identity_restore(folder: String, phase: String) -> int:
+    var slots := preload("res://slots.gd")
+    if slots.choose(folder, "classic", 7, "Pilot", "faithful") != OK: return 80
+    var host := Host.new()
+    root.add_child(host)
+    await process_frame
+    host.menu.path_supported = true
+    host.menu._activate("campaign")
+    host.poll_catalog()
+    if not host.campaign.visible or host.player_name != "Pilot" or host.player_slots.classic != 7:
+        return 81
+    if phase != "browsing":
+        _key(KEY_ENTER)
+        if not host.connecting or host.launches != ["PATH 0", "STAGE 0 1"]: return 82
+    var banks := {}
+    var restore := func():
+        if slots.choose(folder, "classic", 7, "NewPilot", "path") != OK: return
+        for bank in ["a", "b"]:
+            var path := folder.path_join("profile-classic-7." + bank + ".json")
+            banks[path] = FileAccess.get_file_as_bytes(path)
+    if phase == "accept":
+        host.before_accept = restore
+    else:
+        restore.call()
+    if phase != "browsing":
+        if host.accept_match(): return 85
+    else:
+        _key(KEY_ENTER)
+        if not host.launches.is_empty(): return 86
+    if banks.size() != 2 or host.accepts != (1 if phase == "accept" else 0): return 83
+    if (host.menu._code != "PLAYER_CHANGED" or not host.menu.retry_catalog or host.connecting
+            or host.ready_for_play or host.campaign.visible):
+        return 87
+    host.launches.clear()
+    if phase == "safe":
+        host.menu._activate("safe")
+    else:
+        _key(KEY_ENTER)
+    if phase == "loading":
+        host.fault("TIMEOUT")
+        _key(KEY_ENTER)
+    if not host.reading_catalog: return 88
+    host.poll_catalog()
+    var preset := "faithful" if phase == "safe" else "path"
+    var route := "PATH 0" if phase == "safe" else "PATH 1"
+    if (not host.campaign.visible or host.player_name != "NewPilot" or host.stored_graphics != preset
+            or host.connecting or not host.launches.is_empty()):
+        return 89
+    for path in banks:
+        if banks[path].is_empty() or FileAccess.get_file_as_bytes(path) != banks[path]: return 90
+    _key(KEY_ENTER)
+    if not host.connecting or host.launches != [route, "STAGE 0 1"] or not host.accept_match():
+        return 91
+    host.restart_stage()
+    if not host.connecting or not host.accept_match(): return 92
+    var current := slots.latest(folder, ["classic"])
+    if current.name != "NewPilot" or current.preset != preset or current.slot != 7: return 93
     host.free()
     return 0
 

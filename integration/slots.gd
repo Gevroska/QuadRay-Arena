@@ -103,13 +103,17 @@ static func _sequence(profile: Profile) -> int:
     return generation if generation < (1 << 30) else 0
 
 static func choose(folder: String, mode: String, slot: int, player_name: String, preset: String,
-        supported: Array = MODES) -> Error:
+        supported: Array = MODES, snapshot: Profile = null) -> Error:
     if mode not in supported:
         return ERR_INVALID_PARAMETER
-    var profile := Profile.new()
-    var status := profile.open_profile(folder, mode, slot)
-    if status != OK:
-        return status
+    var profile := snapshot
+    if profile == null:
+        profile = Profile.new()
+        var status := profile.open_profile(folder, mode, slot)
+        if status != OK:
+            return status
+    elif not profile.identity_is_current(folder, mode, slot):
+        return ERR_BUSY
     profile.settings = {"name": player_name, "preset": preset}
     # File timestamps have second precision. Carry the next menu-wide sequence
     # in the existing bank generation so even rapid switches survive restart.

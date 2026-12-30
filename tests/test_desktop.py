@@ -26,6 +26,12 @@ def editor_env(tmp, **overrides):
                 TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp, **overrides)
 
 
+def run_editor(work, env, script, log="test.log", *args, timeout=30):
+    return subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
+                           "--path", ".", "--script", script, "--log-file", log, *args],
+                          cwd=work, env=env, capture_output=True, timeout=timeout)
+
+
 needs_editor = unittest.skipUnless(os.environ.get("QUADRAY_GODOT") and os.environ.get("QUADRAY_LAB"),
                          "Needs the external Godot editor and lab")
 
@@ -303,9 +309,7 @@ int main() {
             for check in ("hud_layout", "lan", "players", "appearance", "pose_mesh", "pose_config", "pose_view", "slots", "campaign", "ui", "skirmish", "rotation", "setup", "commands", "console", "bindings", "controls", "calibration", "preview", "display", "video", "dlss_model", "dlss_page", "sound", "content"):
                 script = check + "_check.gd"
                 shutil.copyfile(desktop.HERE / script, work / script)
-                result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
-                                         "--path", ".", "--script", script, "--log-file", check + ".log"],
-                                        cwd=work, env=env, capture_output=True, timeout=30)
+                result = run_editor(work, env, script, check + ".log")
                 log = (work / (check + ".log")).read_text(encoding="utf-8")
                 self.assertEqual(result.returncode, 0, check)
                 self.assertTrue("ERROR:" not in log and "QR_" + check.upper() + "_OK" in log, check)
@@ -445,9 +449,7 @@ func _exercise() -> void:
     quit(0)
 """, encoding="utf-8")
             env = editor_env(tmp, QUADRAY_STATE=str(state))
-            run = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
-                                  "--path", ".", "--script", "recovery.gd", "--log-file", "startup.log"],
-                                 cwd=work, env=env, capture_output=True, timeout=30)
+            run = run_editor(work, env, "recovery.gd", "startup.log")
             log = (work / "startup.log").read_text(encoding="utf-8")
             self.assertEqual(run.returncode, 0)
             self.assertNotIn("ERROR:", log)
@@ -455,9 +457,7 @@ func _exercise() -> void:
             denied = work / "denied"
             denied.mkdir()
             env["QUADRAY_STATE"] = str(denied)
-            run = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
-                                  "--path", ".", "--script", "recovery.gd", "--log-file", "denied.log",
-                                  "--", "--menu-test"], cwd=work, env=env, capture_output=True, timeout=30)
+            run = run_editor(work, env, "recovery.gd", "denied.log", "--", "--menu-test")
             log = (work / "denied.log").read_text(encoding="utf-8")
             self.assertEqual(run.returncode, 1)
             self.assertNotIn("ERROR:", log)
@@ -474,9 +474,7 @@ func _exercise() -> void:
             shutil.copyfile(Path(__file__).with_name("desktop_campaign_check.gd"), work / "final.gd")
             env = editor_env(tmp, QUADRAY_STATE=str(work / "saves"))
             # A user argument skips hardware setup and installation discovery.
-            result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
-                                     "--path", ".", "--script", "final.gd", "--log-file", "test.log",
-                                     "--", "--synthetic-final"], cwd=work, env=env, capture_output=True, timeout=60)
+            result = run_editor(work, env, "final.gd", "test.log", "--", "--synthetic-final", timeout=60)
             log = (work / "test.log").read_text(encoding="utf-8")
             self.assertEqual(result.returncode, 0, "campaign final replay")
             self.assertTrue("ERROR:" not in log and "QR_FINAL_OK" in log and "QR_MATRIX_OK 130" in log,
@@ -536,10 +534,7 @@ func _exercise() -> void:
                         self.assertTrue(latest.is_file())
                         latest.write_bytes(b"{}")
                     logfile = visit + ".log"
-                    run = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
-                                          "--path", ".", "--script", "career.gd", "--log-file", logfile,
-                                          "--", "--synthetic-career"], cwd=work, env=env,
-                                         capture_output=True, timeout=30)
+                    run = run_editor(work, env, "career.gd", logfile, "--", "--synthetic-career")
                     log = (work / logfile).read_text(encoding="utf-8")
                     self.assertEqual(run.returncode, 0 if result is None else base + result)
                     if result is not None:
@@ -560,7 +555,8 @@ extends SceneTree
 var response := "0 0 0 1"
 func transport(command: String) -> String:
     if command == "REFLEX POLL": return response
-    return "OK" if command == "REFLEX 111 2 1" else "FAULT"
+    if command == "REFLEX 112 3 1": return "SKIP"
+    return "OK" if command in ["REFLEX 111 2 1", "REFLEX 113 3 1"] else "FAULT"
 
 func _initialize() -> void:
     var status := preload("res://desktop_latency.gd").new()
@@ -603,18 +599,34 @@ func check(s, packet: PackedByteArray) -> int:
     response = "3 1 1 1"
     s.poll(113,false,1070)
     if s.status != "On": return 9
+    # An old receipt arriving after a rejected scene cannot confirm a
+    # new epoch. Skips must not keep pushing the stale timeout forward.
+    packet.encode_u32(52,112)
+    packet.encode_u32(56,3)
+    s.submitted(114,true,packet,true)
+    response = "4 1 1 1"
+    s.poll(114,false,1100)
+    if s.status != "Waiting" or s.receipts != 4: return 12
+    s.submitted(115,true,packet,true)
+    s.poll(115,false,1820)
+    if s.status != "Tracking lost": return 13
+    packet.encode_u32(52,113)
+    s.submitted(116,true,packet,true)
+    s.poll(116,false,1830)
+    if s.status == "On": return 14
+    response = "5 1 1 1"
+    s.poll(117,false,1840)
+    if s.status != "On" or s.receipts != 5: return 15
     Engine.max_fps = 144
-    s.poll(114,true,1080)
+    s.poll(118,true,1850)
     if Engine.max_fps != 144: return 10
     response = "FAULT"
-    s.poll(115,false,1090)
+    s.poll(119,false,1860)
     if s.status != "Unavailable" or Engine.max_fps != 144 or not RenderingServer.render_loop_enabled: return 11
     return 0
 """, encoding="ascii", newline="\n")
             env = editor_env(tmp)
-            result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
-                                     "--path", ".", "--script", "status.gd", "--log-file", "test.log"],
-                                    cwd=work, env=env, capture_output=True, timeout=30)
+            result = run_editor(work, env, "status.gd")
             log = (work / "test.log").read_text(encoding="utf-8")
             self.assertEqual(result.returncode, 0)
             self.assertTrue("ERROR:" not in log and "QR_CADENCE_OK" in log)
@@ -673,7 +685,8 @@ class Host:
     var retry_requests: Array[String] = []
 
     func prepare_player() -> bool:
-        if not retry_records.is_empty(): return true
+        if not retry_records.is_empty():
+            return campaign_identity.open_profile(save_folder, "classic", player_slots.classic) == OK
         return super.prepare_player()
     var reply := ""
     var hold := false
@@ -822,6 +835,7 @@ class EntryHost:
 
     func check_entry(folder: String, sample: TrainingPlayer, carried: bool) -> int:
         save_folder = folder
+        stage = -1
         active = sample
         sample.frames = 1
         sample.camera_epoch = 7
@@ -1529,7 +1543,8 @@ func run() -> void:
             transition.save_folder = folder
             transition.player_slots.classic = 6
             transition.version_key = transition.catalog_key
-            if transition.profile.open_profile(folder, "classic", 6, transition.version_key) != OK:
+            if (transition.campaign_identity.open_profile(folder, "classic", 6) != OK
+                    or transition.profile.open_profile(folder, "classic", 6, transition.version_key) != OK):
                 quit(193)
                 return
             for index in 26:
@@ -1589,7 +1604,8 @@ func run() -> void:
         audio_retry.ready_for_play = false
         audio_retry.connecting = false
         audio_retry.stage = -1
-        if audio_retry.profile.open_profile(folder, "classic", 6, audio_retry.version_key) != OK:
+        if (audio_retry.campaign_identity.open_profile(folder, "classic", 6) != OK
+                or audio_retry.profile.open_profile(folder, "classic", 6, audio_retry.version_key) != OK):
             quit(189)
             return
         for index in 26:
@@ -2499,9 +2515,7 @@ func run() -> void:
     quit(0)
 """, encoding="ascii", newline="\n")
             env = editor_env(tmp)
-            result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
-                                     "--path", ".", "--script", "transitions.gd", "--log-file", "test.log"],
-                                    cwd=work, env=env, capture_output=True, timeout=30)
+            result = run_editor(work, env, "transitions.gd")
             log = (work / "test.log").read_text(encoding="utf-8")
             self.assertEqual(result.returncode, 0, "transition check")
             self.assertTrue("ERROR:" not in log and "QR_TRANSITIONS_OK" in log, "transition check")
@@ -2680,9 +2694,7 @@ func _initialize() -> void:
     quit(result)
 """, encoding="ascii", newline="\n")
             env = editor_env(tmp)
-            result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
-                                     "--path", ".", "--script", "training.gd", "--log-file", "test.log"],
-                                    cwd=work, env=env, capture_output=True, timeout=30)
+            result = run_editor(work, env, "training.gd")
             log = (work / "test.log").read_text(encoding="utf-8")
             self.assertEqual(result.returncode, 0, "training camera check")
             self.assertTrue("ERROR:" not in log and "QR_TRAINING_PACKETS_OK" in log, "training camera check")
@@ -2734,9 +2746,7 @@ func _initialize() -> void:
     quit(0)
 """, encoding="ascii", newline="\n")
             env = editor_env(tmp)
-            result = subprocess.run([env["QUADRAY_GODOT"], "--headless", "--disable-crash-handler",
-                                     "--path", ".", "--script", "extents.gd", "--log-file", "test.log"],
-                                    cwd=work, env=env, capture_output=True, timeout=30)
+            result = run_editor(work, env, "extents.gd")
             log = (work / "test.log").read_text(encoding="utf-8")
             self.assertEqual(result.returncode, 0, "scene extent case (one-based)")
             self.assertTrue("ERROR:" not in log and "QR_EXTENTS_OK" in log, "scene extents")
